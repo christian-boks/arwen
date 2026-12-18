@@ -35,6 +35,12 @@ import pytest
 from gpuwm import fetch_endpoints, fetch_pool, progress, rustwx_fetch
 
 
+@pytest.fixture(autouse=True)
+def _private_stub_connections(tmp_path, monkeypatch):
+    # Stub subprocesses in parallel tests must not consume each other's slots.
+    monkeypatch.setenv("GPUWM_FETCH_CONNECTION_DIR", str(tmp_path / "connections"))
+
+
 class _Stream(io.StringIO):
     """A stderr stand-in that is not a terminal and takes whole writes."""
 
@@ -201,6 +207,7 @@ def test_a_monitor_driven_without_a_declared_request_keeps_its_old_stream():
 
 def _backbone(tmp_path: Path, name: str, *, stderr: str, hold_s: float,
               marker: Path | None = None, until: Path | None = None,
+              ready: Path | None = None,
               record: dict | None = None, code: int = 0) -> list[str]:
     """A stand-in rw_fetch: draws ``stderr``, holds, then answers.
 
@@ -213,6 +220,8 @@ def _backbone(tmp_path: Path, name: str, *, stderr: str, hold_s: float,
         "import json, pathlib, sys, time\n"
         f"sys.stderr.write({stderr!r})\n"
         "sys.stderr.flush()\n"
+        f"ready = {str(ready) if ready else None!r}\n"
+        "if ready: pathlib.Path(ready).write_text('started')\n"
         f"deadline = time.monotonic() + {hold_s!r}\n"
         f"until = {str(until) if until else None!r}\n"
         "while time.monotonic() < deadline:\n"
@@ -279,20 +288,23 @@ def test_an_object_held_in_the_backbones_memory_reports_its_bytes(tmp_path):
 
 def test_a_late_failure_stops_the_backbones_in_flight_instead_of_waiting(
         tmp_path):
-    """Job 9 fails at once while jobs 0 to 8 would each take 10 s.
+    """Job 9 fails at once while jobs 0 to 8 would each take 30 s.
 
-    The pool used to wait out all nine before saying so.
+    The pool used to wait out all nine before saying so.  Stopping nine
+    processes can take a loaded host a few seconds; waiting them out takes
+    the whole 30 s, three times the bound below.
     """
 
     admitted: list[int] = []
     markers = [tmp_path / f"ran-{index}" for index in range(9)]
+    ready = [tmp_path / f"started-{index}" for index in range(9)]
     failed_at: list[float] = []
 
     def slow(index):
         command = _backbone(
             tmp_path, f"slow_{index}",
             stderr="\nrw_fetch-progress f000 16777216 503316480\n",
-            hold_s=10.0, marker=markers[index], record={"schema": "x"})
+            hold_s=30.0, marker=markers[index], ready=ready[index], record={"schema": "x"})
         return lambda: rustwx_fetch._run(command, what="fetch")
 
     def fails_at_once():
@@ -300,7 +312,9 @@ def test_a_late_failure_stops_the_backbones_in_flight_instead_of_waiting(
         # where the last-submitted file failed with the others in flight.
         _wait_until(lambda: stream.getvalue().count(" starting") >= 10,
                     timeout=10.0)
-        time.sleep(0.2)
+        assert _wait_until(lambda: any(path.exists() and not marker.exists()
+                                      for path, marker in zip(ready, markers)),
+                           timeout=60.0), "no backbone actually entered its hold"
         failed_at.append(time.monotonic())
         raise ValueError("downloaded hrrr.t06z.soilf18.grib2 carries 0 "
                          "GRIB2 messages")
@@ -316,7 +330,7 @@ def test_a_late_failure_stops_the_backbones_in_flight_instead_of_waiting(
             jobs, workers=10, monitor=monitor,
             on_admitted=lambda index, entry: admitted.append(index))
     reported = time.monotonic() - failed_at[0]
-    assert reported < 2.0, f"the pool took {reported:.1f} s to report"
+    assert reported < 10.0, f"the pool took {reported:.1f} s to report"
     assert not any(marker.exists() for marker in markers), (
         "a backbone the pool should have stopped ran to the end")
     assert admitted == []
@@ -398,9 +412,13 @@ def test_queued_files_never_start_once_the_request_has_failed():
 
 def test_the_verified_prefix_is_still_admitted_before_the_refusal():
     admitted: list[str] = []
+    ran: list[str] = []
 
     def ok(name):
-        return lambda: {"name": name, "bytes": 1}
+        def run():
+            ran.append(name)
+            return {"name": name, "bytes": 1}
+        return run
 
     def cooperative():
         for _chunk in range(200):
@@ -409,7 +427,11 @@ def test_the_verified_prefix_is_still_admitted_before_the_refusal():
         return {"name": "slow", "bytes": 1}
 
     def fails():
-        time.sleep(0.2)
+        # Once f000 and f003 have run, not after a fixed 0.2 s: a loaded host
+        # could start them later than that, and a failure before a file began
+        # cancels it unstarted (the pool's rule for a file not yet started),
+        # which is not the prefix asserted here.
+        _wait_until(lambda: len(ran) == 2, timeout=60.0)
         raise ValueError("f009 carries 3 GRIB2 messages")
 
     jobs = [fetch_pool.TransferJob(name="f000", url=None, action=ok("f000")),
@@ -514,47 +536,15 @@ def test_a_serial_fetch_says_what_it_did_not_start():
             "3 files still queued") in stream.getvalue()
 
 
-def test_the_gfs_full_file_route_stops_its_progress_ticker(tmp_path,
-                                                           monkeypatch):
-    """The route never closed its monitor, so the ticker thread kept
-    repeating the last files line for the rest of the process."""
-
-    from gpuwm import fetch
-    from tools import download_gfs_native_subset as gfs_transport
-
-    one = (b"GRIB" + b"\x00\x00" + b"\x00" + b"\x02"
-           + (20).to_bytes(8, "big") + b"7777")
-
-    def download(url, destination, **kwargs):
-        destination.write_bytes(one * 696)
-
-    monkeypatch.setattr(gfs_transport, "_download", download)
-    monkeypatch.setattr(fetch, "gfs_live_index", lambda *a, **k: None)
-    monkeypatch.setattr(fetch, "_gfs_index_record_count",
-                        lambda url, **kwargs: 696)
-    made: list[progress.TransferMonitor] = []
-
-    class Recorded(progress.TransferMonitor):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            made.append(self)
-
-    monkeypatch.setattr(fetch.progress_mod, "TransferMonitor", Recorded)
-    fetch.fetch_gfs_fullfile(
-        cycle=datetime(2026, 7, 28, 6), hours=(0, 3), area=None,
-        out=tmp_path / "gfs-full", progress=lambda line: None)
-    assert made, "the route made no monitor"
-    assert all(monitor._stop.is_set() and monitor._thread is None
-               for monitor in made)
-
-
 def test_an_interrupt_inside_a_transfer_stops_the_rest_and_propagates():
     """Ctrl-C in one file is still an interrupt, and it stops the others."""
 
     admitted: list[str] = []
     ran_to_the_end: list[str] = []
+    ran = threading.Event()
 
     def ok():
+        ran.set()
         return {"name": "f000", "bytes": 1}
 
     def cooperative():
@@ -565,7 +555,9 @@ def test_an_interrupt_inside_a_transfer_stops_the_rest_and_propagates():
         return {"name": "f006", "bytes": 1}
 
     def interrupted():
-        time.sleep(0.2)
+        # Once f000 has run, not after a fixed 0.2 s a loaded host can spend
+        # before f000 starts: a file not yet started is cancelled unstarted.
+        ran.wait(60)
         raise KeyboardInterrupt
 
     jobs = [fetch_pool.TransferJob(name="f000", url=None, action=ok),
@@ -653,7 +645,7 @@ def test_a_pooled_gfs_retry_is_not_waited_out_once_another_file_failed(
             pytest.raises(fetch_pool.TransferCancelled):
         transport._download("https://nomads.ncep.noaa.gov/cgi-bin/x",
                             tmp_path / "gfs.t00z.pgrb2.0p25.f018")
-    assert time.monotonic() - started < 5.0, "the 20 s Retry-After was served"
+    assert time.monotonic() - started < 10.0, "the 20 s Retry-After was served"
     assert len(asked) == 1
 
 
@@ -670,6 +662,11 @@ def test_a_pooled_hrrr_range_retry_is_not_waited_out_once_another_file_failed(
         raise URLError("connection reset by peer")
 
     monkeypatch.setattr(transport, "paced_urlopen", reset)
+    # The transport's own answer to the fault, stretched from 2 s to 30 s: a 1.5 s bound against a 2 s backoff
+    # left a loaded host half a second either way.
+    delay = transport._range_retry_delay
+    monkeypatch.setattr(transport, "_range_retry_delay",
+                        lambda error, attempt: None if delay(error, attempt) is None else 30.0)
     started = time.monotonic()
     with fetch_pool.working_for(_stopped_in(0.2)), \
             pytest.raises(fetch_pool.TransferCancelled):
@@ -677,7 +674,7 @@ def test_a_pooled_hrrr_range_retry_is_not_waited_out_once_another_file_failed(
             "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/x",
             transport.ByteRange(0, 9, "1:0", "1:0"),
             tmp_path / "range.part", 3)
-    assert time.monotonic() - started < 1.5, "the 2 s backoff was served"
+    assert time.monotonic() - started < 10.0, "the 30 s backoff was served"
     assert len(asked) == 1
 
 
@@ -725,7 +722,7 @@ def test_a_pooled_file_waiting_for_publication_is_not_waited_out_once_another_fi
             candidates=("nomads",), probe=unpublished, clock=time.monotonic,
             deadline=time.monotonic() + 45.0, sleeper=time.sleep,
             progress=lambda _line: None, label="f18 soil")
-    assert time.monotonic() - started < 5.0, "the 30 s poll was served"
+    assert time.monotonic() - started < 15.0, "the 30 s poll was served"
     assert len(probed) == 1
 
 

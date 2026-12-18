@@ -57,6 +57,7 @@ from gpuwm.core.microphysics_transition import (
     transition_parent_field_shape,
 )
 from gpuwm.core.state import DomainState
+from gpuwm.core.passive_tracer_contract import TRACER_NAMES
 from gpuwm.experiment import DomainConfig, VerticalConfig
 from gpuwm.ingest.horiz import (HorizontalSnapshot,
                                 interpolate_era5_to_lambert,
@@ -64,6 +65,7 @@ from gpuwm.ingest.horiz import (HorizontalSnapshot,
 from gpuwm.ingest.hrrr import (HrrrNativeSnapshot,
                                interpolate_hrrr_to_lambert)
 from gpuwm.ingest.real import RealInitResult, initialize_real
+from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
 from gpuwm.ingest.soil import (NoahSoilState, reconciler_soil_temperature,
                                reconciler_sst, soil_source_orography)
@@ -199,6 +201,28 @@ class NestedInputCatalog:
     #: Same validated overlay owner used by root, child and moving footprints.
     static_highres: object | None = None
     water_temperature_policy: str | None = None
+    #: The root's horizontal-mapping conventions, carried for the same
+    #: reason as the policy above: a child sees the catalog, not the route.
+    #: A GFS tree maps its root with WPS ``fix_gfs_rh`` on RH and RH2
+    #: (``gfs_mixed``) and keeps its lakes on metgrid's whole-source water
+    #: search (``gfs_lake_skin = "wps"``); a child left on the defaults
+    #: initialized its 2 m humidity water-relative and its unresolved lakes
+    #: from the 2 m air temperature under the same parent.  The defaults
+    #: are every other regular-grid route's, unchanged.
+    relative_humidity_convention: str = "era5_mixed"
+    lake_whole_source_search: bool = False
+    #: The root's observed lake-ice provider
+    #: (:class:`gpuwm.ingest.lake_ice.LakeIceProvider`), sampled on each
+    #: child's own grid so a nest's lakes are frozen from the same analysis
+    #: as its parent's.  ``None``: the forcing's ice only (every route that
+    #: declares none).
+    lake_ice_provider: object | None = None
+    #: Each corridor child's birth footprint (grid id ->
+    #: :class:`gpuwm.static.corridor.CorridorBirth`), cropped from the
+    #: statics corridor the preparation sealed BEFORE it initialized its
+    #: children, so the child is born on the ground its moves crop from.
+    #: Empty for a tree without a corridor.
+    statics_corridor_births: Mapping[int, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # A sequence is kept AS the sequence, exactly as
@@ -243,8 +267,16 @@ class NestedInputCatalog:
         # and copying each valid time's atmospheric fields during validation.
         from gpuwm.ingest.source_metadata import snapshot_metadata
 
+        # A series prepared as its leads post is checked over the times
+        # decoded so far; the tree's seal checks every time
+        # (gpuwm.source_hierarchy._validate_deferred_series).  Breakage it
+        # prevents: a nested run started while its cycle posted held its
+        # head here until the cycle's last lead posted.
+        ready = getattr(snapshots, "decoded_positions", None)
+        checked = (len(snapshots) if ready is None
+                   else max(1, min(len(snapshots), int(ready()))))
         source_types = {snapshot_metadata(snapshots, index).snapshot_type
-                        for index in range(len(snapshots))}
+                        for index in range(checked)}
         if len(source_types) != 1:
             raise TypeError("nested source snapshots must use one adapter type")
         object.__setattr__(self, "snapshots", snapshots)
@@ -313,7 +345,17 @@ class PendingChildInputs:
                 "parallel child input preparation requires the explicit CPU "
                 "backend; CUDA/custom/auto backends must use workers=1")
         if normalized_backend == "cpu" and self.workers:
-            quotient, remainder = divmod(workers, self.workers)
+            # THE CHILDREN TAKE THE HOST'S THREADS, NOT THE JOB SLOTS.
+            # ``workers`` counts the children prepared at once (default 8);
+            # splitting only that count left the one 1 km nest of an HRRR
+            # 3-1 tree (678 x 534) on eight threads of a 48-core box, its
+            # whole initialization 85-154 s while the card waited.  The
+            # host-step budget (CPU count and memory) is split over the
+            # concurrent children instead; the CPU host steps and the
+            # setup columns are slab-exact, so the count moves no byte.
+            from gpuwm.ingest.cpu_backend import automatic_workers
+            thread_budget = max(int(workers), int(automatic_workers()))
+            quotient, remainder = divmod(thread_budget, self.workers)
             per_slot = tuple(
                 quotient + (1 if index < remainder else 0)
                 for index in range(self.workers))
@@ -626,16 +668,26 @@ def _registration(child_dc: DomainConfig, parent_node: DomainNode,
 
 
 def _reconstruction_sint(source, reg, *, window=None, device_windows=False):
-    """Upload only exact host donors when reconstructing a device window."""
-    if device_windows and isinstance(source, np.ndarray):
+    """Stage only exact donors when the reconstruction runs on another card."""
+    if device_windows:
         import cupy as cp
+        host = isinstance(source, np.ndarray)
+        if not host and source.device.id == cp.cuda.runtime.getDevice():
+            return sint(source, reg, preparation=True,
+                        **({} if window is None else {"window": window}))
         from gpuwm.core.nest_interp import window_registration
         if window is None:
             window = (slice(0, reg.nyc), slice(0, reg.nxc))
         cropped, donor = window_registration(reg, window)
-        payload = cp.asarray(np.ascontiguousarray(source[(...,)+donor]))
-        return sint(payload, cropped)
-    return sint(source, reg, **({} if window is None else {"window": window}))
+        if host:
+            payload = np.ascontiguousarray(source[(...,)+donor])
+        else:
+            with source.device:
+                payload = source[(...,)+donor].get()
+        payload = cp.asarray(payload)
+        return sint(payload, cropped, preparation=True)
+    return sint(source, reg, preparation=True,
+                **({} if window is None else {"window": window}))
 
 
 def _capture_parent_blend_fields(child_dc: DomainConfig,
@@ -652,6 +704,73 @@ def _capture_parent_blend_fields(child_dc: DomainConfig,
     return (_reconstruction_sint(parent.ht, reg, **sint_args),
             _reconstruction_sint(parent.mub2d, reg, **sint_args),
             _reconstruction_sint(parent.phb, reg, **sint_args))
+
+
+def _blend_frame_windows(ny: int, nx: int, frame: int):
+    """The child rectangles in which the terrain blend reads its capture.
+
+    :func:`gpuwm.core.nest_interp.blend_terrain` takes the parent value on
+    the ``spec_bdy_width`` outer rows and weights it on the next
+    ``blend_width``; every cell further in keeps the child's own value, so
+    the capture there is never read.  ``None`` when the frame covers the
+    whole child (capture it whole).
+    """
+    frame = int(frame)
+    if frame < 1 or 2 * frame >= ny or 2 * frame >= nx:
+        return None
+    return ((slice(0, frame), slice(0, nx)),
+            (slice(ny - frame, ny), slice(0, nx)),
+            (slice(frame, ny - frame), slice(0, frame)),
+            (slice(frame, ny - frame), slice(nx - frame, nx)))
+
+
+def _capture_parent_blend_frame(child_dc: DomainConfig,
+                                parent_node: DomainNode, *, frame: int):
+    """:func:`_capture_parent_blend_fields` on the blend frame only.
+
+    SINT is a local +-2 stencil, so a window's cells are the full-domain
+    capture's cells to the bit (:func:`gpuwm.core.nest_interp.sint`,
+    ``window``).  The interior, which the blend never reads, is left zero.
+    Breakage it removes: the host SINT of the whole 3-D ``phb`` of a
+    678 x 534 x 50 1 km child ran 17 s on one core, every cell but the
+    outer ten rows thrown away by the blend.
+    """
+    windows = _blend_frame_windows(
+        int(child_dc.run.ny), int(child_dc.run.nx), frame)
+    if windows is None:
+        return _capture_parent_blend_fields(child_dc, parent_node)
+    reg = _mass_registration(child_dc, parent_node)
+    parent = parent_node.state
+    if parent.phb.ndim != 3:
+        raise ValueError(
+            "real child initialization requires a terrain parent with "
+            "three-dimensional phb")
+    sources = (parent.ht, parent.mub2d, parent.phb)
+    captures = []
+    for source in sources:
+        xp = np
+        if not isinstance(source, np.ndarray):
+            import cupy as xp
+        captures.append(xp.zeros(
+            tuple(source.shape[:-2]) + (reg.nyc, reg.nxc), dtype=xp.float32))
+    jobs = [(capture, source, window)
+            for capture, source in zip(captures, sources)
+            for window in windows]
+
+    def fill(job):
+        capture, source, window = job
+        capture[(...,) + window] = sint(source, reg, window=window,
+                                       preparation=True)
+
+    if all(isinstance(source, np.ndarray) for source in sources):
+        with ThreadPoolExecutor(max_workers=len(jobs),
+                                thread_name_prefix="gpuwm-blend-frame") as pool:
+            for _ in pool.map(fill, jobs):
+                pass
+    else:
+        for job in jobs:
+            fill(job)
+    return tuple(captures)
 
 
 def _blend_terrain_triple(state: DomainState, captures, fine: BaseState,
@@ -690,10 +809,45 @@ def _blend_terrain_triple(state: DomainState, captures, fine: BaseState,
                 f"terrain blend operands {coarse.shape} (parent capture) and "
                 f"{value.shape} (child base) do not match the child state's "
                 f"{tuple(target.shape)}")
-        blend_terrain(coarse, value, **blend_args)
+        # k is inert in the blend, so each level slab blends on its own
+        # thread into its own rows of ``value`` (same bytes).
+        if value.ndim == 3:
+            _on_level_slabs(
+                value.shape[0],
+                lambda k0, k1, coarse=coarse, value=value: blend_terrain(
+                    coarse[k0:k1], value[k0:k1], **blend_args),
+                cells=value.size)
+        else:
+            blend_terrain(coarse, value, **blend_args)
         target[...] = _as_like(value, target)
         blended.append(value)
     return tuple(blended)
+
+
+#: Below this many cells a level pass stays on the calling thread.
+_LEVEL_SLAB_MIN_CELLS = 1_000_000
+
+
+def _on_level_slabs(levels: int, work, *, cells: int) -> None:
+    """Run ``work(k0, k1)`` over contiguous level slabs on the host's threads.
+
+    For the host-side child adjustments whose levels are independent (the
+    terrain blend, ``adjust_tempqv``): each slab writes only its own rows,
+    so the result is the one-call result to the bit.  Breakage it removes:
+    on a 678 x 534 x 50 1 km child these NumPy passes ran 5 s on one core.
+    """
+    from gpuwm.ingest.cpu_backend import automatic_workers
+    from gpuwm.ingest.real import _axis0_chunks, _column_pool
+
+    slabs = (((0, int(levels)),) if cells < _LEVEL_SLAB_MIN_CELLS else
+             _axis0_chunks(levels, max(1, min(int(levels),
+                                              int(automatic_workers())))))
+    if len(slabs) == 1:
+        work(*slabs[0])
+        return
+    with _column_pool(len(slabs)) as pool:
+        for future in [pool.submit(work, k0, k1) for k0, k1 in slabs]:
+            future.result()
 
 
 def _base_from_blended(cfg, coord: VerticalCoord, p_top: float,
@@ -769,14 +923,34 @@ def _apply_press_adj_mu(state: DomainState, ht_fine) -> None:
     state.mup0[...] = state.mup
 
 
+def _run_p_top(coord: VerticalCoord, state) -> float:
+    """The run's model top, as the experiment states it.
+
+    The state keeps ``p_top`` in its FP32 dtype, so a top that FP32 cannot
+    represent (1312.2 Pa is 1312.199951171875 there) came back rounded, and
+    a child's re-derived base then recorded a different p_top from its
+    parent's and the experiment's -- refused by the tree forecast
+    ("prepared p_top differs from the experiment").  The shared coordinate
+    carries the run's float64 top (``finalize_vertical_coord``), so the
+    re-derived base takes it from there, as the root's base does
+    (jacobbieker/woof#106).
+    """
+    top = getattr(coord, "p_top", None)
+    return float(state.p_top) if top is None else float(top)
+
+
 def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
                          save_mub, ht_fine, *, blended,
-                         column_mass_correction: bool = True) -> BaseState:
+                         column_mass_correction: bool = True,
+                         preparation: bool = False) -> BaseState:
     """Run adjust_tempqv, base/EOS re-derivation, then nest press_adj.
 
     ``blended`` is the float64 ``(ht, mub, phb)`` triple
     :func:`_blend_terrain_triple` returned; the re-derived base is built
     from it (:func:`_base_from_blended`).
+
+    ``preparation=True`` selects the common CPU/CUDA prepared-input EOS.
+    Runtime moves and spawns keep the forecast EOS by default.
 
     ``column_mass_correction=False`` drops the first and last of those and
     keeps only the re-derivation, WHICH IS WHAT A MOVE GETS IN WRF.
@@ -806,22 +980,33 @@ def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
     descendant d03, whose driver is rebuilt identically but whose
     placement does not change, moved 0.5%.
     """
-    # WRF's reference T is moist-theta perturbation from 300 K because
-    # use_theta_m=1.  gpuwm stores dry theta; use_theta_m=0 is the
-    # algebraically equivalent dry-frame branch.
-    theta_300 = state.total_theta() - np.float32(300.0)
+    # adjust_tempqv reads the selected prognostic thermal variable,
+    # including its original vapour factor before qv is adjusted.
+    use_theta_m = int(getattr(cfg, "use_theta_m", 0))
+    theta_300 = (state.prognostic_theta() if use_theta_m else
+                 state.total_theta()) - np.float32(300.0)
     if column_mass_correction:
         pb = state.pb if state.pb.ndim == 3 else state.pb[:, None, None]
         pressure_perturbation = state.p - pb
-        adjust_tempqv(
-            state.mub2d, save_mub, state.c3h, state.c4h,
-            float(state.p_top), theta_300, pressure_perturbation, state.qv,
-            use_theta_m=0)
+        if isinstance(theta_300, np.ndarray):
+            # Columns are independent level by level: one slab per thread,
+            # each writing only its own rows of theta and qv.
+            c3h, c4h = np.asarray(state.c3h), np.asarray(state.c4h)
+            _on_level_slabs(theta_300.shape[0], lambda k0, k1: adjust_tempqv(
+                state.mub2d, save_mub, c3h[k0:k1], c4h[k0:k1],
+                float(state.p_top), theta_300[k0:k1],
+                pressure_perturbation[k0:k1], state.qv[k0:k1],
+                use_theta_m=use_theta_m), cells=theta_300.size)
+        else:
+            adjust_tempqv(
+                state.mub2d, save_mub, state.c3h, state.c4h,
+                float(state.p_top), theta_300, pressure_perturbation,
+                state.qv, use_theta_m=use_theta_m)
     adjusted_theta = theta_300 + np.float32(300.0)
-    base = _base_from_blended(cfg, coord, float(state.p_top), blended)
+    base = _base_from_blended(cfg, coord, _run_p_top(coord, state), blended)
     state.load_base(coord, base)
     state.thp[...] = adjusted_theta - state.thb
-    update_diagnostics(state, cfg.hypsometric_opt)
+    update_diagnostics(state, cfg.hypsometric_opt, preparation=preparation)
     if column_mass_correction:
         _apply_press_adj_mu(state, ht_fine)
     return base
@@ -882,7 +1067,8 @@ def _updated_real_result(original: RealInitResult,
     total_mu = _host(state.total_mu())
     c3h = _host(state.c3h)[:, None, None]
     c4h = _host(state.c4h)[:, None, None]
-    p_top = float(state.p_top)
+    # The re-derived base's own top (_run_p_top), not the FP32 state copy.
+    p_top = float(getattr(base, "p_top", None) or state.p_top)
     rederived = {
         "base": base,
         "dry_mass": total_mu,
@@ -988,16 +1174,28 @@ def _prepare_child_input_on_grid_uncached(
     # top-level input catalog (gpuwm.ingest.preflight.build_input_catalog).
     # Absent/disabled is the identity 30-arc-second path.
     _highres = getattr(catalog, "static_highres", None)
-    if _highres is not None and getattr(_highres, "enabled", False):
-        from gpuwm.static.highres_production import apply_highres_statics
-        static_fields, _ = apply_highres_statics(
-            static_fields, grid, config=_highres,
-            domain_id=child_dc.grid_id,
-            case_date=child_dc.start_time.date(),
-            landuse_attrs=landuse_attrs, run=cfg)
-    from gpuwm.static.terrain_autosmooth import prepare_fields
-    static_fields = prepare_fields(
-        static_fields, grid, domain_id=child_dc.grid_id, run=cfg)
+    _birth = (getattr(catalog, "statics_corridor_births", None)
+              or {}).get(int(child_dc.grid_id))
+    if _birth is not None:
+        # A corridor child is born on its sealed corridor's crop (overlay
+        # and slope bound applied at corridor scale), not on a footprint
+        # build smoothed over its own cells only: plan call 5, 2.9.0.
+        from gpuwm.static.terrain_autosmooth import receipt_of, run_line
+        static_fields = _birth.footprint_statics(static_fields, grid)
+        if receipt_of(static_fields) is not None:
+            print(run_line(receipt_of(static_fields))
+                  + "; cropped from the statics corridor")
+    else:
+        if _highres is not None and getattr(_highres, "enabled", False):
+            from gpuwm.static.highres_production import apply_highres_statics
+            static_fields, _ = apply_highres_statics(
+                static_fields, grid, config=_highres,
+                domain_id=child_dc.grid_id,
+                case_date=child_dc.start_time.date(),
+                landuse_attrs=landuse_attrs, run=cfg)
+        from gpuwm.static.terrain_autosmooth import prepare_fields
+        static_fields = prepare_fields(
+            static_fields, grid, domain_id=child_dc.grid_id, run=cfg)
     # The child assembles its water temperature under the SAME policy as
     # its parent; the catalog carries it because the child sees no case
     # data of its own.  Lakes come from the child's OWN land-use table
@@ -1093,8 +1291,31 @@ def _prepare_child_input_on_grid_uncached(
             target_landmask=(None if child_landmask is None
                              else np.asarray(child_landmask) >= 0.5),
             water_temperature_statics=water_statics,
+            relative_humidity_convention=getattr(
+                catalog, "relative_humidity_convention", "era5_mixed"),
+            inland_water_search=(
+                np.asarray(lake_mask, dtype=bool)
+                if getattr(catalog, "lake_whole_source_search", False)
+                else None),
             backend=preprocess)
         mapping_receipt["source_adapter"] = "regular-grid-native-state-v1"
+        provider = getattr(catalog, "lake_ice_provider", None)
+        if provider is not None and getattr(provider, "wants_analysis", False):
+            # Observed lake ice on the child's own grid: SEAICE (and XICE)
+            # set and SKINTEMP capped on the lake cells the analysis sees
+            # frozen; the soil router builds their ice column from these.
+            # The provider acquires the analysis on the first grid with
+            # lake cells, so a lake-free root no longer decides for a nest
+            # that has lakes, and a lake-free tree fetches nothing.
+            from dataclasses import replace as _replace
+            child_lat, child_lon = grid.latlon_mass()
+            fields, _, lake_ice_receipt = provider.freeze(
+                horizontal.fields, horizontal.fields["SKINTEMP"],
+                lat=child_lat, lon=child_lon, lake_mask=lake_mask,
+                dx_m=float(cfg.dx), where=f"domain {child_dc.grid_id}",
+                skin_name="SKINTEMP")
+            horizontal = _replace(horizontal, fields=fields)
+            mapping_receipt["lake_ice"] = lake_ice_receipt
     return PreparedChildInput(
         domain=child_dc, grid=grid, static_fields=static_fields,
         horizontal=horizontal, declared_orography=declared_orography,
@@ -1164,21 +1385,6 @@ def start_child_input_preparations(
     return PendingChildInputs(
         exp.domains[1:], by_id, catalog, source_orography, workers,
         preprocess_backend=preprocess_backend, cpu_bridge=cpu_bridge)
-
-
-def prepare_child_inputs_parallel(
-        exp, catalog,
-        source_orography: SourceOrographyDeclaration | None = None,
-        *, workers: int = 8, preprocess_backend: str | object = "cpu",
-        cpu_bridge: Path | str | None = None,
-) -> tuple[PreparedChildInput, ...]:
-    """Blocking convenience wrapper around child-input preparation."""
-
-    with start_child_input_preparations(
-            exp, catalog, source_orography, workers=workers,
-            preprocess_backend=preprocess_backend,
-            cpu_bridge=cpu_bridge) as pending:
-        return pending.result()
 
 
 def _assert_prepared_grid_matches_parent(
@@ -1257,6 +1463,10 @@ def finalize_prepared_child(
         init_kwargs["scratch_arena"] = scratch_arena
     if dycore_state_workspace is not None:
         init_kwargs["dycore_state_workspace"] = dycore_state_workspace
+    # The hydrometeor disposition receipt describes the state and decides
+    # nothing below, so it is joined after the blend (end of this function).
+    receipt_joins: list = []
+    init_kwargs["receipt_joins"] = receipt_joins
     if initial_perturbation is not None:
         from gpuwm.ingest.init_perturbation import (
             build_initial_state_perturbation)
@@ -1271,7 +1481,7 @@ def finalize_prepared_child(
     _set_map_fields(state, grid)
     # initialize_real deliberately leaves EOS diagnostics to its caller.
     # adjust_tempqv needs the pre-blend perturbation pressure.
-    update_diagnostics(state, cfg.hypsometric_opt)
+    update_diagnostics(state, cfg.hypsometric_opt, preparation=True)
     # The child's own horizontal fields carry the forcing's embedded
     # orography (nest_init passes the catalog to the interpolation above),
     # so a nested ERA5 case whose SOILGEO rides in the GRIB gets the same
@@ -1306,7 +1516,8 @@ def finalize_prepared_child(
     from gpuwm.config import soil_layer_count
 
     from gpuwm.core.landuse import (
-        ruc_fractional_seaice as _ruc_fractional_seaice)
+        ruc_fractional_seaice as _ruc_fractional_seaice,
+        seaice_threshold_of as _seaice_threshold_of)
     soil = preprocess_land_surface_soil(
         horizontal.fields, sf_surface_physics=int(cfg.sf_surface_physics),
         # real.exe's adjust_for_seaice_pre/post keep the fraction under
@@ -1314,6 +1525,7 @@ def finalize_prepared_child(
         # otherwise (module_soil_pre.F:216-219, :337-343, :392-393 of the HRRR
         # v4.1.21 fork).
         fractional_seaice=_ruc_fractional_seaice(cfg),
+        seaice_threshold=_seaice_threshold_of(cfg),
         num_soil_layers=soil_layer_count(cfg),
         soil_type=child_soil_type,
         deep_soil_temperature=static_fields["TMN"],
@@ -1340,12 +1552,19 @@ def finalize_prepared_child(
         # its parent's was, onto a grid where one source cell is even
         # wider in model cells.
         soil_mesh=prepared.soil_mesh,
+        # The child's own source column, so it takes the same-model donor
+        # its root takes (gpuwm/ingest/land_state.py).
+        land_state=land_state_context(
+            grid, getattr(horizontal, "valid_time", None)),
         route=_WATER_ROUTE)
     save_mub = state.mub2d.copy()
 
-    # (2) Scope-trimmed SINT capture: ht/mub/phb ONLY.
-    ht_int, mub_int, phb_int = _capture_parent_blend_fields(
-        child_dc, parent_node)
+    # (2) Scope-trimmed SINT capture: ht/mub/phb ONLY, and only on the
+    # blend frame the blend below reads it in.
+    spec_width = int(cfg.spec_bdy_width)
+    blend_width = int(getattr(child_dc, "blend_width", 5))
+    ht_int, mub_int, phb_int = _capture_parent_blend_frame(
+        child_dc, parent_node, frame=spec_width + max(blend_width, 0))
     # A sealed root can have been prepared on CUDA while deterministic child
     # workers use the CPU backend (or vice versa).  SINT follows the parent
     # backend, so move its three retained operands to the new child's backend
@@ -1358,8 +1577,6 @@ def finalize_prepared_child(
     # blend-ht-then-derive: base-state construction is nonlinear.  The
     # fine operand is the child's own float64 base, so the blended base
     # stays float64 (_blend_terrain_triple).
-    spec_width = int(cfg.spec_bdy_width)
-    blend_width = int(getattr(child_dc, "blend_width", 5))
     blended = _blend_terrain_triple(
         state, (ht_int, mub_int, phb_int), real.base,
         spec_bdy_width=spec_width, blend_width=blend_width)
@@ -1368,12 +1585,15 @@ def finalize_prepared_child(
     # followed by its real-nest press_adj MU correction.  HGT_M remains the
     # saved pre-blend ht_fine operand.
     base = _adjust_and_rederive(
-        state, cfg, coord, save_mub, static_fields["HGT_M"], blended=blended)
+        state, cfg, coord, save_mub, static_fields["HGT_M"], blended=blended,
+        preparation=True)
     updated = _updated_real_result(real, base)
 
     # The three SINT captures and adjustment work arrays are init-only.  Soil
     # remains exactly the pre-blend object constructed above.
     del ht_int, mub_int, phb_int, save_mub, blended
+    for join in receipt_joins:
+        join()
     return ChildInitResult(
         state=state, grid=grid, coord=coord, real=updated,
         static_fields=static_fields, horizontal=horizontal, soil=soil,
@@ -1517,7 +1737,7 @@ def _coord_from_parent(state: DomainState, parent_cfg) -> VerticalCoord:
         c4h=np.array(_host(state.c4h), copy=True))
 
 
-#: WRF ``start_domain``'s seeding pairs: the RK time-t copy each current
+#: WRF ``start_domain``'s start-up pairs: the RK time-t copy each current
 #: field is taken from.  Named rather than inlined because a child's state
 #: is seeded on TWO occasions -- when it is cold-started from its parent,
 #: and when a discrete relocation stamps an integrated state onto a child
@@ -1561,6 +1781,11 @@ RK_TIME_T_SEED_PAIRS = (
     # :func:`seed_rk_time_t_copies` skips both on every state that is not
     # P3, exactly as it does for the mp=28 row above.
     ("qir", "qir0"), ("qib", "qib0"),
+    ("qi2", "qi20"), ("ni2", "ni20"), ("qir2", "qir20"), ("qib2", "qib20"),
+    # mp=53's advected ice moment (its nc0 is the mp=28 row above); the
+    # None guard skips it on every state that is not P3 three-moment.
+    ("qzi", "qzi0"),
+    *((name, name + "0") for name in TRACER_NAMES),
 )
 
 
@@ -1577,7 +1802,7 @@ def require_parent_chem_fields(child, parent) -> None:
                 "before chemical cold fill or nest forcing")
 
 
-def seed_rk_time_t_copies(state) -> tuple[str, ...]:
+def seed_rk_time_t_copies(state, *, preserve_thermal=False) -> tuple[str, ...]:
     """Seed the RK time-t copies from the current fields (WRF start_domain).
 
     Returns the seeds actually written, so a caller can record which of the
@@ -1586,6 +1811,11 @@ def seed_rk_time_t_copies(state) -> tuple[str, ...]:
     """
     written: list[str] = []
     for current, initial in RK_TIME_T_SEED_PAIRS:
+        if (initial == "thp0" and preserve_thermal
+                and getattr(state, "use_theta_m", 0)):
+            # On a move, WRF retains t_1 over the transplanted overlap.
+            # Newly exposed cells retain the initializer's own t_1 seed.
+            continue
         value = getattr(state, current, None)
         seed = getattr(state, initial, None)
         if value is not None and seed is not None:
@@ -1801,7 +2031,7 @@ def parent_only_init(child_dc: DomainConfig,
             "This idealized branch builds the child's state from the "
             "parent's arrays in place, with no vertical operator."
             + _OFFLINE_LADDER_DOOR)
-    for name in ("hybrid_opt", "etac"):
+    for name in ("hybrid_opt", "etac", "use_theta_m"):
         child_value = getattr(cfg, name, None)
         parent_value = getattr(parent_node.cfg.run, name, child_value)
         if child_value != parent_value:
@@ -1927,6 +2157,10 @@ def parent_only_init(child_dc: DomainConfig,
                           # The None guard skips both on every state that
                           # is not P3.
                           ("qir", ""), ("qib", ""),
+                          ("qi2", ""), ("ni2", ""), ("qir2", ""), ("qib2", ""),
+                          # mp=53's advected ice moment, the same generic
+                          # SINT path (its nc is the row above).
+                          ("qzi", ""),
                           ("h_diabatic", ""),
                           # The dycore's exported advective forcing pair
                           # (WRF RTHFTEN/RQVFTEN).  Mass-stagger, the same
@@ -1939,11 +2173,16 @@ def parent_only_init(child_dc: DomainConfig,
                           # microphysics-scheme boundary, because they are
                           # a dynamics product and carry nothing the
                           # departing scheme owned.
-                          ("rthften", ""), ("rqvften", "")):
+                          ("rthften", ""), ("rqvften", ""),
+                          *((name, "") for name in TRACER_NAMES)):
         source = getattr(parent, name, None)
         target = getattr(child, name, None)
         if target is None:
             continue
+        if name in TRACER_NAMES and source is None:
+            raise ValueError(
+                f"child tracer {name} has no parent donor; tracer_opt=2 "
+                "must also be active on its parent")
         if transition_handles_field(transition, name):
             parent_shape = transition_parent_field_shape(transition_parent, name)
             count = int(np.prod(parent_shape))
@@ -2216,7 +2455,7 @@ __all__ = [
     "compare_n1_static", "finalize_prepared_child",
     "finalize_prepared_child_chain", "initialize_child",
     "initialize_child_chain_parallel", "parent_only_init",
-    "prepare_child_input", "prepare_child_inputs_parallel",
+    "prepare_child_input",
     "seed_rk_time_t_copies",
     "start_child_input_preparations", "write_n1_static_npz",
 ]

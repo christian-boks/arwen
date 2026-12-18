@@ -1,7 +1,6 @@
 """The publisher timing facts a fetch runs on are table rows, and they hold.
 
-Three defects measured on 2026-09-29/30 against the live publishers
-(Downloads/WOOF-ALL-SOURCES-2026-09-29):
+Three defects measured on 2026-09-29/30 against the live publishers:
 
 * ``--cycle latest`` started its walk at one publication lag per
   producer, too long for all of them: IFS 12 h against a measured
@@ -126,7 +125,10 @@ def test_latest_resolves_the_newest_published_ifs_cycle_through_the_probe():
 
     def probe(url: str) -> bool:
         asked.append(url)
-        return "20260929120000" in url or "20260929060000" in url
+        # The IFS objects, and the same cycle's GFS f000 sea-ice donor
+        # (posted about 3.5 h after the cycle, before every IFS lead).
+        return any(stamp in url for stamp in ("20260929120000", "20260929060000",
+                                              "gfs.20260929/12/", "gfs.20260929/06/"))
 
     cycle = fetch.resolve_latest_cycle("ecmwf-open-data", 6, now=now, probe=probe)
     assert cycle == datetime(2026, 9, 29, 12)
@@ -139,7 +141,8 @@ def test_latest_walks_back_when_the_newest_candidate_is_not_up_yet():
     now = datetime(2026, 9, 29, 19, 31)
 
     def probe(url: str) -> bool:
-        return "20260929060000" in url
+        # GFS 12Z (the sea-ice donor) is up at 19:31Z; IFS 12Z is not.
+        return any(stamp in url for stamp in ("20260929060000", "gfs.20260929/12/", "gfs.20260929/06/"))
 
     assert fetch.resolve_latest_cycle(
         "ecmwf-open-data", 6, now=now, probe=probe) == datetime(2026, 9, 29, 6)
@@ -373,15 +376,19 @@ def test_latest_for_a_240_hour_ifs_window_picks_a_long_cycle():
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("now,hours,expected", [
-    # 06Z: ICON-EU's 03Z short run is newest, hourly only to f030.
-    (datetime(2026, 9, 30, 6, 0), 36, datetime(2026, 9, 30, 0)),
-    (datetime(2026, 9, 30, 6, 0), 42, datetime(2026, 9, 30, 0)),
+    # 06Z: ICON-EU's 03Z short run is newest.  On DWD's v1 tree (9aa9e87b51,
+    # measured 2026-11-25) it runs hourly to f051, so it serves every hourly
+    # window through f051 ...
+    (datetime(2026, 9, 30, 6, 0), 36, datetime(2026, 9, 30, 3)),
+    (datetime(2026, 9, 30, 6, 0), 51, datetime(2026, 9, 30, 3)),
+    # ... and one hour past it the walk passes it over for the 00Z long run.
+    (datetime(2026, 9, 30, 6, 0), 52, datetime(2026, 9, 30, 0)),
     # 12Z: the 09Z short run is newest.
-    (datetime(2026, 9, 30, 12, 0), 36, datetime(2026, 9, 30, 6)),
-    (datetime(2026, 9, 30, 12, 0), 42, datetime(2026, 9, 30, 6)),
+    (datetime(2026, 9, 30, 12, 0), 42, datetime(2026, 9, 30, 9)),
+    (datetime(2026, 9, 30, 12, 0), 60, datetime(2026, 9, 30, 6)),
 ])
 def test_latest_with_no_cadence_takes_one_spacing_for_the_whole_walk(now, hours, expected):
-    """A short run that thins to 6-hourly past f030 is not the latest
+    """A short run that does not reach the window hourly is not the latest
     hourly window, although a probe finds everything it publishes."""
 
     cycle = fetch.resolve_latest_cycle("icon-eu", hours, now=now, probe=lambda url: True)
@@ -404,13 +411,18 @@ def test_a_saved_setup_start_takes_the_cycle_latest_hands_it():
 
 
 def test_a_named_short_cycle_still_takes_its_own_ladder():
-    plan = fetch_routes.resolve_request(
-        "icon-eu", cycle=datetime(2026, 9, 30, 3), hours=36)
-    assert plan.leads == (0, 6, 12, 18, 24, 30, 36)
+    # ICON-EU's short runs end at f051 on DWD's v1 tree (hourly), the long
+    # runs at f120: a named 03Z cycle is held to its own ladder's end.
+    short = datetime(2026, 9, 30, 3)
+    plan = fetch_routes.resolve_request("icon-eu", cycle=short, hours=51)
+    assert plan.leads == tuple(range(0, 52))
+    with pytest.raises(ValueError, match=(
+            r"the 03Z cycle forecasts through f051; this window ends at "
+            r"f052\.\n  the 00, 06, 12, 18Z cycles reach f120\.")):
+        fetch_routes.resolve_request("icon-eu", cycle=short, hours=52)
     # The domain door asks the same cycle when one is named, and every
     # cycle hour when the cycle is `latest`.
-    assert domain_wizard._fetch_cadence_h(
-        "icon-eu", 0, 36, cycle=datetime(2026, 9, 30, 3)) == 6
+    assert domain_wizard._fetch_cadence_h("icon-eu", 0, 36, cycle=short) == 1
     assert domain_wizard._fetch_cadence_h("icon-eu", 0, 36) == 1
 
 
@@ -428,7 +440,8 @@ def _cyclone_hints(source, moment, hours, point, start_hour=0):
     ("ecmwf-open-data", datetime(2026, 9, 29, 0), 241, (15.0, -60.0), 6, 246),
     ("ecmwf-open-data", datetime(2026, 9, 29, 0), 24, (15.0, -60.0), 3, 24),
     ("gefs", datetime(2026, 9, 29, 0), 300, (15.0, -60.0), 6, 300),
-    ("icon-eu", datetime(2026, 9, 30, 3), 36, (50.0, 10.0), 6, 36),
+    # ICON-EU's 03Z short run is hourly to f051 on DWD's v1 tree (9aa9e87b51).
+    ("icon-eu", datetime(2026, 9, 30, 3), 36, (50.0, 10.0), 1, 36),
 ])
 def test_the_cyclone_door_takes_the_spacing_its_cycle_publishes(
         source, moment, hours, point, cadence, fetched):
@@ -475,7 +488,7 @@ def test_a_catalog_case_opened_past_the_coarsening_lead_fetches_six_hourly(tmp_p
 
 
 # The latest posting seen and the earliest, per cycle hour and lead:
-# Last-Modified on each route's ladder head, read from node-4 at
+# Last-Modified on each route's ladder head, read from test host 4 at
 # 2026-09-30 05:26Z (and the earlier listings the rows name).
 _POSTINGS = [
     # (source, cycle hour, lead, earliest seen, latest seen), in hours

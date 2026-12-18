@@ -181,6 +181,37 @@ def test_latest_skips_a_cycle_whose_first_boundary_is_not_posted():
         SOURCE, hours=12, cadence=3, now=now, probe=probe) == earlier
 
 
+@pytest.mark.parametrize("lead", [0, 1])
+def test_hrrr_latest_waits_for_runtime_surface_start_objects(lead):
+    cycle = datetime(2026, 10, 20, 12)
+    earlier = cycle - timedelta(hours=1)
+    missing = fetch.hrrr_object_url(cycle, lead, "wrfsfc")
+
+    def probe(url):
+        return (f"hrrr.t{earlier:%H}z." in url
+                or (f"hrrr.t{cycle:%H}z." in url
+                    and url not in (missing, missing + ".idx")))
+
+    now = cycle + timedelta(hours=1)
+    assert readiness.resolve_startable_cycle(
+        "hrrr", hours=12, now=now, probe=probe, transport="s3") == earlier
+    assert readiness.resolve_startable_cycle(
+        "hrrr", hours=12, now=now,
+        probe=lambda url: probe(url) or url in (missing, missing + ".idx"),
+        transport="s3") == cycle
+
+
+def test_hrrr_window_rejects_a_missing_intermediate_runtime_surface():
+    cycle = datetime(2026, 10, 20, 12)
+    missing = fetch.hrrr_object_url(cycle, 7, "wrfsfc")
+    result = fetch.probe_cycle_window(
+        "hrrr", cycle, tuple(range(13)), transport="s3",
+        now=cycle + timedelta(hours=1), probe=lambda url: url != missing)
+    assert result["available"] is False
+    assert result["checks"][-1]["url"] == missing
+    assert result["checks"][-1]["lead"] == 7
+
+
 def test_start_needs_name_the_donor_of_a_donor_gated_route():
     from gpuwm import fetch_routes
 
@@ -189,7 +220,8 @@ def test_start_needs_name_the_donor_of_a_donor_gated_route():
     assert donors, "the table declares at least one same-cycle donor"
     source = donors[0]
     window = readiness.resolve_window(source, datetime(2026, 9, 29, 0), 12,
-                                      cadence=6)
+                                      cadence=6, source_parameters=("STORM=01l"
+                                      if "STORM" in (fetch_routes.route_for(source).parameters or {}) else None))
     roles = [need.role for need in readiness.start_needs(window)]
     assert roles[:1] == ["analysis"]
     assert any(role.startswith("donor:") for role in roles)
@@ -276,6 +308,12 @@ def test_go_readiness_answers_the_configs_window(tmp_path, monkeypatch, capsys):
     config.write_text('[fetch]\nsource = "gefs"\ncycle = "2026-09-29T12"\n'
                       'hours = 12\ncadence = 3\n', encoding="utf-8")
     monkeypatch.setattr(fetch, "_head_answer", posted((CYCLE, 0)))
+    # The window is asked while it posts: on the wall clock the cycle is
+    # now weeks old, and a lead every archive answers absent past its late
+    # time is refused, not waited on (door item 11).
+    from gpuwm import source_readiness
+    monkeypatch.setattr(source_readiness, "_utc_now",
+                        lambda: CYCLE + timedelta(hours=4))
     args = cli.build_parser().parse_args(["go", str(config), "--readiness"])
     assert go_cli.go_main(args) == 75
     document = json.loads(capsys.readouterr().out)

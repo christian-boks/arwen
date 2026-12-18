@@ -366,18 +366,19 @@ def _era5_door(tmp_path, monkeypatch, *, domains):
     arguments = _era5_inputs(tmp_path, monkeypatch, domains=domains)
     monkeypatch.setattr(fetch_guard, "windows_path_limit", lambda: 259)
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character parent")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     parent = Path(tmp_path) / ("p" * (125 - len(str(tmp_path)) - 1))
     arguments["output_root"] = parent / ("era5-tree-domain-z80" + "x" * 72)
     return arguments
 
 
 def test_an_era5_domain_tree_too_deep_for_windows_is_refused_before_decode(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """The ERA5 door publishes the same domain tree the HRRR stage does;
     under a root that puts its header at 277 characters it is refused
     as soon as the experiment says it is a tree, before the manifest
     verification hashes the GRIB and before any decode."""
+    tmp_path = path_budget_root
     arguments = _era5_door(tmp_path, monkeypatch, domains=2)
     hashed = []
     original_sha256 = era5_direct._sha256
@@ -399,8 +400,9 @@ def test_an_era5_domain_tree_too_deep_for_windows_is_refused_before_decode(
 
 
 def test_a_single_era5_domain_is_not_measured_as_a_tree(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """A single domain publishes no tree, so the same root goes on."""
+    tmp_path = path_budget_root
     import gpuwm.case_data as case_data
 
     class Reached(Exception):
@@ -417,12 +419,12 @@ def test_a_single_era5_domain_is_not_measured_as_a_tree(
 
 
 @pytest.mark.parametrize("domains", [1, 2])
-def test_an_era5_tree_defers_a_perturbation_block_a_single_domain_refuses(
+def test_an_era5_preparation_defers_a_perturbation_block_on_either_shape(
         tmp_path, monkeypatch, capsys, domains):
-    """The tree runner applies the bubbles whatever source prepared the
-    tree, so an ERA5 tree takes the block past the gate that used to
-    refuse it; a single domain, whose runner applies no bubble, is still
-    refused by name before any source is read."""
+    """The prepared runners apply the bubbles whatever source prepared the
+    bundle (the single-domain runner since fix/single-domain-perturbation),
+    so an ERA5 preparation of either shape takes the block past the gate
+    that used to refuse it."""
     import gpuwm.static.highres_production as highres
     from gpuwm.experiment import BubbleConfig, PerturbationConfig
 
@@ -445,17 +447,10 @@ def test_an_era5_tree_defers_a_perturbation_block_a_single_domain_refuses(
     monkeypatch.setattr(era5_direct, "validate_native_lambert_contract", reached)
     monkeypatch.setattr(era5_direct, "validate_native_lambert_contracts", reached)
 
-    if domains == 1:
-        with pytest.raises(
-                ValueError,
-                match=r"single-domain ERA5-direct prepared-cache route does "
-                      r"not apply \[perturbation\]"):
-            era5_direct.prepare_era5_wrf(**arguments)
-    else:
-        with pytest.raises(Reached):
-            era5_direct.prepare_era5_wrf(**arguments)
-        assert "deferred to prepared-tree forecast initialization" in (
-            capsys.readouterr().err)
+    with pytest.raises(Reached):
+        era5_direct.prepare_era5_wrf(**arguments)
+    assert "deferred to prepared forecast initialization" in (
+        capsys.readouterr().err)
     assert not arguments["output_root"].exists()
 
 

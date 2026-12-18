@@ -15,7 +15,7 @@ from functools import lru_cache
 import cupy as cp
 import numpy as np
 
-from gpuwm.core import ruc, ruc_gpu
+from gpuwm.core import ruc, ruc_gpu, ruc_memory as layout
 from gpuwm.core.ruc_tier import ruc_fused_kernel
 
 
@@ -61,6 +61,8 @@ def _runtime_sfctmp(values, *, run, delt, conflx, ivgtyp, iland, nroot, ilnb,
                                              stages=stages, arrays=arrays,
                                              soilprop=soilprop, snow=snow,
                                              **kwargs)
+    if "_swe" in take:
+        values["_swe"][index] = take["_swe"]
     output = {}
     for name in ruc.RucSurfaceTemperatureStep.__dataclass_fields__:
         part = cp.asarray(getattr(result, name))
@@ -72,25 +74,6 @@ def _runtime_sfctmp(values, *, run, delt, conflx, ivgtyp, iland, nroot, ilnb,
 
 _RUC_SFCTMP_FULL_WIDTH = _runtime_sfctmp
 
-_COLUMNS = (ruc.RUC_DRIVER_COLUMN_STATE + ruc.RUC_DRIVER_COLUMN_FORCING
-            + ruc.RUC_DRIVER_ARW_FORCING)
-_EXTRAS = ("psfc", "chs2", "cqs2", "cpm", "qgh", "tsk_save", "tsk_sea",
-           "flhc_sea", "flqc_sea", "cpm_sea", "cqs2_sea", "chs2_sea",
-           "chs_sea", "qsfc_sea", "qgh_sea", "hfx_sea", "qfx_sea", "lh_sea")
-_LOCALS = ("patm", "conflx", "prcpms", "newsnms", "snowrat", "grauprat",
-           "icerat", "curat", "qkms", "tkms", "snwe", "snhei", "canwatr",
-           "snowfrac", "rhosnfall", "rhosn", "emissl", "pc", "qwrtz",
-           "rhocs", "bclh", "dqm", "ksat", "psis", "qmin", "ref", "wilt",
-           "meltfactor", "lmavail", "sat", "cn", "snoh", "snflx", "s",
-           "sublim", "evapl", "infiltr", "smelt", "runoff1", "runoff2",
-           "t2", "th2", "q2", "scale", "inverse")
-_PROFILES = ruc.RUC_DRIVER_PROFILE_STATE
-_WORK_PROFILES = ("soilm1d", "tso1d", "smfrkeep", "keepfr", "soiliqw", "soilice")
-_SCRATCH_NAMES = _COLUMNS + _EXTRAS + _LOCALS + _PROFILES + _WORK_PROFILES
-_INPUT_NAMES = _COLUMNS + _EXTRAS + _PROFILES
-_SF_OUTPUTS = tuple(ruc.RucSurfaceTemperatureStep.__dataclass_fields__)
-_OUTPUT_NAMES = tuple(name for name in ruc.RucLandSurfaceStep.__dataclass_fields__
-                      if name != "ilnb")
 
 _SF_VALUES = {
     "soilm1d": "soilm1d", "ts1d": "tso1d", "smfrkeep": "smfrkeep",
@@ -110,7 +93,6 @@ _SF_VALUES = {
     "cn": "cn", "soilt1": "soilt1", "qvg": "qvg", "qsg": "qsg", "qcg": "qcg",
     "snom": "snom", "acsnow": "acsnow", **{n: n for n in ruc.RUC_DRIVER_STALE_LOCALS},
 }
-_SCRATCH_NAMES += ("seaice",)
 
 
 def _pinned(shape, dtype):
@@ -123,12 +105,12 @@ class _Workspace:
     def __init__(self, shape, nzs):
         self.shape, self.nzs = shape, nzs
         self.n = int(np.prod(shape))
-        profiles = set(_PROFILES + _WORK_PROFILES)
-        rows = sum(nzs if name in profiles else 1 for name in _SCRATCH_NAMES)
+        profiles = set(layout.DRIVER_PROFILES + layout.DRIVER_WORK_PROFILES)
+        rows = sum(nzs if name in profiles else 1 for name in layout.DRIVER_SCRATCH_NAMES)
         self.storage = cp.empty((rows, self.n), dtype=cp.float32)
         self.arrays = {}
         row = 0
-        for name in _SCRATCH_NAMES:
+        for name in layout.DRIVER_SCRATCH_NAMES:
             count = nzs if name in profiles else 1
             self.arrays[name] = (self.storage[row:row + count] if name in profiles
                                  else self.storage[row])
@@ -142,9 +124,9 @@ class _Workspace:
         self.flags = self.flag_slab[:_DRIVER_FLAG_SLOTS].view(cp.uint32)
         self.sflags = self.flag_slab[_DRIVER_FLAG_SLOTS:]
         self.sptr = cp.asarray(np.asarray([self.storage.data.ptr], dtype=np.uint64))
-        self.iptr = cp.empty(len(_INPUT_NAMES) + 2, dtype=cp.uint64)
-        self.optr = cp.empty(len(_SF_OUTPUTS), dtype=cp.uint64)
-        self.cptr = cp.empty(len(_INPUT_NAMES), dtype=cp.uint64)
+        self.iptr = cp.empty(len(layout.DRIVER_INPUT_NAMES) + 2, dtype=cp.uint64)
+        self.optr = cp.empty(len(layout.SFCTMP_OUTPUT_NAMES), dtype=cp.uint64)
+        self.cptr = cp.empty(len(layout.DRIVER_INPUT_NAMES), dtype=cp.uint64)
         self.ihost = _pinned(self.iptr.shape, np.uint64)
         self.ohost = _pinned(self.optr.shape, np.uint64)
         self.chost = _pinned(self.cptr.shape, np.uint64)
@@ -154,6 +136,9 @@ class _Workspace:
         self.side = cp.cuda.Stream(non_blocking=True)
         self.start = cp.cuda.Event()
         self.power_ready = cp.cuda.Event()
+        # ARWEN_PLUS only: the cell census of the last step read back, and _defer_refusal's latch.
+        self.census = None
+        self.latch = None
 
 
 _WORKSPACES = {}
@@ -187,7 +172,7 @@ def _refusal(slab, params, sflags_key):
     if not (np.any(flags[:FLAG_WORDS])
             or np.any(swords[:ruc_gpu._SFCTMP_FLAG_WORDS])):
         return
-    admissions = _PROFILES + _COLUMNS
+    admissions = layout.DRIVER_PROFILES + layout.DRIVER_COLUMNS
     messages = [f"{name} must be finite" for name in admissions]
     vegetation = params.bundle.vegetation_for(params.dataset_identifier)
     messages += [f"RUC ivgtyp is outside 1..{len(vegetation.rows)} for {vegetation.name}",
@@ -206,7 +191,7 @@ def _refusal(slab, params, sflags_key):
         if int(flags[bit // 32]) & (1 << (bit % 32)):
             raise ValueError("RUC qsn temperatures must be finite" if bit == 1024
                              else "RUC qsn index expression overflows Fortran INT")
-    for index, name in enumerate(_OUTPUT_NAMES):
+    for index, name in enumerate(layout.DRIVER_OUTPUT_NAMES):
         bit = OUTPUT_FLAG_FIRST + index
         if int(flags[bit // 32]) & (1 << (bit % 32)):
             raise ValueError(f"RUC driver produced non-finite {name}")
@@ -250,6 +235,18 @@ def _observe_driver(values, fields, params, timestep, itimestep,
              qvg_cold_start=qvg_cold_start, snow=snow)
 
 
+@lru_cache(maxsize=1)
+def _ruc_exner_powers_kernel():
+    """Fused FP32 on-device RUC 2-m Exner powers matching sfcdiags_exner_powers."""
+    return cp.ElementwiseKernel(
+        "float32 psfc, float32 rovcp",
+        "float32 scale, float32 inverse",
+        "scale = powf(__fdiv_rn(1.0e5f, psfc), rovcp);"
+        "inverse = powf(__fmul_rn(1.0e-5f, psfc), rovcp);",
+        "gpuwm_ruc_sfcdiags_exner_powers",
+    )
+
+
 def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
          mosaic_lu=0, mosaic_soil=0, lakemodel=0, irrigation="wrf_461",
          soilprop="wrf_45", qvg_cold_start="wrf", diagnostic_2m="flux",
@@ -284,10 +281,21 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     w = _WORKSPACES.get(key)
     if w is None:
         w = _WORKSPACES[key] = _Workspace(shape, nzs)
-    w.start.record(stream)
-    w.side.wait_event(w.start)
-    with w.side:
-        fields["psfc"].get(out=w.psfc, stream=w.side, blocking=False)
+    from gpuwm.core import regional_speed as _rs
+    device_exner = _rs.ruc_device_exner_enabled()
+    psfc_field = fields["psfc"]
+    if device_exner:
+        if not isinstance(psfc_field, cp.ndarray):
+            raise TypeError(f"psfc must be a CuPy array, got {type(psfc_field).__name__}")
+        if psfc_field.shape != shape:
+            raise ValueError(f"psfc shape {psfc_field.shape}; expected {shape}")
+        if psfc_field.dtype != cp.float32:
+            raise TypeError(f"psfc must have dtype float32, got {psfc_field.dtype}")
+    else:
+        w.start.record(stream)
+        w.side.wait_event(w.start)
+        with w.side:
+            psfc_field.get(out=w.psfc, stream=w.side, blocking=False)
 
     values = {argument: fields[name] for name, argument in RUC_STATE_BINDING.items()}
     values.update({argument: fields[name] for name, argument in RUC_PROFILE_BINDING.items()})
@@ -298,21 +306,21 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
                    "rainncv": precipitation.rain_nonconvective,
                    "snowncv": precipitation.snow_nonconvective,
                    "graupelncv": precipitation.graupel_nonconvective})
-    for name in _INPUT_NAMES:
+    for name in layout.DRIVER_INPUT_NAMES:
         if name not in values:
             values[name] = fields[name]
     _observe_driver(values, fields, params, timestep, itimestep,
                     mosaic_lu, mosaic_soil, lakemodel, irrigation, soilprop,
                     qvg_cold_start, snow)
     keep = []
-    for index, name in enumerate(_INPUT_NAMES):
+    for index, name in enumerate(layout.DRIVER_INPUT_NAMES):
         array = cp.ascontiguousarray(values[name], dtype=cp.float32)
-        expected = (nzs,) + shape if name in _PROFILES else shape
+        expected = (nzs,) + shape if name in layout.DRIVER_PROFILES else shape
         if array.shape != expected:
             raise ValueError(f"{name} shape {array.shape}; expected {expected}")
         keep.append(array)
         w.ihost[index] = array.data.ptr
-    for offset, name in enumerate(("ivgtyp", "isltyp"), len(_INPUT_NAMES)):
+    for offset, name in enumerate(("ivgtyp", "isltyp"), len(layout.DRIVER_INPUT_NAMES)):
         raw = cp.asarray(fields[name])
         if raw.shape != shape:
             raise ValueError(f"{name} shape {raw.shape}; expected {shape}")
@@ -368,6 +376,13 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
                            np.float32(params.xice_threshold),
                            np.int32(params.fractional_seaice)))
     sfvalues = {name: w.arrays[source] for name, source in _SF_VALUES.items()}
+    from gpuwm.core.ruc_tier import ruc_snow_closure_active
+    closure = ruc_snow_closure_active()
+    if closure:
+        from gpuwm.core.ruc_runtime import _mass_commit, _mass_work
+        mass = _mass_work(fields)
+        mass += w.arrays["newsnms"].astype(cp.float64) * (1000. * float(timestep))
+        sfvalues["_swe"] = mass
     hook_kwargs = dict(run=w.run, delt=float(timestep), conflx=w.arrays["conflx"],
                        ivgtyp=w.integer[0], iland=w.integer[2], nroot=w.integer[3],
                        ilnb=w.integer[4], isice=isice, c1sn=0.026, c2sn=21.0,
@@ -384,20 +399,29 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     except Exception:
         _refusal(w.flag_slab.get(), params, sflags_key)
         raise
-    for index, name in enumerate(_SF_OUTPUTS):
+    for index, name in enumerate(layout.SFCTMP_OUTPUT_NAMES):
         w.ohost[index] = result[name].data.ptr
     w.optr.set(w.ohost, stream=stream)
-    # The two power expressions stay on the host with their float32
-    # boundaries, and take glibc's powf there on every host, as the
-    # reference orchestration does.
-    w.side.synchronize()
-    scale, inverse = sfcdiags_exner_powers(w.psfc)
-    w.scale[...] = scale
-    w.inverse[...] = inverse
-    w.arrays["scale"].reshape(shape).set(w.scale, stream=w.side)
-    w.arrays["inverse"].reshape(shape).set(w.inverse, stream=w.side)
-    w.power_ready.record(w.side)
-    stream.wait_event(w.power_ready)
+    if device_exner:
+        from gpuwm.core.ruc_runtime import SFCDIAGS_ROVCP
+        _ruc_exner_powers_kernel()(
+            cp.ascontiguousarray(psfc_field).reshape(-1),
+            np.float32(SFCDIAGS_ROVCP),
+            w.arrays["scale"],
+            w.arrays["inverse"],
+        )
+    else:
+        # The two power expressions stay on the host with their float32
+        # boundaries, and take glibc's powf there on every host, as the
+        # reference orchestration does.
+        w.side.synchronize()
+        scale, inverse = sfcdiags_exner_powers(w.psfc)
+        w.scale[...] = scale
+        w.inverse[...] = inverse
+        w.arrays["scale"].reshape(shape).set(w.scale, stream=w.side)
+        w.arrays["inverse"].reshape(shape).set(w.inverse, stream=w.side)
+        w.power_ready.record(w.side)
+        stream.wait_event(w.power_ready)
     epilogue(grid, block, (w.sptr, w.optr, w.integer, w.run, w.flags, tbq,
                            tables.lemitbl, geometry, timestep, np.int32(w.n),
                            landusef, np.int32(landusef.shape[0]), np.int32(mosaic_lu),
@@ -407,13 +431,12 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
                            np.int32(params.fractional_seaice)))
     targets = {argument: fields[name] for name, argument in RUC_STATE_BINDING.items()}
     targets.update({argument: fields[name] for name, argument in RUC_PROFILE_BINDING.items()})
-    targets.update({name: fields[name] for name in _EXTRAS})
+    targets.update({name: fields[name] for name in layout.DRIVER_EXTRAS})
     targets.update({name: fields["ruc_" + name] for name in ("infiltr", "smelt", "runoff1", "runoff2")})
     targets.update({name: fields[name] for name in ("t2", "th2", "q2")})
     # Commit has a fixed target order shared with the generated CUDA source.
     targets.update({name: fields[name] for name in ("albbck", "chs", "flhc", "flqc")})
-    target_names = ruc.RUC_DRIVER_COLUMN_STATE + ("albbck", "chs", "flhc", "flqc") + _EXTRAS + _PROFILES + (
-        "infiltr", "smelt", "runoff1", "runoff2", "t2", "th2", "q2")
+    target_names = layout.DRIVER_TARGET_NAMES
     if w.cptr.size != len(target_names):
         w.cptr = cp.empty(len(target_names), dtype=cp.uint64)
         w.chost = _pinned(w.cptr.shape, np.uint64)
@@ -422,7 +445,71 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     w.cptr.set(w.chost, stream=stream)
     commit(grid, block, (w.sptr, w.cptr, w.flags, w.sflags,
                          np.int32(ruc_gpu._SFCTMP_FLAG_WORDS), np.int32(w.n)))
+    if closure:
+        _mass_commit(fields, mass, params, lakemodel)
+    from gpuwm.core import arwen_plus
+    deferrable = arwen_plus.on("ARWEN_PLUS_LAND")
+    if deferrable and w.census is not None and _defer_refusal(w, params, sflags_key):
+        return dict(w.census)
     slab = w.flag_slab.get()
     _refusal(slab, params, sflags_key)
     census = slab[:_DRIVER_FLAG_SLOTS].view(np.uint32)[36:40]
-    return dict(zip(("land", "water", "lake", "sea_ice"), map(int, census)))
+    result = dict(zip(("land", "water", "lake", "sea_ice"), map(int, census)))
+    if deferrable:
+        w.census = dict(result)
+    return result
+
+
+_LATCH_CU = r"""
+extern "C" __global__ void ruc_latch_refusal(
+    const unsigned long long* __restrict__ slab, int driver_slots, int driver_words, int step_words, int slots,
+    unsigned int* __restrict__ status, unsigned int* __restrict__ latched,
+    unsigned long long* __restrict__ first)
+{
+    if (blockIdx.x || threadIdx.x) return;
+    const unsigned int* driver = reinterpret_cast<const unsigned int*>(slab);
+    unsigned long long any = 0ull;
+    for (int i = 0; i < driver_words; ++i) any |= driver[i];
+    for (int i = 0; i < step_words; ++i) any |= slab[driver_slots + i];
+    status[0] = any != 0ull;
+    if (any == 0ull || latched[0]) return;
+    latched[0] = 1u;
+    for (int i = 0; i < slots; ++i) first[i] = slab[i];
+}
+"""
+_LATCH_MODULES = {}
+
+
+def _defer_refusal(w, params, sflags_key) -> bool:
+    """``ARWEN_PLUS`` (experimental, opt-in): hand this step's refusal words to the forecast's health ledger.
+
+    The words are folded on the card into one status the ledger reads after the step, and before any history
+    frame, checkpoint or the run's end, so the land step does not wait for the card.  The first refusing step's
+    words are kept as they were, so the error names what it would have named.  False without a ledger: the
+    caller reads at once.
+    """
+    from gpuwm.core import health_ledger
+    if health_ledger.active() is None:
+        return False
+    device = int(cp.cuda.Device().id)
+    if device not in _LATCH_MODULES:
+        module = cp.RawModule(code=_LATCH_CU, options=("-std=c++17",))
+        module.compile()
+        from gpuwm.certify.kernel_manifest import record_module
+        record_module("gpuwm.core.ruc_fused:latch", source=_LATCH_CU, options=("-std=c++17",), module=module)
+        _LATCH_MODULES[device] = module
+    if w.latch is None:
+        w.latch = (cp.zeros(1, cp.uint32), cp.zeros(1, cp.uint32), cp.zeros_like(w.flag_slab))
+    status, latched, first = w.latch
+    _LATCH_MODULES[device].get_function("ruc_latch_refusal")(
+        (1,), (1,), (w.flag_slab, np.int32(_DRIVER_FLAG_SLOTS), np.int32(FLAG_WORDS),
+                     np.int32(ruc_gpu._SFCTMP_FLAG_WORDS), np.int32(w.flag_slab.size), status, latched, first))
+
+    def describe(_bits):
+        words = first.get()
+        latched.fill(0)
+        _refusal(words, params, sflags_key)
+        raise FloatingPointError("the RUC land step refused a column" + health_ledger.deferred_note())
+
+    health_ledger.read_status(status, site="ruc-fused", describe=describe)
+    return True

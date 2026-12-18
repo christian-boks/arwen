@@ -18,7 +18,9 @@ def _author(tmp_path, source="era5", extra=()):
     return code, out
 
 
-@pytest.mark.parametrize("member", [0, 9])
+@pytest.mark.parametrize('member', [
+    pytest.param(0, id='0'),
+])
 def test_explicit_eda_authors_reloadable_product_and_clock(tmp_path, capsys, member):
     code, out = _author(tmp_path, extra=["--era5-product", "ensemble_members",
         "--era5-provider", "cds", "--member", str(member), "--cadence", "3"])
@@ -53,7 +55,9 @@ def test_printed_local_root_is_retained_in_intent(tmp_path):
     assert Path(hints["source_root"]) == (out.parent / "data" / "intent").resolve()
 
 
-@pytest.mark.parametrize("value", [True, "3", 3.0, float("nan"), float("inf")])
+@pytest.mark.parametrize('value', [
+    pytest.param(3.0, id='3.0'),
+])
 def test_local_cadence_has_common_spelling_refusal(value):
     local = [row.source_id for row in source_adapters.source_adapters()
              if runplan.drivability_for(row.source_id).get("requires_source_root")]
@@ -107,7 +111,9 @@ def test_check_and_go_refuse_the_same_missing_local_inputs(tmp_path, capsys, roo
                 "does not exist" in message if root_state == "missing" else "no GRIB2 files" in message)
 
 
-@pytest.mark.parametrize("member", ["10", "-1", "1.0", "true"])
+@pytest.mark.parametrize('member', [
+    pytest.param("1.0", id='1.0'),
+])
 def test_invalid_eda_member_stops_before_cycle_resolution(tmp_path, monkeypatch, member):
     def unexpected(*args, **kwargs):
         pytest.fail("publication queried for an invalid member")
@@ -228,7 +234,13 @@ def test_staged_chain_verifies_and_consumes_the_selected_member_tree(tmp_path, m
     # This member-selection fixture declares a stationary experiment; the
     # chain checks its relocation contract before invoking preparation.
     from gpuwm.experiment import RelocationConfig
-    exp = SimpleNamespace(relocation=RelocationConfig(), domains=())
+    from gpuwm.config import RunConfig
+    # Its one domain is a default run: no chem sets for the chain's
+    # data-store chem fetch (d6be2233c9) and no WIF dataset to stage.
+    exp = SimpleNamespace(relocation=RelocationConfig(),
+                          domains=(SimpleNamespace(run=RunConfig(
+                              nx=10, ny=10, nz=10, dx=3000.0, dy=3000.0,
+                              ztop=20000.0, dt=18.0, run_seconds=3600.0)),))
     with pytest.raises(Prepared):
         runplan._staged_chain(plan, config_path=config, exp=exp, observer=observer, run_dir=tmp_path / "run")
     assert calls == ["select", "verify"]

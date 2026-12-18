@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import copy
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -22,6 +21,8 @@ import time
 import tomllib
 import traceback
 
+from gpuwm.remote_artifacts import _file_sha, _sha
+
 SCHEMA = "gpuwm.remote.result.v1"
 TOKEN_ENV = "ARWEN_REMOTE_JOB_TOKEN"
 MAX_BYTES = 128 * 1024
@@ -31,18 +32,6 @@ TERMINAL = {"completed", "failed", "stopped"}
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def _sha(payload):
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _file_sha(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _read(path: Path, maximum=MAX_BYTES):
@@ -206,13 +195,32 @@ def capabilities():
             "keepalive_v1": True, "launch_attempt_v1": True}
 
 
+#: The escalation over a job's owned tree: each signal, by name, and the
+#: seconds its processes have to exit before the next one is sent. Named, not
+#: the signal values, so this module still imports where SIGKILL does not
+#: exist (a Windows client reads these constants).
+STOP_LADDER = (("SIGINT", 3), ("SIGTERM", 3), ("SIGKILL", 3))
+
+#: How long the stop door waits, at most, for the wrapper to finish the ladder
+#: and record the stop. The rungs are 9 s, but every pass of each rung also
+#: walks /proc for the job's processes, and on a loaded node with thousands of
+#: processes one walk takes a second or more: the fixed 16 s this replaced
+#: answered "stop has not confirmed termination" for a stop that was still
+#: finishing. The door returns as soon as the stop is recorded, or as soon as
+#: the wrapper is gone without one; this bound only ends a wait on a wrapper
+#: that is still alive. A client's deadline for `stop` covers it
+#: (``gpuwm.remote_cli.STOP_SECONDS``).
+STOP_CONFIRM_SECONDS = 60
+
+
 def _reap_owned(token, *, child=None):
     """The token-bounded escalation over exactly this job's owned tree.
 
     The wrapper runs it as it exits; the stop door runs the same ladder when a
     wrapper exited without proving the tree was gone. One function, both doors.
     """
-    for signum, seconds in ((signal.SIGINT, 3), (signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+    for name, seconds in STOP_LADDER:
+        signum = getattr(signal, name)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             owned = _owned_processes(token)
@@ -502,7 +510,7 @@ def _resolve_checkpoint(old, spec):
     from gpuwm.resume import _check_set, discover_checkpoint_sets, resolve_resume_checkpoint
     from gpuwm.io.restart import read_restart_header
     from gpuwm.supervisor import validate_manifest_checkpoint
-    root = Path(old["outdir"])
+    root = _parent_run_root(old).resolve()
     # These are the output routes owned by Go/run-plan, under this job's unique
     # output root. Never glob another job or an arbitrary user's directory.
     directories = [root, root / "run", root / "chain" / "run"]
@@ -550,20 +558,6 @@ def _restart_cadence_note(config_path):
     if not interval > 0:
         return f"; the source job declared restart_interval_s = {interval}, so it wrote no checkpoints"
     return f"; the source job declared restart_interval_s = {interval}"
-
-
-#: Where a finished run leaves a prepared bundle, relative to its own run tree.
-#: Spelled once, because two copies of this list drift and each copy carries a
-#: path a case happened to use. The second entry is the chain route's folder as
-#: gpuwm/runplan.py writes it and gpuwm/domain_wizard.py names it today; it is
-#: kept here only as a reader of trees already on disk, and it retires with the
-#: follow-up that renames that folder to a neutral name at both writers.
-PREPARED_LOCATIONS = ("prepared", "chain/hrrr-root-prep", "chain/prepared", "chain/prep")
-
-
-def _prepared_candidates(root):
-    """The prepared bundles a finished run's own tree may hold."""
-    return [Path(root).joinpath(*location.split("/")) for location in PREPARED_LOCATIONS]
 
 
 def _parent_run_root(record):
@@ -696,14 +690,13 @@ def _review(request, workspace):
                          f"{_parent_run_root(old)}; a sibling run folder beside it is fine")
     prepared = _requested(request, old, "prepared_root")
     wps = _requested(request, old, "wps_namelist", "snapshot_wps_namelist")
+    prepared_basis = None
     if old and plan_document is None and prepared is None and "case_data" not in tomllib.loads(_read(source).decode("utf-8")):
-        from gpuwm.stage_cli import BUNDLE_DOCUMENTS
-        candidates = _prepared_candidates(_parent_run_root(old))
-        prepared = next((str(path) for path in candidates if any((path / name).is_file() for name in BUNDLE_DOCUMENTS)), None)
-        if prepared is None:
-            # Give checkpointless routes their public, specific refusal first.
-            _checkpoint(old, request.get("from_checkpoint", "latest"))
-            raise ValueError("source job has no recorded reusable prepared bundle; resume cannot rebuild one implicitly")
+        from gpuwm.resume import select_prepared_root
+        # Checkpointless routes retain their specific refusal before bundle discovery.
+        resume_checkpoint = _checkpoint(old, request.get("from_checkpoint", "latest"))
+        root, prepared_basis = select_prepared_root(_parent_run_root(old), resume_checkpoint)
+        prepared = str(root)
         candidate = source.with_suffix(".namelist.wps")
         if wps is None:
             wps = str(candidate) if candidate.is_file() else None
@@ -802,6 +795,7 @@ def _review(request, workspace):
              "cwd": str(cwd), "section": section,
              "geog_root": geog, "products": products, "checkpoint": None if checkpoint is None else str(checkpoint),
              "prepared_root": None if prepared is None else str(prepared), "wps_namelist": None if wps is None else str(wps),
+             "prepared_basis": prepared_basis,
              "parent_job": None if old is None else old["id"], "runtime": runtime(), "memory": memory,
              "device": None if device is None else str(device),
              # What gpuwm resume would print about this checkpoint: which memory
@@ -839,14 +833,9 @@ def _resumed_plan(document, old, outdir, checkpoint, overrides=None):
     if checkpoint is not None:
         options["restart"] = str(checkpoint)
     if resumed.get("route") == "prepared" and options.get("prepared_root") is None and checkpoint is not None:
-        from gpuwm.stage_cli import BUNDLE_DOCUMENTS
-        found = next((path for path in _prepared_candidates(_parent_run_root(old))
-                      if any((path / name).is_file() for name in BUNDLE_DOCUMENTS)), None)
-        if found is None:
-            raise ValueError("This staged map plan takes the prepared route, so resuming its checkpoint "
-                             "needs the prepared bundle that wrote it, and the source job's recorded "
-                             "output tree holds none. Start a new run from that bundle instead.")
-        options["prepared_root"] = str(found)
+        from gpuwm.resume import select_prepared_root
+        root, _ = select_prepared_root(_parent_run_root(old), checkpoint)
+        options["prepared_root"] = str(root)
     return resumed
 
 
@@ -1059,15 +1048,22 @@ def _stop(directory):
     if job["state"] != "running":
         raise ValueError(f"cannot prove ownership of this {job['state']} job; no signal was sent")
     _write(directory / "stop.json", {"token": record["token"], "requested_at": _now()})
-    deadline = time.monotonic() + 16
+    owner = _json(directory / "started.json")["identity"]
+    deadline = time.monotonic() + STOP_CONFIRM_SECONDS
     while time.monotonic() < deadline:
         job = _status(directory)
         if job["state"] in TERMINAL:
             # Wrapper may still be returning after its durable result. Exclude
             # only that verified owner; its child tree must actually be gone.
-            owner = _json(directory / "started.json")["identity"]
             if not _owned_processes(record["token"], owner_pid=owner["pid"]):
                 return {"job": job}
+        elif job["state"] == "cleanup_failed":
+            # The wrapper ran the whole ladder and recorded what survived it;
+            # waiting longer changes nothing, and the record says what to do.
+            raise ValueError("stop signalled this job, but " + job["error"])
+        elif job["state"] != "running":
+            # The wrapper is gone without a result: nothing will record one.
+            break
         time.sleep(.05)
     raise ValueError("stop has not confirmed termination of all owned processes; reconnect and inspect status/logs")
 

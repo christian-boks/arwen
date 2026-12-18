@@ -38,14 +38,13 @@ class MicrophysicsScheme:
     sr_available: bool
     #: effective-radius family for cloud optics (rrtmgp/rrtmg_legacy)
     cloud_optics_family: str
-    #: the scheme predicts graupel volume (variable graupel density)
-    predicts_graupel_volume: bool
     #: the scheme is aerosol-aware (prognostic droplet number from CCN)
     aerosol_aware: bool
     #: restart algorithm identity string
     algorithm_identity: str
     #: a state field no other scheme allocates (presence-based consumers)
     discriminator: str
+    diagnostic_species: tuple[str, ...] = ()
 
 
 TEMPO = MicrophysicsScheme(
@@ -59,13 +58,22 @@ TEMPO = MicrophysicsScheme(
     native_reflectivity=True,
     sr_available=True,
     cloud_optics_family="thompson",
-    predicts_graupel_volume=True,
     aerosol_aware=True,
     algorithm_identity="tempo-9adf9ef-gpu-f64-v1",
     discriminator="volg",
 )
 
-NAMED_SCHEMES: dict[str, MicrophysicsScheme] = {TEMPO.name: TEMPO}
+CAMMGMP = MicrophysicsScheme(
+    name="cammgmp", mp_id=11, label="CAM 5.1 Morrison-Gettelman (WRF CAMMGMP)",
+    ice_mass_species=("qi", "qs"), moment_species=("nc", "ni", "nr", "ns"),
+    aerosol_species=(), surface_fields=(), native_reflectivity=False,
+    sr_available=True, cloud_optics_family="cam-mg", aerosol_aware=True,
+    algorithm_identity="cammgmp-wrf471-stock-cody-v1", discriminator="cldfra_mp_all",
+    diagnostic_species=("qndrop", "cldfra_old_mp", "cldfra_mp", "cldfra_mp_all",
+        "lradius", "iradius", "cldfrai", "cldfral", "cldfra_conv", "wsedl3d",
+        "rh_old_mp", "lcd_old_mp"))
+
+NAMED_SCHEMES: dict[str, MicrophysicsScheme] = {s.name: s for s in (TEMPO, CAMMGMP)}
 SCHEMES_BY_ID: dict[int, MicrophysicsScheme] = {s.mp_id: s for s in NAMED_SCHEMES.values()}
 NAMED_MP_IDS: tuple[int, ...] = tuple(sorted(SCHEMES_BY_ID))
 
@@ -104,28 +112,10 @@ def scheme_for_state(state) -> MicrophysicsScheme | None:
     return None
 
 
-def scheme_name(mp) -> str | None:
-    s = scheme(mp)
-    return s.name if s else None
-
-
-def state_species(mp) -> tuple[str, ...] | None:
-    """Every 3-D field the named scheme allocates beyond qv/qc/qr."""
-    s = scheme(mp)
-    if s is None:
-        return None
-    return s.ice_mass_species + s.moment_species + s.aerosol_species
-
-
-def transported_species(mp) -> tuple[str, ...] | None:
-    """Fields advected with the moist package, in transport order."""
-    s = scheme(mp)
-    if s is None:
-        return None
-    return s.ice_mass_species + s.moment_species + s.aerosol_species
-
-
 def mass_loading_species(mp) -> tuple[str, ...] | None:
     """Condensate masses in the acoustic mass loading (cq), beyond qc/qr."""
     s = scheme(mp)
     return None if s is None else s.ice_mass_species
+
+# WRF Registry.EM_COMMON package rows carrying a qs mass species.
+PORTED_WRF_SNOW_SELECTORS = (7, 95)

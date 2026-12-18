@@ -1,0 +1,1026 @@
+"""Source-bound cu12/cu13 kernel packs, using the common hex pack contract.
+
+Only CUDA driver orchestration lives here. Cache misses keep the ordinary compiler.
+"""
+from __future__ import annotations
+
+from gpuwm.backend import compilation_target as _compilation_target
+
+from contextlib import contextmanager
+import hashlib
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import threading
+import time
+
+def _default_pack_path() -> Path:
+    try:
+        from gpuwm_kernels import data_path
+    except ModuleNotFoundError as error:
+        if error.name != "gpuwm_kernels":
+            raise
+        # Source checkout; installed distributions require the matching companion.
+        root = Path(__file__).resolve().parents[1]
+        return root / "gpuwm-kernels" / "gpuwm_kernels" / "data" / "kernel-pack.json"
+    return data_path() / "kernel-pack.json"
+
+DEFAULT_PACK = _default_pack_path()
+#: Ada (sm_89: RTX 4090, L40S), Hopper (sm_90: H100, H200), Blackwell
+#: datacenter (sm_100: B200) and Blackwell RTX (sm_120: RTX 5090, RTX PRO 6000).
+ARCHITECTURES = ("sm_89", "sm_90", "sm_100", "sm_120")
+_BRIDGE_LOCK = threading.RLock()
+_SITE_TOKEN = "@SITE@"
+_PACKS: dict = {}
+_PACK_DIGESTS: dict = {}
+_PACK_DIGEST_LOCK = threading.Lock()
+_PACK_RACY_SECONDS = 2.0
+_WARNED: set = set()
+
+
+def _version_tuple(path: Path, st):
+    return (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _version_match(path: Path, st) -> bool:
+    try:
+        return _version_tuple(path, path.stat()) == _version_tuple(path, st)
+    except OSError:
+        return False
+
+
+def _pack_digest(path: Path, stat) -> str:
+    """SHA-256 of a kernel pack file, memoized per process with same-tick/in-flight race guards."""
+    key = _version_tuple(path, stat)
+    with _PACK_DIGEST_LOCK:
+        known = _PACK_DIGESTS.get(key)
+    if known is not None:
+        return known
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    changed = max(stat.st_mtime_ns, stat.st_ctime_ns)
+    if time.time_ns() - changed >= _PACK_RACY_SECONDS * 1e9 and _version_match(path, stat):
+        with _PACK_DIGEST_LOCK:
+            _PACK_DIGESTS[key] = digest
+    return digest
+
+
+#: Compiler-bound unit families shipped beside the general pack as
+#: ``kernel-packs/<family>-<compiler digest>.json.xz`` (tools/build_gfdleta_pack.py
+#: --family). A scheme whose large unit would otherwise compile on one core
+#: during the first forecast step is added here as data, not a new route:
+#: gfdleta (ra_physics 99, a 377 s cold step) and mskf (cu_physics 11, a
+#: 306 s cold step). firstrun (tools/build_firstrun_pack.py) holds what the front
+#: doors' first runs request that an identity's other packs do not serve, for
+#: the compiler each extra resolves fresh: PyTorch pins its own NVRTC, so
+#: gpu-cu13,torch and gpu-cu12,torch-cu12 never get the general packs' compiler.
+UNIT_PACK_FAMILIES = ("gfdleta", "mskf", "firstrun")
+
+
+def unit_pack_path(family, identity):
+    """A build-specific extension; never substitute a different compiler's image."""
+    if family not in UNIT_PACK_FAMILIES:
+        raise ValueError(f"unknown kernel unit pack family {family!r}")
+    from gpuwm.kernel_pack import digest
+    return _companion_pack(family + "-" + digest(identity) + ".json.xz")
+
+
+def _companion_pack(filename):
+    """``kernel-packs/<filename>`` in gpuwm-kernels, else in gpuwm-kernels-startup.
+
+    The two companions split one set of compiler-bound files by size (each
+    wheel stays under PyPI's 100 MB file limit); which one holds a file moves
+    bytes only. Explicit/custom packs keep their own folder.
+    """
+    local = DEFAULT_PACK.parent / "kernel-packs" / filename
+    if DEFAULT_PACK != _default_pack_path() or local.is_file():
+        return local
+    try:
+        from gpuwm_kernels_startup import data_path
+    except ModuleNotFoundError as error:
+        if error.name != "gpuwm_kernels_startup":
+            raise
+        root = Path(__file__).resolve().parents[1]
+        startup = root / "gpuwm-kernels-startup" / "gpuwm_kernels_startup" / "data" / "kernel-packs" / filename
+    else:
+        startup = data_path() / "kernel-packs" / filename
+    return startup if startup.is_file() else local
+
+
+def gfdleta_pack_path(identity):
+    return unit_pack_path("gfdleta", identity)
+
+
+def compiler_pack_path(identity):
+    """Exact compiler patch images alongside the existing family baseline."""
+    from gpuwm.kernel_pack import digest
+    filename = "compiler-" + digest(identity) + ".json.xz"
+    local = DEFAULT_PACK.parent / "kernel-packs" / filename
+    # Explicit/custom packs retain their own extensions. The release split
+    # moves bytes only; compiler and source identities are unchanged.
+    if DEFAULT_PACK != _default_pack_path() or local.is_file():
+        return local
+    try:
+        from gpuwm_kernels_startup import data_path
+    except ModuleNotFoundError as error:
+        if error.name != "gpuwm_kernels_startup":
+            raise
+        root = Path(__file__).resolve().parents[1]
+        return root / "gpuwm-kernels-startup" / "gpuwm_kernels_startup" / "data" / "kernel-packs" / filename
+    return data_path() / "kernel-packs" / filename
+
+
+def mskf_pack_path(identity):
+    """Source-bound MSKF images for this exact compiler build."""
+    from gpuwm.kernel_pack import digest
+    return DEFAULT_PACK.parent / "kernel-packs" / ("mskf-" + digest(identity) + ".json.xz")
+
+
+def effective_options(options):
+    """Apply the engine's compiler boundary when that engine provides one."""
+    try:
+        from gpuwm.numerics import effective_options as engine_options
+    except ModuleNotFoundError as error:
+        if error.name != "gpuwm.numerics":
+            raise
+        # Older supported engine wheels do not rewrite compiler options.
+        return tuple(options)
+    return engine_options(options)
+
+
+def _warn_once(key, text):
+    if key not in _WARNED:
+        _WARNED.add(key)
+        print(f"gpuwm: {text}", file=sys.stderr, flush=True)
+
+
+def _site_roots():
+    """The install roots CuPy writes into its own ``-I`` options (site-packages)."""
+    try:
+        import cupy
+    except ImportError:
+        return ()
+    roots = []
+    for package in (os.path.dirname(cupy.__file__), os.path.realpath(os.path.dirname(cupy.__file__))):
+        root = os.path.dirname(package)
+        if root and root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def portable_options(options, roots=None):
+    """Options with the install's site-packages root replaced by a token.
+
+    CuPy adds ``-I<site-packages>/cupy/_core/include`` (and the pip CUDA
+    headers under ``<site-packages>/nvidia``) to every compile, so the same
+    request from two venvs differs only in that prefix.  The headers under it
+    are the bytes of the same pinned wheels, so the prefix is not part of what
+    the compiler produces; an install whose headers come from somewhere else
+    (a system toolkit) keeps its own path and misses by name.
+    """
+    roots = _site_roots() if roots is None else roots
+    result = []
+    for option in options:
+        option = str(option)
+        for root in roots:
+            if option.startswith("-I" + root + "/"):
+                option = "-I" + _SITE_TOKEN + option[2 + len(root):]
+                break
+        result.append(option)
+    return result
+
+
+def local_options(options, roots=None):
+    roots = _site_roots() if roots is None else roots
+    if not roots:
+        return [str(option) for option in options]
+    return [str(option).replace("-I" + _SITE_TOKEN, "-I" + roots[0], 1) for option in options]
+_FIELDS = ("source", "options", "arch", "extra_source", "backend",
+           "enable_cooperative_groups", "name_expressions", "log_stream",
+           "cache_in_memory", "jitify", "to_ltoir")
+#: cupy.cuda.compiler.compile_using_nvrtc, the route gpuwm's direct-NVRTC
+#: units (radiation, land, drag; gpuwm.nvrtc_ptx_cache) take to keep
+#: ``--ftz=false``.  It bypasses _compile_with_cache_cuda, so it is bridged
+#: separately: 50 such modules on the default global suite.
+_DIRECT_FIELDS = ("source", "options", "arch", "filename", "name_expressions",
+                  "log_stream", "cache_in_memory", "jitify", "method")
+DIRECT_ROUTE = "direct-nvrtc"
+RAW_ROUTE = "raw-nvrtc"
+
+
+def _distribution(names):
+    """``name==version`` of the first installed distribution in ``names``, else None."""
+    from importlib import metadata
+    for name in names:
+        try:
+            return f"{name}=={metadata.version(name)}"
+        except metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def compiler_identity():
+    from gpuwm.hip_backend import active,compiler_binding
+    if active():return compiler_binding()
+    import cupy
+    from cupy.cuda import compiler
+    from gpuwm.certify.compile_platform import nvrtc_library
+    if "torch" in sys.modules:
+        # PyTorch's NVRTC of another CUDA major would be bound here: refused by name (gpuwm.nvrtc_pairing).
+        from gpuwm.nvrtc_pairing import refuse_mismatched_nvrtc
+        refuse_mismatched_nvrtc(where="gpuwm kernel compiler")
+
+    # getVersion loads NVRTC without compiling a probe or using a device.
+    version = list(compiler._get_nvrtc_version())
+    library = nvrtc_library()
+    if library.get("status") != "resolved":
+        raise ValueError("loaded NVRTC library digest is unavailable")
+    return {"cupy": cupy.__version__, "nvrtc": version,
+            "cupy_package": _distribution(("cupy-cuda13x", "cupy-cuda12x", "cupy")),
+            "nvrtc_package": _distribution(("nvidia-cuda-nvrtc", "nvidia-cuda-nvrtc-cu13",
+                                            "nvidia-cuda-nvrtc-cu12")),
+            "nvrtc_library_sha256": library["sha256"],
+            "cache_key": str(compiler._get_cupy_cache_key()),
+            "use_ptx": bool(compiler._use_ptx), "use_pch": bool(compiler._use_pch),
+            "debug": os.environ.get("CUPY_CUDA_COMPILE_WITH_DEBUG", "0")}
+
+
+def source_hash(source):
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def request_metadata(bound):
+    # NVRTC never reads extra_source (CuPy hashes it into its cache key: the
+    # concatenated CuPy headers, about 190 KB on every request).  Its digest
+    # binds the row to the same headers at a fraction of the pack size.
+    extra = bound.get("extra_source")
+    return {"extra_source": extra if extra is None or str(extra).startswith("sha256:")
+            else "sha256:" + source_hash(extra),
+            "backend": bound.get("backend", "nvrtc"),
+            "enable_cooperative_groups": bool(bound.get("enable_cooperative_groups", False)),
+            "name_expressions": list(bound["name_expressions"]) if bound.get("name_expressions") else None,
+            "jitify": bool(bound.get("jitify", False)),
+            "to_ltoir": bool(bound.get("to_ltoir", False))}
+
+
+def direct_metadata(filename):
+    return {"route": DIRECT_ROUTE, "filename": str(filename or "kern.cu")}
+
+
+def raw_metadata(bound):
+    """Identity of an already-finalized NVRTC request, including its aliases."""
+    return {"route": RAW_ROUTE, "filename": str(bound.get("filename", "kern.cu")),
+            "name_expressions": (list(bound["name_expressions"])
+                                 if bound.get("name_expressions") else None),
+            "cache_in_memory": bool(bound.get("cache_in_memory", False)),
+            "method": bound.get("method")}
+
+
+def recipe(entry):
+    """Turn a common recorded compiler argument into an AOT build entry."""
+    source = entry["source"]
+    if entry.get("route") == RAW_ROUTE:
+        if (entry.get("jitify") or entry.get("log_stream") is not None
+                or entry.get("cache_in_memory") or entry.get("method") is not None):
+            raise ValueError("recorded route requires a different compiler backend or memory cache")
+        return {"module_key": "nvrtc.raw." + source_hash(source), "source": source,
+                "source_sha256": source_hash(source),
+                "options": portable_options(entry.get("options", [])),
+                "compiler_route": RAW_ROUTE,
+                "compile_request": raw_metadata(entry)}
+    if entry.get("route") == DIRECT_ROUTE:
+        if entry.get("name_expressions") or entry.get("jitify") or entry.get("method") is not None:
+            raise ValueError("recorded route requires linking or a different compiler backend")
+        return {"module_key": "nvrtc.direct." + source_hash(source), "source": source,
+                "source_sha256": source_hash(source),
+                "options": portable_options(entry.get("options", [])),
+                "compiler_route": DIRECT_ROUTE,
+                "compile_request": direct_metadata(entry.get("filename"))}
+    metadata = request_metadata(entry)
+    if (metadata["backend"] != "nvrtc" or metadata["jitify"]
+            or metadata["to_ltoir"] or metadata["enable_cooperative_groups"]):
+        raise ValueError("recorded route requires linking or a different compiler backend")
+    return {"module_key": "cupy.cache." + source_hash(source), "source": source,
+            "source_sha256": source_hash(source),
+            "options": portable_options(entry.get("options", [])),
+            "compile_request": metadata}
+
+
+@contextmanager
+def capture_requests():
+    """Record the complete real CuPy requests for a build catalog or a test."""
+    from cupy.cuda import compiler
+    original = compiler._compile_with_cache_cuda
+    rows = {}
+    def recording(*args, **kwargs):
+        bound = dict(zip(_FIELDS, args))
+        bound.update(kwargs)
+        if isinstance(bound.get("source"), str):
+            entry = {"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
+                     "arch": bound.get("arch"), **request_metadata(bound)}
+            key = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+            rows[key] = entry
+        return original(*args, **kwargs)
+    compiler._compile_with_cache_cuda = recording
+    try:
+        yield rows
+    finally:
+        compiler._compile_with_cache_cuda = original
+
+
+class Pack:
+    def __init__(self, path=None, identity=None):
+        self.rows = []
+        self.compiler = None
+        self.reason = None
+        from gpuwm.hip_backend import active
+        if active():
+            self.reason = "hip_source_bound_images"
+            self._by_key = {}
+            self._architectures = set()
+            return
+        self._by_key = {}
+        self._architectures = set()
+        self._header_snapshots = {}
+        if os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no"):
+            self.reason = "aot_disabled"
+            return
+        requested = path or os.environ.get("GPUWM_AOT_PACK")
+        path = Path(requested or DEFAULT_PACK)
+        from gpuwm.kernel_pack import compiler_of, read
+        try:
+            measured = compiler_identity() if identity is None else identity
+        except Exception as error:
+            self.reason = "compiler_identity_unavailable"
+            self.detail = type(error).__name__
+            _warn_once(("identity",), "the CUDA compiler identity could not be measured "
+                       f"({self.detail}); the prebuilt kernel pack is not used and modules compile on first use")
+            return
+        extension = None
+        if not requested:
+            for family in UNIT_PACK_FAMILIES:
+                extra_path = unit_pack_path(family, measured)
+                if family == "firstrun" and identity is None:
+                    # The whole first-run pack, a pinned release asset staged
+                    # on demand (gpuwm.kernel_images), stands in for the
+                    # wheel's trimmed one; without it the trimmed one serves.
+                    from gpuwm.kernel_images import bundle_path
+                    extra_path = bundle_path(measured) or extra_path
+                if not extra_path.is_file():
+                    continue
+                extra = Pack(extra_path, identity=measured)
+                if extra.reason:
+                    continue
+                if extension is None:
+                    extension = extra
+                else:
+                    extension.rows = [*extension.rows, *extra.rows]
+                    extension._index()
+        profile = compiler_pack_path(measured)
+        if not requested and profile.is_file():
+            path = profile
+        elif not requested:
+            # The default GPU extra uses CUDA 12, while CUDA 13 remains
+            # supported. Ship a compiler-family sidecar without replacing
+            # the other family's pack. The exact identity and every entry
+            # digest are still checked by read below; the name is only a
+            # selection hint, never permission to load incompatible cubins.
+            version = measured.get("nvrtc")
+            if isinstance(version, (list, tuple)) and version:
+                candidate = path.with_name(f"kernel-pack-cuda{int(version[0])}.json")
+                if candidate.is_file():
+                    path = candidate
+        # Ports may add a compiler-bound pack without replacing the shared
+        # family's existing images. This also covers a newer NVRTC patch on
+        # a cold machine: the GFDL unit must not become a serial first-step
+        # compilation merely because the older general pack cannot load.
+        if extension is not None and not path.is_file():
+            self.__dict__.update(extension.__dict__)
+            return
+        if not path.is_file():
+            self.reason = "pack_missing"
+            _warn_once(("missing", str(path)),
+                       f"no prebuilt kernel pack at {path}; retained images and CuPy's disk cache "
+                       "remain available; missing requests compile through NVRTC")
+            return
+        try:
+            # Verify pack version stays unchanged across digest + parse (retry once if replaced mid-read)
+            rows = None
+            for _attempt in range(2):
+                stat_before = path.stat()
+                pack_digest = _pack_digest(path, stat_before)
+                memo = (str(path), stat_before.st_size, stat_before.st_mtime_ns, pack_digest,
+                        json.dumps(measured, sort_keys=True))
+                cached_rows = _PACKS.get(memo)
+                if cached_rows is not None and _version_match(path, stat_before):
+                    rows = cached_rows
+                    break
+                parsed_rows = read(path, measured)
+                if _version_match(path, stat_before) and _pack_digest(path, stat_before) == pack_digest:
+                    _PACKS[memo] = parsed_rows
+                    rows = parsed_rows
+                    break
+                rows = parsed_rows
+            self.rows = rows
+            if extension is not None:
+                self.rows = [*rows, *extension.rows]
+            self.compiler = measured
+        except (OSError, ValueError, TypeError, KeyError, lzma.LZMAError) as error:
+            if extension is not None:
+                self.__dict__.update(extension.__dict__)
+                return
+            self.reason = "pack_invalid_or_compiler_mismatch"
+            self.detail = str(error)
+            built = compiler_of(path)
+            if not built:
+                text = (f"the prebuilt kernel pack is unreadable ({self.detail}); retained images and "
+                        "CuPy's disk cache remain available; missing requests compile through NVRTC")
+            else:
+                wanted = " ".join(str(built[key]) for key in ("cupy_package", "nvrtc_package")
+                                  if built.get(key))
+                text = ("the prebuilt kernel pack was built with "
+                        f"{built.get('cupy_package') or 'CuPy ' + str(built.get('cupy'))} and "
+                        f"{built.get('nvrtc_package') or 'NVRTC ' + str(built.get('nvrtc'))}; this install has "
+                        f"{measured.get('cupy_package') or 'CuPy ' + str(measured.get('cupy'))} and "
+                        f"{measured.get('nvrtc_package') or 'NVRTC ' + str(measured.get('nvrtc'))}; retained images and "
+                        "CuPy's disk cache remain available; missing requests compile through NVRTC"
+                        + (f". To start from the pack: pip install {wanted}" if wanted else ""))
+            _warn_once(("mismatch", str(path)), text)
+            return
+        self._index()
+
+    def _index(self):
+        self._by_key, self._architectures = {}, set()
+        for row in self.rows:
+            self._by_key.setdefault(row.get("module_key"), []).append(row)
+            self._architectures.add(row.get("arch"))
+
+    def select(self, module_key, source, options, sm, *, metadata=None):
+        if self.reason:
+            return None, self.reason
+        if sm not in ARCHITECTURES or sm not in self._architectures:
+            held = ", ".join(sorted(self._architectures)) or "no architecture"
+            _warn_once(("arch", sm), f"the prebuilt kernel pack holds {held}, not this "
+                       f"card's {sm}; matching retained images and CuPy's disk cache remain available; "
+                       "missing requests compile through NVRTC")
+            return None, "architecture_mismatch"
+        modules = self._by_key.get(module_key)
+        if not modules:
+            return None, "module_missing"
+        architectures = [r for r in modules if r.get("arch") == sm]
+        if not architectures:
+            return None, "architecture_mismatch"
+        # Shipped rows carry the source digest only (the text is in the recipe
+        # catalog); a row that does carry its text must match it too.
+        sources = [r for r in architectures if r.get("source_sha256") == source_hash(source)
+                   and r.get("source", source) == source]
+        if not sources:
+            return None, "source_hash_mismatch"
+        portable = portable_options(options)
+        compatible_options = [row for row in sources if row.get("options") == portable]
+        if not compatible_options:
+            return None, "options_mismatch"
+        for row in compatible_options:
+            if row.get("compile_request") == metadata:
+                from gpuwm.kernel_dependencies import (
+                    forced_include, header_dependencies, include_tree_dependencies)
+                try:
+                    if "include_trees" in row:
+                        # The retained-image cache already uses this full-tree
+                        # binding for CuPy/CCCL's conditional includes. Port it
+                        # to shipped images instead of bypassing their guards.
+                        if (forced_include(options)
+                                or re.search(r'["<](?:/|\.\./)', source + ' '.join(options))):
+                            raise ValueError("header dependency may escape the include roots")
+                        with _BRIDGE_LOCK:
+                            actual = include_tree_dependencies(options, self._header_snapshots)
+                            # Images built where the toolkit folder held only
+                            # compiler headers stay valid beside CUDA library
+                            # headers this source never names (cupy[ctk]).
+                            if actual != row["include_trees"]:
+                                actual = include_tree_dependencies(
+                                    options, self._header_snapshots, source=source)
+                        if actual != row["include_trees"]:
+                            return None, "header_tree_mismatch"
+                    else:
+                        # Legacy rows lack external-header bindings.
+                        dependencies = header_dependencies(source, options)
+                        if dependencies:
+                            return None, "external_header_dependency"
+                except (OSError, ValueError) as error:
+                    _warn_once(("unbound-header", str(error)), f"prebuilt image dependency is unbound; using ordinary compiler/cache: {error}")
+                    return None, "unbound_header_dependency"
+                return row, None
+        return None, "compile_request_mismatch"
+
+    @staticmethod
+    def image(row):
+        """The row's verified cubin bytes, or None when they fail their digest or do not unpack."""
+        from gpuwm.kernel_pack import image
+        try:
+            blob = image(row)
+        except ValueError as error:
+            # Named once: a damaged group takes every image in it, and the run compiles those instead.
+            _warn_once(("image", str(error)), f"{error}; the kernels it held compile through NVRTC")
+            return None
+        if blob[:4] != b"\x7fELF" or hashlib.sha256(blob).hexdigest() != row.get("cubin_sha256"):
+            return None
+        return blob
+
+    def load(self, cp, cache_directory, module_key, source, options, sm, *, metadata=None):
+        row, reason = self.select(module_key, source, options, sm, metadata=metadata)
+        if row is None:
+            return None, reason, None
+        try:
+            blob = self.image(row)
+            if blob is None:
+                return None, "cubin_digest_mismatch", None
+            digest = row["cubin_sha256"]
+            root = Path(cache_directory) / "gpuwm-aot"
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / (digest + ".cubin")
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                fd, temporary = tempfile.mkstemp(prefix=".cubin-", dir=root)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(blob)
+                    os.replace(temporary, path)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+            with _BRIDGE_LOCK:
+                module = cp.RawModule(path=str(path))
+                # CuPy memoizes path loads. Typedef name expressions can share
+                # one image while carrying different aliases for its symbols.
+                # Retain every compatible alias, including parallel prewarm loads.
+                loaded = module.module
+                if row.get("name_mapping"):
+                    existing = dict(getattr(loaded, "mapping", None) or {})
+                    if any(name in existing and existing[name] != symbol
+                           for name, symbol in row["name_mapping"].items()):
+                        return None, "name_mapping_conflict", None
+                    loaded._set_mapping({**existing, **row["name_mapping"]})
+            return module, None, row
+        except (KeyError, ValueError, OSError, RuntimeError, lzma.LZMAError) as error:
+            return None, "cubin_load_failed:" + type(error).__name__, None
+
+
+def cache_compiler_banner(pack):
+    """Reuse measured build metadata only for the same loaded compiler bytes.
+
+    The shared fingerprint function still measures every other field itself.
+    Its empty NVRTC program is replaced by the wheel's measured banner only
+    while the live library digest matches. A changed library takes the original
+    probe. No fingerprint fields are duplicated or inferred here.
+    """
+    banners = {row["nvrtc_banner"] for row in pack.rows
+               if isinstance(row.get("nvrtc_banner"), str) and row["nvrtc_banner"]}
+    if len(banners) != 1 or not pack.compiler:
+        return
+    from gpuwm.certify import compile_platform
+    banner = banners.pop()
+    version = pack.compiler["nvrtc"]
+    if not compile_platform.nvrtc_build(banner).startswith(f"{version[0]}.{version[1]}."):
+        return
+    if not compile_platform.nvrtc_build_id(banner).startswith("CL-"):
+        return
+    with _BRIDGE_LOCK:
+        original = compile_platform.nvrtc_banner
+        cached = getattr(original, "_gpuwm_aot_banners", None)
+        if cached is None:
+            cached = {}
+            def measured_banner():
+                library = compile_platform.nvrtc_library()
+                if library.get("status") == "resolved":
+                    known = cached.get(library["sha256"])
+                    if known is not None:
+                        return known
+                return original()
+            measured_banner._gpuwm_aot_banners = cached
+            measured_banner.__wrapped__ = original
+            compile_platform.nvrtc_banner = measured_banner
+        cached[pack.compiler["nvrtc_library_sha256"]] = banner
+
+
+def install(cp, pack=None):
+    """Use shipped entries for CuPy-generated and engine RawModule requests.
+
+    The common pack stays the format authority. This bridge handles the same
+    source-bearing arguments the unchanged prewarm recorder already writes.
+    It never changes CUDA source, launch operands or the step loop.
+    """
+    from gpuwm.hip_backend import active, install as install_hip
+    if active():
+        install_hip()
+        return
+    with _BRIDGE_LOCK:
+        try:
+            selected = pack if pack is not None else Pack()
+            _bridge(cp, selected)
+            _raw_bridge(cp, selected)
+            return selected
+        finally:
+            _install_recorder()
+
+
+def _cache_directory(compiler):
+    from gpuwm.nvrtc_ptx_cache import _cache_directory as resolve
+    return resolve(compiler)
+
+
+def _bridge(cp, pack):
+    selected = pack or Pack()
+    cache_compiler_banner(selected)
+    if not any("compile_request" in row for row in selected.rows):
+        return
+    from cupy.cuda import compiler
+    previous = compiler._compile_with_cache_cuda
+    while previous is not None:
+        if getattr(previous, "_gpuwm_aot_bridge", False):
+            return
+        previous = getattr(previous, "__wrapped__", None)
+    # Below the raw bridge (installed next) and the kernel plan's funnel.
+    _install_compile_counter(compiler)
+    original = compiler._compile_with_cache_cuda
+    def loading(*args, **kwargs):
+        bound = dict(zip(_FIELDS, args))
+        bound.update(kwargs)
+        source = bound.get("source")
+        if not isinstance(source, str):
+            return original(*args, **kwargs)
+        # This bridge sits outside gpuwm's cached-compiler wrapper. Apply
+        # the same numerical boundary before selecting a prebuilt image;
+        # otherwise fast runs can load a no-contraction recipe that the
+        # ordinary runtime would rewrite before compiling or caching.
+        options = effective_options(bound.get("options") or ())
+        metadata = request_metadata(bound)
+        key = "cupy.cache." + source_hash(source)
+        arch = bound.get("arch") or _compilation_target(xp=cp)
+        sm = str(arch) if str(arch).startswith("sm_") else "sm_" + str(arch)
+        started = time.perf_counter()
+        module = None
+        reason = "unsupported_compile_route"
+        disabled = os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no")
+        if disabled:
+            reason = "aot_disabled"
+        elif bound.get("log_stream") is not None:
+            reason = "compiler_log_requested"
+        elif bound.get("cache_in_memory"):
+            reason = "memory_only_cache_requested"
+        elif (metadata["backend"] == "nvrtc" and not metadata["jitify"]
+                and not metadata["to_ltoir"] and not metadata["enable_cooperative_groups"]):
+            module, reason, _ = selected.load(
+                cp, _cache_directory(compiler),
+                key, source, options, sm, metadata=metadata)
+            if reason == "module_missing":
+                reason = "source_hash_not_in_pack"
+        if module is not None:
+            mark("aot", key, time.perf_counter() - started)
+            return module.module
+        result = original(*args, **kwargs)
+        mark("jit", key, time.perf_counter() - started, reason=reason)
+        return result
+    loading._gpuwm_aot_bridge = True
+    loading.__wrapped__ = original
+    compiler._compile_with_cache_cuda = loading
+    original_direct = compiler.compile_using_nvrtc
+    def direct(*args, **kwargs):
+        bound = dict(zip(_DIRECT_FIELDS, args))
+        bound.update(kwargs)
+        source = bound.get("source")
+        if (not isinstance(source, str) or bound.get("name_expressions")
+                or bound.get("log_stream") is not None or bound.get("cache_in_memory")
+                or bound.get("jitify") or bound.get("method") is not None
+                or os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no")):
+            return original_direct(*args, **kwargs)
+        key = "nvrtc.direct." + source_hash(source)
+        arch = bound.get("arch") or compiler._get_arch()
+        sm = str(arch) if str(arch).startswith("sm_") else "sm_" + str(arch)
+        started = time.perf_counter()
+        row, reason = selected.select(key, source, effective_options(bound.get("options") or ()), sm,
+                                      metadata=direct_metadata(bound.get("filename")))
+        blob = None if row is None else selected.image(row)
+        if blob is not None:
+            mark("aot", key, time.perf_counter() - started)
+            return blob, row.get("name_mapping")
+        if row is not None:
+            reason = "cubin_digest_mismatch"
+        elif reason == "module_missing":
+            reason = "source_hash_not_in_pack"
+        result = original_direct(*args, **kwargs)
+        mark("jit", key, time.perf_counter() - started, reason=reason)
+        return result
+    direct._gpuwm_aot_bridge = True
+    direct.__wrapped__ = original_direct
+    compiler.compile_using_nvrtc = direct
+
+
+def _raw_bridge(cp, pack):
+    """Serve final requests too: elementwise/reduction modules can bypass both outer routes."""
+    from cupy.cuda import compiler
+    original = compiler._compile_using_nvrtc_no_warning
+    previous = original
+    while previous is not None:
+        if getattr(previous, "_gpuwm_aot_raw_bridge", False):
+            return
+        previous = getattr(previous, "__wrapped__", None)
+    selected = pack or Pack()
+    if not any(row.get("compiler_route") == RAW_ROUTE for row in selected.rows):
+        return
+
+    def raw(source, options=(), arch=None, filename="kern.cu", name_expressions=None,
+            log_stream=None, cache_in_memory=False, jitify=None, method=None):
+        options = effective_options(options)
+        def call():
+            return original(source, options, arch, filename, name_expressions,
+                            log_stream, cache_in_memory, jitify, method)
+        if (not isinstance(source, str) or log_stream is not None or cache_in_memory
+                or jitify or method is not None
+                or os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no")):
+            return call()
+        target = str(arch or compiler._get_arch()).removeprefix("sm_")
+        # A cubin must not substitute for a PTX request, even on a supported SM.
+        if compiler._get_arch_for_options_for_nvrtc(target)[1] != "cubin":
+            return call()
+        key = "nvrtc.raw." + source_hash(source)
+        metadata = raw_metadata(dict(filename=filename, name_expressions=name_expressions,
+                                     cache_in_memory=cache_in_memory, method=method))
+        started = time.perf_counter()
+        row, reason = selected.select(key, source, options, "sm_" + target, metadata=metadata)
+        blob = None if row is None else selected.image(row)
+        if blob is not None:
+            mark("aot", key, time.perf_counter() - started)
+            mapping = row.get("name_mapping")
+            return blob, (dict(mapping) if isinstance(mapping, dict) else mapping)
+        result = call()
+        mark("jit", key, time.perf_counter() - started,
+             reason="cubin_digest_mismatch" if row is not None else reason)
+        return result
+    raw._gpuwm_aot_raw_bridge = True
+    raw.__wrapped__ = original
+    compiler._compile_using_nvrtc_no_warning = raw
+
+
+_RECORDED: dict = {}
+
+
+def record_raw(bound):
+    """Record a final parent request even when its process future serves it."""
+    if (not os.environ.get("GPUWM_AOT_RECORD") or not isinstance(bound.get("source"), str)
+            or bound.get("jitify") or bound.get("log_stream") is not None
+            or bound.get("cache_in_memory") or bound.get("method") is not None):
+        return
+    entry = {"source": bound["source"],
+             "options": list(effective_options(bound.get("options") or ())),
+             **raw_metadata(bound)}
+    _RECORDED[hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()] = entry
+
+
+def _install_recorder():
+    """``GPUWM_AOT_RECORD=<file>``: write every CUDA compile request this run makes.
+
+    ``tools/build_kernel_aot.py`` builds this catalog into a family pack.
+    It wraps outside the pack bridge, so served and compiled
+    requests are both recorded; it never changes what is compiled or loaded.
+    """
+    target = os.environ.get("GPUWM_AOT_RECORD")
+    if not target:
+        return
+    # Parallel profile/ensemble workers must not replace each other's catalogs.
+    # A literal {pid} in the requested filename selects one shard per process.
+    target = target.replace("{pid}", str(os.getpid()))
+    from cupy.cuda import compiler
+    if getattr(compiler._compile_with_cache_cuda, "_gpuwm_aot_recorder", False):
+        return
+    cached, direct = compiler._compile_with_cache_cuda, compiler.compile_using_nvrtc
+    raw = compiler._compile_using_nvrtc_no_warning
+
+    def keep(entry):
+        _RECORDED[hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()] = entry
+
+    def recording_cached(*args, **kwargs):
+        bound = dict(zip(_FIELDS, args))
+        bound.update(kwargs)
+        if isinstance(bound.get("source"), str):
+            keep({"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
+                  **request_metadata(bound)})
+        return cached(*args, **kwargs)
+
+    def recording_direct(*args, **kwargs):
+        bound = dict(zip(_DIRECT_FIELDS, args))
+        bound.update(kwargs)
+        if isinstance(bound.get("source"), str) and not bound.get("name_expressions"):
+            keep({"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
+                  **direct_metadata(bound.get("filename"))})
+        return direct(*args, **kwargs)
+
+    def recording_raw(*args, **kwargs):
+        bound = dict(zip(_DIRECT_FIELDS, args))
+        bound.update(kwargs)
+        record_raw(bound)
+        return raw(*args, **kwargs)
+
+    for wrapper, original in ((recording_cached, cached), (recording_direct, direct),
+                              (recording_raw, raw)):
+        wrapper._gpuwm_aot_recorder = True
+        wrapper.__wrapped__ = original
+    compiler._compile_with_cache_cuda = recording_cached
+    compiler.compile_using_nvrtc = recording_direct
+    compiler._compile_using_nvrtc_no_warning = recording_raw
+
+    def save():
+        from gpuwm.kernel_pack import write
+        try:
+            identity = compiler_identity()
+        except Exception:
+            identity = {}
+        write(target, identity, list(_RECORDED.values()))
+    import atexit
+    atexit.register(save)
+
+
+_EVENTS = []
+#: Images served from a pack ("aot") and programs NVRTC really compiled ("jit"), per thread: the kernel plan loads
+#: modules on several threads at once, and each module's progress event counts only its own thread's requests.
+_COUNTS = threading.local()
+
+
+def _count(source):
+    counts = getattr(_COUNTS, "value", None)
+    if counts is None:
+        counts = _COUNTS.value = {"aot": 0, "jit": 0}
+    counts[source] += 1
+
+
+def mark(source, module_key, seconds, *, reason=None):
+    # Startup only: compilation/cache loading never occurs on a warm step.
+    with _BRIDGE_LOCK:
+        _EVENTS.append({"source": source, "module_key": module_key,
+                        "seconds": seconds, "reason": reason})
+    if source == "aot":
+        # A "jit" mark is the route's verdict, not a compile: its fall-through can
+        # still load CuPy's disk cache or a raw-route image.  Compiles are counted
+        # where NVRTC is called (_install_compile_counter, count_compile).
+        _count("aot")
+
+
+def count_compile():
+    """One program compiled by NVRTC for this thread (in this process or a kernel-plan compile worker)."""
+    _count("jit")
+
+
+def _install_compile_counter(compiler):
+    """Count, per thread, every call that reaches CuPy's NVRTC compile under the image bridges."""
+    previous = compiler._compile_using_nvrtc_no_warning
+    while previous is not None:
+        if getattr(previous, "_gpuwm_nvrtc_counter", False):
+            return
+        previous = getattr(previous, "__wrapped__", None)
+    original = compiler._compile_using_nvrtc_no_warning
+
+    def counted(*args, **kwargs):
+        result = original(*args, **kwargs)
+        _count("jit")
+        return result
+    counted._gpuwm_nvrtc_counter = True
+    counted.__wrapped__ = original
+    compiler._compile_using_nvrtc_no_warning = counted
+
+
+def bridge_counts():
+    """``{"aot": served, "jit": compiled}`` so far on this thread, or None while the image bridge's compile counter
+    is not on CuPy's NVRTC route.
+
+    The compile progress events (gpuwm.kernel_compile_notice) read these: an image served from a pack is still
+    written to the kernel cache, so counting cache files said "compiling GPU kernels" for modules that compiled
+    nothing (3.0.8).
+    """
+    compiler = sys.modules.get("cupy.cuda.compiler")
+    route = getattr(compiler, "_compile_using_nvrtc_no_warning", None)
+    while route is not None and not getattr(route, "_gpuwm_nvrtc_counter", False):
+        route = getattr(route, "__wrapped__", None)
+    if route is None:
+        return None
+    return dict(getattr(_COUNTS, "value", None) or {"aot": 0, "jit": 0})
+
+
+def receipt():
+    with _BRIDGE_LOCK:
+        return [dict(row) for row in _EVENTS]
+
+
+#: Set (1/on/true) on a box whose image promises a matching kernel pack: ``gpuwm go`` then refuses at its door,
+#: before any fetch or preparation, when no prebuilt pack serves this install's compiler.
+REQUIRED_ENV = "GPUWM_KERNEL_PACK_REQUIRED"
+
+
+def pack_status(identity=None) -> dict:
+    """Which prebuilt kernel packs serve THIS install's compiler, read before any kernel loads.
+
+    THE BREAKAGE (a storm-scale ensemble box, 10 Dec 2026): the engine venv held cupy-cuda12x 14.2.0 beside NVRTC
+    13.2, the general pack for NVRTC 13 was built with cupy-cuda13x, and no first-run pack is pinned for that
+    pair.  The run said so in one warning at its first kernel load and then compiled: 90-190 s of background
+    pre-warm and 13.7-56.0 s inside step 1 on five members.  This answers the same question up front, so a
+    box or a door can say it (or refuse) before the preparation, not after it.
+
+    ``status``: ``matched`` (a pack for this exact compiler is on this machine: the compiler-patch pack, the
+    family pack built for this identity, or the whole first-run pack), ``mismatched`` (none is; ``remedy`` names
+    the install the family pack was built with), ``disabled`` (``GPUWM_AOT=off``), ``hip`` (the ROCm backend
+    binds its images otherwise) or ``unknown`` (the compiler identity cannot be measured).  Reads files only:
+    no CUDA context, no compile.
+    """
+    from gpuwm.kernel_pack import compiler_of, digest
+
+    if os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no"):
+        return {"status": "disabled", "reason": "GPUWM_AOT is off"}
+    try:
+        from gpuwm.hip_backend import active
+        if active():
+            return {"status": "hip", "reason": "the ROCm backend binds its own images"}
+        measured = compiler_identity() if identity is None else identity
+    except Exception as error:  # noqa: BLE001 - a status, never a failure
+        return {"status": "unknown", "reason": f"compiler identity unavailable ({type(error).__name__}: {error})"}
+    out = {"compiler": {key: measured.get(key) for key in ("cupy_package", "nvrtc_package", "nvrtc", "cupy")},
+           "identity_sha256": digest(measured), "served_by": []}
+    profile = compiler_pack_path(measured)
+    if profile.is_file():
+        out["served_by"].append({"pack": "compiler", "path": str(profile)})
+    version = measured.get("nvrtc")
+    family = None
+    if isinstance(version, (list, tuple)) and version:
+        family = DEFAULT_PACK.with_name(f"kernel-pack-cuda{int(version[0])}.json")
+    if family is None or not family.is_file():
+        family = DEFAULT_PACK
+    built = compiler_of(family) if family.is_file() else None
+    out["family_pack"] = {"path": str(family), "present": family.is_file(),
+                          "built_with": None if not built else {key: built.get(key) for key in (
+                              "cupy_package", "nvrtc_package", "nvrtc", "cupy")}}
+    if built == measured:
+        out["served_by"].append({"pack": "family", "path": str(family)})
+    try:
+        from gpuwm.kernel_images import bundle_pin, on_this_machine
+        pin = bundle_pin(measured)
+        here = on_this_machine(measured)
+    except Exception:  # noqa: BLE001
+        pin = here = None
+    out["firstrun"] = {"pinned": None if pin is None else pin.get("filename"),
+                       "on_this_machine": None if here is None else str(here)}
+    if here is not None:
+        out["served_by"].append({"pack": "firstrun", "path": str(here)})
+    for name in UNIT_PACK_FAMILIES:
+        unit = unit_pack_path(name, measured)
+        if unit.is_file() and not (name == "firstrun" and here is not None):
+            out["served_by"].append({"pack": name, "path": str(unit)})
+    if out["served_by"]:
+        out["status"] = "matched"
+        return out
+    out["status"] = "mismatched"
+    wanted = " ".join(str(built[key]) for key in ("cupy_package", "nvrtc_package") if built and built.get(key))
+    have = (f"{measured.get('cupy_package') or 'CuPy ' + str(measured.get('cupy'))} and "
+            f"{measured.get('nvrtc_package') or 'NVRTC ' + str(measured.get('nvrtc'))}")
+    out["reason"] = (f"no prebuilt kernel pack serves {have}"
+                     + (f"; the family pack was built with {wanted}" if wanted else "")
+                     + (f"; the whole first-run pack {pin['filename']} is pinned but not on this machine"
+                        if pin is not None else "; no whole first-run pack is pinned for it")
+                     + ": every kernel the shipped images do not hold compiles at first use")
+    out["remedy"] = (f"pip install {wanted}" if wanted else
+                     "install gpuwm[gpu-cu13] (or gpuwm[gpu-cu12]) so CuPy and NVRTC are a pair a pack is built for")
+    if pin is not None and here is None:
+        out["remedy"] += f"; or stage {pin['filename']} (gpuwm.kernel_images)"
+    return out
+
+
+def pack_required() -> bool:
+    return os.environ.get(REQUIRED_ENV, "").strip().lower() in ("1", "on", "true", "yes")
+
+
+def main(argv=None) -> int:
+    """``python -m gpuwm.kernel_aot check [--require]``: which prebuilt pack serves this install, as JSON.
+
+    Exit 0 when a pack matches (or the question does not apply); with ``--require`` (or
+    ``GPUWM_KERNEL_PACK_REQUIRED=1``) exit 3 when none does, so a box's boot can refuse an engine install
+    that would compile its kernels inside the first forecast step.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m gpuwm.kernel_aot",
+                                     description="Report which prebuilt kernel pack serves this install.")
+    parser.add_argument("action", choices=("check",))
+    parser.add_argument("--require", action="store_true",
+                        help=f"exit 3 when no pack matches (also {REQUIRED_ENV}=1)")
+    args = parser.parse_args(argv)
+    status = pack_status()
+    print(json.dumps(status, sort_keys=True))
+    if status.get("status") == "mismatched":
+        print(f"gpuwm: {status['reason']}. Next: {status['remedy']}", file=sys.stderr, flush=True)
+        if args.require or pack_required():
+            return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

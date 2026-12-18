@@ -51,6 +51,11 @@ pub struct GribRecord {
     pub latitude: Vec<f64>,
     pub longitude: Vec<f64>,
     pub grid_fingerprint: String,
+    /// The record's full-plane pressure-ladder value (median / 100,
+    /// `window::pressure_levels`) when the record was decoded over an
+    /// atmospheric window but answers `air_pressure`, whose whole plane
+    /// states the frame's per-level pressure; `None` otherwise.
+    pub plane_ladder_hpa: Option<f64>,
 }
 
 /// The selector-visible identity of a record, without its bytes — the
@@ -385,6 +390,8 @@ pub fn regular_latlon_window(
 pub fn regular_latlon_frame(
     message: &Grib2Message,
     raw: &[f64],
+    index: usize,
+    source_label: &str,
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let grid = &message.grid;
     let scan = grid.scan_mode;
@@ -394,7 +401,7 @@ pub fn regular_latlon_frame(
              GDT 0 with scan mode 0x40 (rows south-to-north) or 0x00 (rows \
              north-to-south, normalized at decode), or a mapping.grid \
              declaration for a supported projected family; got GDT {} scan \
-             mode 0x{scan:02x}",
+             mode 0x{scan:02x} in field {index} of {source_label}",
             grid.template
         )));
     }
@@ -411,19 +418,49 @@ pub fn regular_latlon_frame(
         .collect();
     let (longitude, order) = regular_longitude_axis(grid.lon1, grid.dx, nx);
     let mut values = vec![0.0f64; nx * ny];
-    for row in 0..ny {
-        for (column, source_column) in order.iter().enumerate() {
-            values[row * nx + column] = raw[row * nx + source_column];
+    // A regional row is normally one contiguous run; a global ring is
+    // two runs at the longitude cut. Copy those slices directly, folding
+    // latitude reversal into the same pass instead of allocating and
+    // copying a second full field. Preserve the stable column ordering
+    // for unusual grids (including duplicate seam columns).
+    if nx > 0 {
+        let start = order[0];
+        let cyclic = order
+            .iter()
+            .enumerate()
+            .all(|(column, stored)| *stored == (start + column) % nx);
+        let copy_row = |(row, destination): (usize, &mut [f64])| {
+            let stored_row = if scan == 0x00 { ny - 1 - row } else { row };
+            let source = &raw[stored_row * nx..(stored_row + 1) * nx];
+            if cyclic {
+                let tail = nx - start;
+                destination[..tail].copy_from_slice(&source[start..]);
+                destination[tail..].copy_from_slice(&source[..start]);
+            } else {
+                for (value, column) in destination.iter_mut().zip(&order) {
+                    *value = source[*column];
+                }
+            }
+        };
+        // Message decode already spans the pool. Keep its row copies on
+        // that worker: nested dispatch made isolated complex-packed
+        // records slower by waking idle workers between serial unpackers.
+        // A caller outside the pool can instead split a large frame by row.
+        if ny < 64 || rayon::current_thread_index().is_some() {
+            values.chunks_mut(nx).enumerate().for_each(copy_row);
+        } else {
+            crate::threads::install(|| {
+                use rayon::prelude::*;
+                values
+                    .par_chunks_mut(nx)
+                    .with_min_len(32)
+                    .enumerate()
+                    .for_each(copy_row);
+            });
         }
     }
     if scan == 0x00 {
         latitude.reverse();
-        let mut flipped = vec![0.0f64; nx * ny];
-        for row in 0..ny {
-            let source = ny - 1 - row;
-            flipped[row * nx..(row + 1) * nx].copy_from_slice(&values[source * nx..(source + 1) * nx]);
-        }
-        values = flipped;
     }
     Ok((latitude, longitude, values))
 }
@@ -727,6 +764,233 @@ fn published_first_point(declaration: &GridDeclaration, lat1: f64, lon1: f64) ->
         .any(|&(lat, lon)| close(lat1, lat) && close(lon1, lon))
 }
 
+/// The canonical (projected y, x) axes of a declared Lambert grid, read
+/// from Section 3 of one message before anything is unpacked; `None` when
+/// the message is not the declared grid in the layout the decode accepts
+/// (GDT 30, scan 0x40), which the record decode then refuses as before.
+pub fn declared_lambert_axes(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    declared_template(declaration)?;
+    if !published_under_declared_template(declaration, message.grid.template)
+        || message.grid.scan_mode != 0x40
+    {
+        return None;
+    }
+    require_declared_grid(message, index, declaration, source).ok()?;
+    declaration.projected_axes()
+}
+
+/// The GRIB2 grid definition template a declared projected family is
+/// published under: 3.30 for Lambert, 3.1 for a rotated lattice.
+fn declared_template(declaration: &GridDeclaration) -> Option<u16> {
+    if declaration.is_lambert() {
+        Some(30)
+    } else if declaration.is_polar() {
+        Some(20)
+    } else if declaration.is_mercator() {
+        Some(10)
+    } else if declaration.is_rotated() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Whether a message's grid definition template is one the declared
+/// family is published under.  A rotated lattice is published under 3.1
+/// and, by NCEP for RAP's full domain, under the local template 3.32769,
+/// which grib-core restates in 3.1's vocabulary (southern pole, rotated
+/// first point): the declaration and every check below read the same
+/// numbers for both.
+fn published_under_declared_template(declaration: &GridDeclaration, observed: u16) -> bool {
+    match declared_template(declaration) {
+        Some(1) => matches!(observed, 1 | 32769),
+        Some(template) => observed == template,
+        None => false,
+    }
+}
+
+/// `require_declared_grid` for a declared rotated lattice (GDT 3.1): every
+/// Section 3 number the declaration states, at the Lambert check's 1e-6.
+fn require_declared_rotated_grid(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Result<()> {
+    let parameters = declaration
+        .rotated
+        .as_ref()
+        .expect("rotated declarations carry parameters");
+    let grid = &message.grid;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut compare_float = |key: &str, observed: f64, declared: f64| {
+        if (observed - declared).abs() > 1e-6 {
+            mismatched.push(format!("{key}: declared {declared}, observed {observed}"));
+        }
+    };
+    compare_float("lat1", grid.lat1, parameters.lat1);
+    compare_float("lon1", grid.lon1, parameters.lon1);
+    compare_float("dlat_deg", grid.dy, parameters.dlat_deg);
+    compare_float("dlon_deg", grid.dx, parameters.dlon_deg);
+    compare_float("south_pole_lat", grid.south_pole_lat, parameters.south_pole_lat);
+    compare_float("south_pole_lon", grid.south_pole_lon, parameters.south_pole_lon);
+    compare_float("rotation_angle", grid.rotation_angle, parameters.rotation_angle);
+    if grid.nx as i64 != parameters.nx {
+        mismatched.push(format!("nx: declared {}, observed {}", parameters.nx, grid.nx));
+    }
+    if grid.ny as i64 != parameters.ny {
+        mismatched.push(format!("ny: declared {}, observed {}", parameters.ny, grid.ny));
+    }
+    if grid.shape_of_earth as i64 != parameters.shape_of_earth {
+        mismatched.push(format!(
+            "shape_of_earth: declared {}, observed {}",
+            parameters.shape_of_earth, grid.shape_of_earth
+        ));
+    }
+    if !mismatched.is_empty() {
+        mismatched.sort();
+        return Err(grid_mismatch(format!(
+            "GRIB2 field {index} in {source} is not on the declared \
+             rotated_latitude_longitude grid; {}",
+            mismatched.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// `require_declared_grid` for a declared polar-stereographic grid (GDT
+/// 3.20): every Section 3 number the declaration states, at 1e-6, and the
+/// projection centre on the pole of the declared true latitude.
+fn require_declared_polar_grid(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Result<()> {
+    let parameters = declaration
+        .parameters
+        .as_ref()
+        .expect("polar declarations carry parameters");
+    let grid = &message.grid;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut compare_float = |key: &str, observed: f64, declared: f64| {
+        if (observed - declared).abs() > 1e-6 {
+            mismatched.push(format!("{key}: declared {declared}, observed {observed}"));
+        }
+    };
+    if !published_first_point(declaration, grid.lat1, grid.lon1) {
+        compare_float("lat1", grid.lat1, parameters.lat1);
+        compare_float("lon1", grid.lon1, parameters.lon1);
+    }
+    compare_float("dx_m", grid.dx, parameters.dx_m);
+    compare_float("dy_m", grid.dy, parameters.dy_m);
+    compare_float("lad", grid.lad, parameters.latin1);
+    compare_float("lov", grid.lov, parameters.lov);
+    if grid.nx as i64 != parameters.nx {
+        mismatched.push(format!("nx: declared {}, observed {}", parameters.nx, grid.nx));
+    }
+    if grid.ny as i64 != parameters.ny {
+        mismatched.push(format!("ny: declared {}, observed {}", parameters.ny, grid.ny));
+    }
+    if grid.shape_of_earth as i64 != parameters.shape_of_earth {
+        mismatched.push(format!(
+            "shape_of_earth: declared {}, observed {}",
+            parameters.shape_of_earth, grid.shape_of_earth
+        ));
+    }
+    let south = grid.projection_center_flag & 0x80 != 0;
+    if south != (parameters.latin1 < 0.0) {
+        mismatched.push(format!(
+            "projection centre: declared the {} pole, observed the {} pole",
+            if parameters.latin1 < 0.0 { "south" } else { "north" },
+            if south { "south" } else { "north" }
+        ));
+    }
+    if !mismatched.is_empty() {
+        mismatched.sort();
+        return Err(grid_mismatch(format!(
+            "GRIB2 field {index} in {source} is not on the declared \
+             polar_stereographic grid; {}",
+            mismatched.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// `require_declared_grid` for a declared Mercator grid (GDT 3.10): every
+/// Section 3 number the declaration states, at 1e-6, the orientation of the
+/// grid at zero, and the published last point (La2/Lo2) where the declared
+/// first point, spacing and true latitude put it
+/// ([`crate::mercator::LAST_POINT_TOLERANCE_DEG`]).
+fn require_declared_mercator_grid(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Result<()> {
+    let parameters = declaration
+        .parameters
+        .as_ref()
+        .expect("mercator declarations carry parameters");
+    let grid = &message.grid;
+    let mut mismatched: Vec<String> = Vec::new();
+    let mut compare_float = |key: &str, observed: f64, declared: f64| {
+        if (observed - declared).abs() > 1e-6 {
+            mismatched.push(format!("{key}: declared {declared}, observed {observed}"));
+        }
+    };
+    if !published_first_point(declaration, grid.lat1, grid.lon1) {
+        compare_float("lat1", grid.lat1, parameters.lat1);
+        compare_float("lon1", grid.lon1, parameters.lon1);
+    }
+    compare_float("dx_m", grid.dx, parameters.dx_m);
+    compare_float("dy_m", grid.dy, parameters.dy_m);
+    compare_float("lad", grid.lad, parameters.latin1);
+    // grib-core keeps GDT 3.10's orientation of the grid (octets 61-64) in
+    // `rotation_angle`; the declaration states it as `lov`.
+    compare_float("orientation", grid.rotation_angle, parameters.lov);
+    if grid.nx as i64 != parameters.nx {
+        mismatched.push(format!("nx: declared {}, observed {}", parameters.nx, grid.nx));
+    }
+    if grid.ny as i64 != parameters.ny {
+        mismatched.push(format!("ny: declared {}, observed {}", parameters.ny, grid.ny));
+    }
+    if grid.shape_of_earth as i64 != parameters.shape_of_earth {
+        mismatched.push(format!(
+            "shape_of_earth: declared {}, observed {}",
+            parameters.shape_of_earth, grid.shape_of_earth
+        ));
+    }
+    if mismatched.is_empty() {
+        let projection = crate::mercator::MercatorGrid::from_declaration(parameters);
+        let (lat2, lon2) = projection.ij_to_latlon(parameters.nx as f64, parameters.ny as f64);
+        let tolerance = crate::mercator::LAST_POINT_TOLERANCE_DEG;
+        if (lat2 - grid.lat2).abs() > tolerance
+            || crate::lambert::wrap180(lon2 - crate::lambert::wrap180_declared(grid.lon2)).abs() > tolerance
+        {
+            mismatched.push(format!(
+                "last point: the declaration places it at ({lat2:.6}, {lon2:.6}), \
+                 Section 3 publishes ({}, {})",
+                grid.lat2, grid.lon2
+            ));
+        }
+    }
+    if !mismatched.is_empty() {
+        mismatched.sort();
+        return Err(grid_mismatch(format!(
+            "GRIB2 field {index} in {source} is not on the declared \
+             mercator grid; {}",
+            mismatched.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 /// `mapped_source._require_declared_grib2_grid`.
 fn require_declared_grid(
     message: &Grib2Message,
@@ -734,6 +998,18 @@ fn require_declared_grid(
     declaration: &GridDeclaration,
     source: &str,
 ) -> Result<()> {
+    if declaration.is_rotated() {
+        require_declared_rotated_grid(message, index, declaration, source)?;
+        return require_declared_wind_basis(message, index, declaration, source);
+    }
+    if declaration.is_polar() {
+        require_declared_polar_grid(message, index, declaration, source)?;
+        return require_declared_wind_basis(message, index, declaration, source);
+    }
+    if declaration.is_mercator() {
+        require_declared_mercator_grid(message, index, declaration, source)?;
+        return require_declared_wind_basis(message, index, declaration, source);
+    }
     let parameters = declaration
         .parameters
         .as_ref()
@@ -782,6 +1058,18 @@ fn require_declared_grid(
             mismatched.join("; ")
         )));
     }
+    require_declared_wind_basis(message, index, declaration, source)
+}
+
+/// The record's vector-component basis (resolution flags bit 0x08) is the
+/// one the mapping declares.
+fn require_declared_wind_basis(
+    message: &Grib2Message,
+    index: usize,
+    declaration: &GridDeclaration,
+    source: &str,
+) -> Result<()> {
+    let grid = &message.grid;
     let grid_relative = grid.resolution_flags & GRIB2_GRID_RELATIVE_WIND_BIT != 0;
     if grid_relative != declaration.rotates_winds() {
         return Err(grid_mismatch(format!(
@@ -798,46 +1086,131 @@ fn require_declared_grid(
 /// GRIB2 Data Representation Template 5.40: JPEG2000 packing.
 const JPEG2000_TEMPLATE: u16 = 40;
 
-/// `unpack_message`, with the one template whose decoder is not
-/// re-entrant serialized against itself.
+/// `unpack_message`, with the one decoder path that touches process-global
+/// state serialized against itself.
 ///
-/// THE BREAKAGE THIS PREVENTS: `openjp2`'s HTJ2K path carries decoder
-/// state in a process-global `static mut` (`only_cleanup_pass_is_decoded`
-/// in its `ht_dec` module).  Two threads decoding Template 5.40
-/// codestreams at the same time can therefore read each other's pass
-/// state, and the corruption lands in float values that are still
-/// finite, still the right shape, and wrong — the failure mode no
-/// downstream check catches.  Every other template unpacks from `&self`
-/// into a fresh `Vec` with no shared state, so only this one pays.
-/// Sources that pack this way are real and staged (RAP/NAM AWIPS grids,
-/// MSC GDPS), so it is guarded rather than refused.
+/// `openjp2`'s HTJ2K block decoder (`ht_dec`, ITU-T T.814 code-blocks)
+/// keeps a process-global `static mut` (`only_cleanup_pass_is_decoded`)
+/// that two threads may write at once.  It only decides whether one
+/// "malformed HT codeblock" warning is printed (the pass count it guards is
+/// set the same way either way), but a racing write is still a data race,
+/// so a codestream that can reach that decoder takes [`JPEG2000_HT`].
+///
+/// Classic JPEG2000 (ISO 15444-1), which is what GRIB2 Template 5.40 packs
+/// (RAP/NAM AWIPS grids, MSC GDPS), never reaches it: `openjp2` enters the
+/// HT decoder only for a code-block whose coding style carries the HT bit
+/// (`J2K_CCP_CBLKSTY_HT`, 0x40, `t1.rs`), and every other table it reads
+/// is immutable.  So only a codestream whose COD/COC markers declare HT
+/// code-blocks, or one this scan cannot read, is serialized
+/// ([`jpeg2000_may_decode_ht`]).
+///
+/// Named breakage this split fixes: the lock used to cover EVERY Template
+/// 5.40 decode, so a RAP awp130 native compose (all 5.40) decoded one
+/// message at a time across the whole process: on a 491-core box the
+/// 13-time initial compose ran 131 s with about one core busy for 110 s
+/// of it, and the 36-time boundary compose about 6 min, while the card
+/// waited (V59, 2026-10-21).
 fn unpack_shared(message: &Grib2Message) -> std::result::Result<Vec<f64>, grib_core::GribError> {
-    if message.data_rep.template != JPEG2000_TEMPLATE {
+    if message.data_rep.template != JPEG2000_TEMPLATE || !jpeg2000_may_decode_ht(&message.raw_data) {
         return unpack_message(message);
     }
     // A panic inside one message's decode must not turn every later
-    // JPEG2000 message into a poisoned-lock refusal about threading:
-    // the guard protects a `static mut`, and the next decode
-    // initializes what it reads.
-    let _guard = JPEG2000_CODEC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // HT message into a poisoned-lock refusal about threading.
+    let _guard = JPEG2000_HT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     unpack_message(message)
 }
 
 /// [`unpack_shared`] for a stored rectangle: a JPEG2000 area decode runs
-/// the same `openjp2` decoder, so it takes the same lock.
+/// the same `openjp2` decoder, so it takes the same lock on the same terms.
 fn decode_rect_shared(
     message: &Grib2Message,
     rect: grib_core::grib2::StoredRect,
 ) -> std::result::Result<Vec<f64>, grib_core::GribError> {
-    if message.data_rep.template != JPEG2000_TEMPLATE {
+    if message.data_rep.template != JPEG2000_TEMPLATE || !jpeg2000_may_decode_ht(&message.raw_data) {
         return grib_core::grib2::unpack_message_stored_rect(message, rect);
     }
-    let _guard = JPEG2000_CODEC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = JPEG2000_HT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     grib_core::grib2::unpack_message_stored_rect(message, rect)
 }
 
-/// The one lock every `openjp2` decode in this process takes.
-static JPEG2000_CODEC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The lock every `openjp2` decode that may reach its HT block decoder takes.
+static JPEG2000_HT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether `openjp2` may run its HT block decoder on this codestream:
+/// true when any COD or COC marker, in the main header or in any
+/// tile-part header, declares HT code-blocks (style bit 0x40), and true
+/// whenever the codestream cannot be walked to its end (not a raw J2K
+/// codestream, a truncated or malformed marker segment) -- an unreadable
+/// header is serialized rather than guessed at.
+fn jpeg2000_may_decode_ht(data: &[u8]) -> bool {
+    const HT: u8 = 0x40;
+    let be16 = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let be32 = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if data.get(0..2) != Some(&[0xFF, 0x4F]) {
+        return true;
+    }
+    // Csiz decides whether a COC names its component in one octet or two.
+    let mut wide_components = None;
+    let mut position = 2usize;
+    // Where the tile-part being read ends, once its SOT has been read.
+    let mut tile_part_end: Option<usize> = None;
+    loop {
+        if data.get(position) != Some(&0xFF) {
+            return true;
+        }
+        let Some(&marker) = data.get(position + 1) else { return true };
+        match marker {
+            // EOC: every header has been read.
+            0xD9 => return false,
+            // SOD: the tile-part's data follows; resume at its end.
+            0x93 => match tile_part_end {
+                Some(end) if end > position => {
+                    if end >= data.len() {
+                        return false;
+                    }
+                    position = end;
+                    tile_part_end = None;
+                    continue;
+                }
+                _ => return true,
+            },
+            _ => {}
+        }
+        let Some(length) = be16(position + 2) else { return true };
+        if length < 2 || position + 2 + length > data.len() {
+            return true;
+        }
+        let segment = &data[position + 2..position + 2 + length];
+        match marker {
+            // SIZ: Lsiz Rsiz Xsiz Ysiz XOsiz YOsiz XTsiz YTsiz XTOsiz YTOsiz Csiz.
+            0x51 => {
+                let Some(count) = be16(position + 2 + 36) else { return true };
+                wide_components = Some(count >= 257);
+            }
+            // SOT: Lsot Isot Psot TPsot TNsot; Psot 0 runs to the end.
+            0x90 => {
+                let Some(psot) = be32(position + 6) else { return true };
+                tile_part_end = Some(if psot == 0 { data.len() } else { position + psot });
+            }
+            // COD: Lcod Scod SGcod(4) then levels, xcb, ycb, style.
+            0x52 => match segment.get(10) {
+                Some(style) if style & HT == 0 => {}
+                _ => return true,
+            },
+            // COC: Lcoc Ccoc(1|2) Scoc then levels, xcb, ycb, style.
+            0x53 => {
+                let Some(wide) = wide_components else { return true };
+                let at = 2 + if wide { 2 } else { 1 } + 1 + 3;
+                match segment.get(at) {
+                    Some(style) if style & HT == 0 => {}
+                    _ => return true,
+                }
+            }
+            _ => {}
+        }
+        position += 2 + length;
+    }
+}
 
 /// `mapped_source._grib2_records`: the selected records of one object,
 /// decoded CONCURRENTLY.
@@ -867,6 +1240,11 @@ pub struct RecordWindow<'a> {
     pub rows: [usize; 2],
     pub columns: [usize; 2],
     pub records: &'a std::collections::BTreeSet<usize>,
+    /// Those of `records` that answer `air_pressure`: each keeps its
+    /// full-plane ladder value (`GribRecord::plane_ladder_hpa`), taken
+    /// from the whole unpacked plane before it is cropped.  Only a
+    /// projected record, which is unpacked whole, can state it.
+    pub ladder: &'a std::collections::BTreeSet<usize>,
 }
 
 /// [`grib2_records`], with the records `window` names decoded over its
@@ -908,11 +1286,14 @@ fn grib2_record(
             "GRIB2 object {source_label} has no field {index}"
         ))
     })?;
-    if let Some(window) = window {
-        if declaration.is_lambert() {
-            return Err(grid_mismatch(format!(
-                "GRIB2 field {index} in {source_label}: a canonical window is \
-                 only decoded from a regular latitude/longitude grid"
+    // A projected (Lambert) record has no row/column-addressable packing,
+    // so it is unpacked whole below and cropped to the window at once: one
+    // plane is transient on its worker, and only the window is retained.
+    let projected_window = window.filter(|_| declaration.is_projected());
+    if let Some(window) = window.filter(|_| !declaration.is_projected()) {
+        if window.ladder.contains(&index) {
+            return Err(decode_failed(format!(
+                "GRIB2 field {index} in {source_label}: a regular-grid window decode \n                 never unpacks the whole plane its pressure ladder is taken from"
             )));
         }
         let axes = regular_latlon_axes(message)?;
@@ -941,29 +1322,61 @@ fn grib2_record(
     })?;
     if raw.len() != nx * ny {
         return Err(decode_failed(format!(
-            "GRIB2 field {index} decoded count {} differs from grid {nx}x{ny}",
+            "GRIB2 field {index} in {source_label} decoded count {} differs from grid {nx}x{ny}",
             raw.len()
         )));
     }
-    let (latitude, longitude, values) = if declaration.is_lambert() {
-        if message.grid.template != 30 || message.grid.scan_mode != 0x40 {
+    let (latitude, longitude, values) = if declaration.is_projected() {
+        let template = declared_template(declaration).expect("projected family");
+        if !published_under_declared_template(declaration, message.grid.template)
+            || message.grid.scan_mode != 0x40
+        {
             return Err(grid_mismatch(format!(
-                "the mapping declares a lambert_conformal source grid, \
-                 which requires GRIB2 GDT 30 with scan mode 0x40; field \
+                "the mapping declares a {} source grid, \
+                 which requires GRIB2 GDT {template} with scan mode 0x40; field \
                  {index} in {source_label} carries GDT {} scan 0x{:02x}",
-                message.grid.template, message.grid.scan_mode
+                declaration.family, message.grid.template, message.grid.scan_mode
             )));
         }
         require_declared_grid(message, index, declaration, source_label)?;
-        let parameters = declaration
-            .parameters
-            .as_ref()
-            .expect("lambert declarations carry parameters");
-        let (y, x) = parameters.projected_axes();
+        let (y, x) = declaration
+            .projected_axes()
+            .expect("projected declarations carry parameters");
         (y, x, raw)
     } else {
-        regular_latlon_frame(message, &raw)?
+        regular_latlon_frame(message, &raw, index, source_label)?
     };
+    if let Some(window) = projected_window {
+        let (ny, nx) = (latitude.len(), longitude.len());
+        let ([r0, r1], [c0, c1]) = (window.rows, window.columns);
+        if !(r0 < r1 && r1 <= ny && c0 < c1 && c1 <= nx) || values.len() != ny * nx {
+            return Err(decode_failed(format!(
+                "GRIB2 field {index} in {source_label}: rows {r0}..{r1} and columns \
+                 {c0}..{c1} do not lie inside its {ny}x{nx} canonical grid"
+            )));
+        }
+        let mut cropped = Vec::with_capacity((r1 - r0) * (c1 - c0));
+        for row in r0..r1 {
+            cropped.extend_from_slice(&values[row * nx + c0..row * nx + c1]);
+        }
+        // The frame states `air_pressure`'s per-level pressure as the
+        // median of its whole plane; that plane is here, so the value is
+        // the one the full decode states (`frames::field_work`).
+        let ladder = if window.ladder.contains(&index) {
+            Some(crate::window::pressure_levels(&values, values.len())?[0])
+        } else {
+            None
+        };
+        drop(values);
+        let array = ArrayD::from_shape_vec(IxDyn(&[r1 - r0, c1 - c0]), cropped).map_err(|error| {
+            decode_failed(format!(
+                "GRIB2 field {index} in {source_label} does not fill its window: {error}"
+            ))
+        })?;
+        let mut record = record_from(message, source_label, index, array, latitude, longitude)?;
+        record.plane_ladder_hpa = ladder;
+        return Ok(record);
+    }
     let array = ArrayD::from_shape_vec(IxDyn(&[latitude.len(), longitude.len()]), values)
         .map_err(|error| {
             decode_failed(format!(
@@ -1019,6 +1432,7 @@ fn record_from(
         latitude,
         longitude,
         grid_fingerprint: grid_fingerprint(message),
+        plane_ladder_hpa: None,
     })
 }
 
@@ -1048,6 +1462,173 @@ mod tests {
             assert!(!published_first_point(&declaration, 21.138, 237.280472));
             assert!(!published_first_point(&declaration, 21.139, 237.28));
             assert!(!published_first_point(&declaration, 21.138, 237.281));
+        }
+    }
+
+    /// The packaged RRFS member mappings of the three further domains, each
+    /// checked against a real record of its own domain (the 2026-12-07 00Z
+    /// f000 land mask, cut whole from the deterministic 2dfld file NOAA
+    /// posts on noaa-rrfs-ops-pds): Section 3 passes the declared grid and
+    /// wind basis, the canonical axes have the declared shape, the values
+    /// unpack and are a land mask, and a grid one cell off is refused.
+    #[test]
+    fn the_rrfs_domain_mappings_read_their_own_real_section3() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (text, fixture, template) in [
+            (
+                include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json"),
+                "tests/fixtures/rrfs-2p5km-hi-landmask-20261207t00z-f000.grib2",
+                10,
+            ),
+            (
+                include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json"),
+                "tests/fixtures/rrfs-2p5km-pr-landmask-20261207t00z-f000.grib2",
+                10,
+            ),
+            (
+                include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json"),
+                "tests/fixtures/rrfs-3km-ak-landmask-20261207t00z-f000.grib2",
+                20,
+            ),
+            (
+                include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json"),
+                "tests/fixtures/rrfs-2p5km-pr-landmask-20261207t00z-f000.grib2",
+                10,
+            ),
+        ] {
+            let bytes = text.as_bytes().to_vec();
+            let mapping = crate::model::Mapping {
+                sha256: crate::digest::bytes_sha256(&bytes),
+                doc: Node::parse(&bytes).unwrap(),
+                path: "<packaged>".to_owned(),
+            };
+            let declaration = mapping.grid_declaration().unwrap();
+            let path = root.join(fixture);
+            let file = Grib2File::from_path(path.to_str().unwrap()).unwrap();
+            assert_eq!(file.messages.len(), 1, "{fixture}");
+            let message = &file.messages[0];
+            assert_eq!(message.grid.template, template, "{fixture}");
+            require_declared_grid(message, 0, &declaration, fixture).unwrap();
+            let (y, x) = declared_lambert_axes(message, 0, &declaration, fixture).unwrap();
+            let parameters = declaration.parameters.clone().unwrap();
+            assert_eq!((y.len() as i64, x.len() as i64), (parameters.ny, parameters.nx), "{fixture}");
+            let values = unpack_message(message).unwrap();
+            assert_eq!(values.len() as i64, parameters.nx * parameters.ny, "{fixture}");
+            let land = values.iter().filter(|value| **value > 0.5).count();
+            assert!(values.iter().all(|value| *value == 0.0 || *value == 1.0), "{fixture}");
+            assert!(land > 0 && land < values.len(), "{fixture}: {land} land cells");
+            // One cell off in the first point is a different grid.
+            let mut shifted = declaration.clone();
+            shifted.parameters.as_mut().unwrap().lat1 += 0.03;
+            let refused = require_declared_grid(message, 0, &shifted, fixture).unwrap_err().to_string();
+            assert!(refused.contains("is not on the declared"), "{refused}");
+        }
+    }
+
+    /// A Mercator record whose published last point is not where the
+    /// declaration puts it (a producer on another sphere or another
+    /// projection convention) is refused, though every stated number
+    /// matches.
+    #[test]
+    fn a_mercator_record_whose_last_point_disagrees_is_refused() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json");
+        let bytes = text.as_bytes().to_vec();
+        let mapping = crate::model::Mapping {
+            sha256: crate::digest::bytes_sha256(&bytes),
+            doc: Node::parse(&bytes).unwrap(),
+            path: "<packaged>".to_owned(),
+        };
+        let declaration = mapping.grid_declaration().unwrap();
+        let path = root.join("tests/fixtures/rrfs-2p5km-hi-landmask-20261207t00z-f000.grib2");
+        let mut file = Grib2File::from_path(path.to_str().unwrap()).unwrap();
+        let message = &mut file.messages[0];
+        message.grid.lat2 += 0.05;
+        let refused = require_declared_grid(message, 0, &declaration, "fixture").unwrap_err().to_string();
+        assert!(refused.contains("last point"), "{refused}");
+    }
+
+    /// A record whose Section 3 size disagrees with the values it packs is
+    /// refused naming the file and both counts.  Found by fuzzing a real RRFS
+    /// prslev f012 (Nx doubled in one message): the refusal said which field
+    /// and not which file, and a time is read from two files.
+    #[test]
+    fn a_record_whose_grid_size_disagrees_with_its_values_names_the_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json");
+        let bytes = text.as_bytes().to_vec();
+        let mapping = crate::model::Mapping {
+            sha256: crate::digest::bytes_sha256(&bytes),
+            doc: Node::parse(&bytes).unwrap(),
+            path: "<packaged>".to_owned(),
+        };
+        let declaration = mapping.grid_declaration().unwrap();
+        let path = root.join("tests/fixtures/rrfs-2p5km-hi-landmask-20261207t00z-f000.grib2");
+        let label = path.to_str().unwrap();
+        let mut file = Grib2File::from_path(label).unwrap();
+        grib2_records(&file, label, &[0], &declaration).unwrap();
+        file.messages[0].grid.nx *= 2;
+        let refused = grib2_records(&file, label, &[0], &declaration).unwrap_err().to_string();
+        assert!(refused.contains(&format!("GRIB2 field 0 in {label} decoded count ")), "{refused}");
+    }
+
+    /// A record that is not regular latitude/longitude, read without a
+    /// mapping.grid declaration, is refused naming the field and the file.
+    /// Found by fuzzing a real GEFS member file (its GDT changed in one
+    /// message): the refusal said which GDT and not where.
+    #[test]
+    fn a_record_that_is_not_regular_latlon_names_the_field_and_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join("tests/fixtures/rrfs-2p5km-hi-landmask-20261207t00z-f000.grib2");
+        let label = path.to_str().unwrap();
+        let file = Grib2File::from_path(label).unwrap();
+        let message = &file.messages[0];
+        let raw = vec![0.0; message.grid.nx as usize * message.grid.ny as usize];
+        let refused = regular_latlon_frame(message, &raw, 0, label).unwrap_err().to_string();
+        assert!(refused.contains(&format!("in field 0 of {label}")), "{refused}");
+    }
+
+    /// A Mercator record whose grid is turned (GDT 3.10 octets 61-64, the
+    /// orientation of the grid, not 0) is refused: WPS's Mercator draws only
+    /// an i axis along the equator, so a turned record would put every value
+    /// somewhere its bytes are not.  Every other Section 3 number matches.
+    #[test]
+    fn a_mercator_record_whose_grid_is_turned_is_refused() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json");
+        let bytes = text.as_bytes().to_vec();
+        let mapping = crate::model::Mapping {
+            sha256: crate::digest::bytes_sha256(&bytes),
+            doc: Node::parse(&bytes).unwrap(),
+            path: "<packaged>".to_owned(),
+        };
+        let declaration = mapping.grid_declaration().unwrap();
+        let path = root.join("tests/fixtures/rrfs-2p5km-pr-landmask-20261207t00z-f000.grib2");
+        let mut file = Grib2File::from_path(path.to_str().unwrap()).unwrap();
+        let message = &mut file.messages[0];
+        assert_eq!(message.grid.rotation_angle, 0.0, "the real record states orientation 0");
+        require_declared_grid(message, 0, &declaration, "fixture").unwrap();
+        message.grid.rotation_angle = 5.0;
+        let refused = require_declared_grid(message, 0, &declaration, "fixture").unwrap_err().to_string();
+        assert!(refused.contains("orientation: declared 0, observed 5"), "{refused}");
+    }
+
+    /// A mercator declaration with two spacings or a turned i axis is not a
+    /// grid the WPS transcription can draw, and the mapping is refused.
+    #[test]
+    fn a_mercator_declaration_the_transcription_cannot_draw_is_refused() {
+        let text = include_str!("../../../../../gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json");
+        for (key, value) in [("dy_m", "2600.0"), ("lov", "5.0"), ("latin2", "21.0")] {
+            let mut doc: serde_json::Value = serde_json::from_str(text).unwrap();
+            doc["grid"]["parameters"][key] = serde_json::from_str(value).unwrap();
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let mapping = crate::model::Mapping {
+                sha256: crate::digest::bytes_sha256(&bytes),
+                doc: Node::parse(&bytes).unwrap(),
+                path: "<test>".to_owned(),
+            };
+            let refused = mapping.grid_declaration().unwrap_err().to_string();
+            assert!(refused.contains("a mercator grid declares"), "{key}: {refused}");
         }
     }
 
@@ -1233,7 +1814,7 @@ mod tests {
                 raw_data: (0..40).map(|value| value * 3 + 1).collect(),
             };
             let raw = unpack_message(&message).unwrap();
-            let (latitude, longitude, values) = regular_latlon_frame(&message, &raw).unwrap();
+            let (latitude, longitude, values) = regular_latlon_frame(&message, &raw, 0, "test").unwrap();
             let axes = regular_latlon_axes(&message).unwrap();
             assert_eq!(axes.latitude, latitude);
             assert_eq!(axes.longitude, longitude);
@@ -1244,6 +1825,74 @@ mod tests {
                     .map(|(row, column)| values[row * 8 + column])
                     .collect();
                 assert_eq!(window, expected, "scan 0x{scan:02x} rows {rows:?} columns {columns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_frame_export_preserves_every_bit_and_stable_column_order() {
+        use grib_core::grib2::{DataRepresentation, GridDefinition};
+        // Cover one/two contiguous runs, duplicate seam columns, a
+        // noncyclic descending order, and enough rows to split the pool.
+        for (nx, lon1, dx) in [
+            (8, 90.0, 45.0),
+            (9, 0.0, 45.0),
+            (8, 175.0, 0.5),
+            (8, 90.0, -45.0),
+        ] {
+            for scan in [0x40, 0x00] {
+                let ny = 67;
+                let message = Grib2Message {
+                    discipline: 0,
+                    identification: Default::default(),
+                    reference_time: chrono::NaiveDate::from_ymd_opt(2026, 10, 18)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                    grid: GridDefinition {
+                        template: 0,
+                        nx: nx as u32,
+                        ny: ny as u32,
+                        lat1: if scan == 0x40 { -33.0 } else { 33.0 },
+                        lon1,
+                        dx,
+                        dy: 1.0,
+                        scan_mode: scan,
+                        ..Default::default()
+                    },
+                    product: Default::default(),
+                    data_rep: DataRepresentation::default(),
+                    bitmap: None,
+                    raw_data: Vec::new(),
+                };
+                let raw: Vec<_> = (0..nx * ny)
+                    .map(|i| match i % 7 {
+                        0 => f64::from_bits(0x7ff8_0000_0000_0001 + i as u64),
+                        1 => -0.0,
+                        _ => i as f64,
+                    })
+                    .collect();
+                let (latitude, longitude, actual) = regular_latlon_frame(&message, &raw, 0, "test").unwrap();
+                let (_, _, worker_actual) = crate::threads::install(|| {
+                    regular_latlon_frame(&message, &raw, 0, "test").unwrap()
+                });
+                let (expected_longitude, order) = regular_longitude_axis(lon1, dx, nx);
+                assert_eq!(longitude, expected_longitude);
+                assert_eq!(
+                    latitude,
+                    (0..ny).map(|i| i as f64 - 33.0).collect::<Vec<_>>()
+                );
+                for row in 0..ny {
+                    let stored_row = if scan == 0x00 { ny - 1 - row } else { row };
+                    for (column, source_column) in order.iter().enumerate() {
+                        assert_eq!(
+                            actual[row * nx + column].to_bits(),
+                            raw[stored_row * nx + source_column].to_bits()
+                        );
+                        assert_eq!(worker_actual[row * nx + column].to_bits(),
+                                   actual[row * nx + column].to_bits());
+                    }
+                }
             }
         }
     }
@@ -1293,5 +1942,47 @@ mod tests {
         // The same code means DAYS in no edition; 254 is edition 1's second.
         assert!(embedded_valid_time(reference, 254, 1, 2).is_err());
         assert!(embedded_valid_time(reference, 254, 1, 1).is_ok());
+    }
+
+    /// A raw J2K codestream: SOC, SIZ (one component), COD with code-block
+    /// `style`, then one tile-part whose header carries `tile_header`.
+    fn codestream(style: u8, tile_header: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0x4F];
+        // SIZ: Lsiz 41, Rsiz, sizes and offsets (32 octets), Csiz 1, one component.
+        bytes.extend([0xFF, 0x51, 0x00, 41, 0x00, 0x00]);
+        bytes.extend([0u8; 32]);
+        bytes.extend([0x00, 0x01, 0x07, 0x01, 0x01]);
+        // COD: Lcod 12, Scod, SGcod(4), levels, xcb, ycb, style, transform.
+        bytes.extend([0xFF, 0x52, 0x00, 12, 0x00, 0x00, 0x00, 0x01, 0x00, 0x05, 0x04, 0x04, style, 0x01]);
+        let sot = bytes.len();
+        let psot = (12 + tile_header.len() + 2 + 3) as u32;
+        bytes.extend([0xFF, 0x90, 0x00, 10, 0x00, 0x00]);
+        bytes.extend(psot.to_be_bytes());
+        bytes.extend([0x00, 0x01]);
+        bytes.extend(tile_header);
+        bytes.extend([0xFF, 0x93, 0xAB, 0xFF, 0x52]);
+        assert_eq!(bytes.len() - sot, psot as usize);
+        bytes.extend([0xFF, 0xD9]);
+        bytes
+    }
+
+    #[test]
+    fn a_classic_jpeg2000_codestream_decodes_without_the_ht_lock() {
+        // Tile data that happens to look like a COD marker is skipped, not read.
+        assert!(!jpeg2000_may_decode_ht(&codestream(0x00, &[])));
+        // A classic COC in a tile-part header leaves it classic.
+        assert!(!jpeg2000_may_decode_ht(&codestream(0x00, &[0xFF, 0x53, 0x00, 9, 0x00, 0x00, 0x05, 0x04, 0x04, 0x00, 0x01])));
+    }
+
+    #[test]
+    fn a_codestream_that_may_reach_the_ht_decoder_takes_the_lock() {
+        // HT code-blocks declared in the main header COD.
+        assert!(jpeg2000_may_decode_ht(&codestream(0x40, &[])));
+        // ... or only in a tile-part header's COC.
+        assert!(jpeg2000_may_decode_ht(&codestream(0x00, &[0xFF, 0x53, 0x00, 9, 0x00, 0x00, 0x05, 0x04, 0x04, 0x40, 0x01])));
+        // A header this scan cannot read is serialized, not guessed at.
+        assert!(jpeg2000_may_decode_ht(&[0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50]));
+        let whole = codestream(0x00, &[]);
+        assert!(jpeg2000_may_decode_ht(&whole[..40]));
     }
 }

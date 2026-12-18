@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from gpuwm import kernel_compile_notice as notice
 from gpuwm import progress
 
@@ -50,6 +52,77 @@ def test_a_compile_is_published_and_a_cache_load_is_not(tmp_path,
     assert second["compile_seconds"] >= first["compile_seconds"]
 
 
+def test_a_module_served_from_prebuilt_images_is_not_published_as_a_compile(tmp_path, monkeypatch):
+    """3.0.8 round 4: a served image is written to the cache too, so counting cache files published
+    "compiling GPU kernels" for every module the prebuilt images served (row 7, TEMPO).  With the image bridge's
+    compile counter on CuPy's NVRTC route, a module is published only when its own thread's requests reached NVRTC."""
+    import sys
+    import threading
+    import types
+
+    from gpuwm import kernel_aot
+
+    def nvrtc(*args, **kwargs):
+        return b"cubin", None
+    compiler = types.SimpleNamespace(_compile_using_nvrtc_no_warning=nvrtc)
+    monkeypatch.setitem(sys.modules, "cupy.cuda.compiler", compiler)
+    assert kernel_aot.bridge_counts() is None
+    kernel_aot._install_compile_counter(compiler)
+    kernel_aot._install_compile_counter(compiler)  # once per process
+    assert compiler._compile_using_nvrtc_no_warning.__wrapped__ is nvrtc
+    monkeypatch.setattr(kernel_aot, "_EVENTS", [])
+    monkeypatch.setenv(notice.CUPY_CACHE_ENV, str(tmp_path))
+    elsewhere = lambda: threading.Thread(target=compiler._compile_using_nvrtc_no_warning, args=("x",))
+    seen = []
+    with progress.event_sink(lambda event, **fields: seen.append(fields)):
+        with notice.observe_module_compile("gpuwm.core.kernels:served"):
+            kernel_aot.mark("aot", "nvrtc.direct.served", 0.01)
+            kernel_aot.mark("jit", "cupy.cache.fell-through-to-the-disk-cache", 0.01)  # a verdict, not a compile
+            (tmp_path / notice.DIRECT_NVRTC_SUBDIR).mkdir()
+            (tmp_path / notice.DIRECT_NVRTC_SUBDIR / "served-image").write_bytes(b"x")
+        with notice.observe_module_compile("gpuwm.core.kernels:compiled"):
+            kernel_aot.mark("aot", "nvrtc.direct.half", 0.01)
+            other = elsewhere(); other.start(); other.join()  # another thread's compile is not this module's
+            compiler._compile_using_nvrtc_no_warning("source")
+            kernel_aot.count_compile()  # a kernel-plan compile worker's
+            (tmp_path / "compiled").write_bytes(b"x")
+        with notice.observe_module_compile("gpuwm.core.kernels:neighbour"):
+            other = elsewhere(); other.start(); other.join()
+            (tmp_path / "written-by-the-other-thread").write_bytes(b"x")
+    assert [fields["module"] for fields in seen] == ["gpuwm.core.kernels:compiled"]
+    assert seen[0]["message"] == "compiling GPU kernels"
+    assert seen[0]["nvrtc_requests"] == 2 and seen[0]["prebuilt_images_loaded"] == 1
+
+
+def test_the_cache_is_scanned_again_only_after_its_directory_changed(
+        tmp_path, monkeypatch):
+    """A warm cache holds tens of thousands of entries and every module load
+    counts it twice: the count is kept until the directory's mtime moves."""
+    import os
+    import time
+    (tmp_path / "a").write_bytes(b"x")
+    old = time.time_ns() - 60_000_000_000
+    os.utime(tmp_path, ns=(old, old))
+    scans = []
+    real = os.scandir
+    monkeypatch.setattr(notice.os, "scandir",
+                        lambda path: scans.append(path) or real(path))
+    assert notice._cache_file_count(tmp_path) == 1
+    assert notice._cache_file_count(tmp_path) == 1
+    assert len(scans) == 1
+    (tmp_path / "b").write_bytes(b"x")
+    os.utime(tmp_path, ns=(old + 10_000_000_000,) * 2)   # whole seconds: any clock moves
+    assert notice._cache_file_count(tmp_path) == 2
+    assert len(scans) == 2
+    # a directory written in the last two seconds is counted every time
+    (tmp_path / "c").write_bytes(b"x")
+    os.utime(tmp_path)
+    assert notice._cache_file_count(tmp_path) == 3
+    assert notice._cache_file_count(tmp_path) == 3
+    assert len(scans) == 4
+    assert notice._cache_file_count(tmp_path / "missing") == 0
+
+
 def test_run_plan_relays_the_compile_as_a_declared_warning(tmp_path,
                                                           monkeypatch):
     from gpuwm import runplan
@@ -82,14 +155,16 @@ def test_the_loader_compiles_through_the_observer():
     The sites are load_module, the no-FMA site (the CLM lake and, since
     01402fcb1, the YSU, Shin-Hong and MYNN oracle units), the integer-define
     tier and, since 01402fcb1, the integer-define tier of a no-FMA unit
-    (the gsd_41 MYNN generation): each RawModule the loader builds is
-    observed beside its compile.
+    (the gsd_41 MYNN generation), and the SLUCM/BEP no-FTZ site (the WRF
+    4.8 urban water balance, golden/wrf-fixes): each RawModule the loader
+    builds is observed beside its compile, the KEPS --maxrregcount=112 load
+    (530f9e4668) as well.
     """
 
     source = (Path(__file__).resolve().parents[1] / "gpuwm" / "core"
               / "kernels" / "__init__.py").read_text(encoding="utf-8")
     sites = source.count("cp.RawModule(")
-    assert sites == 4
+    assert sites == 6
     assert source.count("_compile_observed(mod, ") == sites
     assert "mod.compile()" not in source
 
@@ -155,7 +230,7 @@ def test_every_shipped_profile_hands_initialize_physics_a_longwave_it_accepts(
     monkeypatch.setattr(grid, "make_vertical_coord", lambda *a, **k: "coord")
     monkeypatch.setattr(grid, "make_base_state", lambda *a, **k: "base")
     monkeypatch.setattr(moist, "init_moist_balanced", lambda *a, **k: "state")
-    monkeypatch.setattr(dycore, "step", lambda state, cfg: None)
+    monkeypatch.setattr(dycore, "step", lambda state, cfg, **kwargs: None)
     handed = []
 
     def initialize_physics(state, cfg, **kwargs):
@@ -182,16 +257,16 @@ def test_every_shipped_profile_hands_initialize_physics_a_longwave_it_accepts(
             assert glw == DECLARED_CONSTANT_GLW_WM2, profile
             assert "declared constant" in said, profile
             declared += 1
-    assert declared == 13
+    from gpuwm.domain_wizard import profile_switches
+    from types import SimpleNamespace
+    assert declared == sum(not radiation_scheme_ids(SimpleNamespace(**profile_switches(profile)))[0]
+                           for profile in physics_menu.shipped_profiles())
 
 
-def test_all_profiles_exits_by_what_failed_and_runs_past_it(
-        monkeypatch, tmp_path, capsys):
+def _cold_profile_cache(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from gpuwm import kernel_compile_notice as notice
-    from gpuwm import physics_menu, warm_kernels
-    from gpuwm.cli import build_parser
+    from gpuwm import physics_menu
 
     _stand_in_cupy(monkeypatch)
     monkeypatch.setattr(notice, "current_compute_capability", lambda: "120")
@@ -200,7 +275,15 @@ def test_all_profiles_exits_by_what_failed_and_runs_past_it(
     monkeypatch.setattr(notice, "kernel_cache_state",
                         lambda cache, **k: SimpleNamespace(
                             entries_for_capability=0))
-    profiles = physics_menu.shipped_profiles()
+    return physics_menu.shipped_profiles()
+
+
+def test_all_profiles_exits_by_what_failed_and_runs_past_it(
+        monkeypatch, tmp_path, capsys):
+    from gpuwm import warm_kernels
+    from gpuwm.cli import build_parser
+
+    profiles = _cold_profile_cache(monkeypatch, tmp_path)
     ran = []
 
     def run(profile, levels):
@@ -240,20 +323,10 @@ def test_a_profile_reading_an_unstaged_table_is_named_and_the_pass_goes_on(
     whole pass with a traceback at the first Thompson suite; it is a
     property of the suites that read the table, not of the card."""
 
-    from types import SimpleNamespace
-
-    from gpuwm import kernel_compile_notice as notice
-    from gpuwm import physics_menu, warm_kernels
+    from gpuwm import warm_kernels
     from gpuwm.cli import build_parser
 
-    _stand_in_cupy(monkeypatch)
-    monkeypatch.setattr(notice, "current_compute_capability", lambda: "120")
-    monkeypatch.setattr(notice, "cupy_kernel_cache_dir", lambda: tmp_path)
-    monkeypatch.setattr(notice, "scan_kernel_cache", lambda cache: (0, 0))
-    monkeypatch.setattr(notice, "kernel_cache_state",
-                        lambda cache, **k: SimpleNamespace(
-                            entries_for_capability=0))
-    profiles = physics_menu.shipped_profiles()
+    profiles = _cold_profile_cache(monkeypatch, tmp_path)
     unstaged = profiles[0]
     ran = []
 
@@ -275,3 +348,97 @@ def test_a_profile_reading_an_unstaged_table_is_named_and_the_pass_goes_on(
         "remedy": warm_kernels.MISSING_ASSET_REMEDY}]
     assert "gpuwm fetch-tables" in warm_kernels.MISSING_ASSET_REMEDY
     assert len(report["profiles"]) == len(profiles) - 1
+
+
+# ---------------------------------------------------------------------------
+# Side by side: `warm-kernels` held ONE core for 186 s+ warming an image on
+# an RTX PRO 6000 box (2026-10-16) because every profile compiled after the
+# last.  The profiles now warm in parallel worker processes; the report keeps
+# the requested order and the same failure handling.  Threads stand in for
+# the spawned processes here (a stand-in cannot reach a spawned child).
+
+
+def _side_by_side(monkeypatch, tmp_path, worker):
+    import concurrent.futures
+    from types import SimpleNamespace
+
+    from gpuwm import kernel_compile_notice as notice
+    from gpuwm import warm_kernels
+
+    _stand_in_cupy(monkeypatch)
+    monkeypatch.setattr(notice, "current_compute_capability", lambda: "120")
+    monkeypatch.setattr(notice, "cupy_kernel_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(notice, "scan_kernel_cache", lambda cache: (0, 0))
+    monkeypatch.setattr(notice, "kernel_cache_state",
+                        lambda cache, **k: SimpleNamespace(entries_for_capability=0))
+    monkeypatch.setattr(warm_kernels, "profile_workers", lambda count: 3)
+    monkeypatch.setattr(warm_kernels, "_profile_worker", worker)
+
+    class Threads(concurrent.futures.ThreadPoolExecutor):
+        def __init__(self, workers, mp_context=None):
+            assert mp_context.get_start_method() == "spawn"  # CUDA cannot fork
+            super().__init__(workers)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Threads)
+    return warm_kernels
+
+
+def test_profiles_warm_side_by_side_and_report_in_order(monkeypatch, tmp_path):
+    import threading
+
+    names = ("a", "b", "c", "d")
+    inside, peak, lock = [0], [0], threading.Lock()
+    gate = threading.Barrier(3, timeout=5)
+
+    def worker(profile, levels):
+        with lock:
+            inside[0] += 1
+            peak[0] = max(peak[0], inside[0])
+        if profile != "d":
+            gate.wait()  # three profiles are inside at once
+        with lock:
+            inside[0] -= 1
+        if profile == "b":
+            return {"profile": profile, "refused": "stand-in refusal", "seconds": 0.1, "direct_events": []}
+        return {"profile": profile, "longwave": "computed by ra_lw_physics=4", "seconds": 0.1,
+                "direct_events": [], "nvrtc_compiles": 7}
+
+    warm_kernels = _side_by_side(monkeypatch, tmp_path, worker)
+    report = warm_kernels.warm_kernels(names)
+    assert peak[0] == 3 and report["workers"] == 3
+    assert [row["profile"] for row in report["profiles"]] == ["a", "c", "d"]
+    assert all(row["kernels_compiled"] == 7 for row in report["profiles"])
+    assert report["failed"] == [{"profile": "b", "error": "stand-in refusal"}]
+
+
+def test_a_device_fault_in_one_worker_stops_the_pass(monkeypatch, tmp_path):
+    def worker(profile, levels):
+        if profile == "b":
+            return {"profile": profile, "fatal": "b: CUDARuntimeError: stand-in", "seconds": 0.1,
+                    "direct_events": []}
+        return {"profile": profile, "longwave": "x", "seconds": 0.1, "direct_events": []}
+
+    warm_kernels = _side_by_side(monkeypatch, tmp_path, worker)
+    with pytest.raises(RuntimeError, match="CUDARuntimeError: stand-in"):
+        warm_kernels.warm_kernels(("a", "b", "c"))
+
+
+def test_one_profile_or_no_card_answer_keeps_the_single_pass(monkeypatch):
+    from gpuwm import warm_kernels
+
+    _stand_in_cupy(monkeypatch)  # the stand-in card answers no memory query
+    assert warm_kernels.profile_workers(1) == 1
+    assert warm_kernels.profile_workers(28) == 1
+
+
+@pytest.fixture(autouse=True)
+def _a_compiler_no_bridge_has_counted(request, monkeypatch):
+    """The two tests named here judge a module by the cache files it writes, as on a compiler no image bridge counted.
+
+    THE BREAKAGE THIS PREVENTS (3.0.16 Stage 1): another test file on the worker had put the image bridge's counter on
+    CuPy's NVRTC route, so their modules, which write cache files and compile nothing, were published as nothing.
+    It stands last in the file so that no line a record anchors moves."""
+    if request.node.name in ("test_a_compile_is_published_and_a_cache_load_is_not",
+                             "test_run_plan_relays_the_compile_as_a_declared_warning"):
+        from gpuwm import kernel_aot
+        monkeypatch.setattr(kernel_aot, "bridge_counts", lambda: None)

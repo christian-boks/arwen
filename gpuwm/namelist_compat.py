@@ -18,7 +18,6 @@ from typing import Iterable
 
 from gpuwm.namelist_import import (
     MIX_FULL_FIELDS_SUBSTITUTION,
-    NUDGING_NOT_IMPLEMENTED,
     THETA_M_ADMITTED,
     WRF_VERSION_DEFAULT,
     omitted_use_theta_m,
@@ -124,8 +123,10 @@ _PHYSICS_STATE_KEYS = {
         "num_soil_layers", "sf_urban_physics", "use_wudapt_lcz", "num_urban_hi",
         "slucm_distributed_drag", "distributed_ahe_opt", "sf_lake_physics", "mosaic_lu",
         "mosaic_soil", "mosaic_cat", "icloud", "morr_rimed_ice", "hail_opt",
-        "ghg_input", "o3input", "aer_opt", "sst_update", "surface_input_source",
-        "num_land_cat", "fractional_seaice",
+        "ghg_input", "o3input", "aer_opt",
+        "aer_type", "aer_aod550_opt", "aer_angexp_opt", "aer_ssa_opt", "aer_asy_opt",
+        "aer_aod550_val", "aer_angexp_val", "aer_ssa_val", "aer_asy_val", "sst_update", "surface_input_source",
+        "num_land_cat", "fractional_seaice", "tmn_update", "lagday",
         # Land-surface state selectors WRF-Runner-generated namelists carry
         # (2026-07-30 interop verification).  Each changes what real.exe
         # must have initialized, so they are state-relevant and value-gated
@@ -171,7 +172,11 @@ _RUNTIME_OUTPUT_KEYS = {
         "swrad_scat",
     },
     "dynamics": {
+        "do_avgflx_em", "do_avgflx_cugd",
         "w_damping", "epssm", "diff_opt", "km_opt", "mix_full_fields",
+        "tke_adv_opt", "sfs_opt", "m_opt", "tke_mix2_off", "tke_mix6_off",
+        "c_k", "c_s", "mix_isotropic",
+        "mix_upper_bound", "tke_upper_bound", "tke_heat_flux", "tke_drag_coefficient",
         "diff_6th_opt", "diff_6th_factor", "diff_6th_slopeopt", "damp_opt",
         "zdamp", "dampcoef", "khdif", "kvdif", "non_hydrostatic",
         "use_theta_m", "moist_adv_opt", "scalar_adv_opt", "time_step_sound",
@@ -768,6 +773,9 @@ def analyze_namelists(
     gpuwm_reasons: list[str] = []
     dynamics = inp.get("dynamics", {})
     try:
+        supplied_theta = dynamics.get("use_theta_m")
+        if supplied_theta is not None and len(supplied_theta) != 1:
+            raise ValueError("use_theta_m is one scalar shared by all domains")
         theta_values = _integers(
             _column(dynamics, "use_theta_m", max_dom, default=theta_default),
             "&dynamics/use_theta_m",
@@ -790,30 +798,21 @@ def analyze_namelists(
             gpuwm_reasons.append(
                 f"&dynamics/use_theta_m {declaration}; WRF defines "
                 f"{THETA_M_ADMITTED} and domains {undefined_theta} declare "
-                "something else. Set explicit &dynamics use_theta_m = 0."
+                "something else. Set one scalar &dynamics use_theta_m = 0 or 1."
             )
         elif moist_theta:
-            # The SAME answer gpuwm.namelist_import gives for the same
-            # namelist, from the same function: a declared divergence the
-            # reader is told about, not a runtime FAIL.  This door used to
-            # FAIL the gpuwm_runtime verdict for a pair the importer
-            # accepts and announces -- one configuration, two answers.
             decision = theta_m_decision(1)
             issues.append(_issue(
-                "THETA_M_DRY_SUBSTITUTION", "&dynamics/use_theta_m",
-                f"&dynamics/use_theta_m {declaration}; domains "
-                f"{moist_theta} select WRF's moist-theta prognostic. "
-                + decision.reason,
-                "Nothing to change: the import books this as a declared "
-                "divergence and announces it. Set explicit &dynamics "
-                "use_theta_m = 0 to integrate what WRF would integrate.",
+                "THETA_M_PROGNOSTIC", "&dynamics/use_theta_m",
+                f"&dynamics/use_theta_m {declaration}; " + decision.reason,
+                "The imported shared configuration retains use_theta_m = 1.",
                 severity=SEVERITY_ADVISORY,
             ))
     except (KeyError, ValueError) as error:
         gpuwm_reasons.append(
             "gpuwm forecast runtime cannot classify "
             f"&dynamics/use_theta_m: {error}. Declare the WRF integer "
-            "use_theta_m = 0 explicitly. Stock-WRF input export remains "
+            "use_theta_m = 0 or 1 explicitly. Stock-WRF input export remains "
             "independent and supported."
         )
     try:
@@ -999,10 +998,24 @@ def analyze_namelists(
                     raise ValueError(
                         f"ordered WPS/input {key} arrays differ: {left} != {right}"
                     )
-            if inp_parent[0] not in (0, grid_ids[0]) or wps_parent[0] != 1:
+            # The WPS user guide defines &geogrid parent_id "for each nest"
+            # and asks for 1 on the coarsest domain; generators write WRF's
+            # head-grid spelling 0 there.  Either names the head grid; any
+            # other value is an external parent it cannot have.
+            if inp_parent[0] not in (0, grid_ids[0]) or wps_parent[0] not in (0, 1):
                 raise ValueError(
                     "d01 parent_id must be 0 or its own grid_id in WRF "
-                    "and 1 in WPS; the head grid cannot have an external parent")
+                    "and 1 or 0 in WPS; the head grid cannot have an "
+                    "external parent")
+            if wps_parent[0] == 0:
+                wps_parent[0] = 1
+                issues.append(_issue(
+                    "ROOT_PARENT_ID_NORMALIZED", "&geogrid/parent_id",
+                    "WPS's coarsest domain has no parent; WRF's head-grid "
+                    "spelling 0 is normalized to WPS's 1.",
+                    "Nothing to change: both WPS root spellings are accepted.",
+                    severity=SEVERITY_ADVISORY,
+                ))
             if inp_parent[0] != 0:
                 inp_parent[0] = 0
                 issues.append(_issue(
@@ -1224,10 +1237,8 @@ def analyze_namelists(
                 "Declare integer fine_input_stream values in d01..dNN order.",
             ))
 
-        # real.exe writes wrffdda_d0N when grid_fdda is active; RW-WPS
-        # replaces real.exe and does not.  An active nudging request in a
-        # namelist this report blesses would fail at WRF runtime on a
-        # missing input file, so it must fail here instead.
+        # Runtime FDDA consumes our own prepared analysis store. A stock WRF
+        # export is a separate artifact and still needs wrffdda files.
         fdda = inp.get("fdda", {})
         try:
             grid_fdda = _integers(
@@ -1237,29 +1248,37 @@ def analyze_namelists(
         except (KeyError, TypeError, ValueError) as error:
             grid_fdda = None
             issues.append(_issue(
-                "FDDA_INPUT_NOT_PRODUCED", "&fdda/grid_fdda",
+                "FDDA_INVALID_SELECTOR", "&fdda/grid_fdda",
                 str(error),
                 "Declare integer grid_fdda values in d01..dNN order, or "
                 "remove &fdda.",
             ))
-        # The RUNTIME verdict for the same &fdda block the importer
-        # refuses, through the importer's own predicate and sentence.  The
-        # issue below is the STOCK EXPORT's separate question (real.exe
-        # writes wrffdda_d0N and RW-WPS does not); this door used to answer
-        # that one only, so gpuwm_runtime came back PASS with no reasons for
-        # a namelist gpuwm.namelist_import refuses outright.
         active_nudging = active_nudging_selectors(fdda)
-        if active_nudging:
-            named = ", ".join(
-                f"&fdda/{key} = {values}" for key, values in active_nudging)
-            gpuwm_reasons.append(f"{named}: {NUDGING_NOT_IMPLEMENTED}")
+        obs_active = any(key == "obs_nudge_opt" for key, _ in active_nudging)
+        if obs_active:
+            from gpuwm.namelist_import import _Section
+            from gpuwm.fddaobs.namelist import consume as consume_observations
+            try:
+                consume_observations(_Section("fdda", fdda, str(input_path)), max_dom)
+            except (KeyError, TypeError, ValueError) as error:
+                gpuwm_reasons.append(f"&fdda/obs_nudge_opt: {error}")
         if grid_fdda is not None and any(value != 0 for value in grid_fdda):
+            from gpuwm.namelist_import import _Section
+            from gpuwm.spectral_nudging.namelist import translate as translate_nudging
+            try:
+                section = _Section("fdda", fdda, str(input_path))
+                if _value(inp.get("physics", {}), "sf_surface_physics", 0) == 7:
+                    section.take("pxlsm_soil_nudge")
+                if obs_active:
+                    from gpuwm.fddaobs.namelist import consume as consume_observations
+                    consume_observations(section, max_dom)
+                translate_nudging(section, tuple(range(1, max_dom + 1)), lambda *args: None)
+            except (KeyError, TypeError, ValueError) as error:
+                gpuwm_reasons.append(f"&fdda/grid_fdda: {error}")
             issues.append(_issue(
-                "FDDA_INPUT_NOT_PRODUCED", "&fdda/grid_fdda",
-                f"grid_fdda={grid_fdda}; analysis nudging reads "
-                "wrffdda_d0N, which real.exe generates and RW-WPS does not.",
-                "Set grid_fdda=0 (remove &fdda), or keep WPS + real.exe for "
-                "nudged runs.",
+                "FDDA_STOCK_EXPORT_UNAVAILABLE", "&fdda/grid_fdda",
+                f"grid_fdda={grid_fdda}; a standalone WRF export needs wrffdda_d0N; the engine's native analysis store is a different format.",
+                "Run nudging through gpuwm go with its prepared analysis source. A standalone WRF export does not include the required FDDA files.",
             ))
 
         bdy = inp.get("bdy_control", {})

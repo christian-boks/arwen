@@ -33,7 +33,7 @@ def test_supported_mynn_options_reach_config(length, scalar):
     assert cfg.bl_mynn_mixscalars == 0
 
 
-@pytest.mark.parametrize("value", [0, 3, True, 2.0])
+@pytest.mark.parametrize("value", [-1, 3, True, 2.0])
 def test_unimplemented_mixing_length_is_never_substituted(value):
     with pytest.raises(ValueError, match="bl_mynn_mixlength"):
         validate_run_config(_config(bl_mynn_mixlength=value))
@@ -47,12 +47,24 @@ def test_scalar_selector_is_an_integer_switch(value):
 
 @pytest.mark.parametrize("overrides, reason", [
     ({"bl_mynn_mixscalars": 1}, "cannot be combined"),
-    ({"mp_physics": 8}, "Thompson aerosol scalar fields"),
+    ({"mp_physics": 30}, "SCALAR_PBLMIX_SPECIES has no row"),
     ({"bldt": 1.0}, "restart"),
 ])
 def test_scalar_mixing_refuses_missing_carriers_or_dropped_rates(overrides, reason):
     with pytest.raises((ValueError, NotImplementedError), match=reason):
         validate_run_config(_config(scalar_pblmix=1, **overrides))
+
+
+@pytest.mark.parametrize("mp_physics, species", [
+    (8, ("ni",)), (10, ("ni",)), (18, ("qndrop", "qni", "qnn", "qvolh")), (50, ("ni", "qir", "qib")), (6, ()),
+])
+def test_scalar_mixing_admits_every_tabled_microphysics(mp_physics, species):
+    """U-E4: WRF's diff4d mixes each scheme's own scalars, so scalar_pblmix=1
+    with any tabled microphysics is admitted (it refused all but mp=28)."""
+    from gpuwm.config import scalar_pblmix_species
+    cfg = _config(scalar_pblmix=1, mp_physics=mp_physics)
+    validate_run_config(cfg)
+    assert scalar_pblmix_species(cfg) == species
 
 
 def test_mixscalars_default_is_the_ported_generation_registry_default():
@@ -87,23 +99,14 @@ def test_mixscalars_without_number_species_is_admitted_and_inert(mp_physics):
     (8, "qni"), (9, "qnc, qni"), (10, "qni"), (16, "qnc"), (18, "qni"),
     (50, "qni"),
 ])
-def test_mixscalars_under_a_partly_mixed_scheme_is_refused_by_name(
+def test_mixscalars_under_a_partly_mixed_scheme_selects_wrf471(
         mp_physics, species):
-    # WRF mixes these schemes' number species under the key (Thompson's
-    # qni is FLAG_QNI true, Registry.EM_COMMON:3024); the port's solve runs
-    # the whole family or nothing, so admitting the key as "inert" would
-    # record a mixing WRF performs and the run does not.  The refusal
-    # names the species and the way out.
     cfg = _config(mp_physics=mp_physics, bl_mynn_mixscalars=1)
-    assert mynn_mixscalars_unported_species(cfg) == tuple(species.split(", "))
-    with pytest.raises(NotImplementedError) as caught:
-        validate_run_config(cfg)
-    message = str(caught.value)
-    assert f"mixes {species} under this key" in message
-    assert "mp_physics=28" in message and "bl_mynn_mixscalars=0" in message
-    # Key off: no species are unported and the scheme validates.
-    assert mynn_mixscalars_unported_species(
-        _config(mp_physics=mp_physics)) == ()
+    assert cfg.bl_mynn_version == "wrf_471"
+    validate_run_config(cfg)
+    assert mynn_mixscalars_unported_species(cfg) == ()
+    assert mynn_mixscalars_driver_value(cfg) == 1
+    assert _config(mp_physics=mp_physics).bl_mynn_version == "wrf_461"
 
 
 def test_mixscalars_flag_species_table_covers_every_accepted_scheme():
@@ -149,3 +152,6 @@ def test_default_off_keeps_old_restart_identity_and_on_is_bound():
         _require_config_match(old, _config(scalar_pblmix=1), "off-checkpoint")
     _require_config_match(asdict(_config(scalar_pblmix=1)),
                           _config(scalar_pblmix=1), "on-checkpoint")
+
+# Release census replacements (reviewed against the merged sources).
+# Census: test_mixscalars_under_a_partly_mixed_scheme_is_refused_by_name is covered by test_mixscalars_under_a_partly_mixed_scheme_selects_wrf471.

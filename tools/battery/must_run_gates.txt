@@ -111,7 +111,10 @@ tests/test_verify_release_build_tree.py  needs Git on PATH; it checks real track
 # Ensemble member decks (lane/283-ensemble-batch) skip whole modules when
 # their device or native preparation library is absent.
 tests/test_ensemble_batch_bookkeeping_gpu.py  needs a CUDA device; it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg with the device runs its member bookkeeping word comparisons.
+tests/test_native_abi_preflight.py  needs Linux; it checks the Linux ELF natives' GLIBC and GLIBCXX symbol versions with readelf, and no other platform builds an ELF native.
 tests/test_ensemble_recentered_gpu.py  needs a CUDA device and CuPy; it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg with the device runs its recentered member field comparisons.
+# The PyTorch front on the card (gpuwm.ad.torch, the opt-in [torch] / [torch-cu12] extras).
+tests/test_ad_torch_gpu.py  needs PyTorch, CuPy and a CUDA card; it is skipped without them, and a GPU leg with the [torch] extra installed runs the front's checks on storm32 and the kernel compile with PyTorch loaded.
 tests/test_ensemble_physical_preparation.py  needs GPUWM_ENSEMBLE_PREPARATION_BRIDGE bound to the built tools/grib1_bridge preparation library; a leg that builds the bridge and sets the variable runs it.
 tests/test_ensemble_recipe_door_gpu.py  needs a CUDA device, the live provider network (GPUWM_NETWORK_TESTS=1) and the WPS geography tree; a card leg that sets the variable runs both front-door recipe ensembles.
 tests/test_ensemble_go_door_gpu.py  needs a CUDA device, the live provider network (GPUWM_NETWORK_TESTS=1) and the WPS geography tree; a card leg that sets the variable runs `gpuwm go CONFIG --members N` for real and stops it with Ctrl-C.
@@ -158,9 +161,8 @@ tests/test_no_forecast_gate.py  needs bash and the gate script; skipped on a
 #                              Windows box with no bash on PATH.
 tests/test_remote_worker_linux.py  needs Linux /proc process ownership and POSIX process groups; runs on the hosted Linux CPU lane and skips on Windows.
 tests/test_remote_completion_transition.py  needs Linux pidfd ownership (os.pidfd_open and signal.pidfd_send_signal); it drives real wrapper and runner exits, so nothing restores it on Windows or macOS, and it runs on the hosted Linux CPU lane.
-tests/test_local_da_obs_tables.py  needs the shared observation-table package (arwen_global.obs_table), which no extra of this tree installs; the deck adapts that package's row type and operators, so nothing in a fresh clone restores it.
-tests/test_local_da_windows_status_publication.py  holds the Windows file-sharing contract of the status publication (os.name is nt); on every other platform the contract does not exist and the deck skips by name.
 tests/test_wrfout_unicode_recovery.py  holds the Windows contract for history files under folders with non-ASCII letters (os.name is nt), where NetCDF-C cannot open the path; on every other platform the path opens and the deck skips by name. tests/test_wrfout_native_validation.py sends a file through the same native route on any platform.
+tests/test_engine_death_names_inputs.py  needs POSIX signals and shell scripts: an engine stand-in killed by a named signal must be reported with its signal and inputs; runs on the Linux CPU lanes and skips on Windows.
 
 # Independent met_em fixtures are generated locally; reading them needs native decode.
 tests/test_metem_ingest.py    needs netCDF4 and the compiled Rust rw_netcdf decoder; build tools/rustwx and set GPUWM_RW_NETCDF to execute this deck.
@@ -201,9 +203,18 @@ tests/test_mynn_mixlength2.py  needs a CUDA device for its CUDA column compariso
 # calibration refusal or are deselected by the leg's marker expression;
 # they are written down so their absence from
 # tools/battery/gpu_shard_files.txt is a statement.
-tests/test_ensemble_spp_runtime_gpu.py  needs a CUDA device and GPUWM_TEST_RUNTIME_CASE_CONFIG (staged on node-4); with both, its SPP member arm builds a public EnsembleRequest with stochastic controls, which the 2.8.5 calibration refusal (gpuwm/ensemble/calibration_admission.py) refuses, so 1 of its 3 tests fails until that arm reaches the stochastic path through a door the refusal admits; it joins tools/battery/gpu_shard_files.txt SHARD 1w when it does.
-tests/test_ensemble_wrf_seed_labels_runtime_gpu.py  needs a CUDA device and GPUWM_TEST_RUNTIME_CASE_CONFIG (staged on node-4); with both, its 2 tests build a public EnsembleRequest with SPPT controls (one arm adds SKEBS), which the 2.8.5 calibration refusal (gpuwm/ensemble/calibration_admission.py) refuses, so both fail until they reach the stochastic path through a door the refusal admits; it joins tools/battery/gpu_shard_files.txt SHARD 1w when they do.
-tests/test_ensemble_tiny_domain_gpu.py  needs a CUDA device and the staged May-1999 ERA5 case data with its reference bundle under GPUWM_CASE_DATA_ROOT, which is not staged on the release node; it is marked slow, so every battery leg's marker expression deselects it.
+tests/test_ensemble_spp_runtime_gpu.py  needs a CUDA device and GPUWM_TEST_RUNTIME_CASE_CONFIG (staged on the release node); with both, its SPP member arm builds a public EnsembleRequest with stochastic controls, which the 2.8.5 calibration refusal (gpuwm/ensemble/calibration_admission.py) refuses, so 1 of its 3 tests fails until that arm reaches the stochastic path through a door the refusal admits; it joins tools/battery/gpu_shard_files.txt SHARD 1w when it does.
+tests/test_ensemble_wrf_seed_labels_runtime_gpu.py  needs a CUDA device and GPUWM_TEST_RUNTIME_CASE_CONFIG (staged on the release node); with both, its 2 tests build a public EnsembleRequest with SPPT controls (one arm adds SKEBS), which the 2.8.5 calibration refusal (gpuwm/ensemble/calibration_admission.py) refuses, so both fail until they reach the stochastic path through a door the refusal admits; it joins tools/battery/gpu_shard_files.txt SHARD 1w when they do.
+tests/test_ensemble_tiny_domain_gpu.py  needs a CUDA device and the staged May-1999 ERA5 case data with its reference bundle under GPUWM_CASE_DATA_ROOT, which is not staged on the release node; it is marked slow, so every battery leg's marker expression deselects it. It runs on one card, with GPUWM_CASE_DATA_ROOT set, through the slow device gate: python -m tools.battery.extra_gpu --run (or python -m pytest -m "gpu and slow" tests/test_ensemble_tiny_domain_gpu.py).
+tests/test_multigpu_forced_gpu.py  needs a CUDA device and is marked slow (the FORCED rung: 1, 2 and 4 ranks against the resident digest), so every battery leg's marker expression deselects it; it is in SLOW_DEVICE_FILES (tests/test_gpu_shard_manifest.py) and python -m tools.battery.extra_gpu --run runs it. One card is enough: gate_forced places rank r on card r % ndev, so one card gates the geometry and forcing arithmetic with same-device copies; a leg with four visible cards (CUDA_VISIBLE_DEVICES=0,1,2,3) puts the ranks on separate cards, and tools/battery/multigpu_crossdevice.sh is the physical cross-card battery.
+# tests/test_preflight.py::test_the_recorded_local_frames_match_the_driver is marked slow (3.0.15): it
+# compiles every kernel module through NVRTC, and on a cold CuPy cache it outlasted the device leg's 900 s
+# pytest-timeout (REL-BOX-3015, RTX PRO 6000, inside NVRTC on an urban module,
+# the 337th to 341st of 364 in compile order). The file is on
+# tools/battery/gpu_shard_files.txt, so tools.battery.extra_gpu skips it; one card runs it with:
+#   python -m pytest -p no:cacheprovider -m "gpu and slow" --timeout=3600 \
+#       tests/test_preflight.py::test_the_recorded_local_frames_match_the_driver
+# A test id cannot be an entry here (tests/test_must_run_gates.py::test_the_tree_declares_no_test_exception).
 
 # Module-level skips added on the 2.8.8 and 2.8.9 lines without an entry here
 # (declared by lane/stale-tests-289, each with the commit that added it).
@@ -213,3 +224,45 @@ tests/test_obs_parallel_native.py  needs the native rw-superob library staged; a
 tests/test_obs_superob_rust_parity.py  needs the native rw-superob library staged; a leg that builds or stages the bridges runs it (3aa8b242d).
 tests/test_tempo_rust_init.py  needs TEMPO_BLOB, a dump tools/tempo_ref/tempo_ref_driver.F90 writes from TEMPO 9adf9ef under gfortran, and TEMPO_TABLE_DIR with TEMPO's four table files, none of which ship in this repository (809cdc87b).
 tests/test_wrf_exact_round3.py  needs GPUWM_WRF_EXACT=1 set before import: the module flags are read at import under the opt-in strict compiler hook, which a default process never installs (01402fcb1).
+# G3 column fixtures ship; its CUDA execution is checked in the queued GPU leg.
+tests/test_g3_cu5_parity.py  needs a CUDA device; CPU legs skip this module, while both queued arithmetic arms run all committed column fixtures.
+# Module-level skips added on the 2.9.0 line without an entry here (declared
+# by lane 290-A6, each with the commit that added it).
+tests/test_fast_sbm_port_oracle.py  needs a C++ compiler (g++, c++ or clang++) on PATH to build the fast-SBM host replay library from tools/fast_sbm_host; the WRF fixtures ship, so every Linux leg with a compiler runs it (767819c79).
+tests/test_owner_identity_scan.py  needs the release cut tooling (tools/release/cut/drivers/owner_identity_scan.py), which RELEASE-EXCLUDE.txt drops from the public snapshot; every leg on the private tree runs it (7321ad1ea).
+tests/test_icechunk_door_gpu.py  needs a CUDA device, provider network, rw_icechunk and GPUWM_ICECHUNK_CASE naming a domain-door TOML; a leased GPU leg runs the real go door and compares every native field at each snapshot.
+# Module-level skips added on the 2.9.12 / 3.0.0 line without an entry here
+# (declared by the 3.0.0 fix batch, each with the commit that added it).
+tests/test_boulac_wrf461_parity.py  needs GPUWM_WRF_EXACT=1 set before import and a CUDA device: its bitwise WRF 4.6.1 BouLac replay runs only under the opt-in strict arithmetic, which a default process never installs; the strict GPU leg runs it (1cb151eeb60).
+tests/test_cam_lifecycle_gpu.py  needs a CUDA device and CuPy: it drives the complete CAM radiation driver through device lifecycle seams; a GPU leg with the card runs it (79fe57bf8bc).
+tests/test_cumulus_rain_number.py  needs a CUDA device and CuPy for its cumulus rain-number kernel comparisons; a GPU leg with the card runs it (4ace72860af).
+tests/test_gfdleta_column_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs its GFDL-Eta radiation column words against the committed fixtures (062add3a728).
+tests/test_gfdleta_full_init_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs every run-level GFDLETAINIT table word on four vertical grids (24b99fc9707).
+tests/test_gfdleta_init_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs the GFDL-Eta initialisation kernels against the committed fixtures (cc95eceae24).
+tests/test_gfdleta_lw_helpers_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs the GFDL-Eta longwave helper words against the committed fixtures (510809112e9).
+tests/test_gfdleta_math_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs the GFDL-Eta math helper words against the committed fixtures (4efa12f66a4).
+tests/test_gfdleta_runtime_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs the GFDL-Eta runtime driver against the committed fixtures (382ff1c01e3).
+tests/test_gfdleta_tables_cuda.py  needs a CUDA device: it is skipped when GPUWM_NO_LOCAL_GPU is set, and a GPU leg runs the GFDL-Eta table build words against the committed fixtures (ca7aa6593d7).
+tests/test_gsfcsw_gpu.py  needs a CUDA device and CuPy for the Goddard shortwave kernel comparisons; a GPU leg with the card runs it (ef7179ad4be).
+tests/test_nudging_forecast_gpu.py  needs a CUDA device and an explicit GPU pool lease (GPUWM_DOWNSCALE_GPU_TEST=1); a leased GPU leg runs the nudged forecast (2799c9d0d40).
+tests/test_nudging_gpu.py  needs a CUDA device and an explicit GPU pool lease (GPUWM_DOWNSCALE_GPU_TEST=1); a leased GPU leg runs the analysis-nudging kernels (2799c9d0d40).
+tests/test_posted_model_source.py  needs real posted GRIB2 inputs (GPUWM_POSTED_TEST_INPUTS) and a built native reader library (GPUWM_POSTED_TEST_LIBRARY), neither of which ships in this repository; a leg that stages both runs it (f8365eb580d).
+tests/test_pxlsm_wrf461_parity.py  needs a CUDA device and CuPy for the Pleim-Xiu land-surface WRF 4.6.1 comparisons; the strict and default GPU legs run their halves (48baed9be11).
+tests/test_qnse_fast_numerics.py  needs a CUDA device, and is skipped under GPUWM_WRF_EXACT=1 because it bounds the production (fast numerics) QNSE error against the native strict fixture; the default GPU leg runs it (c24f1adba49).
+tests/test_surface_fdda_gpu.py  needs a CUDA device and an explicit GPU test opt-in (GPUWM_DOWNSCALE_GPU_TEST=1); a leased GPU leg runs the surface FDDA kernels (2e0e878fea4).
+tests/test_version_byte_proof.py  needs the built Rust history writer (gpuwm.io.nc_writer_bridge, from tools/rustwx); a leg that builds or stages the bridges runs it (e68ccd91e73).
+# Module-level skips added on the 3.0.3 line without an entry here (declared by
+# lane/303-docs-pack): the Shin-Hong 4.8.0 replay, and two gates that need files
+# RELEASE-EXCLUDE.txt drops from the public snapshot.
+tests/test_shinhong480_replay_gpu.py  needs GPUWM_WRF_EXACT=1 set before import: it grades the WRF 4.8.0 Shin-Hong replay under the opt-in strict arithmetic only, which a default process never installs; the strict GPU leg runs it (0e7c9c9310).
+tests/test_seal_check.py  needs the release cut tooling (tools/release/cut/drivers/seal_check.py) and RELEASE-EXCLUDE.txt, which the public snapshot does not carry; every leg on the private tree runs it.
+tests/test_build_drops_release_excluded.py  needs RELEASE-EXCLUDE.txt, which the public snapshot does not carry (and with it nothing to drop); every leg on the private tree runs it.
+# 3.0.6 shared-host card lock folder (fix/306-shared-host-global-hints).
+tests/test_card_lock_folder_shared.py  needs POSIX folder modes and an account that is not root: on Windows there are no such modes, and root writes any folder, so the refusal it checks cannot happen; the Linux CPU leg (a non-root runner) runs it.
+# 3.0.13 regional speed decks and the shared-card lock: module-level skips that were not declared.
+tests/test_multi_run_card_sharing.py  needs POSIX file locks: the counted card lock it checks does not exist on Windows; every Linux leg runs it.
+tests/test_regional_fast_physics_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_rrtmg_fast_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_thompson_fast_pow_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_rrtmg_mcica_cloudy_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_streamed_analysis_refl_melting.py  is skipped under GPUWM_WRF_EXACT=1, where the streamed analysis frame is WRF's own initial array and no melting rule is diagnosed; the default stage-1 leg runs it (78524ecc55).

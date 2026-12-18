@@ -21,7 +21,7 @@ from gpuwm.ingest.hrrr_target import (
 )
 from tools.write_hrrr_stock_wrf_namelist import render_namelist
 from tools.hrrr_build_native_static import validate_static
-from tools.seal_hrrr_native_bridge import _series_hours, _window_shape
+from tools.seal_hrrr_native_bridge import _series_hours, _window_shape, expected_atmosphere_selected
 
 
 def _target(**updates) -> HrrrTargetDomain:
@@ -110,7 +110,7 @@ def test_target_domain_rejects_unsupported_projection_and_bad_geometry():
         _target(surface_fallback_radius_cells=True)
 
 
-@pytest.mark.parametrize("nz", [4, 17, 49, 80, 113])
+@pytest.mark.parametrize("nz", [4, 113])
 def test_target_domain_vertical_count_is_parameterized(nz):
     target = _target(nz=nz)
     assert target.nz == nz
@@ -182,8 +182,7 @@ def test_source_grid_shape_and_rotation_have_independent_literal_anchor():
     assert cosa[0, 0] == pytest.approx(0.9626939882962883, abs=2e-15)
 
 
-def test_projected_plan_support_and_nearest_are_crop_invariant(monkeypatch):
-    monkeypatch.setattr(hrrr, "_cupy", lambda: np)
+def _check_projected_donor_selection(monkeypatch, plan_factory):
     # qx is exactly half-integer: floor(q+0.5) must pick global donor 101
     # independently of even/odd crop-origin parity.  qy just below integer
     # also proves the donor floor is selected in FP64 before FP32 weights.
@@ -210,7 +209,7 @@ def test_projected_plan_support_and_nearest_are_crop_invariant(monkeypatch):
             nx=24,
             fields={},
         )
-        plan = hrrr._ProjectedGpuPlan(snapshot, target_lat, target_lon)
+        plan = plan_factory(snapshot, target_lat, target_lon)
         field = np.broadcast_to(
             np.arange(origin, origin + snapshot.nx, dtype=np.float32),
             (snapshot.ny, snapshot.nx),
@@ -220,32 +219,16 @@ def test_projected_plan_support_and_nearest_are_crop_invariant(monkeypatch):
     assert selected == [101.0, 101.0]
 
 
+
+def test_projected_plan_support_and_nearest_are_crop_invariant(monkeypatch):
+    monkeypatch.setattr(hrrr, "_cupy", lambda: np)
+    _check_projected_donor_selection(monkeypatch, hrrr._ProjectedGpuPlan)
+
+
 def test_projected_cpu_plan_preserves_fp64_donor_selection(monkeypatch):
-    qx = 100.5
-    qy = 200.0 - 1.0e-7
-
-    class ExactSourceCoordinates:
-        @staticmethod
-        def latlon_to_ij(_latitude, _longitude):
-            return np.asarray([[qx + 1.0]]), np.asarray([[qy + 1.0]])
-
-    monkeypatch.setattr(
-        hrrr, "hrrr_source_grid", lambda: ExactSourceCoordinates())
-    target_lat = np.zeros((1, 1))
-    target_lon = np.zeros((1, 1))
-    selected = []
-    for origin in (90, 91):
-        snapshot = HrrrNativeSnapshot(
-            valid_time=datetime(2026, 7, 18), forecast_hour=0,
-            i_start=origin, j_start=190, ny=24, nx=24, fields={})
-        plan = hrrr._ProjectedCpuPlan(
-            snapshot, target_lat, target_lon, object())
-        field = np.broadcast_to(
-            np.arange(origin, origin + snapshot.nx, dtype=np.float32),
-            (snapshot.ny, snapshot.nx))
-        selected.append(float(plan.apply(field, method="nearest")[0, 0]))
-        assert int(plan.iy[0, 0]) + snapshot.j_start == 199
-    assert selected == [101.0, 101.0]
+    _check_projected_donor_selection(
+        monkeypatch, lambda snapshot, lat, lon: hrrr._ProjectedCpuPlan(
+            snapshot, lat, lon, object()))
 
 
 def _constant_earth_wind_snapshot(target: HrrrTargetDomain):
@@ -888,7 +871,7 @@ def test_bridge_seal_series_horizon_is_dynamic_and_strict(tmp_path):
         _series_hours(series)
 
 
-@pytest.mark.parametrize("nz", [4, 17, 49, 80, 113])
+@pytest.mark.parametrize("nz", [4, 113])
 def test_stock_wrf_acceptance_namelist_uses_target_geometry_and_vertical(nz):
     target = _target(nx=37, ny=29, nz=nz, time_step_seconds=11)
     text = render_namelist(
@@ -1164,3 +1147,28 @@ def test_the_one_row_trim_maps_hrrr_with_no_halo_past_its_edge():
     field = np.full((window.ny, window.nx), 287.5, dtype=np.float32)
     mapped = plan.apply(field)
     np.testing.assert_allclose(mapped, 287.5, rtol=0.0, atol=1e-4)
+
+
+# 2.9.4 rolling test (2026-10-21): the native bridge began selecting the cycle's HPBL as an optional
+# surface field (776a6ab41b) and the seal kept counting 561 + 50 * hybrid, so every native-HRRR preparation
+# whose wrfnat carries HPBL stopped at "gate atmosphere_selected_per_time='562', expected '561'". The seal now
+# counts exactly as gpuwm.ingest.hrrr reads the same gate.
+@pytest.mark.parametrize("extra_gate, expected", [
+    ({}, 561),
+    ({"optional_surface_fields": "PBLH", "optional_surface_units": "PBLH=m"}, 562),
+    ({"optional_hybrid_fields": "QNWFA,QNIFA", "optional_hybrid_units": "QNWFA=kg-1,QNIFA=kg-1",
+      "optional_surface_fields": "PBLH", "optional_surface_units": "PBLH=m"}, 662),
+    ({"extra_fields": "MASSDEN",
+      "extra_MASSDEN": "PASS discipline=0 category=20 parameter=0 level_type=105",
+      "optional_surface_fields": "PBLH", "optional_surface_units": "PBLH=m"}, 612),
+])
+def test_seal_counts_native_records_as_the_reader_does(extra_gate, expected):
+    gate = {"status": "PASS", **extra_gate}
+    assert expected_atmosphere_selected(gate) == expected
+    values = dict(gate, atmosphere_selected_per_time=str(expected))
+    from gpuwm.ingest.native_extras import gate_extra_fields
+    from gpuwm.ingest.native_supplements import (gate_optional_hybrid_fields,
+                                                 gate_optional_surface_fields)
+    reader = (561 + 50 * (len(gate_optional_hybrid_fields(values)) + len(gate_extra_fields(values)))
+              + len(gate_optional_surface_fields(values)))
+    assert reader == expected

@@ -192,6 +192,10 @@ pub struct TiffReader {
     pub nodata: Option<f64>,
     pub transform: [f64; 6],
     pub crs: Option<Crs>,
+    /// Why the file's own GeoKeys were not read into `crs` (a CRS
+    /// outside the closed inventory): raised at read time when no
+    /// `crs_override` is declared, instead of at open.
+    pub crs_refusal: Option<String>,
     cache: std::collections::VecDeque<(usize, Vec<u8>)>,
     cache_bytes: usize,
     cache_budget: usize,
@@ -521,7 +525,19 @@ impl TiffReader {
             }
         });
 
-        let crs = parse_geokeys(path, &tags, &bytes)?;
+        // A file whose GeoKeys name a CRS the closed inventory does not
+        // carry is still opened: an explicit `crs_override` (the caller's
+        // declared CRS, e.g. the SoilGrids Interrupted Goode Homolosine
+        // proj string) stands in for it at read time, and a read without
+        // one is refused there with this same text. Origin: on 2026-10-15
+        // ISRIC's WCS began writing GTModelType 32767 (user-defined) into
+        // its IGH tiles, and every SoilGrids read died at open() before
+        // the override was consulted (WOOF SF/NYC/Toronto, 10-15..10-19).
+        let (crs, crs_refusal) = match parse_geokeys(path, &tags, &bytes) {
+            Ok(crs) => (crs, None),
+            Err(StaticError::Invalid(text)) => (None, Some(text)),
+            Err(err) => return Err(err),
+        };
 
         Ok(TiffReader {
             bytes,
@@ -539,6 +555,7 @@ impl TiffReader {
             nodata,
             transform,
             crs,
+            crs_refusal,
             cache: std::collections::VecDeque::new(),
             cache_bytes: 0,
             cache_budget: 0,
@@ -852,6 +869,49 @@ impl TiffReader {
         self.sample
     }
 
+    /// File byte extents `(offset, length)` of every block (strip or
+    /// tile) a window `(col_off, row_off, width, height)` touches, in
+    /// block order.  What a ranged reader must hold before
+    /// [`Self::read_window_raw`] can read that window from a partial
+    /// replica of the file.
+    pub fn block_extents(
+        &self,
+        col_off: usize,
+        row_off: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Result<Vec<(u64, u64)>> {
+        if col_off + win_w > self.width || row_off + win_h > self.height {
+            return Err(invalid(format!(
+                "{:?}: window {col_off},{row_off} {win_w}x{win_h} \
+                 leaves the {}x{} image",
+                self.path, self.width, self.height
+            )));
+        }
+        if win_w == 0 || win_h == 0 {
+            return Ok(Vec::new());
+        }
+        let blocks_across = if self.tiled {
+            self.width.div_ceil(self.block_w)
+        } else {
+            1
+        };
+        let mut out = Vec::new();
+        for block_row in row_off / self.block_h..=(row_off + win_h - 1) / self.block_h {
+            for block_col in col_off / self.block_w..=(col_off + win_w - 1) / self.block_w {
+                let index = block_row * blocks_across + block_col;
+                if index >= self.offsets.len() {
+                    return Err(invalid(format!(
+                        "{:?}: block index {index} out of range",
+                        self.path
+                    )));
+                }
+                out.push((self.offsets[index], self.byte_counts[index]));
+            }
+        }
+        Ok(out)
+    }
+
     /// Read a window `(col_off, row_off, width, height)` of an 8-bit
     /// band as its raw bytes, one per pixel.  A categorical raster read
     /// this way costs one byte per pixel instead of the eight
@@ -961,10 +1021,15 @@ impl TiffReader {
             (Some(own), _) => own.clone(),
             (None, Some(given)) => given,
             (None, None) => {
-                return Err(invalid(format!(
-                    "raster {:?} has no CRS and declares no crs_override",
-                    self.path
-                )));
+                return Err(invalid(match &self.crs_refusal {
+                    Some(text) => format!(
+                        "{text} (and no crs_override is declared)"
+                    ),
+                    None => format!(
+                        "raster {:?} has no CRS and declares no crs_override",
+                        self.path
+                    ),
+                }));
             }
         };
         let t = &self.transform;
@@ -1083,16 +1148,8 @@ fn parse_geokeys(
         2 => Ok(Some(Crs::Geographic)),
         1 => {
             let pcs = short_keys.get(&3072).copied().unwrap_or(32767);
-            // The one wired projected EPSG code: NAD83 / Conus Albers.
-            if pcs == 5070 {
-                return Ok(Some(Crs::AlbersConusNad83 {
-                    lat_1: 29.5,
-                    lat_2: 45.5,
-                    lat_0: 23.0,
-                    lon_0: -96.0,
-                    false_easting: 0.0,
-                    false_northing: 0.0,
-                }));
+            if pcs != 32767 {
+                if let Ok(crs)=Crs::parse_override(&format!("EPSG:{pcs}")) {return Ok(Some(crs));}
             }
             if pcs != 32767 {
                 return Err(invalid(format!(
@@ -1150,6 +1207,170 @@ fn parse_geokeys(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ranged reads: what a partial replica of a remote GeoTIFF still lacks
+// ---------------------------------------------------------------------------
+
+/// Bytes asked for when the next thing to read is a header or an IFD
+/// whose length is not known yet.  A GDAL-written strip file keeps its
+/// whole IFD and every tag payload inside the first few kilobytes.
+pub const RANGED_HEADER_BYTES: u64 = 4 * 1024;
+
+/// Adjacent extents closer than this are asked for as one range: a gap
+/// this small costs less than another request.
+pub const RANGED_MERGE_GAP: u64 = 16 * 1024;
+
+fn covered(present: &[(u64, u64)], offset: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // `present` is sorted and coalesced by `coalesce`.
+    present
+        .iter()
+        .any(|&(start, length)| start <= offset && offset + len <= start + length)
+}
+
+/// Sort and merge extents; touching or overlapping extents become one.
+pub fn coalesce(mut extents: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+    extents.retain(|&(_, len)| len > 0);
+    extents.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
+    for (start, len) in extents {
+        if let Some(last) = out.last_mut() {
+            let end = last.0 + last.1;
+            if start <= end + gap {
+                last.1 = end.max(start + len) - last.0;
+                continue;
+            }
+        }
+        out.push((start, len));
+    }
+    out
+}
+
+/// The byte ranges a partial replica of a GeoTIFF still lacks before a
+/// window of band 1 can be read from it.
+///
+/// `path` is a local file of the remote file's full length in which only
+/// the `present` extents hold the remote bytes (the rest is whatever the
+/// sparse file reads as).  The answer is, in order of need: the header,
+/// the first IFD, every out-of-line tag payload, and then the blocks the
+/// window `(col_off, row_off, width, height)` touches; an empty answer
+/// means the window can be read.  A caller fetches what is asked, adds
+/// it to `present` and asks again: at most four rounds for a classic
+/// TIFF, two for a GDAL-written strip file (header, then strips).
+pub fn ranged_missing(
+    path: &Path,
+    file_len: u64,
+    present: &[(u64, u64)],
+    window: (usize, usize, usize, usize),
+) -> Result<Vec<(u64, u64)>> {
+    let present = coalesce(present.to_vec(), 0);
+    let clamp = |offset: u64, len: u64| -> (u64, u64) {
+        let end = (offset + len).min(file_len);
+        (offset, end.saturating_sub(offset))
+    };
+    let ask = |extents: Vec<(u64, u64)>| -> Vec<(u64, u64)> {
+        coalesce(
+            extents
+                .into_iter()
+                .map(|(o, l)| clamp(o, l))
+                .filter(|&(o, l)| !covered(&present, o, l))
+                .collect(),
+            RANGED_MERGE_GAP,
+        )
+    };
+    if !covered(&present, 0, 16.min(file_len)) {
+        return Ok(ask(vec![(0, RANGED_HEADER_BYTES)]));
+    }
+    let file = File::open(path).map_err(|err| {
+        StaticError::Missing(format!("ranged replica missing: {path:?} ({err})"))
+    })?;
+    let mut bytes = ByteReader {
+        file,
+        little_endian: true,
+    };
+    let header = bytes.read_at(0, 16.min(file_len as usize))?;
+    if header.len() < 8 {
+        return Err(invalid(format!("{path:?}: {file_len} bytes is not a TIFF")));
+    }
+    bytes.little_endian = match &header[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        other => {
+            return Err(invalid(format!(
+                "{path:?} is not a TIFF (byte-order mark {other:?})"
+            )));
+        }
+    };
+    let (big, first_ifd) = match bytes.u16_from(&header[2..4]) {
+        42 => (false, bytes.u32_from(&header[4..8]) as u64),
+        43 if header.len() >= 16 => (true, bytes.u64_from(&header[8..16])),
+        other => return Err(invalid(format!("{path:?} is not a TIFF (magic {other})"))),
+    };
+    let (entry_size, count_len, inline_cap) = if big { (20u64, 8u64, 8u64) } else { (12, 2, 4) };
+    if first_ifd >= file_len {
+        return Err(invalid(format!(
+            "{path:?}: first IFD at {first_ifd} lies past the {file_len}-byte file"
+        )));
+    }
+    if !covered(&present, first_ifd, count_len) {
+        return Ok(ask(vec![(first_ifd, RANGED_HEADER_BYTES)]));
+    }
+    let raw = bytes.read_at(first_ifd, count_len as usize)?;
+    let entries = if big {
+        bytes.u64_from(&raw)
+    } else {
+        bytes.u16_from(&raw) as u64
+    };
+    let table_len = entries
+        .checked_mul(entry_size)
+        .filter(|len| first_ifd + count_len + len <= file_len)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{path:?}: IFD declares {entries} entries, which the \
+                 {file_len}-byte file cannot hold"
+            ))
+        })?;
+    if !covered(&present, first_ifd + count_len, table_len) {
+        return Ok(ask(vec![(first_ifd, count_len + table_len + 8)]));
+    }
+    let table = bytes.read_at(first_ifd + count_len, table_len as usize)?;
+    let mut payloads = Vec::new();
+    for index in 0..entries as usize {
+        let raw = &table[index * entry_size as usize..(index + 1) * entry_size as usize];
+        let field_type = bytes.u16_from(&raw[2..4]);
+        let count = if big {
+            bytes.u64_from(&raw[4..12])
+        } else {
+            bytes.u32_from(&raw[4..8]) as u64
+        };
+        let total = count.saturating_mul(type_size(field_type) as u64);
+        if total > inline_cap {
+            let value_raw = if big { &raw[12..20] } else { &raw[8..12] };
+            let offset = if big {
+                bytes.u64_from(value_raw)
+            } else {
+                bytes.u32_from(value_raw) as u64
+            };
+            if offset.checked_add(total).is_none_or(|end| end > file_len) {
+                return Err(invalid(format!(
+                    "{path:?}: a tag payload of {total} bytes at {offset} \
+                     leaves the {file_len}-byte file"
+                )));
+            }
+            payloads.push((offset, total));
+        }
+    }
+    let lacking = ask(payloads);
+    if !lacking.is_empty() {
+        return Ok(lacking);
+    }
+    let reader = TiffReader::open(path)?;
+    let (col, row, w, h) = window;
+    Ok(ask(reader.block_extents(col, row, w, h)?))
+}
+
 /// Read band 1 whole, with masking applied (`nodata_override` wins over
 /// the file tag; masking on RAW values before `scale_factor`).
 pub fn read_band1(
@@ -1180,9 +1401,14 @@ pub fn read_band1_raw(
         (Some(own), _) => own.clone(),
         (None, Some(given)) => given,
         (None, None) => {
-            return Err(invalid(format!(
-                "raster {path:?} has no CRS and declares no crs_override"
-            )));
+            return Err(invalid(match &reader.crs_refusal {
+                Some(text) => format!(
+                    "{text} (and no crs_override is declared)"
+                ),
+                None => format!(
+                    "raster {path:?} has no CRS and declares no crs_override"
+                ),
+            }));
         }
     };
     Ok((
@@ -1359,6 +1585,48 @@ fn write_band1_from(
     )
 }
 
+/// The `(col0, row0, w, h)` of output tile `(tile_col, tile_row)`.
+fn tile_window(tile_col: usize, tile_row: usize, nx: usize, ny: usize) -> (usize, usize, usize, usize) {
+    let col0 = tile_col * WRITE_TILE;
+    let row0 = tile_row * WRITE_TILE;
+    (col0, row0, WRITE_TILE.min(nx - col0), WRITE_TILE.min(ny - row0))
+}
+
+/// One output tile's file payload: padded to 256 by 256, nodata applied,
+/// predictor, deflate level 6.  A pure function of the tile's values, so
+/// tiles encoded on any thread are the same bytes.
+fn encode_tile(
+    values: Vec<f64>,
+    w: usize,
+    h: usize,
+    sample: SampleType,
+    nodata: Option<f64>,
+) -> Result<Vec<u8>> {
+    if values.len() != w * h {
+        return Err(invalid("tile callback returned the wrong sample count"));
+    }
+    let mut block = Vec::with_capacity(WRITE_TILE * WRITE_TILE * sample.bytes());
+    for row in 0..WRITE_TILE {
+        for col in 0..WRITE_TILE {
+            let mut value = if row < h && col < w {
+                values[row * w + col]
+            } else {
+                0.0
+            };
+            if value.is_nan() {
+                value = match (nodata, sample) {
+                    (Some(sentinel), _) => sentinel,
+                    (None, SampleType::F32 | SampleType::F64) => f64::NAN,
+                    (None, _) => 0.0,
+                };
+            }
+            cast_sample(value, sample, &mut block);
+        }
+    }
+    apply_predictor(&mut block, WRITE_TILE, WRITE_TILE, sample);
+    Ok(miniz_oxide::deflate::compress_to_vec_zlib(&block, 6))
+}
+
 /// Deterministic tile writer. Only one decoded and compressed tile is resident.
 /// The callback supplies the valid part of each 256 by 256 output tile.
 #[allow(clippy::too_many_arguments)]
@@ -1371,6 +1639,121 @@ pub fn write_band1_tiles(
     sample: SampleType,
     nodata: Option<f64>,
     mut tile_values: impl FnMut(usize, usize, usize, usize) -> Result<Vec<f64>>,
+) -> Result<()> {
+    let tiles_across = nx.div_ceil(WRITE_TILE);
+    write_band1_tile_batches(path, ny, nx, transform, crs, sample, nodata, 1, |first, rows| {
+        let mut payloads = Vec::with_capacity(rows * tiles_across);
+        for tile_row in first..first + rows {
+            for tile_col in 0..tiles_across {
+                let (col0, row0, w, h) = tile_window(tile_col, tile_row, nx, ny);
+                payloads.push(encode_tile(tile_values(col0, row0, w, h)?, w, h, sample, nodata)?);
+            }
+        }
+        Ok(payloads)
+    })
+}
+
+/// [`write_band1_tiles`] with output tiles read and encoded on `workers`
+/// threads and written in order: the same file, byte for byte.
+///
+/// The unit of work is a GROUP of [`TILE_GROUP`] x [`TILE_GROUP`] output
+/// tiles (1024 x 1024 pixels, the block size of a Copernicus GLO-30 COG),
+/// so each source block a group touches is decoded once for the group
+/// instead of once per output tile row.  A batch holds enough whole bands
+/// of groups that every worker has about [`GROUPS_PER_WORKER`] to take, so
+/// a slow stretch of land (or a fast one of ocean) cannot leave the other
+/// workers idle.  Each run of groups shares one fresh `init()` state (its
+/// own source readers), so no reader is shared between threads.  A writer
+/// thread writes one batch while the workers encode the next.
+///
+/// Origin: the Copernicus GLO-30 mosaic of a 1 km CONUS footprint is
+/// 17.15 billion source pixels; read, predicted and deflated on one thread
+/// it ran about an hour inside "Prepare root static fields".  Then, with
+/// one whole tile row per worker capped at eight workers, a TC phase-1
+/// storm corridor (10.9 billion pixels, 2026-10-24) still built on 2-3
+/// cores in 228-313 s: a batch waited for its slowest row, every row
+/// decoded its source blocks again, and the write was serial.
+#[allow(clippy::too_many_arguments)]
+pub fn write_band1_tiles_parallel<S>(
+    path: &Path,
+    ny: usize,
+    nx: usize,
+    transform: &[f64; 6],
+    crs: &Crs,
+    sample: SampleType,
+    nodata: Option<f64>,
+    workers: usize,
+    init: impl Fn() -> S + Sync + Send,
+    tile_values: impl Fn(&mut S, usize, usize, usize, usize) -> Result<Vec<f64>> + Sync + Send,
+) -> Result<()> {
+    use rayon::prelude::*;
+    let workers = workers.max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .map_err(|error| invalid(format!("tile writer pool: {error}")))?;
+    let tiles_across = nx.div_ceil(WRITE_TILE);
+    let tiles_down = ny.div_ceil(WRITE_TILE);
+    let groups_across = tiles_across.div_ceil(TILE_GROUP).max(1);
+    let bands = (workers * GROUPS_PER_WORKER)
+        .div_ceil(groups_across)
+        .clamp(1, MAX_BATCH_BANDS);
+    let batch_rows = (bands * TILE_GROUP).min(tiles_down).max(1);
+    write_band1_tile_batches(path, ny, nx, transform, crs, sample, nodata, batch_rows, |first, rows| {
+        let groups = rows.div_ceil(TILE_GROUP) * groups_across;
+        let encoded: Vec<Result<Vec<(usize, Vec<u8>)>>> = pool.install(|| {
+            (0..groups)
+                .into_par_iter()
+                .map_init(&init, |state, group| {
+                    let band_row = (group / groups_across) * TILE_GROUP;
+                    let group_col = (group % groups_across) * TILE_GROUP;
+                    let mut payloads = Vec::with_capacity(TILE_GROUP * TILE_GROUP);
+                    for row in band_row..(band_row + TILE_GROUP).min(rows) {
+                        for col in group_col..(group_col + TILE_GROUP).min(tiles_across) {
+                            let (col0, row0, w, h) = tile_window(col, first + row, nx, ny);
+                            let values = tile_values(state, col0, row0, w, h)?;
+                            payloads.push((row * tiles_across + col, encode_tile(values, w, h, sample, nodata)?));
+                        }
+                    }
+                    Ok(payloads)
+                })
+                .collect()
+        });
+        let mut payloads = vec![Vec::new(); rows * tiles_across];
+        for group in encoded {
+            for (at, payload) in group? {
+                payloads[at] = payload;
+            }
+        }
+        Ok(payloads)
+    })
+}
+
+/// Output tiles on a side of one work group of
+/// [`write_band1_tiles_parallel`]: 4 x 256 = 1024 pixels, one GLO-30 block.
+pub const TILE_GROUP: usize = 4;
+
+/// Groups each worker has to take in one batch of
+/// [`write_band1_tiles_parallel`]: enough that the batch's tail is short.
+pub const GROUPS_PER_WORKER: usize = 8;
+
+/// At most this many bands of groups (4 tile rows each) in one batch, so a
+/// very wide pool keeps a bounded number of encoded tiles resident.
+pub const MAX_BATCH_BANDS: usize = 8;
+
+/// The writer both tile writers share.  `produce(first_tile_row, rows)`
+/// returns the payloads of those whole tile rows in row-major order.
+#[allow(clippy::too_many_arguments)]
+fn write_band1_tile_batches(
+    path: &Path,
+    ny: usize,
+    nx: usize,
+    transform: &[f64; 6],
+    crs: &Crs,
+    sample: SampleType,
+    nodata: Option<f64>,
+    batch_rows: usize,
+    mut produce: impl FnMut(usize, usize) -> Result<Vec<Vec<u8>>>,
 ) -> Result<()> {
     if ny == 0 || nx == 0 {
         return Err(invalid(format!("cannot write {path:?}: empty raster")));
@@ -1675,51 +2058,62 @@ pub fn write_band1_tiles(
         handle.write_all(&0u32.to_le_bytes())?;
     }
     handle.write_all(&extra)?;
-    let mut tile_offsets = Vec::with_capacity(tile_count);
-    let mut tile_counts = Vec::with_capacity(tile_count);
-    let mut cursor = data_start as u64;
-    for tile_row in 0..tiles_down {
-        for tile_col in 0..tiles_across {
-            let col0 = tile_col * WRITE_TILE;
-            let row0 = tile_row * WRITE_TILE;
-            let w = WRITE_TILE.min(nx - col0);
-            let h = WRITE_TILE.min(ny - row0);
-            let values = tile_values(col0, row0, w, h)?;
-            if values.len() != w * h {
-                return Err(invalid("tile callback returned the wrong sample count"));
-            }
-            let mut block = Vec::with_capacity(WRITE_TILE * WRITE_TILE * sample_bytes);
-            for row in 0..WRITE_TILE {
-                for col in 0..WRITE_TILE {
-                    let mut value = if row < h && col < w {
-                        values[row * w + col]
-                    } else {
-                        0.0
-                    };
-                    if value.is_nan() {
-                        value = match (nodata, sample) {
-                            (Some(sentinel), _) => sentinel,
-                            (None, SampleType::F32 | SampleType::F64) => f64::NAN,
-                            (None, _) => 0.0,
-                        };
+    // The producer encodes batch N+1 while this writer thread writes batch
+    // N; the payloads, their order and so the file bytes are unchanged.
+    let (tile_offsets, tile_counts, mut handle) = std::thread::scope(|scope| -> Result<_> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        let writer = scope.spawn(move || -> Result<(Vec<u64>, Vec<u32>, File)> {
+            // Tile payloads average ~30 KB; buffered into 8 MiB writes a
+            // shared overlay disk takes them several times faster.
+            let mut handle = std::io::BufWriter::with_capacity(8 << 20, handle);
+            let mut tile_offsets = Vec::with_capacity(tile_count);
+            let mut tile_counts = Vec::with_capacity(tile_count);
+            let mut cursor = data_start as u64;
+            for payloads in receiver {
+                for payload in payloads {
+                    if !big && cursor > u32::MAX as u64 {
+                        return Err(invalid("derived GeoTIFF exceeds classic TIFF offsets"));
                     }
-                    cast_sample(value, sample, &mut block);
+                    tile_offsets.push(cursor);
+                    tile_counts.push(payload.len() as u32);
+                    handle.write_all(&payload)?;
+                    if payload.len() & 1 == 1 {
+                        handle.write_all(&[0])?;
+                    }
+                    cursor += (payload.len() + (payload.len() & 1)) as u64;
                 }
             }
-            apply_predictor(&mut block, WRITE_TILE, WRITE_TILE, sample);
-            let payload = miniz_oxide::deflate::compress_to_vec_zlib(&block, 6);
-            if !big && cursor > u32::MAX as u64 {
-                return Err(invalid("derived GeoTIFF exceeds classic TIFF offsets"));
+            let handle = handle.into_inner().map_err(|error| StaticError::from(error.into_error()))?;
+            Ok((tile_offsets, tile_counts, handle))
+        });
+        let mut produced: Result<()> = Ok(());
+        let mut tile_row = 0;
+        while tile_row < tiles_down {
+            let rows = batch_rows.max(1).min(tiles_down - tile_row);
+            match produce(tile_row, rows) {
+                Ok(payloads) if payloads.len() == rows * tiles_across => {
+                    if sender.send(payloads).is_err() {
+                        break; // the writer stopped; its error is returned below
+                    }
+                }
+                Ok(_) => {
+                    produced = Err(invalid("tile producer returned the wrong tile count"));
+                    break;
+                }
+                Err(error) => {
+                    produced = Err(error);
+                    break;
+                }
             }
-            tile_offsets.push(cursor);
-            tile_counts.push(payload.len() as u32);
-            handle.write_all(&payload)?;
-            if payload.len() & 1 == 1 {
-                handle.write_all(&[0])?;
-            }
-            cursor += (payload.len() + (payload.len() & 1)) as u64;
+            tile_row += rows;
         }
-    }
+        drop(sender);
+        let written = writer
+            .join()
+            .map_err(|_| invalid("tile writer thread panicked"))??;
+        produced?;
+        Ok(written)
+    })?;
     let mut extra_cursor = (ifd_offset as usize + ifd_size) as u64;
     for (index, tag) in tag_list.iter().enumerate() {
         if tag.tag == 324 || tag.tag == 325 {

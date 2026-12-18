@@ -54,15 +54,36 @@ NSOIL = 9
 #: :data:`NAMED_IMPOSSIBILITIES` below.
 EXPECTED_POLICY = {
     "20crv3": "layer_midpoint_samples",
+    # 3.0.0 hurricane line (fold/tc-arwen-3.0): the HAFS parents and the GFS
+    # pressure-level source the storm merge reads, on the same RUC policy.
+    "gfs-pressure": "layer_midpoint_samples",
+    "hafs-a": "layer_midpoint_samples",
+    "hafs-b": "layer_midpoint_samples",
     "20crv3-cf": "layer_midpoint_samples",
     "aifs": "layer_midpoint_samples",
     "aigefs": "layer_midpoint_samples",
     "aigfs": "layer_midpoint_samples",
     "ecmwf-ens": "layer_midpoint_samples",
     "ecmwf-open-data": "layer_midpoint_samples",
+    # E-SRC (src/any-init-sources 94841c57ed): IFS HRES open data at 0.1
+    # degree, decoded by the 0.25-degree oper profile's soil layers.
+    "ecmwf-open-data-0p1": "layer_midpoint_samples",
     "era5-l137": "layer_midpoint_samples",
+    # The admitted GEM profiles declare the authenticated deep-soil donor.
+    "gem-gdps": "layer_midpoint_samples",
+    "gem-hrdps": "layer_midpoint_samples",
+    "gem-rdps": "layer_midpoint_samples",
     "gdas": "layer_midpoint_samples",
     "gefs": "layer_midpoint_samples",
+    # development branch (6a3b8fd50bf): the indexed GEFS retrospective
+    # members carry the GFS Noah four-layer soil, the layer arm.
+    "gefs-reforecast": "layer_midpoint_samples",
+    "gefs-reforecast-weekly": "layer_midpoint_samples",
+    "gefs-v11": "layer_midpoint_samples",
+    "gefs-v11-flat": "layer_midpoint_samples",
+    # 2.9.2: a gpuwm-hex run as an ArWen parent. Its history carries MPAS
+    # Noah's four layers (0-10, 10-40, 40-100, 100-200 cm), the GFS ladder.
+    "hex-global": "layer_midpoint_samples",
     "hrrr-native": "node_point_samples",
     "hrrr-prs": "node_point_samples",
     "icon-d2": "node_point_samples",
@@ -70,19 +91,45 @@ EXPECTED_POLICY = {
     "icon-global": "node_point_samples",
     "rap": "node_point_samples",
     "rap-native": "node_point_samples",
+    # 3.0.16: RAP's wrfprs and wrfnat on its own rotated grid carry the same
+    # nine RUC nodes as awip32 and awp130bgrb (0, 1, 4, 10, 30, 60, 100, 160, 300 cm).
+    "rap13": "node_point_samples",
+    "rap-native-na": "node_point_samples",
     "rrfs": "node_point_samples",
+    # S9 (development branch): the RRFS ensemble member's soil comes from its
+    # declared deterministic RRFS companion, the same RUC nodes as rrfs.
+    "rrfs-ens": "node_point_samples",
+    "rrfs-ens-ak": "node_point_samples",  # the CONUS member contract on its own domain (companion soil)
+    "rrfs-ens-hi": "node_point_samples",
+    "rrfs-ens-pr": "node_point_samples",
+    # 3.0.11 historical and regional driving sources: the retired NAM's 12 km
+    # forecasts, its AWIPS 218 analyses and NARR carry NCEP Noah's four
+    # layers (the layer arm); HRRR Alaska and the public RRFS v1
+    # retrospectives carry RUC's nine nodes, as hrrr-native and rrfs do.
+    "nam": "layer_midpoint_samples",
+    "nam218": "layer_midpoint_samples",
+    "narr": "layer_midpoint_samples",
+    "hrrr-ak": "node_point_samples",
+    "rrfs-public": "node_point_samples",
 }
 
-#: The one source RUC cannot be driven from, and WHY -- not "it publishes
-#: differently" but "the soil is not there".  GEM GDPS's mapped composition
-#: declares a single 0-10 cm slab.  ``init_soil_3_real:1938-1943`` builds
-#: the 0 m moisture anchor by extrapolating off the top TWO layers; with one
-#: layer WRF reads ``sm_input(3)`` uninitialised, so there is no WRF number
-#: to reproduce -- and 10 cm of soil does not constrain the 3 m column
-#: ``LSMRUC`` integrates down to its 3.0 m node.
-NAMED_IMPOSSIBILITIES = {
-    "gem-gdps": "1 source layer(s)",
+# Parameterized models reuse the certified land-surface profile. Each new
+# profile still needs an independently pinned RUC policy, while another model
+# row on an existing profile needs no duplicate source-name list.
+MODEL_PROFILE_POLICY = {
+    "earth2-pl13-q-netcdf-v1": "layer_midpoint_samples",
+    "earth2-pl13-rh-netcdf-v1": "layer_midpoint_samples",
+    # StormCast rows borrow the same-cycle HRRR native soil (RUC nodes),
+    # so they carry HRRR's node-point policy.
+    "earth2-stormcast-hrrr-netcdf-v1": "node_point_samples",
+    "earth2-stormcast-conus-hrrr-netcdf-v1": "node_point_samples",
 }
+EXPECTED_POLICY.update({row.source_id: MODEL_PROFILE_POLICY[row.packaged_profile]
+    for row in source_adapters()
+    if row.model_table and row.packaged_profile in MODEL_PROFILE_POLICY})
+
+# The deep-soil donor now supplies the GEM column; no declared source is impossible.
+NAMED_IMPOSSIBILITIES = {}
 
 #: The integer scale each source's ladder is carried in.  100 is WRF's own
 #: centimetres, and every source metgrid can express keeps it -- which is

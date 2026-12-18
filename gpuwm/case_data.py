@@ -147,7 +147,8 @@ _REQUIRED_KEYS = (
 _OPTIONAL_KEYS = (
     "forcing_interval_s", "output_domain", "source_orography",
     "source_orography_variable", "co2_vmr", "water_temperature_overlay",
-    "water_temperature_policy", "preprocess_backend",
+    "water_temperature_policy", "preprocess_backend", "gfs_snow_convention",
+    "gfs_lake_skin", "gfs_lake_ice",
 )
 _KNOWN_KEYS = frozenset(_REQUIRED_KEYS) | frozenset(_OPTIONAL_KEYS)
 
@@ -486,6 +487,22 @@ class CaseDataConfig:
     #: when it is not declared; declared, it joins the InputCatalog and
     #: the run identity moves exactly when the data does.
     water_temperature_overlay: Path | None = None
+    #: WPS doubles WEASD and derives SNOWH; raw retains the input fields.
+    gfs_snow_convention: str = "wps"
+    #: Skin temperature of a land-use lake on the GFS route.  ``wps``: the
+    #: masked water interpolation with metgrid's whole-array search, so a
+    #: lake GFS does not resolve takes the nearest GFS water, as WPS and
+    #: real.exe (no use_tavg_for_tsk) give it.  ``air_temperature``: the
+    #: inland-water reach (INLAND_WATER_SOURCE_REACH_M), past which such a
+    #: lake takes the 2 m air temperature there instead.
+    gfs_lake_skin: str = "wps"
+    #: Ice on a land-use lake on the GFS route.  ``observed``: a daily
+    #: observed snow and ice analysis (IMS, gpuwm.ingest.lake_ice) freezes
+    #: the lake cells it sees frozen, on every domain of the tree, and the
+    #: run falls back loudly to the forcing's ice when none can be read.
+    #: ``wps``: the forcing's ice only (metgrid's nearest-water search, as
+    #: WPS and real.exe give it), so a lake GFS does not resolve starts open.
+    gfs_lake_ice: str = "observed"
     #: Which provider decides the water-surface temperature.  Silence is
     #: ``era5_class_coherent``: one provider per surface class and per
     #: connected body of water, which is what makes a bare run's lakes
@@ -906,6 +923,19 @@ def build_case_data(raw: dict, *, source: str, base_dir: Path,
             orog_path = _resolve_path(base_dir, raw_orography,
                                       "source_orography", source)
 
+    snow_convention = raw.get("gfs_snow_convention", "wps")
+    if snow_convention not in ("wps", "raw"):
+        raise ValueError("gfs_snow_convention must be 'wps' or 'raw'")
+    lake_skin = raw.get("gfs_lake_skin", "wps")
+    if lake_skin not in GFS_LAKE_SKIN_CHOICES:
+        raise ValueError(
+            "gfs_lake_skin must be one of "
+            + ", ".join(repr(choice) for choice in GFS_LAKE_SKIN_CHOICES))
+    lake_ice = raw.get("gfs_lake_ice", GFS_LAKE_ICE_CHOICES[0])
+    if lake_ice not in GFS_LAKE_ICE_CHOICES:
+        raise ValueError(
+            "gfs_lake_ice must be one of "
+            + ", ".join(repr(choice) for choice in GFS_LAKE_ICE_CHOICES))
     water_policy = None
     if "water_temperature_policy" in raw:
         from gpuwm.ingest.water_temperature import (
@@ -1038,7 +1068,9 @@ def build_case_data(raw: dict, *, source: str, base_dir: Path,
         sfcp_to_sfcp=sfcp, co2_vmr=co2, output_title=title,
         output_domain=domain, forcing_interval_s=interval,
         water_temperature_overlay=overlay_path,
-        water_temperature_policy=water_policy,
+        water_temperature_policy=water_policy, gfs_snow_convention=snow_convention,
+        gfs_lake_skin=lake_skin,
+        gfs_lake_ice=lake_ice,
         preprocess_backend=preprocess_backend)
 
 
@@ -1079,6 +1111,77 @@ def preparation_case_policy(data, *, sfcp_to_sfcp=None):
         "water_temperature_policy": resolve_water_temperature_policy(data),
         "water_temperature_overlay": None if overlay is None else str(overlay.resolve()),
     }
+
+
+#: ``gfs_lake_skin`` values; the first is the default.
+GFS_LAKE_SKIN_CHOICES = ("wps", "air_temperature")
+
+#: ``gfs_lake_ice`` values; the first is the default
+#: (gpuwm.ingest.lake_ice.LAKE_ICE_CHOICES).
+GFS_LAKE_ICE_CHOICES = ("observed", "wps")
+
+
+#: The GFS route's preparation keys and their defaults, in policy order.
+GFS_PREPARATION_DEFAULTS = (
+    ("gfs_snow_convention", "wps"),
+    ("gfs_lake_skin", GFS_LAKE_SKIN_CHOICES[0]),
+    ("gfs_lake_ice", GFS_LAKE_ICE_CHOICES[0]),
+)
+
+
+def gfs_preparation_policy(data, ingest=None, *, case_table=None,
+                           source="the experiment config"):
+    """The GFS route's own preparation operands, beside the shared ones.
+
+    Kept out of :func:`preparation_case_policy` on purpose: every route
+    binds that dict into its source identity, so a GFS-only key there
+    would move every ERA5 and HRRR preparation's identity (and miss every
+    prepared cache once) for a choice those routes never make.
+
+    Each key is read from the config's ``[ingest]`` table (``ingest``, the
+    raw TOML table), which every config can carry, and still from
+    ``[case_data]`` (``data``).  A GFS config written by ``gpuwm domain``
+    has no ``[case_data]``, and one cannot be added without the ERA5
+    route's required inputs, so before [ingest] carried them these
+    switches could not be set on the prepared GFS route at all (door item
+    7).  A key declared in both tables with two values is refused: the run
+    would follow one of them and the file would say the other.
+    ``case_table`` is the raw ``[case_data]`` table, which tells a declared
+    key from the dataclass default; without it a non-default value counts
+    as declared.
+    """
+    from gpuwm.ingest.soil_downscale import parse_ingest_table
+
+    declared = ({} if ingest is None
+                else parse_ingest_table(ingest, source=source))
+    policy = {}
+    for key, default in GFS_PREPARATION_DEFAULTS:
+        from_ingest = declared.get(key)
+        from_case = None if data is None else getattr(data, key)
+        case_declared = from_case is not None and (
+            key in case_table if case_table is not None
+            else from_case != default)
+        if (from_ingest is not None and case_declared
+                and from_case != from_ingest):
+            raise ValueError(
+                f"{source} sets {key} twice: [ingest] {key} = "
+                f"{from_ingest!r} and [case_data] {key} = {from_case!r}.  "
+                "Keep one of them ([ingest] is the one every route reads).")
+        policy[key] = (from_ingest if from_ingest is not None else
+                       from_case if from_case is not None else default)
+    return policy
+
+
+def gfs_preparation_policy_from_config(path, data, *, expected_sha256=None):
+    """:func:`gfs_preparation_policy` from the same captured authority bytes."""
+    from gpuwm.config_authority import read_config_authority
+    authority = read_config_authority(path)
+    if expected_sha256 is not None and authority.sha256 != expected_sha256:
+        raise ValueError("GFS preparation experiment authority digest differs from its pin")
+    raw = tomllib.loads(authority.payload.decode("utf-8"))
+    return gfs_preparation_policy(
+        data, raw.get("ingest"), case_table=raw.get("case_data"),
+        source=str(authority.source))
 
 
 def trace_gas_overrides_from_tables(raw: dict, *, source: str, base_dir: Path):
@@ -1136,6 +1239,9 @@ def load_experiment_case_bytes(
         raise TypeError("experiment config payload must be bytes")
     base = Path(base_dir)
     raw = tomllib.load(io.BytesIO(payload))
+    from gpuwm.vertical_contract import validate_config_source_top
+
+    validate_config_source_top(raw, context=source)
     # The whole shape, read before the companion tables are split off:
     # the missing-table refusal reports which tables the file DID carry
     # and which route its [fetch] hints put it on, and neither survives

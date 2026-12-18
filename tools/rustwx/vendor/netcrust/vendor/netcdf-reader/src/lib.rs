@@ -240,6 +240,16 @@ impl NcFile {
         self.format
     }
 
+    /// A classic variable's stored position ([`classic::ClassicFile::extent`]); `None` for
+    /// NetCDF-4, whose values are not one contiguous big-endian run.
+    pub fn classic_extent(&self, name: &str) -> Option<classic::ClassicExtent> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.extent(name).ok(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(_) => None,
+        }
+    }
+
     /// The root group of the file.
     ///
     /// Classic files have a single implicit root group containing all
@@ -391,6 +401,15 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_as_f64(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_as_f64(name),
+        }
+    }
+
+    /// Read exact NC_CHAR bytes, preserving embedded/trailing NUL and non-UTF8.
+    pub fn read_variable_char_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_char_bytes(name),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_char_bytes(name),
         }
     }
 

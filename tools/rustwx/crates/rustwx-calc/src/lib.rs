@@ -1,3 +1,9 @@
+pub mod visibility;
+pub mod surface;
+pub mod mslp_smoothing;
+pub mod snow;
+pub mod ice_accretion;
+pub mod ptype;
 mod derived;
 mod ecape;
 mod error;
@@ -13,6 +19,7 @@ pub use derived::{
     compute_ehi_layers, compute_lapse_rate_0_3km, compute_lapse_rate_700_500, compute_lifted_index,
     compute_mlcape, compute_mlcape_cin, compute_mlcin, compute_mucape, compute_mucape_cin,
     compute_mucin, compute_relative_humidity_from_pressure_temperature_and_mixing_ratio,
+    compute_vpd_from_pressure_temperature_and_mixing_ratio,
     compute_sbcape, compute_sbcape_cin, compute_sbcin, compute_sblcl, compute_shear_01km,
     compute_shear_06km, compute_srh_01km, compute_srh_01km_hemispheric, compute_srh_03km,
     compute_srh_03km_hemispheric, compute_surface_thermo, compute_temperature_advection,
@@ -39,7 +46,7 @@ pub use severe::{
     EffectiveSevereInputs, EffectiveSevereOutputs, EffectiveStpInputs, FixedStpInputs,
     ScpEhiInputs, ScpEhiOutputs, ShipInputs, SupportedSevereFields, TornadicBetaInputs,
     TornadicBetaOutputs, VtpModInputs, WindDiagnosticsBundle, WindGridInputs, compute_bri,
-    compute_cape_cin, compute_cape_cin_triplet, compute_effective_severe, compute_ehi, compute_scp,
+    cin_plane, compute_cape_cin, compute_cape_cin_triplet, compute_effective_severe, compute_ehi, compute_scp,
     compute_scp_effective, compute_scp_ehi, compute_shear, compute_ship, compute_srh,
     compute_srh_hemispheric, compute_stp, compute_stp_effective, compute_stp_fixed,
     compute_supported_severe_fields, compute_supported_severe_fields_hemispheric,
@@ -239,3 +246,10 @@ mod tests {
         assert!(advection.iter().all(|value| value.is_finite()));
     }
 }
+
+pub mod ivt;
+pub mod hubwind;
+pub mod hubwind_cuda;
+pub mod solar;
+pub mod derived_heat;
+pub mod lightning_threat;

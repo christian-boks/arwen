@@ -6,7 +6,7 @@ The breakage each one prevents, named:
    GF's column arrays used to live in the per-thread local frame, and CUDA
    sizes ONE per-context local-memory backing store to the widest frame in
    the context times the card's RESIDENT-THREAD CAPACITY, not times the
-   occupancy the kernel achieves.  MEASURED on node-1 (RTX 5070 Ti, 70 SMs
+   occupancy the kernel achieves.  MEASURED on test host 1 (RTX 5070 Ti, 70 SMs
    x 1,536, sm_120): a 22,416 B frame took 2,200.0 MiB at first launch and
    never gave it back.  Anything that puts a column array back on the stack
    -- a new ``float x[GF_KP]``, a capture sink that stops being null, a
@@ -164,6 +164,10 @@ _KERNEL_DIR = os.path.dirname(_CU)
 #: gf_host_parity.py's own recipe, so this builds what the grader builds.
 _HARNESS_FLAGS = ("-O2", "-std=c++17", "-ffp-contract=off",
                   "-fno-unsafe-math-optimizations", "-shared", "-fPIC")
+# A Windows (MinGW) build links its C++ runtime in: ctypes does not search PATH for a library's
+# dependencies, so gf_host_harness built without these did not load on the hosted Windows runner.
+if os.name == "nt":
+    _HARNESS_FLAGS += ("-static", "-static-libgcc", "-static-libstdc++")
 
 #: A translation unit that compiles anywhere a C++17 toolchain works.  It is
 #: the discriminator this gate turns on: if THIS fails there is no toolchain
@@ -308,6 +312,7 @@ static inline double __dadd_rn(double a, double b) { return a + b; }
 static inline double __dsub_rn(double a, double b) { return a - b; }
 static inline double __dmul_rn(double a, double b) { return a * b; }
 static inline double __ddiv_rn(double a, double b) { return a / b; }
+static inline double __fma_rn(double a, double b, double c) { return std::fma(a, b, c); }
 static inline float __uint_as_float(unsigned int u)
 { float f; std::memcpy(&f, &u, 4); return f; }
 static inline unsigned int __float_as_uint(float f)

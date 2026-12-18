@@ -1,5 +1,6 @@
-//! Ensemble product mathematics: mean, spread, neighbourhood exceedance
-//! probability (NMEP), probability-matched mean, and the missingness
+//! Ensemble product mathematics: mean, spread, member maximum,
+//! neighbourhood exceedance probability (NMEP), probability-matched
+//! mean, and the missingness
 //! bookkeeping every one of them publishes.
 //!
 //! This is a transcription of `gpuwm/da/enprod.py`'s reduction layer, whose
@@ -344,6 +345,27 @@ pub fn ensemble_mean(stack: &MemberStack, policy: NanPolicy) -> Result<Vec<f64>,
     Ok(out)
 }
 
+/// Member maximum at each grid point, under the stated NaN policy.
+///
+/// The "ensemble max" map: the strongest value any member has at each
+/// point (max composite reflectivity, max updraft helicity).  `Mask`
+/// takes the maximum over the finite members only -- an infinity is no
+/// more data here than in the mean -- and leaves a point no member has
+/// NaN, never `-inf` and never zero.
+pub fn ensemble_max(stack: &MemberStack, policy: NanPolicy) -> Result<Vec<f64>, EnsembleError> {
+    stack.gate(policy)?;
+    let mut out = vec![f64::NAN; stack.points()];
+    for (index, slot) in out.iter_mut().enumerate() {
+        for grid in &stack.values {
+            let value = grid[index];
+            if value.is_finite() && (slot.is_nan() || value > *slot) {
+                *slot = value;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Ensemble standard deviation -- the SAMPLE one (`ddof = 1`) by default.
 ///
 /// The ensemble is a sample from the forecast distribution, not the
@@ -513,6 +535,28 @@ pub fn neighborhood_max(
         }
     }
     Ok(out)
+}
+
+/// Strict below-threshold probability. Missing members mask the cell instead
+/// of silently shrinking the roster. A neighborhood is a per-member minimum.
+pub fn below_threshold_probability(
+    stack: &MemberStack,
+    threshold: f64,
+    radius_cells: f64,
+    policy: NanPolicy,
+) -> Result<Vec<f64>, EnsembleError> {
+    let negative = MemberStack::new(
+        stack.ny, stack.nx,
+        stack.numbers.iter().copied().zip(stack.values.iter()
+            .map(|v| v.iter().map(|x| -x).collect())).collect(),
+    )?;
+    let mut result = exceedance_probability(&negative, -threshold, radius_cells, policy)?;
+    for (i, v) in result.iter_mut().enumerate() {
+        if stack.values.iter().any(|grid| !grid[i].is_finite()) {
+            *v = f64::NAN;
+        }
+    }
+    Ok(result)
 }
 
 /// Fraction of members exceeding `threshold`; strictly greater.
@@ -788,6 +832,29 @@ mod tests {
         assert!(report.caption().unwrap().contains("1 point(s) blank"));
     }
 
+    // ---- max ---------------------------------------------------------
+
+    #[test]
+    fn the_max_skips_a_nan_member_and_leaves_an_empty_point_nan() {
+        // Member 2 is missing at point 0 and member 3 is +Inf there; the
+        // max is the finite members' max, not NaN and not infinity.
+        let probe = stack(
+            1,
+            3,
+            &[
+                &[10.0, -5.0, f64::NAN],
+                &[f64::NAN, -2.0, f64::NAN],
+                &[f64::INFINITY, -7.0, f64::NAN],
+            ],
+        );
+        let max = ensemble_max(&probe, NanPolicy::Mask).unwrap();
+        assert_eq!(max[0], 10.0);
+        assert_eq!(max[1], -2.0, "an all-negative point keeps its sign");
+        assert!(max[2].is_nan(), "a point no member has is NaN");
+        let refused = ensemble_max(&probe, NanPolicy::Refuse).unwrap_err();
+        assert!(matches!(refused, EnsembleError::Refused(_)), "{refused}");
+    }
+
     // ---- spread ------------------------------------------------------
 
     #[test]
@@ -1041,4 +1108,16 @@ mod tests {
         assert!((levels[0] - 0.1).abs() < 1e-12);
         assert!((levels[9] - 1.0).abs() < 1e-12);
     }
+}
+
+#[cfg(test)] mod visibility_probability_tests {
+ use super::*;
+ #[test] fn strict_below_uses_complete_roster() {
+  let s=MemberStack::new(1,3,vec![(1,vec![399.0,1000.0,f64::NAN]),(2,vec![400.0,999.0,0.0])]).unwrap();
+  let p=below_threshold_probability(&s,400.0,0.0,NanPolicy::Mask).unwrap();
+  assert_eq!(&p[..2],&[0.5,0.0]); assert!(p[2].is_nan());
+  let p=below_threshold_probability(&s,1000.0,0.0,NanPolicy::Mask).unwrap();
+  assert_eq!(&p[..2],&[1.0,0.5]); assert!(p[2].is_nan());
+  assert!(below_threshold_probability(&s,1000.0,0.0,NanPolicy::Refuse).is_err());
+ }
 }

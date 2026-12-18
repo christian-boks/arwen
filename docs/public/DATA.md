@@ -8,7 +8,7 @@ geography tree `gpuwm fetch-geog` downloads and stages. `gpuwm fetch
 | | sources |
 |---|---|
 | hand-written transports (this page, in detail) | `gfs`, `gdas`, `hrrr`, `era5` |
-| [packaged route table](#every-other-source-the-packaged-route-table) | `hrrr-prs`, `hrrr-native`, `rap`, `rap-native`, `rrfs`, `rrfs-ens`, `gefs`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps` |
+| [packaged route table](#every-other-source-the-packaged-route-table) | `hrrr-prs`, `hrrr-native`, `rap`, `rap13`, `rap-native`, `rap-native-na`, `rrfs`, `rrfs-ens`, `gefs`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps` |
 | native CF subset (NOAA PSL THREDDS, annual per-variable files, 1836 to 2015) | `20crv3-cf` |
 | refused by name, with a remedy | `era5-l137`, `20crv3`, `mapped` -- no bytes at a path a fetch can resolve; the refusal prints the `gpuwm prep` line that runs on a folder you fill (`--source-root DIR`), or for `mapped` on your own mapping (see [SOURCES.md](SOURCES.md#sources-with-no-fetch-door)) |
 
@@ -463,7 +463,9 @@ every row. Adding a model's front door is a row in that file.
 # one command per source; --cycle is explicit (these producers' lags
 # differ by hours, so there is no accurate 'latest' to resolve)
 gpuwm fetch --source rap      --cycle 2026-08-16T00 --hours 6 --out data/rap
+gpuwm fetch --source rap13    --cycle 2026-12-14T18 --hours 6 --out data/rap13
 gpuwm fetch --source rap-native --cycle 2026-10-02T18 --hours 3 --cadence 3 --out data/rap-native
+gpuwm fetch --source nam218   --cycle 2021-12-10T18 --hours 12 --out data/nam218
 gpuwm fetch --source hrrr-native --cycle 2026-10-02T18 --hours 0 --out data/hrrr-native
 gpuwm fetch --source icon-eu  --cycle 2026-08-17T12 --hours 6 --out data/icon
 gpuwm fetch --source icon-d2  --cycle 2026-09-27T12 --hours 3 --out data/icon-d2
@@ -673,9 +675,10 @@ on a 700 MB object:
 - **A cross-process NOMADS rate governor.** A lock file and shared
   state enforce a 2.5-second minimum gap between NOMADS requests and a
   node-wide cooldown when NOMADS' over-rate-limit response is
-  recognised -- shared across *every* process on the machine that uses
-  it, so two concurrent fetches cooperate instead of racing each other
-  into an IP block.
+  recognised -- shared across *every* process of one account on the
+  machine that uses it, so two concurrent fetches cooperate instead of
+  racing each other into an IP block (several accounts: see "A host
+  shared by several accounts").
 - **A disk cache** keyed by URL and byte range, so a re-run or an
   overlapping window re-reads bytes instead of re-downloading them
   (`--cache-dir`).
@@ -883,27 +886,36 @@ Details: [PHYSICS.md](PHYSICS.md#which-suites-each-data-route-can-actually-prepa
 ## Static geography (WPS_GEOG)
 
 Terrain, land use, soil texture, vegetation fraction, LAI, albedo,
-snow albedo, and deep-soil temperature come from the standard NCAR WPS
+snow albedo, and deep-soil temperature come from the NCAR WPS
 geographical dataset -- nine dataset directories the WRF static builder
-opens (global coverage, so any domain works), plus the Noah-MP soil
-archive `gpuwm mesh` needs for the static half of its pair. One command
-downloads and stages all of it:
+opens (global coverage, so any domain works), plus the land-use
+datasets `gpuwm mesh` needs for the static half of its pair. The
+default set carries only permissively licensed sources: soil categories
+are the SoilGrids250m tiles (CC BY 4.0) WPS selects with `soilgrids`,
+and deep-soil temperature is built on your machine from the ERA5
+climatology (Licence to Use Copernicus Products). WPS's own defaults for
+those two fields, and the BNU soil pair, are held out for their licences
+(see *Provenance and attribution* below). One command downloads and stages all of it:
 
 ```bash
 gpuwm fetch-geog
 ```
 
-- Stages into `$GPUWM_CASE_DATA_ROOT/WPS_GEOG` (exactly the tree
-  `gpuwm doctor` checks and wizard configs reference); `--root DIR`
-  overrides. With the variable unset, the root defaults to
+- Stages into `$GPUWM_WPS_GEOG` when it is set, otherwise
+  `$GPUWM_CASE_DATA_ROOT/WPS_GEOG` (exactly the tree `gpuwm doctor`
+  checks and wizard configs reference); `--root DIR` overrides. With
+  neither variable set, the root defaults to
   `~/Downloads` on Windows and to the XDG data directory
   (`$XDG_DATA_HOME/gpuwm`, usually `~/.local/share/gpuwm`) everywhere
   else.
-- **Size:** ~2.2 GB download, ~30 GB unpacked for the default set.
-  `--datasets wrf` stages the nine the WRF static builder opens
-  (~1.3 GB download, ~17 GB unpacked) and skips the Noah-MP soil
-  archive only `gpuwm mesh` reads; `--datasets mesh` narrows the other
-  way. `--list` previews the per-dataset table (and what is already
+- **Size:** ~2.7 GB download, ~32 GB unpacked for the default set.
+  `--datasets wrf` stages what a regional forecast reads (~2.6 GB
+  download, ~28 GB unpacked) and leaves out the other six default
+  datasets (~4 GB unpacked): the two land-use archives only `gpuwm mesh`
+  reads, and the lake-depth and orographic-drag sets that a
+  namelist option selects; `--datasets mesh` narrows the other way. Both
+  include the `soilgrids` archive (864 MB, ~13 GB unpacked), which
+  holds the default soil categories. `--list` previews the per-dataset table (and what is already
   staged) without touching the network; `--datasets NAME,NAME` stages
   an explicit subset.
 - **Resumable and idempotent:** an interrupted download resumes from
@@ -914,6 +926,17 @@ gpuwm fetch-geog
   WPS `index` file (the same bar `gpuwm doctor` applies), and a local
   `geog-fetch-manifest.json` records the observed hashes for future
   re-verification.
+- **Built, not downloaded: deep-soil temperature.** `soiltemp_era5_1deg`
+  is produced by the native reader (`rw_zarr soiltemp-climatology`) from
+  WeatherBench 2's public copy of the ERA5 1990-2019 hourly climatology
+  on Google Cloud (keyless; it reads 459 MB and took 8 s on a rented
+  box): the annual mean of 2 m temperature over every hour and day,
+  reduced to sea level with the 0.0065 K/m lapse rate that
+  TMN = SOILTEMP - 0.0065 x HGT undoes, averaged onto 1-degree cells
+  area-conservatively over land only. It has `soiltemp_1deg`'s exact
+  layout (same index keys, tiles, units, 0 = ocean), so every reader of
+  that dataset reads it unchanged. Its `PROVENANCE.json` carries the
+  request, the receipt, the tile hashes and the Copernicus attribution.
 
 Two hosts serve byte-identical archives:
 
@@ -951,31 +974,35 @@ tarballs under `https://www2.mmm.ucar.edu/wrf/src/wps_files/`:
 |---|---|---|
 | `topo_gmted2010_30s` | `topo_gmted2010_30s.tar.bz2` | 174 MiB |
 | `modis_landuse_20class_30s_with_lakes` | `modis_landuse_20class_30s_with_lakes.tar.bz2` | 31 MiB |
-| `soiltype_top_30s` | `soiltype_top_30s.tar.bz2` | 1.6 MiB |
-| `soiltype_bot_30s` | `soiltype_bot_30s.tar.bz2` | 1.8 MiB |
 | `greenfrac_fpar_modis` | `greenfrac_fpar_modis.tar.bz2` | 945 MiB |
 | `lai_modis_10m` | `lai_modis_10m.tar.bz2` | 2.5 MiB |
 | `albedo_modis` | `albedo_modis.tar.bz2` | 74 MiB |
 | `maxsnowalb_modis` | `maxsnowalb_modis.tar.bz2` | 4.2 MiB |
-| `soiltemp_1deg` | `soiltemp_1deg.tar.bz2` | 30 KiB |
-| `soilgrids` (`gpuwm mesh` only) | `soilgrids.tar.bz2` | 824 MiB |
+| `soilgrids` | `soilgrids.tar.bz2` | 824 MiB |
+| `soiltemp_era5_1deg` | none: built by `gpuwm fetch-geog --datasets soiltemp_era5_1deg` | 459 MB read |
 
-`soilgrids` is the Noah-MP soil archive. Unlike the nine it holds
-seven dataset directories under one parent -- `soilcomp`,
-`texture_top`, `texture_bot` and `texture_layer1` through
-`texture_layer4` -- each with its own WPS `index`. The MPAS static
-builder reads `soilcomp` and the four texture layers and cannot write
-its 82-variable static without them, so it is **required for the
-`gpuwm mesh` door** and part of the default `fetch-geog` set (~13 GB
-unpacked). The WRF static builder opens none of them: a WRF-only
-install can skip it with `gpuwm fetch-geog --datasets wrf`, and
-`gpuwm doctor`'s WRF verdict does not call such a tree incomplete.
-Doctor reports a second, mesh-scoped verdict over the same tree, which
-fails the exit code only on a box where `rw_mpas_static` is installed
-and its geography is not. Its pin was computed the same way as the
-others, from a TLS download from UCAR on 2026-08-23. NCAR's
-mandatory-fields bundle does not carry it, so `--bundle` refuses it
-and the per-dataset route is the only one.
+`soilgrids` holds seven dataset directories under one parent --
+`soilcomp`, `texture_top`, `texture_bot` and `texture_layer1` through
+`texture_layer4` -- each with its own WPS `index`. The WRF static
+builder's default soil categories are `texture_top` and `texture_bot`
+(the same 16 categories, water 14, and tile layout as WPS's
+`soiltype_*_30s`), and the MPAS static builder reads `texture_top`,
+`soilcomp` and the four texture layers, so it is **required by both
+doors** and part of the default `fetch-geog` set (~13 GB unpacked). Its
+pin was computed the same way as the others, from a TLS download from
+UCAR on 2026-08-23. NCAR's mandatory-fields bundle does not carry it,
+so `--bundle` refuses it and the per-dataset route is the only one.
+
+**Held out of the default set.** WPS's own soil-category tiles
+(`soiltype_top_30s`, `soiltype_bot_30s`, 1.6 and 1.8 MiB) and
+deep-soil temperature (`soiltemp_1deg`, 30 KiB) do not clear the
+licence bar (next section). They stay selectable by name and are
+fetched from NCAR, never the mirror: `gpuwm fetch-geog --datasets
+soiltype_top_30s,soiltype_bot_30s,soiltemp_1deg`, then
+`geog_data_res = '30s'` (soil) or `'islscp_soiltemp'` (deep-soil
+temperature) for the WRF builder, and `--soilcat-data STATSGO` /
+`--soiltemp-data ISLSCP` for `rw_mpas_static`. Whenever one is staged
+or read, the line naming its terms is printed.
 
 Untar each into one root so the directories sit side by side
 (each tarball already contains its directory), then point
@@ -987,25 +1014,44 @@ directory must contain its WPS `index` file.
 
 The WPS geographical datasets are assembled and distributed by
 NCAR/UCAR for the WRF ecosystem (no license or citation text is
-attached to the download page). Underlying sources:
+attached to the download page). Every dataset in the default set has a
+permissive source; a source that is not permissive, or whose licence no
+one states, is said so here and held out of the default set. Underlying
+sources and licences:
 
-| dataset | contents | ultimate source |
-|---|---|---|
-| `topo_gmted2010_30s` | 30-arc-sec terrain elevation | USGS/NGA GMTED2010 (Danielson & Gesch 2011, USGS OFR 2011-1073); U.S. public domain |
-| `modis_landuse_20class_30s_with_lakes` | Noah-modified 20-category IGBP land use + inland lakes | NASA MODIS (MCD12Q1-derived); NASA data are free and open |
-| `soiltype_top_30s`, `soiltype_bot_30s` | 16-category top-/bottom-layer soil texture | STATSGO inside CONUS (USDA NRCS, public domain) + the FAO-UNESCO Soil Map of the World (FAO Digital Soil Map of the World) elsewhere; FAO applies CC BY 4.0 to its datasets unless their metadata says otherwise, and the DSMW catalogue record states no licence |
-| `greenfrac_fpar_modis` | monthly green-vegetation-fraction climatology | NASA MODIS FPAR |
-| `lai_modis_10m` | monthly leaf-area-index climatology (10 arc-min) | NASA MODIS |
-| `albedo_modis` | monthly surface albedo climatology | NASA MODIS |
-| `maxsnowalb_modis` | maximum snow albedo | MODIS-derived (Barlage et al. 2005) |
-| `soiltemp_1deg` | 1-degree annual-mean deep-soil temperature | climatology distributed with WPS; NCAR's pages do not state the ultimate source |
-| `soilgrids` (seven directories) | Noah-MP soil composition and four-layer texture | ISRIC -- World Soil Information, SoilGrids250m (Hengl et al. 2017, PLOS ONE 12(2): e0169748), from whose 2017 texture classes NCAR generated the WPS tiles; CC BY 4.0 (ISRIC's terms for SoilGrids products since 2019), attribution required |
+| dataset | contents | ultimate source and licence | default set |
+|---|---|---|---|
+| `topo_gmted2010_30s` | 30-arc-sec terrain elevation | USGS/NGA GMTED2010 (Danielson & Gesch 2011, USGS OFR 2011-1073); U.S. public domain | yes |
+| `modis_landuse_20class_30s_with_lakes` | Noah-modified 20-category IGBP land use + inland lakes | NASA MODIS (MCD12Q1-derived); NASA data are free and open | yes |
+| `greenfrac_fpar_modis` | monthly green-vegetation-fraction climatology | NASA MODIS FPAR | yes |
+| `lai_modis_10m` | monthly leaf-area-index climatology (10 arc-min) | NASA MODIS | yes |
+| `albedo_modis` | monthly surface albedo climatology | NASA MODIS | yes |
+| `maxsnowalb_modis` | maximum snow albedo | MODIS-derived (Barlage et al. 2005) | yes |
+| `soilgrids` (seven directories; `texture_top` and `texture_bot` are the default soil categories) | 16-category top-/bottom-layer soil texture, Noah-MP soil composition and four-layer texture | ISRIC -- World Soil Information, SoilGrids250m (Hengl et al. 2017, PLOS ONE 12(2): e0169748), from whose 2017 texture classes NCAR generated the WPS tiles; CC BY 4.0 (ISRIC's terms for SoilGrids products since 2019), attribution required | yes |
+| `soiltemp_era5_1deg` | 1-degree annual-mean deep-soil temperature (2 m temperature reduced to sea level) | ERA5 (Hersbach et al. 2020, doi:10.1002/qj.3803), 1990-2019 hourly climatology as published by WeatherBench 2 (Rasp et al. 2024, doi:10.1029/2023MS004019), built locally by `gpuwm fetch-geog`; Licence to Use Copernicus Products (<https://cds.climate.copernicus.eu/api/v2/terms/static/licence-to-use-copernicus-products.pdf>): free, worldwide, commercial use allowed, attribution required | yes |
+| `soiltype_top_30s`, `soiltype_bot_30s` | 16-category top-/bottom-layer soil texture (WPS's default) | STATSGO inside CONUS (USDA NRCS, public domain) + the FAO-UNESCO Digital Soil Map of the World elsewhere. The DSMW's own notes (Version 3.6, Jan 2003, <https://swat.tamu.edu/media/116411/notes.txt>) say "(C) FAO/UNESCO, 1995 All rights reserved worldwide", "All proprietary rights ... shall remain the property of FAO" and "The user shall not reproduce for the benefit of third parties the data", with permission required from FAO's Publications Division. **Not permissive.** | no: by name only (`30s`, `--soilcat-data STATSGO`) |
+| `soiltemp_1deg` | 1-degree annual-mean deep-soil temperature (WPS's default) | The Noah-MP TBOT READ_ME (<https://ral.ucar.edu/sites/default/files/public/product-tool/noah-multiparameterization-land-surface-model-noah-mp-lsm/tbot/READ_ME>): 1-degree annual-mean 2 m air temperature from ISLSCP-I (ECMWF 1987-88 analyses, adjusted to 1000 mb). The ISLSCP-I Vol. 4 record at CEDA (<https://catalogue.ceda.ac.uk/uuid/b9c3effaab9fe9a2206b58af500f157d>) states Permitted Use "Unstated" and links a missing licence file; NCAR states none. **Licence unclear, so not cleared.** | no: by name only (`islscp_soiltemp`, `--soiltemp-data ISLSCP`) |
+| `bnu_soiltype_top`, `bnu_soiltype_bot` | 16-category top-/bottom-layer soil texture, the one HRRR's soil moisture is made on | NCAR lists both with no source, citation or terms. The likely origin is Beijing Normal University's Global Soil Dataset for Earth System Modeling (<http://globalchange.bnu.edu.cn/research/soilw>; Shangguan et al. 2014, doi:10.1002/2013MS000293), which asks for acknowledgement, states no licence, and is built partly on the FAO-UNESCO Soil Map of the World. **Licence unclear, so not cleared.** | no: by name only (`bnu_soil_30s`). An HRRR start off HRRR's own grid reads the pair where the geography tree holds it; elsewhere it builds on SoilGrids and prints one line with the command that fetches the pair |
 
 If you publish work built on these fields, credit NCAR/UCAR's WPS
-geographical data distribution and the underlying providers (USGS for
-GMTED2010; NASA for the MODIS-derived fields; FAO and UNESCO for the
-soil texture outside the United States; ISRIC for SoilGrids250m, whose
-CC BY 4.0 licence makes that credit a condition of reuse).
+geographical data distribution and the underlying providers: USGS for
+GMTED2010; NASA for the MODIS-derived fields; ISRIC for SoilGrids250m,
+whose CC BY 4.0 licence makes that credit a condition of reuse; and, for
+the deep-soil temperature, "Contains modified Copernicus Climate Change
+Service information (ERA5); neither the European Commission nor ECMWF is
+responsible for any use of this information", which the Copernicus
+licence requires. A run that opts into a held-out dataset should also
+credit FAO/UNESCO, ISLSCP-I or Shangguan et al. (2014), and is bound by
+their terms.
+
+Against the held-out WPS field, the ERA5 deep-soil temperature is 1.9 K
+warmer on average over common land cells (median 1.8 K, 5th to 95th
+percentile -0.6 to +4.8 K). The largest differences are over high
+terrain, where ISLSCP-I's 1000 mb adjustment and ERA5's sea-level
+reduction part ways (+8.9 K at 30.5 N 85.5 E on the Tibetan Plateau,
++0.7 K at 38.5 N 98.5 W in Kansas). It also marks 27,542 land cells to
+ISLSCP-I's 21,656: every cell ISLSCP-I has, plus small islands and
+coasts.
 
 `gpuwm check` verifies the exact tiles your footprint intersects
 (presence and hashes) before anything expensive runs. Static fields
@@ -1063,15 +1109,90 @@ $GPUWM_CASE_DATA_ROOT/
 
 `gpuwm doctor` checks this layout and says exactly what is missing.
 
+## A host shared by several accounts
+
+Each account that runs gpuwm on one host keeps its own fetch locks; the
+bridges, the case data and the card locks can be shared.
+
+- **Fetch locks.** A fetch takes a lock on its output folder before it
+  writes. The lock files live in a folder of the account's own,
+  `<tmp>/gpuwm-<uid>/locks` (`%LOCALAPPDATA%\gpuwm\locks` on Windows),
+  so each account fetching into its own folders needs nothing set.
+  `GPUWM_FETCH_LOCK_ROOT` moves that folder.
+- **One output folder for several accounts** (Linux). The accounts must
+  be able to write each other's files there, and their fetches must take
+  their locks in one folder, so that each waits for the other. Give them
+  one group, make the folders group-owned and setgid, and fetch with
+  `umask 002`:
+
+  ```bash
+  # once, as an administrator (here for the accounts alice and bob)
+  sudo groupadd weather
+  sudo usermod -aG weather alice
+  sudo usermod -aG weather bob       # each account logs in again after this
+  sudo install -d -g weather -m 2775 /srv/shared /srv/shared/locks
+  # every account, in the shell it fetches from
+  umask 002
+  export GPUWM_FETCH_LOCK_ROOT=/srv/shared/locks
+  gpuwm fetch --source gfs --cycle latest --hours 3 --area 25,-110,45,-85 --p-top-pa 5000 --out /srv/shared/gfs-latest
+  ```
+
+  A lock file gpuwm creates in a folder named by `GPUWM_FETCH_LOCK_ROOT`
+  can be written by every account. A fetch into a folder the account
+  cannot write is refused, with this remedy, before anything downloads.
+- **Bridges.** `gpuwm fetch-bridges` stages into `~/.gpuwm/bridges`.
+  `GPUWM_BRIDGE_DIR` moves that folder, so one account stages the bridges
+  once and every account reads them:
+
+  ```bash
+  GPUWM_BRIDGE_DIR=/srv/gpuwm/bridges gpuwm fetch-bridges   # one account, once
+  export GPUWM_BRIDGE_DIR=/srv/gpuwm/bridges                # every account
+  gpuwm doctor --explain        # the staged bridge estate line names the folder in use
+  ```
+
+  The folder must be readable by every account (`chmod -R a+rX`).
+- **Case data.** `GPUWM_CASE_DATA_ROOT` (above) points every account at
+  one geography and data tree.
+- **Geography.** `GPUWM_WPS_GEOG` points every account at one WPS_GEOG
+  archive (about 32 GB on disk), for `gpuwm fetch-geog` and every command
+  that reads it. One account stages it once; the others then find it
+  complete and fetch nothing:
+
+  ```bash
+  GPUWM_WPS_GEOG=/srv/gpuwm/WPS_GEOG gpuwm fetch-geog   # one account, once
+  export GPUWM_WPS_GEOG=/srv/gpuwm/WPS_GEOG             # every account
+  gpuwm fetch-geog --list       # every dataset reads as staged; nothing to download
+  ```
+
+  The folder must be readable by every account (`chmod -R a+rX`). An
+  account that cannot write it is told which datasets are missing and
+  who can stage them, before anything downloads.
+- **Card locks.** `gpuwm run`, `gpuwm multi-run` and `gpuwm stream` take
+  a card lock, which keeps their runs, of any account, off one card. Card
+  locks share one folder per machine, `<tmp>/gpuwm/locks`, which gpuwm
+  makes writable by every account (mode 1777). `GPUWM_GPU_LOCK_ROOT`
+  moves it; every account must then name the same folder.
+  `gpuwm go` with a forecast config takes no card lock: it checks the
+  card's free memory when it starts, so two large runs started together
+  on one card can both pass that check and then run out of card memory.
+  Start the second once the first has finished, or give each run its own
+  card (`CUDA_VISIBLE_DEVICES`).
+- **NOMADS pacing.** The NOMADS rate governor (above) keeps its state in
+  a folder of the account's own, `<tmp>/rustwx-nomads-<uid>`, and paces
+  the fetches of one account. It is not shared between accounts: on a
+  host shared by several accounts, the gap between one account's NOMADS
+  requests and another's is not enforced, and one account's lock cannot
+  stop another account's fetch.
+
 ## Disk budget summary
 
 | item | size | when |
 |---|---|---|
-| WPS_GEOG static tree (`gpuwm fetch-geog`) | ~2.2 GB download, ~30 GB unpacked; `--datasets wrf` skips the mesh-only soil archive for ~1.3 GB download, ~17 GB unpacked | once |
+| WPS_GEOG static tree (`gpuwm fetch-geog`) | ~2.7 GB download, ~32 GB unpacked; `--datasets wrf` stages ~2.6 GB download, ~28 GB unpacked and leaves out the other six default datasets (~4 GB unpacked) | once |
 | CGLC-MODIS-LCZ land cover (`[static.highres]`, default) | 2.28 GB | once per `cache_root` |
 | GFS subsets | ~3.3 KB/deg2/h (e.g. ~3 MB/h at 30x30 deg) | per case |
-| HRRR, default whole files | ~1.1 GB/h (~21 GB for f00..f18) -- `wrfnat` 704 MB + `wrfprs` 427 MB, measured | per case |
-| HRRR, `--mode idx-subset` | ~0.44 GB/h (~8.4 GB for f00..f18), measured; saves bandwidth, costs wall clock | per case |
+| HRRR, `--mode full-file` | ~1.1 GB/h (~21 GB for f00..f18) -- `wrfnat` 704 MB + `wrfprs` 427 MB, measured | per case |
+| HRRR, the default record subset | ~0.5 GB/h (~9.5 GB for f00..f18), measured. HRRR's own vertical velocity and cloud, ice and rain numbers are 8 to 10 % of an analysis hour and about 16 % of a forecast hour; `--native-extras none` leaves them out, and a start from that has no vertical motion and no numbers | per case |
 | ERA5 retrieval | tens of MB per valid time (regional box) | per case |
 | Output frames (`wrfout`) | grid-dependent; ~198 MB/frame on a 250x200x49 domain; 20.1 GB for the four-domain 6 h reference run | per run |
 | Restart checkpoints | ~5.7 GB per four-domain checkpoint on the reference case | per `restart_interval_s` |

@@ -58,12 +58,29 @@ def _fit(row, restart_interval_s=0.0):
     fit carries the row's physics suite and each grid's spacing and cumulus switch.
     """
     return {"domains": [{"nx": d["nx"], "ny": d["ny"], "nz": d["nz"], "dx_km": d["dx_km"],
-                         "cu_physics": d["cu_physics"]} for d in row["domains"]],
+                         "cu_physics": d["cu_physics"], "parent_id": d.get("parent_id")}
+                        for d in row["domains"]],
             "physics": row["physics"]["profile"],
+            # The source's recipe settings change the history inventory (HRRR's alb_sol = 1).
+            "source": row["source"],
             "restart_interval_s": restart_interval_s, "fetch": None, "chain": None}
 
 
+def _priced_from_the_renderers_catalog(design):
+    """The shipped rows were priced with the renderer's picture catalog (9e9bc2a0ec); without a usable
+    rw_wrfbatch the projection prices pictures from the measured fallback table instead, so a row's saved
+    total cannot match and the comparison would report a disk figure as wrong.  THE BREAKAGE THIS
+    PREVENTS: on the public Windows cpu job (no renderer built) and on a box whose staged renderer failed
+    its contract check, both tests below read 25.5 saved against 16.1 GiB computed for
+    tc-2004086s29318 and named the recipe data, not the missing renderer."""
+    try:
+        design.require_renderer_catalog()
+    except SystemExit as refusal:
+        pytest.fail(f"needs the rw_wrfbatch renderer's picture catalog, which is not usable here: {refusal}")
+
+
 def test_the_designer_projects_every_shipped_row_with_its_pictures(design):
+    _priced_from_the_renderers_catalog(design)
     rows = list(_shipped_rows())
     assert rows
     for name, row in rows:
@@ -79,6 +96,19 @@ def test_the_designer_projects_every_shipped_row_with_its_pictures(design):
             (name, row["card_gb"])
 
 
+def test_recipe_figures_are_not_written_without_the_renderers_catalog(design, monkeypatch):
+    """The 3.0.8 regeneration ran where no renderer was built: every row's pictures came from the
+    measured fallback table, under half of what a page run draws, and both tests above went red only on
+    a machine that had one."""
+    from gpuwm import runplan as plan_module
+    monkeypatch.setattr(plan_module, "render_catalog", lambda: {"products": []})
+    with pytest.raises(SystemExit, match="renderer's picture catalog"):
+        design.require_renderer_catalog()
+    monkeypatch.setattr(plan_module, "render_catalog",
+                        lambda: {"local_run": {"products": [{"name": "t2m", "kind": "surface"}]}})
+    design.require_renderer_catalog()
+
+
 def _page_plan(route, run_dir):
     """The run-plan the page writes when a recipe row is pressed (gpuwm/gui/api.py)."""
     if route == "experiment":
@@ -90,6 +120,7 @@ def _page_plan(route, run_dir):
 
 def test_saved_recipe_totals_match_the_current_picture_allowance(design):
     """The event-page disk check reads these totals before run-plan starts."""
+    _priced_from_the_renderers_catalog(design)
     for name, row in _shipped_rows():
         out = row["output"]
         p = design.projection(_fit(row, restart_interval_s=3600), row["length_h"] * 3600,
@@ -97,6 +128,7 @@ def test_saved_recipe_totals_match_the_current_picture_allowance(design):
         total = p["total_bytes"] + row["download"]["bytes"] + row["download"]["preparation_bytes"]
         # Both the saved total and its picture-only update round to 0.1 GiB.
         assert abs(row["disk_gib"] - total / GIB) <= 0.1, (name, row["card_gb"])
+        assert total <= row["disk_budget_gib"] * GIB, (name, row["card_gb"])
 
 
 @pytest.mark.parametrize("route", ["prepared", "experiment"])
@@ -134,8 +166,10 @@ def test_the_designer_prices_each_grid_s_physics_and_refuses_a_bare_grid(design)
     with pytest.raises(TypeError, match="resolved RunConfig"):
         disk_budget.history_frame_bytes(SimpleNamespace(nx=552, ny=552, nz=49))
     # The measured 250 m child of tests/test_downscale_checkpoint_disk.py wrote 1.2 GB a frame
-    # on this grid; the dry pricing said 0.50 GB.
-    assert 1.15e9 < disk_budget.history_frame_bytes(run) < 1.3e9
+    # on this grid; the dry pricing said 0.50 GB.  Since the writer carries WRF's radiation
+    # accumulations and COSZEN (integrate/2.9.1 07da44ca29a, forward-merged at 5c66532fadc,
+    # 41 more surface words) the same frame prices 1.55 GB; a dry frame is still under half.
+    assert 1.45e9 < disk_budget.history_frame_bytes(run) < 1.65e9
 
 
 def _calls_without_render(path: Path):
@@ -177,3 +211,38 @@ def test_every_caller_in_the_engine_and_its_tools_passes_the_render_choice():
                 missing.extend(f"{name}:{line}" for line in _calls_without_render(path))
     assert {"gpuwm/runplan.py", "tools/wiki_seed/design_recipes.py"} <= callers
     assert missing == []
+
+
+def test_event_recipe_note_uses_the_local_run_catalog(design):
+    note = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("## 3.0.15", 1)[1]
+    note = note.split("## ", 1)[0].split("The event recipes", 1)[1].split("\n- ", 1)[0]
+    # A particular history file can add its own generic two-dimensional rows.
+    # The designer asks for the local run products before any such file exists.
+    assert "local run" in note
+    assert not re.search(r"\d+-map catalog", note)
+    assert f"of {len(list(_shipped_rows()))} " in note
+    # The catalog half needs a usable rw_wrfbatch. Where none is built (the public Windows cpu job), the two
+    # pricing tests above already refuse by name (stage1_windows_known.txt lists them); this one checks the note
+    # and stops there. THE BREAKAGE THIS PREVENTS: the 3.0.15 cut's emulated Windows cpu partition went red here.
+    try:
+        design.require_renderer_catalog()
+    except SystemExit as refusal:
+        pytest.skip(f"the note is checked; the catalog half needs the rw_wrfbatch renderer: {refusal}")
+    catalog = runplan.render_catalog()
+    assert catalog["local_run"]["products"]
+
+
+def test_saved_domain_intents_write_at_the_intervals_used_for_disk():
+    """Repricing a layout must change the plan as well as the storage estimate."""
+    rows = [(name, row) for name, row in _shipped_rows() if row["door"] == "domain"]
+    assert rows
+    differences = []
+    for name, row in rows:
+        intent = row["intent"]
+        expected = {"history_interval_s": row["output"]["history_interval_s"]}
+        if intent.get("chain"):
+            expected["nest_history_interval_s"] = row["output"]["nest_history_interval_s"]
+        requested = {k: intent[k] for k in ("history_interval_s", "nest_history_interval_s") if k in intent}
+        if requested != expected:
+            differences.append((name, row["card_gb"], requested, expected))
+    assert not differences, differences

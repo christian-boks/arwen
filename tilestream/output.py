@@ -175,12 +175,14 @@ from __future__ import annotations
 import queue
 import threading
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 
+from gpuwm.core.lake import LAKE_HISTORY as _LAKE_HISTORY
+from gpuwm.io.history_layout import THOMPSON_HAIL_SIZE_DIAGNOSTICS
 from gpuwm.state_serialization_contract import STATE_SETUP_ARRAYS
 
 from tilestream import physics_inventory as physinv
@@ -235,12 +237,36 @@ _DERIVED_RULES = {
     "FMOIST_LASTTIME": "fire clock moisture_lasttime",
     "FMOIST_NEXTTIME": "fire clock moisture_nexttime",
     "T": "(thb + thp) - 300",
+    "THM": "(thb + thp) - 300 (USE_THETA_M=0: the T record's words)",
     "P": "p - pb",
     "PB": "broadcast(pb)",
     "PHB": "broadcast(phb)",
     "PSFC": "z-extrapolated p (physics-free states only)",
     "P_TOP": "setup scalar",
+    # The coupled ocean's history rows publish the live diagnostic masked to
+    # NaN off the open ocean (gpuwm.core.surface_ocean.ocean_history_diagnostic),
+    # a fresh array that no carrier identity can match.  Named breakage: every
+    # streamed or store-direct run with an ocean (PWP, then the 48 h+ default)
+    # refused its first frame with ShortFrameRefused(['OCEAN_SST',
+    # 'OCEAN_SST_CHANGE']) (full-CONUS HRRR 48 h on 2026-10-21).
+    "OCEAN_SST": "fields/ocean_sst where xland > 1.5 and lakemask < 0.5, else NaN",
+    "OCEAN_SST_CHANGE": "fields/ocean_sst_change where xland > 1.5 and lakemask < 0.5, else NaN",
+    # The lake columns' history rows (sf_lake_physics = 1) are reductions of
+    # the lake carriers, built fresh at each frame by
+    # gpuwm.core.lake.lake_history_fields, so no carrier identity can match
+    # them either.  Named breakage: every [devices] split of a lake domain,
+    # the wheel's own HRRR recipe included, refused its first frame with
+    # ShortFrameRefused(['LAKE_ICEFRAC', ..., 'SNOWDP2D']) from 3.0.8, when
+    # the rows joined the resident history, to 3.0.14.
+    **{name: "gpuwm.core.lake.lake_history_fields over fields/lake_columns, "
+             "fields/lake_static and fields/lakemask"
+       for name in _LAKE_HISTORY},
 }
+
+_OCEAN_DIAGNOSTIC_ROWS = {"OCEAN_SST": "fields/ocean_sst",
+                          "OCEAN_SST_CHANGE": "fields/ocean_sst_change"}
+
+_LAKE_HISTORY_ROWS = tuple(_LAKE_HISTORY)
 
 #: WRF history rows gpuwm emits UNCONDITIONALLY and fills with exact zeros
 #: when the producing scheme is absent.  ``RAINSH`` is always in this set --
@@ -276,6 +302,12 @@ class FramePlan:
     origin: dict[str, str]
     shape: dict[str, tuple[int, ...]]
     dtype: dict[str, Any]
+    #: ``name -> first-axis index`` for a carrier field that is ONE ROW of a
+    #: stacked store member rather than the whole member: the driver's
+    #: ``history_extension`` stack (SST, COSZEN, the radiation boundary
+    #: fluxes and the AC* accumulations) publishes each row as a view of
+    #: ``diag/history_extension``.  Absent for every whole-member carrier.
+    row: dict[str, int] = field(default_factory=dict)
 
     def names(self, kind: str) -> tuple[str, ...]:
         return tuple(n for n in self.order if self.source[n] == kind)
@@ -324,8 +356,8 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
 
     fields = wrfout._device_state_frame(
         state, include_diagnostic_pressure=include_diagnostic_pressure)
-    carriers = {id(value): key
-                for key, value in physinv.carrier_manifest(state).items()}
+    manifest = physinv.carrier_manifest(state)
+    carriers = {id(value): key for key, value in manifest.items()}
     extra = {str(key) for key in extra_available}
     setup = {}
     for name in STATE_SETUP_ARRAYS:
@@ -335,6 +367,7 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
 
     source: dict[str, str] = {}
     origin: dict[str, str] = {}
+    row: dict[str, int] = {}
     shape: dict[str, tuple[int, ...]] = {}
     dtype: dict[str, Any] = {}
     from gpuwm.io.sfire_schema import (SFIRE_GRID_FIELD_MAP, SFIRE_COARSE_FIELD_NAMES,
@@ -350,12 +383,29 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
                          (*SFIRE_SPOTTING_COARSE_FIELDS, *SFIRE_PARTICLE_FIELDS, "FS_FIRE_ROSDT")})
     if getattr(getattr(getattr(state, "physics", None), "fire", None), "spotting", None) is None:
         fire_origins.update({name: f"fire/{name.lower()}" for name in SFIRE_SPOTTING_COARSE_FIELDS})
+    # The four admitted canopy planes (29fe0a4fb7) live in the fire grid
+    # when canopy inputs were admitted, so the carrier manifest holds them
+    # as fire/grid.<name> (restart._fire_manifest); a run without them
+    # writes zero planes (981de6d59b), which a streamed frame serves as
+    # structural zeros, asserted below.  The test is the manifest, not
+    # ``extra``: extra names diagnostic scatters and never holds fire keys.
+    from gpuwm.fire_inputs import canopy_fields
+    canopy_names = frozenset(canopy_fields())
+    fire_origins.update({name: f"fire/grid.{name.lower()}" for name in canopy_names
+                         if f"fire/grid.{name.lower()}" in manifest})
     chem_fields = getattr(getattr(state, 'chem', None), 'streamed_history', {})
     for name, value in fields.items():
         shape[name] = tuple(int(s) for s in np.shape(value))
         dtype[name] = np.dtype(getattr(value, "dtype", np.float32))
         if name in fire_origins:
             source[name], origin[name] = SOURCE_CARRIER, fire_origins[name]
+            continue
+        if (name == "RTHRATEN" and "diag/rthraten" in extra
+                and getattr(getattr(state, "physics", None), "_wrf_rthraten", None) is not None):
+            # This stable diagnostic supplies the frame shape. The strict
+            # frame boundary decouples the held producer with live mass;
+            # publication must not overwrite this checkpoint-owned slot.
+            source[name], origin[name] = SOURCE_CARRIER, "diag/rthraten"
             continue
         key = carriers.get(id(value))
         if key is not None:
@@ -383,7 +433,15 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
                 break
         if name in source:
             continue
-        if name in _ZERO_ROWS:
+        # One row of a stacked carrier (the driver's history_extension
+        # stack): the frame holds a fresh view each time it is built, so
+        # identity cannot match it, but its memory is the carrier's own.
+        stacked = _stacked_row(manifest, value)
+        if stacked is not None:
+            source[name], origin[name] = SOURCE_CARRIER, stacked[0]
+            row[name] = stacked[1]
+            continue
+        if name in _ZERO_ROWS or name in canopy_names:
             # Assert rather than assume: the classification says "the driver
             # handed out a fresh _zero_accumulator() because its producer is
             # off", and a nonzero array here would mean the producer IS
@@ -398,7 +456,44 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
         source[name] = SOURCE_DRIVER_DIAGNOSTIC
         origin[name] = diagnostic_path
     return FramePlan(order=tuple(fields), source=source, origin=origin,
-                     shape=shape, dtype=dtype)
+                     shape=shape, dtype=dtype, row=row)
+
+
+def _data_pointer(array):
+    data = getattr(array, "data", None)
+    pointer = getattr(data, "ptr", None)              # cupy
+    if pointer is not None:
+        return int(pointer)
+    if isinstance(array, np.ndarray):
+        return int(array.__array_interface__["data"][0])
+    return None
+
+
+def _stacked_row(manifest, value):
+    """``(store key, index)`` when ``value`` is exactly ``carrier[index]``.
+
+    Exact: same array type and dtype, the row's shape and strides, and a
+    start address on a whole first-axis step inside the carrier.
+    """
+    ndim = getattr(value, "ndim", None)
+    pointer = _data_pointer(value)
+    if ndim is None or pointer is None:
+        return None
+    for key, carrier in manifest.items():
+        if (type(carrier) is not type(value)
+                or getattr(carrier, "ndim", 0) != ndim + 1
+                or carrier.dtype != value.dtype
+                or tuple(carrier.shape[1:]) != tuple(value.shape)
+                or tuple(carrier.strides[1:]) != tuple(value.strides)
+                or int(carrier.strides[0]) <= 0):
+            continue
+        base = _data_pointer(carrier)
+        if base is None:
+            continue
+        index, remainder = divmod(pointer - base, int(carrier.strides[0]))
+        if remainder == 0 and 0 <= index < int(carrier.shape[0]):
+            return key, int(index)
+    return None
 
 
 def _host(value) -> np.ndarray:
@@ -518,7 +613,8 @@ def domain_frame_plan(plan: FramePlan, store, cfg, *,
         held = (arrays.get(plan.origin[name])
                 if plan.source[name] == SOURCE_CARRIER else None)
         if held is not None:
-            shape[name] = tuple(int(s) for s in np.shape(held))
+            held_shape = tuple(int(s) for s in np.shape(held))
+            shape[name] = held_shape[1:] if name in plan.row else held_shape
             continue
         try:
             shape[name] = _domain_row_shape(plan.shape[name], template_hw,
@@ -538,7 +634,7 @@ def domain_frame_plan(plan: FramePlan, store, cfg, *,
             shape[name] = tuple(int(s) for s in plan.shape[name])
     return FramePlan(order=plan.order, source=dict(plan.source),
                      origin=dict(plan.origin), shape=shape,
-                     dtype=dict(plan.dtype))
+                     dtype=dict(plan.dtype), row=dict(plan.row))
 
 
 def _domain_row_shape(shape, template_hw, domain_hw) -> tuple[int, ...]:
@@ -582,6 +678,20 @@ def _domain_row_shape(shape, template_hw, domain_hw) -> tuple[int, ...]:
 _DIAGNOSTIC_PRODUCERS = {
     "XKMH": ("scratch", "smag_km"),
     "XKHH": ("scratch", "smag_kh"),
+    "V_ICE": ("scratch", "p3_vmi"),
+    "D_ICE": ("scratch", "p3_di"),
+    "RHO_ICE": ("scratch", "p3_rhopo"),
+    "v_ice": ("scratch", "p3_vmi"),
+    "d_ice": ("scratch", "p3_di"),
+    "rho_ice": ("scratch", "p3_rhopo"),
+    "v_ice2": ("scratch", "p3_vmi2"),
+    "d_ice2": ("scratch", "p3_di2"),
+    "rho_ice2": ("scratch", "p3_rhopo2"),
+    # Hail-aware Thompson (mp_physics = 38): the graupel-hail size rows,
+    # stash_hail_size's scratch slots (gpuwm.io.history_layout
+    # THOMPSON_HAIL_SIZE_DIAGNOSTICS, the writer's own list).  Without them
+    # every [tiles] run of mp 38 refused its first frame.
+    **{name: ("scratch", slot) for name, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS},
 }
 
 
@@ -641,9 +751,11 @@ def diagnostic_members(obj) -> dict:
         return {}
     members: dict = {}
     if getattr(obj, 'chem', None) is not None:
-        from gpuwm.core.chem_history import streaming_fields
+        from gpuwm.core.chem_history import (pointers_only, streaming_fields,
+                                             streaming_members)
+        read = streaming_members if pointers_only() else streaming_fields
         members.update({'diag/chem/' + name: value
-                        for name, value in streaming_fields(obj).items()})
+                        for name, value in read(obj).items()})
     driver = getattr(obj, "physics", None)
     for attr in physinv.OUTPUT_ONLY_DRIVER_ATTRS:
         held = getattr(driver, attr, None)
@@ -658,6 +770,20 @@ def diagnostic_members(obj) -> dict:
                     members[f"diag/{attr}/{key}"] = item
         elif hasattr(held, "shape"):
             members[f"diag/{attr}"] = held
+    # P3 writes these output-only arrays directly in canonical scratch,
+    # without a driver bundle. Match the history writer's package selection.
+    from gpuwm.io.history_layout import p3_history_diagnostics
+    for name, _ in p3_history_diagnostics(obj):
+        producer = _producer_array(obj, name)
+        if producer is not None:
+            members[f"diag/{name}"] = producer
+    # Hail-aware Thompson's size rows, the same way: present exactly when
+    # stash_hail_size has made its slots (prime_lazy_carriers does it before
+    # the store is sized, on the domain and on every tile buffer).
+    for name, _ in THOMPSON_HAIL_SIZE_DIAGNOSTICS:
+        producer = _producer_array(obj, name)
+        if producer is not None:
+            members[f"diag/{name}"] = producer
     return {key: value for key, value in members.items() if value is not None}
 
 
@@ -705,6 +831,17 @@ def derive_t(thb, thp, out):
     """
     thb3 = thb if np.ndim(thb) == 3 else np.asarray(thb)[:, None, None]
     np.add(thb3, thp, out=out)
+    np.subtract(out, np.float32(300.0), out=out)
+    return out
+
+
+def derive_dry_t(thb, thp, qv, out):
+    """Dry WRF history T from the moist prognostic, in resident order."""
+    from gpuwm.core.constants import RVOVRD
+    thb3 = thb if np.ndim(thb) == 3 else np.asarray(thb)[:, None, None]
+    np.add(thb3, thp, out=out)
+    factor = np.float32(1.0) + np.float32(RVOVRD) * qv
+    np.divide(out, factor, out=out)
     np.subtract(out, np.float32(300.0), out=out)
     return out
 
@@ -799,6 +936,9 @@ class StoreFrame:
                 "bit-identical, since every one of these rows is REBUILT "
                 "and nothing reads it back.")
         self._statics = setup.output_statics(self.nz, self.ny, self.nx)
+        # Host copies of a DEVICE store's members, one per member, allocated
+        # on first use and refreshed every frame (see _host_members).
+        self._host_copies: dict[str, np.ndarray] = {}
         self._thb = np.asarray(setup.thb)
         self._pb = np.asarray(setup.pb)
         self._phb = np.asarray(setup.phb)
@@ -828,19 +968,30 @@ class StoreFrame:
     #: the carriers' own origins.  Kept next to ``fields`` so the two cannot
     #: drift: a road that copies only a frame's members to the host
     #: (``tilestream.ranks.RankedRun.download``) copies exactly these.
-    _DERIVED_INPUTS = {"T": ("state/thp",), "P": ("state/p",),
+    _DERIVED_INPUTS = {"T": ("state/thp", "state/qv"), "THM": ("state/thp",), "P": ("state/p",),
                        "PSFC": ("state/php", "state/p"),
-                       "FS_GEN_IDMAX": ("fire/spotting.control",)}
+                       "FS_GEN_IDMAX": ("fire/spotting.control",),
+                       **{row: (key, "fields/xland", "fields/lakemask")
+                          for row, key in _OCEAN_DIAGNOSTIC_ROWS.items()},
+                       **{row: ("fields/lake_columns", "fields/lake_static",
+                                "fields/lakemask")
+                          for row in _LAKE_HISTORY_ROWS}}
 
-    def store_keys(self) -> tuple[str, ...]:
+    def store_keys(self, *, temperature_snapshot=False) -> tuple[str, ...]:
         """Every store member :meth:`fields` reads, in frame order."""
         keys = []
         for name in self.plan.order:
             kind = self.plan.source[name]
-            if kind == SOURCE_CARRIER:
+            if name == "T" and temperature_snapshot:
+                keys.append("scratch/wrf_history_t")
+            elif kind == SOURCE_CARRIER:
                 keys.append(self.plan.origin[name])
             elif kind == SOURCE_DERIVED:
-                keys.extend(self._DERIVED_INPUTS.get(name, ()))
+                # An optional input (the lake mask) a run does not hold is not read.
+                keys.extend(key for key in self._DERIVED_INPUTS.get(name, ())
+                            if (key != "fields/lakemask" or key in self._store)
+                            and (key != "state/qv" or
+                                 (getattr(self.cfg, "use_theta_m", 0) and key in self._store)))
         return tuple(dict.fromkeys(keys))
 
     def nbytes(self) -> int:
@@ -850,8 +1001,58 @@ class StoreFrame:
                    if self.plan.source[n] != SOURCE_DRIVER_DIAGNOSTIC
                    and n in self.plan.shape)
 
-    def _carrier(self, name):
-        array = self._store[self.plan.origin[name]]
+    def _host_members(self, keys):
+        """The store members ``keys`` as host arrays: the frame's own inputs.
+
+        A ``[tiles] store = "host"`` store is returned as it is, so its frame
+        stays zero-copy views of the pinned pages.  A ``store = "device"``
+        store is the resident state's own device arrays
+        (``gpuwm.core.streaming.attach``), while the base state and the
+        output statics this class combines with them come from the host
+        ``DomainSetup``.  Mixing the two in one host ufunc stopped every such
+        run at its first history frame (``np.add(thb, thp)``:
+        ``TypeError: Unsupported type <class 'numpy.ndarray'>``), and the
+        same mix sits in ``P`` (``pb``), ``PSFC`` (``phb``), the dry ``T``
+        (``qv``), the ocean rows and the firebrand control row.  So each
+        device member is copied into a host buffer allocated once, after
+        the card has finished every stream, and the frame is assembled from
+        those copies by the very host arithmetic the pinned store takes:
+        the same input bytes, so the same frame bytes.
+        """
+        store = self._store
+        present = [key for key in keys if key in store]
+        if all(isinstance(store[key], np.ndarray) for key in present):
+            return store
+        from tilestream.gather import is_device_array, pinned_empty
+
+        members = {}
+        finished = set()
+        for key in present:
+            source = store[key]
+            if not is_device_array(source):
+                members[key] = np.asarray(source)
+                continue
+            host = self._host_copies.get(key)
+            if (host is None or host.shape != tuple(source.shape)
+                    or host.dtype != source.dtype):
+                host = self._host_copies[key] = pinned_empty(source.shape, source.dtype)
+            with source.device:
+                if source.device.id not in finished:
+                    source.device.synchronize()
+                    finished.add(source.device.id)
+                source.get(out=host)
+            members[key] = host
+        return members
+
+    def host_member(self, key) -> np.ndarray:
+        """One store member as a host array (a host store's own, no copy)."""
+        return self._host_members((key,))[key]
+
+    def _carrier(self, name, store=None):
+        store = self._store if store is None else store
+        array = store[self.plan.origin[name]]
+        if name in self.plan.row:
+            array = array[self.plan.row[name]]
         from gpuwm.io.sfire_schema import SFIRE_FINE_FIELDS, SFIRE_SPOTTING_COARSE_FIELDS
         if name in SFIRE_FINE_FIELDS and name != "FS_FIRE_ROSDT":
             array = array[1:-1, 1:-1]
@@ -863,7 +1064,7 @@ class StoreFrame:
         np.copyto(dst, array)
         return dst
 
-    def fields(self) -> dict[str, np.ndarray]:
+    def fields(self, *, temperature_snapshot=False) -> dict[str, np.ndarray]:
         """The frame, in the device frame's field order.
 
         MUST be called at a sweep boundary.  ``run_tiled``'s ring mode has
@@ -873,12 +1074,16 @@ class StoreFrame:
         caller owns the discipline.
         """
         plan = self.plan
-        store = self._store
+        store = self._host_members(
+            self.store_keys(temperature_snapshot=temperature_snapshot))
         out: dict[str, np.ndarray] = {}
+        lake_rows = None
         for name in plan.order:
             kind = plan.source[name]
-            if kind == SOURCE_CARRIER:
-                out[name] = self._carrier(name)
+            if name == "T" and temperature_snapshot:
+                out[name] = store["scratch/wrf_history_t"]
+            elif kind == SOURCE_CARRIER:
+                out[name] = self._carrier(name, store)
             elif kind == SOURCE_SETUP:
                 out[name] = self._statics[name]
             elif kind == SOURCE_ZERO:
@@ -906,9 +1111,14 @@ class StoreFrame:
                     continue
                 if name in ("PB", "PHB", "P_TOP"):
                     out[name] = self._statics[name]
-                elif name == "T":
-                    out[name] = derive_t(self._thb, store["state/thp"],
-                                         self._dst["T"])
+                elif name in ("T", "THM"):
+                    if (name == "T" and getattr(self.cfg, "use_theta_m", 0)
+                            and "state/qv" in store):
+                        out[name] = derive_dry_t(self._thb, store["state/thp"],
+                                                store["state/qv"], self._dst[name])
+                    else:
+                        out[name] = derive_t(self._thb, store["state/thp"],
+                                             self._dst[name])
                 elif name == "P":
                     pb3 = (self._pb if self._pb.ndim == 3
                            else self._pb[:, None, None])
@@ -918,6 +1128,32 @@ class StoreFrame:
                     out[name] = derive_psfc(self._phb, store["state/php"],
                                             store["state/p"],
                                             self._psfc_work)
+                elif name in _OCEAN_DIAGNOSTIC_ROWS:
+                    # ocean_history_diagnostic's own rule, on the host copy.
+                    wet = np.asarray(store["fields/xland"]) > 1.5
+                    if "fields/lakemask" in store:
+                        wet &= np.asarray(store["fields/lakemask"]) < 0.5
+                    dst = self._dst[name]
+                    dst.fill(np.float32("nan"))
+                    # Literal keys: test_store_frame_downloads_exactly_what_fields_reads
+                    # holds them to _DERIVED_INPUTS.
+                    source = (store["fields/ocean_sst"] if name == "OCEAN_SST"
+                              else store["fields/ocean_sst_change"])
+                    np.copyto(dst, source, where=wet)
+                    out[name] = dst
+                elif name in _LAKE_HISTORY_ROWS:
+                    # lake_history_fields' own rule, on the host copy, in
+                    # the resident frame's order of float32 additions
+                    # (gpuwm.core.lake.layer_sum), once for all seven rows.
+                    if lake_rows is None:
+                        from gpuwm.core.lake import lake_history_fields
+                        lake_rows = lake_history_fields(
+                            {"lake_columns": np.asarray(store["fields/lake_columns"]),
+                             "lake_static": np.asarray(store["fields/lake_static"]),
+                             "lakemask": np.asarray(store["fields/lakemask"])},
+                            xp=np)
+                    np.copyto(self._dst[name], lake_rows[name])
+                    out[name] = self._dst[name]
                 else:                                  # unreachable by _DERIVED_RULES
                     raise KeyError(f"no host rule for derived field {name}")
             else:
@@ -928,6 +1164,8 @@ class StoreFrame:
                 # up to 2.2.0.  Reachable only for the benches that price
                 # the unavailable set on purpose.
                 continue
+        from gpuwm.core.gsd_diagnostics import finalize_history_fields
+        finalize_history_fields(out)
         return out
 
 
@@ -951,9 +1189,10 @@ class DeferredStoreFrame:
 
     deferred = True
 
-    def __init__(self, frame: StoreFrame, wait):
+    def __init__(self, frame: StoreFrame, wait, *, temperature_snapshot=False):
         self._frame = frame
         self._wait = wait
+        self._temperature_snapshot = temperature_snapshot
         self.names = tuple(n for n in frame.plan.order
                            if frame.plan.source[n] != SOURCE_DRIVER_DIAGNOSTIC)
         self.nbytes = frame.nbytes()
@@ -963,7 +1202,11 @@ class DeferredStoreFrame:
         if self.materialized:
             raise RuntimeError("a deferred frame is assembled once; this one already was")
         self.materialized = True
-        self._wait()
+        waited = self._wait()
+        #: Seconds the writer thread waited for this frame's D2H download.
+        self.wait_seconds = waited if isinstance(waited, (int, float)) else None
+        if self._temperature_snapshot:
+            return self._frame.fields(temperature_snapshot=True)
         return self._frame.fields()
 
 
@@ -1095,3 +1338,18 @@ class StoreHistoryWriter:
         else:
             self._queue.put(None)
             self._thread.join()
+
+
+def file_var_digests(path: Path) -> dict[str, str]:
+    """Per-variable SHA-256 of a wrfout, so timestamps cannot mask a diff."""
+    import hashlib
+    import netCDF4
+
+    out: dict[str, str] = {}
+    with netCDF4.Dataset(path, "r") as ds:
+        for name, var in ds.variables.items():
+            data = var[:]
+            arr = np.ascontiguousarray(
+                np.ma.getdata(data) if np.ma.isMaskedArray(data) else data)
+            out[name] = hashlib.sha256(arr.tobytes(order="C")).hexdigest()
+    return out

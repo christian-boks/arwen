@@ -13,9 +13,9 @@ ROOT = Path(__file__).parents[1]
 TOOL = ROOT / "tools/ruc_lsm_gpu_oracle"
 
 
-def test_comparator_keeps_signed_zero_words_and_rejects_nonfinite():
+def test_comparator_keeps_signed_zero_words_and_rejects_nonfinite(monkeypatch):
     from importlib.util import module_from_spec, spec_from_file_location
-    sys.path.insert(0, str(TOOL))
+    monkeypatch.syspath_prepend(TOOL)
     spec = spec_from_file_location("ruc_column_compare", TOOL / "compare.py")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -50,11 +50,14 @@ def _posix_bash():
 
 
 @pytest.mark.parametrize("arm", ["free", "replay"])
-def test_shell_comparison_failure_exits_nonzero(tmp_path, arm):
+def test_shell_comparison_failure_exits_nonzero(tmp_path, arm, monkeypatch):
     bash = _posix_bash()
     if bash is None:
         pytest.skip("requires bash")
-    sys.path.insert(0, str(TOOL))
+    monkeypatch.syspath_prepend(TOOL)
+    # Another oracle's layout.py may be loaded on this worker (tests/test_gsfcgce4ice_oracle.py imports its own).
+    for name in ("layout", "columns"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     import layout
     from columns import PROFILES
     with np.load(ROOT / "tests/data/oracles/ruc_lsm/wrf461-nzs9.npz") as data:
@@ -78,8 +81,27 @@ def test_shell_comparison_failure_exits_nonzero(tmp_path, arm):
             np.savez(tmp_path / ("woof-replay.npz" if replay else "woof.npz"), **arrays)
     script = (TOOL / "run_case.sh").read_text()
     comparisons = script[script.rindex('cd "$out"'):]
+    # The harness calls bare ``python``, the oracle box's own.  Hand the
+    # comparison this suite's interpreter (which has numpy) whatever the
+    # launching shell's PATH holds: a Stage 1 started as venv/bin/python on
+    # a box whose only system interpreter is python3 failed here with
+    # "python: command not found" before any comparison ran (2.9.0 lane A1,
+    # test host A).  A shell shim, not a symlink, so a venv interpreter keeps its
+    # own site-packages.
+    shim = tmp_path / "interpreter"
+    shim.mkdir()
+    if os.name == "nt":
+        interpreter_dir = str(Path(sys.executable).parent)
+    else:
+        (shim / "python").write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (shim / "python").chmod(0o755)
+        interpreter_dir = str(shim)
     result = subprocess.run([bash, "-c", "set -euo pipefail\n" + comparisons],
-                            env=os.environ | {"out": str(tmp_path), "tool": str(TOOL)},
+                            env=os.environ | {
+                                "out": str(tmp_path), "tool": str(TOOL),
+                                "PATH": interpreter_dir + os.pathsep
+                                + os.environ.get("PATH", "")},
                             text=True, capture_output=True)
     assert "hfx" in result.stdout, result.stdout + result.stderr
     assert result.returncode != 0, result.stdout + result.stderr

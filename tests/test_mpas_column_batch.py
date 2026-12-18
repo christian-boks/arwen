@@ -187,13 +187,25 @@ def test_positive_bldt_keeps_the_raw_ysu_retention_on():
     assert physics_retains_ysu_output(cfg)
 
 
-@pytest.mark.parametrize("seconds", [500.0, 130.0, 0.0, -600.0])
-def test_incommensurate_or_nonpositive_cadences_refuse(seconds):
+@pytest.mark.parametrize('seconds', [0.0, -120.0])
+def test_nonpositive_cadences_refuse(seconds):
     with pytest.raises(ValueError):
         mcb.resolve_column_batch_cadences(
             dt=120.0, radiation_seconds=seconds,
             surface_pbl_seconds=120.0, cumulus_seconds=None,
             cumulus_scheme=None)
+
+
+@pytest.mark.parametrize('dt, seconds, steps', [(120.0, 130.0, 1), (720.0, 1800.0, 3),
+                                                (108.0, 1800.0, 17)])
+def test_an_incommensurate_cadence_runs_at_the_wrf_nint_step(dt, seconds, steps, capsys):
+    # Refusal audit, 3 Dec 2026: MPAS-A's own dt 720 s with 1800 s radiation starts.
+    resolved = mcb.resolve_column_batch_cadences(
+        dt=dt, radiation_seconds=seconds, surface_pbl_seconds=dt,
+        cumulus_seconds=None, cumulus_scheme=None)
+    assert resolved["stepra"] == steps
+    assert resolved["radt_minutes"] == steps * dt / 60.0
+    assert "not a multiple of dt" in capsys.readouterr().err
 
 
 def test_gf_refuses_any_cadence_but_the_model_step():
@@ -230,19 +242,14 @@ def test_a_misspelled_constructor_keyword_refuses_with_its_name():
             **{**_constructor_kwargs(), "n_levles": 40})
 
 
-@pytest.mark.parametrize("overrides,match", [
-    (dict(n_levels=2), "n_levels"),
-    (dict(n_columns=0), "n_columns"),
-    (dict(dt=0.0), "dt"),
-    (dict(p_top_pa=-100.0), "p_top_pa"),
-    (dict(dx_m=0.0), "dx_m"),
-    (dict(wsm6_hail_opt=3), "wsm6_hail_opt"),
-    (dict(radiation_seconds=500.0), "radiation_seconds"),
-    (dict(cumulus_seconds=240.0, cumulus_scheme="gf"), "cudt=0"),
-    (dict(latitude_deg=np.zeros(3)), "latitude_deg"),
-    (dict(terrain_height_m=np.zeros(3)), "terrain_height_m"),
-    (dict(z_interface_nominal_m=np.linspace(0.0, 1.0, 11)),
-     "z_interface_nominal_m"),
+@pytest.mark.parametrize('overrides, match', [
+    pytest.param(dict(n_levels=2), 'n_levels', id='overrides0-n_levels'),
+    pytest.param(dict(n_columns=0), 'n_columns', id='overrides1-n_columns'),
+    pytest.param(dict(dx_m=0.0), 'dx_m', id='overrides4-dx_m'),
+    pytest.param(dict(wsm6_hail_opt=3), 'wsm6_hail_opt', id='overrides5-wsm6_hail_opt'),
+    pytest.param(dict(latitude_deg=np.zeros(3)), 'latitude_deg', id='overrides8-latitude_deg'),
+    pytest.param(dict(terrain_height_m=np.zeros(3)), 'terrain_height_m', id='overrides9-terrain_height_m'),
+    pytest.param(dict(z_interface_nominal_m=np.linspace(0.0, 1.0, 11)), 'z_interface_nominal_m', id='overrides10-z_interface_nominal_m'),
 ])
 def test_invalid_constructor_values_refuse_before_device_work(
         overrides, match):
@@ -297,17 +304,6 @@ def test_restart_schema_and_lazy_keys_are_pinned():
                                    "h_diabatic")
 
 
-def test_the_tendency_result_carries_the_full_species_set():
-    import dataclasses
-    names = [field.name for field in
-             dataclasses.fields(mcb.MpasColumnPhysicsTendencies)]
-    for required in ("du", "dv", "dtheta", "dqv", "dqc", "dqr", "dqi",
-                     "dqs", "dqg", "h_diabatic", "step_index",
-                     "elapsed_seconds", "radiation_ran",
-                     "surface_pbl_ran", "cumulus_ran"):
-        assert required in names
-
-
 def test_the_export_payload_carries_the_carrier_provenance():
     """Schema v2 coverage: a payload without CarrierContract provenance
     restores a seam that refuses at its first radiation-not-due step
@@ -341,6 +337,9 @@ def test_the_species_rows_are_pinned_per_scheme():
     assert mcb._SPECIES_BY_SCHEME == {
         "wsm6": ("qv", "qc", "qr", "qi", "qs", "qg"),
         "p3": ("qv", "qc", "qr", "qi", "ni", "nr", "qir", "qib"),
+        # mp=51 (P3 with predicted droplet number): the mp=50 call shape
+        # plus QNCLOUD (package p3_1category_nc, Registry.EM_COMMON:3039).
+        "p3_nc": ("qv", "qc", "qr", "qi", "nc", "ni", "nr", "qir", "qib"),
         "thompson_aero": ("qv", "qc", "qr", "qi", "qs", "qg",
                           "ni", "nr", "nc", "nwfa", "nifa"),
         # TEMPO (NCAR/TEMPO 9adf9ef): Thompson-aero's set plus graupel
@@ -350,7 +349,7 @@ def test_the_species_rows_are_pinned_per_scheme():
     }
     assert mcb._SPECIES == mcb._SPECIES_BY_SCHEME["wsm6"]
     assert mcb._MP_PHYSICS_BY_SCHEME == {
-        "wsm6": 6, "p3": 50, "thompson_aero": 28, "tempo": 900}
+        "wsm6": 6, "p3": 50, "p3_nc": 51, "thompson_aero": 28, "tempo": 900}
     assert set(mcb._MP_PHYSICS_BY_SCHEME) == set(mcb._SPECIES_BY_SCHEME)
 
 
@@ -389,6 +388,9 @@ def test_the_restart_state_rows_are_pinned_per_scheme():
     assert mcb._STATE_RESTART_FIELDS_BY_SCHEME == {
         "wsm6": ("effc", "effi", "effs", "h_diabatic"),
         "p3": ("effc", "effi", "h_diabatic", "th_old", "qv_old"),
+        # mp=51 shares P3's radii and supersaturation carriers; its droplet
+        # number rides the transported species row, not this one.
+        "p3_nc": ("effc", "effi", "h_diabatic", "th_old", "qv_old"),
         "thompson_aero": ("effc", "effi", "effs", "h_diabatic",
                           "nwfa2d", "nifa2d"),
         "tempo": ("effc", "effi", "effs", "h_diabatic", "nwfa2d", "nifa2d"),

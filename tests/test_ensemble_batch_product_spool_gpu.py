@@ -59,6 +59,10 @@ def test_replayed_packs_match_all_resident_file_words_and_preserve_members(tmp_p
     assert hashlib.sha256(control.read_bytes()).digest() == hashlib.sha256(product.read_bytes()).digest()
     assert values.get().tobytes() == before
     assert len(row["maps"]) == 2 and all((spool.root / path).is_file() for path in row["maps"])
+    # The spool's writer thread writes the manifest; the file holds the newest
+    # state once flushed (as the collector's checkpoint, finish_run and
+    # require_complete flush it).
+    spool.flush_manifest()
     manifest = json.loads(spool.manifest_path.read_text())
     assert manifest["frames"][0]["status"] == "complete"
     assert manifest["frames"][0]["members_received"] == list(range(members))
@@ -80,9 +84,10 @@ def test_rust_statistics_paintball_and_postage_are_real_finished_pngs(tmp_path):
         latitude=latitude, longitude=longitude, renderer=renderer, tile_rows=3)
     assert spool.submit({"temperature2": values}, member_ids=(0, 1, 2, 3), valid_time="2026-10-02_01:00:00")
     row = spool.finish("2026-10-02_01:00:00", available_bytes=1 << 26)
-    assert len(row["maps"]) == 7
+    assert len(row["maps"]) == 8
     products = [path.split("/")[2] for path in row["maps"]]
     assert any("postage" in product for product in products)
+    assert any("spaghetti" in product for product in products)
     for relative in row["maps"]:
         with Image.open(spool.root / relative) as picture:
             picture.verify()
@@ -273,6 +278,7 @@ def test_async_owned_stream_and_independent_process_spills_match_synchronous_byt
             member_order=(member,), requests=requests, latitude=latitude,
             longitude=longitude, renderer=renderer, export_coordinates=True)
         child.submit({"temperature2": values[member:member+1]}, member_ids=(member,), valid_time=valid)
+        child.flush_manifest()
         manifest = json.loads(child.manifest_path.read_text())
         pack = manifest["frames"][0]["diagnostic_files"][0]
         complete = adopted.adopt_committed_pack(child.root / pack["path"],

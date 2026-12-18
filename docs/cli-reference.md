@@ -90,10 +90,13 @@ can run for each trusted row.
 | `20crv3-cf` | ordered NOAA PSL NetCDF files plus the recovered invariant supplement | The publicly downloadable 20CRv3.  Packaged profile supplies mapping/composition/provenance; ENSEMBLE MEAN, not a member; not stock-WRF certified |
 | `hrrr-prs` | ordered hourly `wrfprs` GRIB2 files | HRRR's public pressure-level product through the generic mapped route.  Packaged profile supplies mapping/composition/provenance -- the Lambert grid, grid-relative wind rotation, nine-node RUC soil and the five hydrometeor masses (cloud water, cloud ice, rain, snow, graupel, mapped with the bilinear owner) are table data; in-band terrain; vertical velocity starts at zero; not stock-WRF certified |
 | `rap` | ordered hourly `awip32` GRIB2 files | RAP's 32 km Lambert North-America product through the same packaged-profile route as `hrrr-prs`: complete state in one file per valid time, in-band terrain, nine-node RUC soil, RH-derived humidity; JPEG2000-packed and decoded by the bridge's own codec; not stock-WRF certified |
+| `rap13` | ordered hourly `wrfprs` GRIB2 files | RAP's pressure-level product on the model's own 13 km rotated lat-lon grid (NCEP GDT 3.32769, 953 x 834, all of North America), through the same packaged-profile route: the 39-level ladder with specific humidity read directly, in-band terrain, nine-node RUC soil; a start also reads the file's cloud, ice, rain, snow and graupel; not stock-WRF certified |
+| `rap-native-na` | ordered hourly `wrfnat` GRIB2 files | RAP's fifty hybrid levels on the same 13 km rotated grid: explicit pressure, vertical velocity, hydrometeors, droplet, ice, rain and aerosol numbers, nine-node RUC soil; not stock-WRF certified |
 | `rrfs` | hourly `prslev` + `2dfld` GRIB2 file PAIRS | RRFS, HRRR's operational successor, through the same packaged-profile route: the 3 km CONUS grid is bit-for-bit HRRR's Lambert; `prslev` carries the 45-level upper air and `2dfld` carries surface/soil/terrain, so both files are passed per valid time; direct SPFH, nine-node RUC soil; not stock-WRF certified |
 | `gem-gdps` | per-valid-time GDPS GRIB2 (Datamart per-variable files, concatenable) plus the analysis terrain record | ECCC's global GDPS through the generic mapped route.  Packaged profile supplies mapping/composition/provenance -- 33 pressure levels, the single 0-10 cm ISBA soil layer, and the once-per-cycle analysis invariants (orography, land mask, ice) broadcast by the generic invariant grammar; not stock-WRF certified |
 | `ecmwf-open-data` | ordered three-hourly `oper` GRIB2 step files | ECMWF's open-data IFS at 0.25 degrees through the generic mapped route.  Packaged profile supplies mapping/composition/provenance -- 14 pressure levels (earlier publications: 13 levels, depth-below-land soil and no surface geopotential, read through the same mapping), dewpoint-derived 2 m humidity, index-addressed IFS soil and cycle-analysis in-band terrain are table data; 0.25-degree open data (CC-BY-4.0), the 9 km HRES is access-restricted; not stock-WRF certified |
 | `gefs` | one verified member's `pgrb2a`+`pgrb2b` pair per valid time (concatenated), staged by `gpuwm-member-prep` | One MEMBER of NCEP's 31-forecast global ensemble through the generic mapped route.  Packaged profile supplies mapping/composition/provenance -- the 31-level ladder is the measured exact union of the two products' disjoint isobaric sets, every state selector pins PDT 1 (mean/spread and accumulation twins refuse at the byte level), four Noah soil layers split across the pair; in-band terrain; not stock-WRF certified |
+| `hex-global` | gpuwm-hex export frames (`--field-set full`, a lat-lon window or global-mesh), each also named as its `hex_in_band_surface` supplement, plus `--author-input-manifest` | A gpuwm-hex forecast as an ArWen domain's initial and boundary source through the packaged `hex-history-netcdf-v1` profile (the parent's own MPAS model levels read directly, as many as the frames carry); the boundary cadence is the export's, named to `gpuwm domain --cadence`; not stock-WRF certified.  The whole route is the fenced block in `native-mapped-source-authoring.md` |
 | `mapped` | mapping, composition, ordered inputs, role bindings, SHA manifest | Generic GRIB1, GRIB2, or NetCDF; new mappings are validated, not certified |
 
 All executing routes require an output path that does not already exist.
@@ -207,6 +210,16 @@ estimate may not fit, where only the layers its atmospheric window
 cannot crop are certain, is a warning. `run-plan --estimate` reports the
 stream as `disk.compose_scratch_bytes`.
 
+`gpuwm go CONFIG --prepare-only` stops at the preparation's seal, so its
+disk check admits what it writes: the download, the preparation and its
+frame stream. Before the download it prints one `go: disk:` line with that
+need, what the forecast from the preparation will write later (history,
+checkpoints and pictures, priced as a full `gpuwm go` prices them), and the
+free space, and says when the two together will not fit on that disk. The
+forecast, `gpuwm go CONFIG --prepared-root PREPARED`, prices its history,
+checkpoints and pictures again against the disk it writes to before it
+starts.
+
 ## Source spellings
 
 `--source` takes the id in the tables above or any other spelling in
@@ -217,27 +230,48 @@ own alias data (`--list-sources` prints the same rows as JSON), and a
 test refuses any drift between the two.
 
 | `--source` id | also spelled |
-|---|---|
+| --- | --- |
+| `aorc` | -- |
+| `era5-land` | -- |
+| `ngen-csv` | `aorc-csv` |
+| `nwm-retrospective-forcing` | `nwm-forcing` |
 | `hrrr` | -- |
 | `hrrr-prs` | `hrrr-pressure`, `hrrr-wrfprs` |
 | `gem-gdps` | `gem`, `gdps`, `gem-global` |
+| `gem-hrdps` | `hrdps`, `gem-hrdps-continental`, `hrdps-continental` |
+| `gem-rdps` | `rdps`, `gem-regional` |
 | `icon-global` | `icon`, `icon-13km`, `dwd-icon`, `dwd-icon-global` |
 | `icon-eu` | `dwd-icon-eu`, `icon-eu-regular` |
 | `icon-d2` | `icon-2km`, `dwd-icon-d2` |
 | `hrrr-ak` | `hrrrak`, `hrrr-alaska` |
 | `gfs` | `gfs-0p25`, `gfs-0.25` |
+| `gfs-pressure` | -- |
+| `hafs-a` | `hfsa` |
+| `hafs-b` | `hfsb` |
 | `gdas` | `gdas-0p25`, `gdas-0.25` |
+| `gefs-v11-flat` | -- |
+| `gefs-reforecast` | -- |
+| `gefs-reforecast-weekly` | -- |
+| `gefs-reforecast-land` | -- |
+| `ncep-r1-seaice` | -- |
+| `gefs-v11` | `gefs-legacy` |
 | `gefs` | `gefs-ensemble` |
 | `aigfs` | `ai-gfs` |
 | `aigefs` | `ai-gefs` |
 | `hgefs` | `hybrid-gefs` |
 | `ecmwf-open-data` | `ecmwf`, `ifs` |
+| `ecmwf-open-data-0p1` | `ifs-0p1`, `ifs-hres`, `ecmwf-hres`, `ecmwf-0p1` |
 | `ecmwf-ens` | `ifs-ens`, `ecmwf-ensemble` |
 | `aifs` | `aifs-v2`, `aifs-single` |
+| `earth2` | `earth2studio` |
 | `rap-native` | `rap-awp130bgrb` |
 | `hrrr-native` | `hrrr-mapped-native` |
 | `rap` | `rap-awip32` |
-| `nam` | -- |
+| `rap13` | `rap-wrfprs` |
+| `rap-native-na` | `rap-wrfnat` |
+| `nam` | `nam-12km`, `nam12`, `nam-awphys` |
+| `nam218` | `nam-218`, `nam218-analysis`, `namanl` |
+| `narr` | `narr-221`, `narr-a` |
 | `hiresw` | `hires` |
 | `href` | `href-conus` |
 | `sref` | -- |
@@ -246,8 +280,11 @@ test refuses any drift between the two.
 | `nbm` | `blend` |
 | `rrfs` | `rrfs-ops` |
 | `rrfs-ens` | `rrfsens` |
+| `rrfs-ens-ak` | `rrfsens-ak`, `refs-ak` |
+| `rrfs-ens-hi` | `rrfsens-hi`, `refs-hi` |
+| `rrfs-ens-pr` | `rrfsens-pr`, `refs-pr` |
 | `rrfs-a` | `rrfsa` |
-| `rrfs-public` | -- |
+| `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` |
 | `refs` | `rrfs-ensemble` |
 | `rrfs-firewx` | `firewx` |
 | `wrf` | `wrf-gdex`, `wrf-arw` |
@@ -255,7 +292,42 @@ test refuses any drift between the two.
 | `era5-l137` | `era5-model-level`, `era5-ml` |
 | `20crv3` | `20cr`, `twentycrv3`, `20crv3-member` |
 | `20crv3-cf` | `20crv3-netcdf`, `20cr-netcdf`, `20cr-cf` |
+| `hex-global` | `hex`, `gpuwm-hex`, `hex-regional` |
 | `mapped` | `generic-mapped`, `mapping-v1` |
+| `earth2-fcn3` | `earth2-fourcastnet3` |
+| `earth2-sfno` | `earth2-fourcastnet-sfno`, `earth2-fcn2` |
+| `earth2-pangu` | `earth2-pangu6` |
+| `earth2-aurora` | -- |
+| `earth2-fengwu` | -- |
+| `earth2-aifs` | -- |
+| `earth2-fuxi` | -- |
+| `earth2-fcn` | `earth2-fourcastnet` |
+| `earth2-stormcast` | -- |
+| `earth2-corrdiff` | -- |
+| `earth2-dlwp` | -- |
+| `earth2-atlas` | `earth2-atlascrps` |
+| `earth2-atlas-si` | `earth2-atlas-stochastic-interpolant` |
+| `earth2-aifs2` | -- |
+| `earth2-aifs-ens` | -- |
+| `earth2-aifs2-ens` | -- |
+| `earth2-aurora15` | -- |
+| `earth2-aurora15-6h` | -- |
+| `earth2-aurora15-ensemble` | -- |
+| `earth2-aurora15-ensemble-6h` | -- |
+| `earth2-gencast-mini` | -- |
+| `earth2-weathernext2` | -- |
+| `earth2-weathernext2-mini` | -- |
+| `earth2-dlesym` | -- |
+| `earth2-ace2` | -- |
+| `earth2-ucast` | -- |
+| `earth2-graphcast-operational` | `earth2-graphcast` |
+| `earth2-graphcast-small` | -- |
+| `earth2-interpmodafno` | -- |
+| `earth2-fuxi-s2s` | -- |
+| `earth2-stormcast-conus` | -- |
+| `earth2-atlas-crps` | -- |
+| `earth2-derived-ws10m` | `earth2-derived-ws` |
+| `earth2-windgust` | `earth2-windgust-afno` |
 
 Not every row is runnable on this release; the tables above name the
 routes that execute, and `--list-sources` reports each row's status.
@@ -424,6 +496,20 @@ four-layer soil column -- is borrowed from the SAME HOUR's ERA5
 pressure-level/single-level analysis.  A donor hour that disagrees with
 the model-level hour refuses by name rather than composing across times.
 
+The two files need not share their grid points.  A MARS request with
+`grid=0.25/0.25` anchors its lattice at the requested north-west corner,
+while the surface analysis is stored on the 0.25 degree lattice, so a
+box whose corners are not multiples of 0.25 (say `52.1/-100.3/45.1/-92.3`)
+gives two lattices a part of a cell apart.  When the donor publishes
+every model-level point the borrow is the exact subset, unchanged; when
+it does not, the native engine regrids the donor onto the model-level
+grid (bilinear, the land mask nearest, soil, skin and water state over
+same-class neighbours only), lets the model-level file's outer row or
+column lie up to one donor step outside the surface file, and the
+preparation receipt records the regrid, how many rows and columns took
+the edge cell, and how far apart the lattices were.  A model-level file
+reaching further than one step beyond the surface file still refuses.
+
 The vertical coordinate is table data read from the producer, not a
 coefficient table shipped beside the code: the 137 A/B interface
 coefficients ride IN BAND in the GRIB2 Section-4 coordinate values (276
@@ -529,12 +615,18 @@ nine-depth RUC soil column.  Pass `--input` once per awip32 file and
 `--supplement` once per file again (in-band terrain, exactly as
 `hrrr-prs`).  Pressure-level humidity arrives as RH and is converted by
 the mapping's declared derivation -- the same one the GFS profile uses.
-Two accurate limits: RAP's 13 km CONUS products are not reachable as
-tables (`awp130pgrb` carries no soil state, and its `awp130bgrb`
-companion duplicates the surface records octet-for-octet so no selector
-separates the pair), and the native `wrfprs` grid is rotated lat-lon
-(GDT 32769), outside the declared grid families.  The route is not yet
-accepted by unchanged stock WRF.
+RAP's 13 km CONUS pressure product (`awp130pgrb`) carries no soil state, so it
+is not a source.  The route is not yet accepted by unchanged stock WRF.
+
+RAP at 13 km is three more sources on the same route.  `rap13` reads `wrfprs`
+and `rap-native-na` reads `wrfnat`, both on RAP's own rotated lat-lon grid over
+all of North America (NCEP's local grid template 3.32769, 953 x 834 points at
+0.121833 degree, centred 54N 106W): pressure levels in the first, the model's
+fifty hybrid levels in the second.  `rap-native` reads the hybrid levels NCEP
+interpolates onto the 13 km CONUS Lambert grid (`awp130bgrb`).  The template
+states its increments 0.00002 degree short of its own corner points, so the
+reader takes the spacing from the corners.  Winds are turned from the rotated
+grid to east and north at decode.
 
 ## The GDAS route
 
@@ -826,12 +918,11 @@ when no location accepts the write.
 
 See `public/REPORTING-A-PROBLEM.md` for the user-facing page.
 
-## Tools fetched on first use
+## Native tools and partial fetch
 
-Three Rust tools are not inside the platform wheel and are installed by
-`gpuwm fetch-bridges`: the simulated radar engine (`gpuwm simulated-radar`
-and the `[simulated_radar]` table), the ML dataset exporter
-(`gpuwm ml-export`) and the globe packer. With them the wheel was over the
-package index's 100 MB per-file limit. Run the command once; until then each
-of those doors stops with a message naming it, and `gpuwm doctor` lists the
-three as opt-in.
+Platform wheels carry every declared native tool, including simulated radar,
+ML export and globe packing. `gpuwm fetch-bridges` also serves fallback installs
+and repairs a user's bridge directory. `gpuwm fetch-bridges --partial` fetches
+only missing or stale binaries through HTTP byte ranges. Add repeatable
+`--artifact NAME` arguments to select tools. A renderer launcher also selects
+its shared `rw_wrfbatch` executable. Map assets require the full fetch.

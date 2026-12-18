@@ -44,10 +44,10 @@ from pathlib import Path
 
 from gpuwm import bridges
 from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
-                           default_bridge_dir,
-                           legacy_bridge_candidates, lazy_build_hints,
+                           lazy_build_hints,
                            rustwx_build_hint,
-                           executable_name, packaged_bridge_dir)
+                           executable_name)
+from gpuwm.rustwx import _candidates, crate_dir
 
 #: Environment variables naming prebuilt binaries.
 ENSEMBLE_ENV = "GPUWM_RW_ENSBATCH"
@@ -87,7 +87,7 @@ __getattr__ = lazy_build_hints(
 #: the literal and every older build fails the handshake instead of
 #: quietly answering the old grammar.
 ENSEMBLE_ABI_MARKER = (
-    "gpuwm-rw-ensbatch-products-v1\tmean\tspread\tprob\tpmm\tpaintball\t"
+    "gpuwm-rw-ensbatch-products-v1\tmean\tspread\tprob\tpmm\tpaintball\tmax\t"
     "gpuwm-rw-ensbatch-fields-v1\tFIELD\tname\ttitle\tunits\t"
     "default_threshold\tunit_slug\t"
     "gpuwm-rw-ensbatch-events-v1\tRENDERED\tSKIPPED\tFAILED\t"
@@ -119,7 +119,7 @@ NOWCAST_FRAMES_ABI_MARKER = (
     "--causal\t--receipt\t--source-kind\t--package\t--revision")
 
 #: Ensemble products, in the order ``all`` expands to.
-ENSEMBLE_PRODUCTS = ("mean", "spread", "prob", "pmm", "paintball")
+ENSEMBLE_PRODUCTS = ("mean", "spread", "prob", "pmm", "paintball", "max")
 
 #: Ensemble fields, as of the build this wrapper was written against.
 #:
@@ -131,37 +131,13 @@ ENSEMBLE_PRODUCTS = ("mean", "spread", "prob", "pmm", "paintball")
 #: no binary to ask -- so a caller states a list it can prove rather
 #: than none at all.  A field added to ``ensbatch.rs`` is reachable
 #: without touching this tuple.
-ENSEMBLE_FIELDS = ("refl", "uh", "precip", "t2", "wspd10")
+ENSEMBLE_FIELDS = ("refl", "uh", "precip", "t2", "wspd10", "visibility", "fog_prob")
 
 #: Observation-grid products.
 OBSGRID_PRODUCTS = ("z-composite", "coverage-depth", "radar-overlap",
                     "vr-lowest", "radar-contribution")
 
 _PROBE_TIMEOUT_S = 20
-
-
-def crate_dir() -> Path:
-    """The vendored Rusty Weather workspace of a source checkout."""
-
-    return Path(__file__).resolve().parent.parent / "tools" / "rustwx"
-
-
-def _candidates(env_var: str, name: str) -> tuple[Path, ...]:
-    filename = executable_name(name)
-    candidates: list[Path] = []
-    override = os.environ.get(env_var)
-    if override:
-        candidates.append(Path(override))
-    root = Path(__file__).resolve().parent.parent
-    candidates.extend((
-        crate_dir() / "target" / "release" / filename,
-        crate_dir() / "target" / "debug" / filename,
-        root / "libexec" / "bridges" / filename,
-        packaged_bridge_dir() / filename,
-        default_bridge_dir() / filename,
-        *legacy_bridge_candidates(filename),
-    ))
-    return tuple(candidates)
 
 
 def _find(env_var: str, name: str) -> Path | None:
@@ -470,6 +446,11 @@ def list_ensemble_fields(engine: Path) -> dict[str, dict]:
                     row["default_threshold"] = float(value)
                 except ValueError:
                     continue
+            elif key == "default_thresholds":
+                try:
+                    row["default_thresholds"] = tuple(float(v) for v in value.split(","))
+                except ValueError:
+                    continue
             elif key == "unit_slug":
                 row["unit_slug"] = value
         fields[parts[1]] = row
@@ -505,8 +486,8 @@ def ensemble_workaround_notice() -> str:
     """What the matplotlib ensemble route must say, every run.
 
     Fixed means default-on; an opt-in route is a workaround and reports
-    itself as one.  The numbers are this lane's own -- five fields by
-    five products -- not the wrfout catalog's.
+    itself as one.  The numbers are this lane's own fields and
+    products, not the wrfout catalog's.
     """
 
     return (f"WORKAROUND: these panels are drawn by matplotlib, not by "
@@ -558,18 +539,26 @@ def _read_events(stdout: str, stderr: str, subject: str
     return written, failures, skipped
 
 
+def _size_arguments(width: int | None, height: int | None) -> list[str]:
+    """``--width``/``--height`` for the sizes named, and none for neither:
+    the engine then plans each canvas from the grid it draws."""
+
+    return [part for flag, value in (("--width", width), ("--height", height))
+            if value is not None for part in (flag, str(value))]
+
+
 def run_ensemble_renderer(
         engine: Path, manifest: Path, *, store_root: Path, out_dir: Path,
-        field: str = "refl", products: str = "mean,spread,prob,pmm,paintball",
+        field: str = "refl", products: str = "mean,spread,prob,pmm,paintball,max",
         threshold: float | None = None, neighborhood_km: float = 0.0,
         frames: int | None = None, nan_policy: str = "mask",
         pmm_tie_rule: str = "flat-index",
         accept_status: str | None = None,
-        width: int = 1200, height: int = 900,
+        width: int | None = None, height: int | None = None,
         source_label: str | None = None,
         overlays: Path | None = None, annotate: Path | None = None,
         members: dict[int, Path] | None = None,
-        domain: str | None = None,
+        domain: str | None = None, layout_scale: float | None = None,
         ) -> tuple[list[Path], list[str], list[tuple[str, str]], dict]:
     """One ensemble batch; ``(written, failures, skipped, report)``.
 
@@ -578,6 +567,9 @@ def run_ensemble_renderer(
     counts, the PMM tie statistics, and the paintball member->colour
     map.  It is read off the engine's own stdout rather than recomputed,
     so a caption and a record cannot disagree.
+
+    With no ``width``/``height`` each canvas is planned from the members'
+    grid; ``layout_scale`` draws that planned canvas larger or smaller.
 
     ``members`` values may be one wrfout or the member DIRECTORY holding
     its frames; a member written with ``frames_per_outfile = 1`` is a
@@ -594,9 +586,10 @@ def run_ensemble_renderer(
         "--products", products,
         "--nan-policy", nan_policy,
         "--pmm-tie-rule", pmm_tie_rule,
-        "--width", str(width),
-        "--height", str(height),
+        *_size_arguments(width, height),
     ]
+    if layout_scale is not None:
+        command.extend(("--layout-scale", repr(float(layout_scale))))
     if threshold is not None:
         command.extend(("--threshold", repr(float(threshold))))
     if neighborhood_km:
@@ -676,7 +669,7 @@ def run_obsgrid_renderer(
         engine: Path, obs: Path, *, out_dir: Path,
         products: str = "all", radar: int | None = None,
         rings_km: str | None = None, sites: bool = False,
-        width: int = 1200, height: int = 900,
+        width: int | None = None, height: int | None = None,
         source_label: str | None = None,
         overlays: Path | None = None, annotate: Path | None = None,
         ) -> tuple[list[Path], list[str], list[tuple[str, str]], list[dict]]:
@@ -692,8 +685,7 @@ def run_obsgrid_renderer(
         "--obs", str(obs),
         "--out-dir", str(out_dir),
         "--products", products,
-        "--width", str(width),
-        "--height", str(height),
+        *_size_arguments(width, height),
     ]
     if radar is not None:
         command.extend(("--radar", str(radar)))

@@ -17,11 +17,17 @@ lookup, :mod:`gpuwm.boundary_fields`, is function-local.  No CuPy.
 """
 from __future__ import annotations
 
+from gpuwm.core.column_schemes import COLUMN_SCHEMES
+
 from dataclasses import dataclass
+from gpuwm.core.mp_column_schemes import (SIX_MASS_TABLE_SCHEMES,
+                                         TABLE_SCHEMES)
 
 from gpuwm.microphysics_schemes import scheme as _named_scheme
 
-from gpuwm.config import (CUMULUS_ADVECTIVE_FORCING_SCHEMES,
+from gpuwm.config import p3_variant
+from gpuwm.config import (consumes_advective_forcing, is_p3,
+                          p3_predicts_nc,
                           SASE_PBL_SCHEME, RunConfig)
 
 
@@ -119,6 +125,7 @@ class DeviceLocalMemoryProfile:
     #: recorded rows with the basis stated
     #: (:func:`gpuwm.core.noahmp_frame_provenance.frame_basis_for_profile`).
     compile_platform: tuple[str, str] | None = None
+    backend: str = "cuda"
 
     @property
     def platform_is_read(self) -> bool:
@@ -144,6 +151,10 @@ class DeviceLocalMemoryProfile:
         both instrumented Linux cards showed to within 5 MiB of each
         other.  No card this build reads is measured for it.
         """
+        if self.backend == 'hip':
+            # An explicit envelope, pending AMD measurement. Do not reuse
+            # NVIDIA's calibrated context/stack cancellation on ROCm.
+            return int(self.bare_context_bytes or 0) + 2 * 1024**3
         bare = self.bare_context_bytes
         if bare is None:
             bare = (MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD
@@ -163,6 +174,8 @@ class DeviceLocalMemoryProfile:
         to within 1.5 MiB on Linux).  The law is not the defect; what was
         wrong was the profile it was evaluated on.
         """
+        if self.backend == 'hip':
+            return max(0,int(max_local_size_bytes))*self.resident_thread_capacity
         over = int(max_local_size_bytes) - self.default_stack_limit_bytes
         return 0 if over <= 0 else over * self.resident_thread_capacity
 
@@ -171,7 +184,7 @@ class DeviceLocalMemoryProfile:
 #: ``cudaDeviceGetLimit(cudaLimitStackSize)`` on the run host.
 #:
 #: ``bare_context_bytes`` is deliberately left unset even though this
-#: card's bare context WAS measured (530,579,456 B, weather-node-2,
+#: card's bare context WAS measured (530,579,456 B, test host B,
 #: 2026-08-20).  This profile is what an ABSENT card is priced against,
 #: and the absent-card path may never be more optimistic than the
 #: present-card one -- the 2026-08-03 lesson that retired
@@ -185,6 +198,33 @@ MEASURED_LOCAL_MEMORY_PROFILE = DeviceLocalMemoryProfile(
     max_threads_per_multiprocessor=1536,
     default_stack_limit_bytes=1024,
 )
+
+#: The census an ABSENT card larger than 32 GiB is priced on: the RTX PRO
+#: 6000 Blackwell's (188 SMs x 1536 threads, read on the rented boxes'
+#: cards with ``cudaGetDeviceProperties``), the 96 GB card the hosted
+#: workers and the rented boxes run.  The 170-SM reference above is the
+#: largest census of a card of 32 GiB or less, and a declared 96 GB card
+#: priced on it was MORE optimistic than the present card's own census,
+#: the inequality the reference exists to keep: the HRRR suite at
+#: 316 x 306 x 49 priced 20.61 GiB on 170 SMs and 21.66 GiB on 188, and
+#: the forecast held 21.31 GiB on the RTX PRO 6000 (gpuwm 2.9.13,
+#: 26 Nov 2026).  The legacy RRTMG saturation width and every per-thread
+#: term (CUDA context, local-memory backing store) scale with the census.
+LARGE_CARD_LOCAL_MEMORY_PROFILE = DeviceLocalMemoryProfile(
+    name="NVIDIA RTX PRO 6000 Blackwell",
+    multiprocessor_count=188,
+    max_threads_per_multiprocessor=1536,
+    default_stack_limit_bytes=1024,
+)
+
+#: Declared capacity above which an absent card takes
+#: :data:`LARGE_CARD_LOCAL_MEMORY_PROFILE`: no card of 32 GiB or less has
+#: more than the 170-SM reference's census.
+LARGE_CARD_MIN_GIB = 32.0
+
+#: Every profile an absent card can be priced on, for the bases that say so.
+ABSENT_CARD_PROFILES = (MEASURED_LOCAL_MEMORY_PROFILE,
+                        LARGE_CARD_LOCAL_MEMORY_PROFILE)
 
 
 def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
@@ -222,11 +262,18 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
         # the opt-2 EOS branch but allocated unconditionally beside c3f.
         "dc3f": (nz,), "dc4f": (nz,),
         "msft": s2, "msfu": (ny, nx + 1), "msfv": (ny + 1, nx),
+        "msfv_inv": (ny + 1, nx),
         "f": s2, "e": s2, "sina": s2, "cosa": s2,
         # Vertical-coordinate arrays.
         "dnw": (nz,), "rdnw": (nz,), "dn": (nz,), "rdn": (nz,),
         "fnp": (nz,), "fnm": (nz,), "znu": (nz,), "znw": (nz + 1,),
     }
+    if cfg.m_opt or cfg.sfs_opt:
+        for name in ("m11", "m22", "m33", "m12", "m13", "m23"):
+            shapes[name] = m
+    from gpuwm.wrf_exact import DIAGNOSTICS_ENABLED
+    if DIAGNOSTICS_ENABLED:
+        shapes["p_perturbation"] = m
     if cfg.terrain_opt == 0:
         shapes.update(thb=(nz,), pb=(nz,), alb=(nz,), phb=(nz + 1,),
                       dphb_resid=(nz,))
@@ -239,24 +286,97 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
     if cfg.moist:
         for name in ("qv", "qc", "qr", "qv0", "qc0", "qr0", "h_diabatic"):
             shapes[name] = m
-        if cfg.cu_physics in CUMULUS_ADVECTIVE_FORCING_SCHEMES:
+        if consumes_advective_forcing(cfg):
             # WRF RTHFTEN/RQVFTEN, allocated by the same table predicate
             # gpuwm/core/state.py uses.  Two persistent mass-point rates
             # priced in the VRAM projection for the schemes that read them
             # and for nobody else.
             shapes["rthften"] = m
             shapes["rqvften"] = m
-        if cfg.mp_physics == 50:
+        if cfg.mp_physics == 96:
+            for name in ("qi", "qs", "qi0", "qs0"):
+                shapes[name] = m
+        if cfg.mp_physics == 56:
+            from gpuwm.core.ntu import NTU_SPECIES
+            shapes.update({name: m for name in NTU_SPECIES + ("effc", "effi", "effs")})
+            shapes.update({name + "0": m for name in NTU_SPECIES})
+        from gpuwm.core.fer_hires import package_for
+        ferrier_package = package_for(cfg.mp_physics)
+        _p3 = p3_variant(cfg.mp_physics)
+        from gpuwm.physics_registry import consumer_row_for_selector
+        native = consumer_row_for_selector("microphysics", "native_column", cfg.mp_physics)
+        from gpuwm.physics_registry import column_microphysics_binding
+        binding = column_microphysics_binding(cfg.mp_physics)
+        if native:
+            for name in native["state_fields"]:
+                shapes[name] = m
+            for name in native["transport"]:
+                shapes[name + "0"] = m
+        elif binding is not None:
+            shapes.update({name: m for name in binding['volume_fields']})
+            shapes.update({name + '0': m for name in binding['transported_extras']})
+        elif ferrier_package:
+            # Match the shared Ferrier variant's state and RK time-t
+            # copies: MP15 carries QRIMEF instead of MP5's QT/fractions.
+            for name in ferrier_package["state_fields"] + [n + "0" for n in ferrier_package["transported"]]:
+                shapes[name] = m
+        elif _p3 is not None:
             # P3 one-category (Registry.EM_COMMON:3038, and the mp==50 arm
             # of gpuwm/core/state.py): ONE ice mass with rime mass and rime
             # volume, no qs/qg/effs, plus the two cross-step supersaturation
             # carriers p3_main writes at the end of every call.  Every
             # transported field carries its RK time-t copy.
-            for name in ("qi", "ni", "nr", "qir", "qib", "effc", "effi",
-                         "th_old", "qv_old",
-                         "qi0", "ni0", "nr0", "qir0", "qib0"):
+            # mp=53 adds its P3Variant.extra_species (nc, qzi) and their
+            # RK time-t copies, exactly as gpuwm/core/state.py allocates.
+            for name in (("qi", "ni", "nr", "qir", "qib", "effc", "effi",
+                          "th_old", "qv_old",
+                          "qi0", "ni0", "nr0", "qir0", "qib0")
+                         + _p3.extra_species
+                         + tuple(n + "0" for n in _p3.extra_species)):
                 shapes[name] = m
-        elif cfg.mp_physics in (6, 8, 9, 10, 16, 18, 28):
+        elif _column_kernel_row(cfg.mp_physics) is not None:
+            # A table-admitted column scheme: the same row-derived
+            # inventory gpuwm/core/state.py allocates (extra moist
+            # species with their time-t copies, plus the scheme's state
+            # fields, no radii).
+            row = _column_kernel_row(cfg.mp_physics)
+            extra = [name for name in row["species"]
+                     if name not in ("qv", "qc", "qr")]
+            transported = extra + [
+                name for name in row["state_fields"]
+                if row.get("state_field_io", {}).get(name, {}).get("advected")]
+            for name in extra + list(row["state_fields"]) + [
+                    f"{name}0" for name in transported]:
+                shapes[name] = m
+        elif cfg.mp_physics == 14:
+            from gpuwm.core.wdm6_constants import wdm_scheme
+            row = wdm_scheme(cfg.mp_physics)
+            for name in tuple(x for x in row.mass_species if x not in ("qv", "qc", "qr")) + ("effc", "effi", "effs"):
+                shapes[name] = m
+            for name in tuple(x for x in row.mass_species if x not in ("qv", "qc", "qr")) + row.number_species:
+                shapes[name + "0"] = m
+        elif cfg.mp_physics == 2:
+            for name in ("qi","qs","qg","qi0","qs0","qg0"):
+                shapes[name] = m
+        elif cfg.mp_physics == 3:
+            # WSM3 (Registry.EM_COMMON:3017, and the mp==3 arm of
+            # gpuwm/core/state.py): moist:qv,qc,qr plus the three radiation
+            # radii; no qi/qs/qg and no RK copies beyond the qv/qc/qr ones
+            # every moist state carries.
+            for name in ("effc", "effi", "effs"):
+                shapes[name] = m
+        elif cfg.mp_physics in COLUMN_SCHEMES:
+            for name in COLUMN_SCHEMES[cfg.mp_physics].species:
+                if name not in ("qv", "qc", "qr"):
+                    shapes[name] = shapes[name + "0"] = m
+            for name in ("effc", "effi", "effs"):
+                shapes[name] = m
+        elif cfg.mp_physics == 95:
+            for name in ("qs", "qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy", "qs0", "qt0"):
+                shapes[name] = m
+            shapes.update(etanew_restart_state=(43,), etanew_tbpvs=(7501,),
+                          etanew_tbpvs0=(7501,), etanew_restart_dt=(1,))
+        elif cfg.mp_physics in (6, 8, 9, 10, 16, 18, 24, 26, 27, 28, 29, 38, 40, 106) + SIX_MASS_TABLE_SCHEMES:
             # WRF's SIX-MASS moist package, transcribed.  This tuple is
             # not "the schemes with ice" -- it is the schemes whose
             # Registry package is moist:qv,qc,qr,qi,qs,qg
@@ -309,6 +429,11 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
                 shapes[name]=m
             for name in EXTRA_SPECIES:
                 shapes[name+"0"]=m
+        if cfg.mp_physics == 24:
+            # WSM7: the hail mass beside the six (Registry.EM_COMMON:3034)
+            # with its RK time-t copy, as gpuwm/core/state.py allocates.
+            for name in ("qh", "qh0"):
+                shapes[name] = m
         if cfg.mp_physics == 9:
             # Milbrandt-Yau two-moment: hail mass beside graupel plus a
             # number moment for EVERY one of the six hydrometeors
@@ -321,13 +446,27 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
             for name in ("qh", "nc", "nr", "ni", "ns", "ng", "nh",
                          "qh0", "nc0", "nr0", "ni0", "ns0", "ng0", "nh0"):
                 shapes[name] = m
-        if cfg.mp_physics == 16:
+        if cfg.mp_physics in (14, 16):
             for name in ("nn", "nc", "nr", "nn0", "nc0", "nr0"):
+                shapes[name] = m
+        if cfg.mp_physics in (26, 27):
+            # WDM7: WDM6's moments plus the hail mass, each with its RK
+            # time-t copy (gpuwm/core/state.py, the WDM arms).
+            for name in ("qh", "nn", "nc", "nr", "qh0", "nn0", "nc0",
+                         "nr0"):
                 shapes[name] = m
         if cfg.mp_physics == 8:
             for name in ("nr", "ni", "nr0", "ni0"):
                 shapes[name] = m
-        if cfg.mp_physics == 10:
+        if cfg.mp_physics == 40:
+            from gpuwm.core.morrison_aero import AERO_DIAGNOSTIC_FIELDS
+            shapes.update({name:m for name in AERO_DIAGNOSTIC_FIELDS})
+            shapes["nc0"] = m
+            if cfg.aercu_opt>0:
+                shapes["aerocu"]=(10,)+m
+                shapes["aeromcu"]=(10,12,30,ny,nx)
+                shapes["aeropcu"]=(12,30,ny,nx)
+        if cfg.mp_physics in (10, 40):
             for name in ("nc", "nr", "ni", "ns", "ng", "nr0", "ni0",
                          "ns0", "ng0", "effr"):
                 shapes[name] = m
@@ -338,13 +477,16 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
                     "qni0", "qns0", "qng0", "qnh0", "qnn0", "qvolg0",
                     "qvolh0"):
                 shapes[name] = m
-        if cfg.mp_physics == 28:
+        if cfg.mp_physics in THOMPSON_AEROSOL_FAMILY:
             # Thompson aerosol-aware: prognostic droplet number plus the two
             # aerosol number tracers, each with its RK time-t copy
             # (gpuwm/core/state.py, the mp==28 arms).
             for name in ("nc", "nr", "ni", "nwfa", "nifa",
                          "nc0", "nr0", "ni0", "nwfa0", "nifa0"):
                 shapes[name] = m
+            for name in THOMPSON_AEROSOL_FAMILY[cfg.mp_physics].graupel_species:
+                shapes[name] = m
+                shapes[name + "0"] = m
             # QNWFA2D / QNIFA2D surface emission tendencies, # kg-1 s-1.
             # Cross-step constants, allocated once per domain.
             for name in ("nwfa2d", "nifa2d"):
@@ -359,11 +501,53 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
                 shapes[name] = m
             for name in named.surface_fields:
                 shapes[name] = s2
-    if cfg.km_opt == 2:
+            for name in named.diagnostic_species:
+                shapes[name] = m
+    from gpuwm.core.passive_tracer_contract import active_tracers
+    from gpuwm.core.trajectory_contract import enabled as trajectory_enabled
+    if trajectory_enabled(cfg):
+        shapes["traj_coordinates"] = (5, cfg.num_traj)
+        shapes["traj_status"] = (2,)
+    for name in active_tracers(cfg):
+        shapes[name] = m
+        shapes[name + "0"] = m
+    if getattr(cfg, "dyn_lightning_option", 0):
+        # WRF v4.8.0 dynamic lightning (gpuwm/core/state.py, dyn_lightning
+        # .allocate): three advected energies with their RK time-t copies,
+        # the flash counts and LPI planes, the 3-D LPI and the captured
+        # post-scheme theta.  Unpriced, a lightning run's VRAM projection
+        # left out 8 full 3-D arrays (3.0.0 pass 1, test_preflight).
+        from gpuwm.core.dyn_lightning import (DYN_LIGHTNING_FIELDS_2D,
+                                              DYN_LIGHTNING_FIELDS_3D,
+                                              DYN_LIGHTNING_SCALARS)
+        for name in DYN_LIGHTNING_SCALARS:
+            shapes[name] = m
+            shapes[name + "0"] = m
+        for name in DYN_LIGHTNING_FIELDS_2D:
+            shapes[name] = (cfg.ny, cfg.nx)
+        for name in DYN_LIGHTNING_FIELDS_3D:
+            shapes[name] = m
+        shapes["dyn_lightning_theta"] = m
+    if getattr(cfg, "oz_phys_2015", False):
+        from gpuwm.core.gfs_photochem import GFS_PHOTOCHEM_SCALARS
+        for name in GFS_PHOTOCHEM_SCALARS:
+            shapes[name] = m
+            shapes[name + "0"] = m
+    if cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect:
+        shapes["qke_adv"] = m
+        shapes["qke_adv0"] = m
+    from gpuwm.core.physics_inventory import PBL_ADVECTED_SCALARS
+    for name, _ in PBL_ADVECTED_SCALARS.get(cfg.bl_pbl_physics, ()):
+        shapes[name] = m
+        shapes[name + "0"] = m
+    if cfg.km_opt in (2, 5):
         # WRF's two-time-level prognostic TKE (Registry.EM_COMMON:312):
         # the SERIALIZED carrier plus its REBUILT time-t copy.
         shapes["tke"] = m
         shapes["tke0"] = m
+    if cfg.km_opt == 5:
+        shapes.update(gamu=s2, gamv=s2, nlflux=(nz + 1, ny, nx),
+                      dlk=m, l_diss=m, elmin=m, xkmv_meso=m)
     if cfg.bl_pbl_physics in (SASE_PBL_SCHEME, 11):
         # The published subgrid energy (state.py allocates it under the
         # same two-scheme condition): SASE's prognostic closure energy,
@@ -371,6 +555,10 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
         # instrument reads state.e_sgs whichever closure produced it.
         shapes["e_sgs"] = m
     shapes.update(chem_state_array_shapes(cfg))
+    from gpuwm.core.physics_inventory import pbl_advected_scalars
+    for name in pbl_advected_scalars(cfg):
+        shapes[name] = m
+        shapes[name + "0"] = m
     return shapes
 
 
@@ -426,6 +614,23 @@ def chem_state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
     return shapes
 
 
+def chem_process_memory_shapes(cfg):
+    """Additional live process buffers, in float32 words, including peaks."""
+    if not getattr(cfg, "chem_sets", ""):
+        return {}, {}
+    from gpuwm.chem_table import load
+    from gpuwm.core.chem_context import chem_processes
+    table = load(cfg)
+    held, transient = {}, {}
+    for key, module in chem_processes(table):
+        price = getattr(module, "memory_shapes", None)
+        if price is not None:
+            keep, work = price(cfg, len(module.rows(table)))
+            held.update({"chem/" + key + "/" + name: shape for name, shape in keep.items()})
+            transient.update({"chem/" + key + "/" + name: shape for name, shape in work.items()})
+    return held, transient
+
+
 #: d01 external-LBC field inventory (state boundaries built by
 #: build_state_lateral_boundaries: u/v/theta/phi/mu + selected scalars) with
 #: each field's (levels, ny-extent, nx-extent) source dims.
@@ -466,7 +671,18 @@ def lbc_interval_values(cfg: RunConfig, *, boundary_species=()) -> int:
 
 __all__ = [
     "CONTEXT_RUNTIME_GROWTH_BYTES", "DeviceLocalMemoryProfile",
-    "MEASURED_LOCAL_MEMORY_PROFILE",
+    "MEASURED_LOCAL_MEMORY_PROFILE", "LARGE_CARD_LOCAL_MEMORY_PROFILE",
+    "LARGE_CARD_MIN_GIB", "ABSENT_CARD_PROFILES",
     "MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD",
     "chem_state_array_shapes", "lbc_interval_values", "state_array_shapes",
 ]
+
+
+def _column_kernel_row(mp_physics):
+    """The registry ``column_kernel`` row for ``mp_physics``, or None."""
+    from gpuwm.physics_registry import consumer_row_for_selector
+    row = consumer_row_for_selector("microphysics", "column_kernel",
+                                    int(mp_physics))
+    return row if isinstance(row, dict) else None
+
+from gpuwm.config import THOMPSON_AEROSOL_FAMILY

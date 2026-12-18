@@ -35,6 +35,12 @@ MEMBERS = "gefs_member_mesoscale_demo"       # gefs 2026-08-20T00, twelve hours
 RECIPE_FLAGS = ["--recipe", "time-lagged", "--members", "2"]
 
 
+def _prepared_in_roster_order(stages):
+    # Workers finish independently; receipts retain run and member order.
+    return sorted(stages.prepared,
+                  key=lambda row: (row["config"].parents[3].name, row["member"]))
+
+
 def experiment(domains=1, hours=1):
     return SimpleNamespace(start_time=START, run_seconds=3600.0 * hours, domains=(object(),) * domains,
                            vertical=SimpleNamespace(p_top=5000.0))
@@ -176,7 +182,7 @@ def stages(monkeypatch):
     record = SimpleNamespace(prepared=[], admitted=[], forecast=[], fail={}, canaries=[],
                              forecast_result=0, session=None, sim=[])
 
-    def owner(plan, *, config_path, exp, observer, run_dir, prepare_only):
+    def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
         from gpuwm.mapped_composition import _SHARED_COMPOSITION
         index = int(Path(run_dir).parent.name.rsplit("-", 1)[1])
         record.prepared.append({
@@ -198,13 +204,13 @@ def stages(monkeypatch):
         return record.forecast_result
 
     @contextmanager
-    def scope(request, *, output_directory, session_factory=None, input_provider=None):
+    def scope(request, *, output_directory, session_factory=None, input_provider=None, render_products=None):
         record.session = SimpleNamespace(request=request, input_provider=input_provider, member_roster=None,
-                                         completed_products=lambda: {"frames": 1})
+                                         completed_products=lambda: {"frames": 1}, render_products=render_products)
         yield record.session
 
     monkeypatch.setattr(regional_preparation, "preparation_chains", lambda: {
-        key: owner for key in ("prepared:go", "prepared:hrrr", "prepared:staged")})
+        key: chain for key in ("prepared:go", "prepared:hrrr", "prepared:staged")})
     # ``raising=False``: a door with no gate step still runs these tests, and
     # fails them on what it does rather than on the missing name.
     monkeypatch.setattr(recipe_door, "admit", raising=False, value=(
@@ -303,6 +309,36 @@ def test_time_lagged_plan_is_earlier_cycles_of_the_configs_own_source():
         ("hrrr", 18), ("hrrr", 17), ("hrrr", 16)]
     assert [recipe.acquisition_window(member.trajectory)[0] for member in recipe.members] == [0, 1, 2]
     assert len({member.seed for member in recipe.members}) == 3
+
+
+def test_time_lagged_plan_takes_cycles_no_older_than_max_lag_hours():
+    # --max-lag-hours on the recipe route. Breakage it prevents: the flag was parsed and dropped, so a time-lagged
+    # roster took cycles up to build_recipe's default 24 h old whatever the command line said (WOOF sends it).
+    request = EnsembleRequest(2, recipe="time-lagged")
+    recipe = recipe_door.plan_recipe(request, payload(), experiment(), max_lag_hours=1)
+    assert [member.trajectory.cycle.hour for member in recipe.members] == [18, 17]
+    with pytest.raises(recipe_door.RecipeRefusal, match="supplies 2 distinct trajectories covering this window, but 3"):
+        recipe_door.plan_recipe(EnsembleRequest(3, recipe="time-lagged"), payload(), experiment(), max_lag_hours=1)
+    with pytest.raises(recipe_door.RecipeRefusal, match="supplies 1 distinct trajectories"):
+        recipe_door.plan_recipe(request, payload(), experiment(), max_lag_hours=0)
+    # No flag: build_recipe's own default, unchanged.
+    assert len(recipe_door.plan_recipe(EnsembleRequest(3, recipe="time-lagged"), payload(), experiment()).members) == 3
+    assert recipe_door.max_lag_hours_flag(SimpleNamespace(max_lag_hours=6)) == 6
+    assert recipe_door.max_lag_hours_flag(SimpleNamespace()) is None
+
+
+def test_go_max_lag_hours_reaches_the_time_lagged_plan(tmp_path, door, stages):
+    config = _case(tmp_path)
+    out = tmp_path / "out"
+    refused = door("go", config, "--recipe", "time-lagged", "--members", "3", "--max-lag-hours", "1",
+                   "--outdir", out, "--dry-run")
+    assert refused.code != 0
+    assert "supplies 2 distinct trajectories covering this window, but 3 were requested" in refused.text
+    planned = door("go", config, "--recipe", "time-lagged", "--members", "2", "--max-lag-hours", "1",
+                   "--outdir", out, "--dry-run")
+    assert planned.code == 0, planned.text
+    assert "ensemble: member 1: hrrr 2026-08-19T23Z" in planned.out
+    assert stages.prepared == [] and stages.forecast == []
 
 
 def test_multi_model_plan_keeps_the_listed_trajectories_in_order():
@@ -480,6 +516,67 @@ def test_member_inputs_reapply_the_shared_preflight_to_the_members_bundle(tmp_pa
         "profile", 3600.0, 900.0)
 
 
+def test_member_inputs_carry_the_shared_preflights_tiles_to_every_member(tmp_path, monkeypatch):
+    """The base member's preflight holds the run's [tiles]; every member's preflight takes it."""
+    from gpuwm import prepared_single_domain_forecast, stage_cli
+    from gpuwm.core.streaming import StreamingOptions
+    seen = {}
+    monkeypatch.setattr(stage_cli, "resolve_bundle", lambda root: {"source": "hrrr", "root": root})
+    monkeypatch.setattr(stage_cli, "single_domain_digests", lambda bundle: {
+        "proof": "p" * 64, "source_manifest": "m" * 64, "prepared_content": "c" * 64})
+    monkeypatch.setattr(prepared_single_domain_forecast, "preflight_prepared_forecast",
+                        lambda **arguments: seen.update(arguments) or "member-inputs")
+    tiles = StreamingOptions(mode="on", tile_nx=48, tile_ny=48)
+    shared = SimpleNamespace(preflight_arguments={
+        "source": "hrrr", "prepared_root": tmp_path / "base", "source_manifest_sha256": "0" * 64,
+        "experiment_config": tmp_path / "base.toml", "wps_namelist": tmp_path / "base.wps",
+        "run_seconds": 3600.0, "history_interval_seconds": 900.0, "tiles": tiles})
+    prepared = {"prepared_root": str(tmp_path / "member"), "experiment_config": str(tmp_path / "m.toml"),
+                "wps_namelist": str(tmp_path / "m.wps")}
+    assert recipe_door.member_inputs(shared, prepared) == "member-inputs"
+    assert seen["tiles"] is tiles
+
+
+TILES_TABLE = '\n[tiles]\nmode = "on"\ntile_nx = 60\ntile_ny = 56\nstore = "host"\n'
+
+
+@pytest.mark.parametrize("how", ["table", "flag", "none"])
+def test_the_configs_tiles_reach_the_members_forecast_runner(how, tmp_path, door, stages):
+    """[tiles] in an ensemble config, or go --tiles, is the members' forecast mode.
+
+    Breakage it prevents: the native preparation renders its own experiment
+    without [tiles], and the recipe door launched the members' runner without
+    --tiles, so a config that asked to stream was priced streamed and every
+    member stepped whole on the card; a tile the single run refuses was
+    accepted.  The single-run door hands it over as --tiles.
+    """
+    config = _case(tmp_path, table=TILES_TABLE if how == "table" else "")
+    flags = ("--tiles", "on") if how == "flag" else ()
+    result = door("go", config, *RECIPE_FLAGS, *flags, "--outdir", tmp_path / "out", "--products", "none")
+    assert result.code == 0, result.text
+    (sim,) = stages.sim
+    tiles = sim.get("tiles")
+    if how == "none":
+        assert tiles is None
+        return
+    assert tiles is not None and tiles.mode == "on"
+    if how == "table":
+        assert (tiles.tile_nx, tiles.tile_ny, tiles.store) == (60, 56, "host")
+    # Every member is prepared from a config that carries the same table.
+    for row in stages.prepared:
+        member = tomllib.loads(row["config"].read_text(encoding="utf-8"))
+        assert member["tiles"]["mode"] == "on"
+
+
+def test_member_tiles_leaves_a_tree_and_an_unstreamed_run_to_their_own_documents():
+    from gpuwm.core.streaming import OFF, StreamingOptions
+    on = StreamingOptions(mode="on")
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=on), {"layout": "single"}) is on
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=on), {"layout": "tree"}) is None
+    assert recipe_door.member_tiles(SimpleNamespace(tiles=OFF), {"layout": "single"}) is None
+    assert recipe_door.member_tiles(SimpleNamespace(), {"layout": "single"}) is None
+
+
 def test_nested_member_inputs_bind_its_own_sealed_tree_and_config(tmp_path, monkeypatch):
     from gpuwm import prepared_domain_tree_forecast, stage_cli
 
@@ -607,15 +704,15 @@ def test_a_whole_recipe_run_records_every_member_and_completes(tmp_path, door, s
     assert [member["cycle"][:13] for member in receipt["members"]] == ["2026-08-20T00", "2026-08-19T23"]
     assert receipt["products"] == {"frames": 1}
     # Each member was prepared, prepare-only, from its own config in the run folder.
-    assert [row["member"] for row in stages.prepared] == [0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
     assert all(row["prepare_only"] for row in stages.prepared)
     # Compared by their parts: on Windows a deep output folder is handed to
     # the chain in its extended spelling.
-    assert [row["config"].parts[-5:] for row in stages.prepared] == [
+    assert [row["config"].parts[-5:] for row in _prepared_in_roster_order(stages)] == [
         (run.name, "members", f"member-{index:03d}", "source", "experiment.toml") for index in (0, 1)]
-    assert [row["fetch"]["cycle"] for row in stages.prepared] == ["2026-08-20T00", "2026-08-19T23"]
+    assert [row["fetch"]["cycle"] for row in _prepared_in_roster_order(stages)] == ["2026-08-20T00", "2026-08-19T23"]
     # One download cache per member's request, under the case folder.
-    caches = [Path(row["run_options"]["data_dir"]) for row in stages.prepared]
+    caches = [Path(row["run_options"]["data_dir"]) for row in _prepared_in_roster_order(stages)]
     assert len(set(caches)) == 2
     assert all(cache.parts[-3:-1] == ("out", "downloads") for cache in caches)
     # The gates were asked once, of both members, before the first preparation.
@@ -645,7 +742,7 @@ def test_nested_recipe_prepares_every_members_complete_tree_and_uses_tree_runner
     assert result.code == 0, result.text
     _run, receipt = _receipt(out)
     assert receipt["status"] == "complete"
-    assert [row["fetch"]["cycle"] for row in stages.prepared] == [
+    assert [row["fetch"]["cycle"] for row in _prepared_in_roster_order(stages)] == [
         "2026-08-20T00", "2026-08-19T23"]
     for row in stages.prepared:
         member = tomllib.loads(row["config"].read_text(encoding="utf-8"))
@@ -688,7 +785,7 @@ def test_surface_recipe_shares_one_unchanged_preparation_for_all_seeded_members(
     result = door("ensemble", config, "--outdir", tmp_path / "out", "--products", "none")
     assert result.code == 0, result.text
     _run, receipt = _receipt(tmp_path / "out")
-    assert [row["member"] for row in stages.prepared] == [0]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0]
     assert len(receipt["members"]) == 4
     assert len({row["seed"] for row in receipt["members"]}) == 4
     assert len({row["prepared_root"] for row in receipt["members"]}) == 1
@@ -746,7 +843,7 @@ def test_surface_recipe_post_preparation_binds_inputs_before_real_session_constr
     assert result.code == 0, result.text
     _run, receipt = _receipt(tmp_path / "out")
     assert observed == [0, 1]
-    assert [row["member"] for row in stages.prepared] == [0]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0]
     assert len({row["prepared_root"] for row in receipt["members"]}) == 1
     assert len({row["seed"] for row in receipt["members"]}) == 2
     assert receipt["members"][1]["preparation_reused_from_member"] == 0
@@ -773,6 +870,30 @@ def test_named_roster_binds_actual_two_domain_four_and_six_layer_configurations(
         assert plan.variant_name == recipe.member_variants[plan.member.index]["name"]
 
 
+def test_named_physics_roster_plans_original_suites_on_every_domain(tmp_path):
+    from gpuwm.ensemble.door import request_for_config
+    config = _roster_case(tmp_path, variants=[{"name": "control"},
+        {"name": "other", "physics": {"mp_physics": 8, "bl_pbl_physics": 1,
+            "sf_sfclay_physics": 1, "sf_surface_physics": 2, "num_soil_layers": 4,
+            "ra_physics": 0, "ra_lw_physics": 1, "ra_sw_physics": 1,
+            "wrf_rrtmg_compatibility": "none"}}])
+    recipe, plans = _reviewed(config, request_for_config(config), tmp_path / "review")
+    assert len(plans) == 2
+    assert plans[0].preparation_key != plans[1].preparation_key
+    assert plans[0].source_key == plans[1].source_key
+    for domain in plans[1].experiment.domains:
+        assert (domain.run.mp_physics, domain.run.bl_pbl_physics,
+                domain.run.sf_surface_physics, domain.run.ra_lw_physics) == (8, 1, 2, 1)
+
+
+def test_named_physics_roster_retains_single_run_invalid_selector_refusal(tmp_path):
+    from gpuwm.ensemble.door import request_for_config
+    config = _roster_case(tmp_path, variants=[{"name": "control"},
+        {"name": "invalid", "physics": {"mp_physics": 999}}])
+    with pytest.raises(ValueError, match="mp_physics"):
+        _reviewed(config, request_for_config(config), tmp_path / "review")
+
+
 def test_named_roster_prepares_two_banks_and_shares_one_source_acquisition(
         tmp_path, door, stages, monkeypatch):
     from gpuwm import prepared_domain_tree_forecast, stage_cli
@@ -784,7 +905,7 @@ def test_named_roster_prepares_two_banks_and_shares_one_source_acquisition(
     result = door("ensemble", config, "--outdir", tmp_path / "out", "--products", "none")
     assert result.code == 0, result.text
     _run, receipt = _receipt(tmp_path / "out")
-    assert [row["member"] for row in stages.prepared] == [0, 6]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 6]
     assert len({row["run_options"]["data_dir"] for row in stages.prepared}) == 1
     assert len({row["prepared_root"] for row in receipt["members"][:6]}) == 1
     assert len({row["prepared_root"] for row in receipt["members"][6:]}) == 1
@@ -831,7 +952,7 @@ def test_single_tail_sources_do_not_retain_roster_frame_banks(tmp_path, door, st
     result = door("ensemble", _case(tmp_path), *RECIPE_FLAGS, "--outdir", tmp_path / "out")
     assert result.code == 0, result.text
     assert len(stages.prepared) == 2
-    bindings = [row["composition_binding"] for row in stages.prepared]
+    bindings = [row["composition_binding"] for row in _prepared_in_roster_order(stages)]
     assert all(binding[1] is None for binding in bindings)
     assert bindings[0][0] != bindings[1][0]
 
@@ -875,7 +996,11 @@ def test_named_roster_post_preparation_binds_every_input_before_real_session_con
         session = current_session()
         assert isinstance(session, production.PreparedEnsembleSession)
         assert callable(session.input_provider)
-        shared = SimpleNamespace(experiment=load_experiment(stages.prepared[0]["config"]),
+        # Member 0 is the base the runner preflighted.  stages.prepared is in
+        # worker completion order: under load member 6's worker records first,
+        # and its Noah config became the RUC members' shared inputs.
+        base = next(row for row in stages.prepared if row["member"] == 0)
+        shared = SimpleNamespace(experiment=load_experiment(base["config"]),
                                  authority={"prepared_root": "ordinary-base"})
         for member in range(8):
             inputs = session.input_provider(shared_inputs=shared, member_id=member, request=session.request)
@@ -891,7 +1016,7 @@ def test_named_roster_post_preparation_binds_every_input_before_real_session_con
     monkeypatch.setattr(production.PreparedEnsembleSession, "completed_products", lambda self: {"frames": 1})
     result = door(command, config, "--outdir", tmp_path / "out")
     assert result.code == 0, result.text
-    assert [row["member"] for row in stages.prepared] == [0, 6]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 6]
     assert len({row["run_options"]["data_dir"] for row in stages.prepared}) == 1
     assert [member for member, _ in member_rows] == list(range(8))
     assert all(inputs is member_rows[0][1] for _, inputs in member_rows[:6])
@@ -980,7 +1105,7 @@ def test_cycle_flag_retimes_the_roster_the_door_plans(tmp_path, door, stages):
     # The real run prepares the re-timed members, not the config's own.
     result = door("ensemble", config, *RECIPE_FLAGS, "--cycle", "2026-08-21T06", "--outdir", out)
     assert result.code == 0, result.text
-    assert [row["fetch"]["cycle"] for row in stages.prepared] == ["2026-08-21T06", "2026-08-21T05"]
+    assert [row["fetch"]["cycle"] for row in _prepared_in_roster_order(stages)] == ["2026-08-21T06", "2026-08-21T05"]
     refused = door("ensemble", config, *RECIPE_FLAGS, "--cycle", "not-a-cycle", "--dry-run")
     assert refused.code == 2 and "not-a-cycle" in refused.err
 
@@ -998,7 +1123,7 @@ def test_posting_and_host_flags_reach_every_members_fetch(tmp_path, door, stages
     stages.prepared.clear()
     result = door("go", config, *RECIPE_FLAGS, "--outdir", tmp_path / "out2", "--late-after-minutes", "7")
     assert result.code == 0, result.text
-    assert [row["run_options"].get("late_after_minutes") for row in stages.prepared] == [7.0, 7.0]
+    assert [row["run_options"].get("late_after_minutes") for row in _prepared_in_roster_order(stages)] == [7.0, 7.0]
     assert all("transport" not in row["run_options"] and "as_posted" not in row["run_options"]
                for row in stages.prepared)
 
@@ -1034,21 +1159,47 @@ def test_no_probe_still_belongs_to_readiness_on_the_recipe_route(tmp_path, door,
     assert result.code == 2 and "--no-probe belongs to --readiness" in result.err
 
 
-def test_recipe_consumes_checkpoint_retention_for_its_original_member_writers(tmp_path, door, stages, monkeypatch):
+@pytest.mark.parametrize("inherited, flags, expected", [
+    (None, [], "1"), ("7", [], "7"),
+    ("7", ["--keep-checkpoints", "2"], "2"),
+    (None, ["--keep-checkpoints", "0"], "0"),
+])
+def test_recipe_consumes_checkpoint_retention_for_its_original_member_writers(
+        tmp_path, door, stages, monkeypatch, inherited, flags, expected):
     import os
     from gpuwm.ensemble import recipe_door
     from gpuwm.resume import KEEP_CHECKPOINTS_ENV
     original, seen = recipe_door.run_recipe_ensemble, []
-    monkeypatch.setenv(KEEP_CHECKPOINTS_ENV, "7")
+    if inherited is None:
+        monkeypatch.delenv(KEEP_CHECKPOINTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(KEEP_CHECKPOINTS_ENV, inherited)
     def record(*args, **kwargs):
         seen.append(os.environ[KEEP_CHECKPOINTS_ENV])
         return original(*args, **kwargs)
     monkeypatch.setattr(recipe_door, "run_recipe_ensemble", record)
     result = door("go", _case(tmp_path), *RECIPE_FLAGS, "--outdir", tmp_path / "out",
-                  "--products", "none", "--keep-checkpoints", "2")
+                  "--products", "none", *flags)
     assert result.code == 0, result.text
-    assert seen == ["2"]
-    assert os.environ[KEEP_CHECKPOINTS_ENV] == "7"
+    assert seen == [expected]
+    assert os.environ.get(KEEP_CHECKPOINTS_ENV) == inherited
+
+
+def test_resumed_recipe_inherits_the_same_default_checkpoint_retention(
+        tmp_path, door, stages, monkeypatch):
+    from gpuwm.ensemble import restart_roster
+    from gpuwm.resume import KEEP_CHECKPOINTS_ENV
+    monkeypatch.delenv(KEEP_CHECKPOINTS_ENV, raising=False)
+    seen = []
+    def resume(*args, **kwargs):
+        seen.append(os.environ.get(KEEP_CHECKPOINTS_ENV))
+        return 0
+    monkeypatch.setattr(restart_roster, "resume_prepared_roster", resume)
+    result = door("go", _case(tmp_path), *RECIPE_FLAGS,
+                  "--restart-roster", tmp_path / "ensemble-restart.json")
+    assert result.code == 0, result.text
+    assert seen == ["1"]
+    assert KEEP_CHECKPOINTS_ENV not in os.environ
 
 
 # ---- gpuwm run: unsupervised, and its supervision flags ---------------------------
@@ -1143,6 +1294,24 @@ def test_a_member_stage_failure_exits_with_its_code_and_marks_the_receipt(name, 
     assert receipt["failure"] == {"stage": "prepare", "member_id": 1, "exit_code": code,
                                   "error_class": type(error).__name__, "message": str(error)}
     assert [member["member_id"] for member in receipt["members"]] == [0]
+    # Start-first: the runner may have started once member 0 was prepared.
+    # It binds each member before any step, so the failure is still member
+    # 1's preparation (its own code and sentence), never a forecast's.
+    assert len(stages.forecast) <= 1
+
+
+def test_the_barrier_path_never_starts_the_runner_before_every_member_is_prepared(
+        tmp_path, door, stages, monkeypatch):
+    """GPUWM_ENSEMBLE_START_FIRST=0 keeps the barrier path for an A/B proof."""
+    from gpuwm.go_cli import GoStageFailed
+    monkeypatch.setenv("GPUWM_ENSEMBLE_START_FIRST", "0")
+    stages.fail[1] = GoStageFailed(3, "the preparer's last lines")
+    out = tmp_path / "out"
+    result = door("ensemble", _case(tmp_path), *RECIPE_FLAGS, "--outdir", out)
+    assert result.code == 3 and "during member 1's preparation" in result.err
+    run, receipt = _receipt(out)
+    assert receipt["preparation_execution"]["start_first"] is False
+    assert receipt["failure"]["stage"] == "prepare" and receipt["failure"]["member_id"] == 1
     assert stages.forecast == []
 
 
@@ -1153,7 +1322,12 @@ def test_a_refusal_inside_a_member_chain_keeps_its_sentence_and_marks_the_receip
     assert result.code == 2 and "the HRRR fetch wrote no SHA256SUMS" in result.err
     receipt = _receipt(tmp_path / "out")[1]
     assert receipt["status"] == "failed" and receipt["failure"]["member_id"] == 0
-    assert receipt["failure"]["exit_code"] == 2 and receipt["members"] == []
+    # Start-first writes a member's row as its own preparation ends, so member 1 may be listed when its
+    # preparation finished before member 0's refusal stopped the door; the failed member never is, and the
+    # preparation is not sealed ready, so a relaunch reuses nothing from this receipt.
+    assert receipt["failure"]["exit_code"] == 2
+    assert all(row["member_id"] != 0 for row in receipt["members"]), receipt["members"]
+    assert receipt["preparation_status"] != "ready"
 
 
 @pytest.mark.parametrize("outcome, code", [(RuntimeError("ordinary member returned a failing forecast receipt"), 1),
@@ -1196,7 +1370,7 @@ def test_forecast_failure_reuses_prepared_members_on_relaunch(tmp_path, door, st
     stages.forecast_result = 0
     second = door("go", config, *RECIPE_FLAGS, "--outdir", out, "--products", "none")
     assert second.code == 0, second.text
-    assert [row["member"] for row in stages.prepared] == [0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
     runs = sorted(out.glob("run-*"))
     assert len(runs) == 2
     relaunched = json.loads((runs[-1] / recipe_door.RECEIPT_NAME).read_text())
@@ -1217,7 +1391,7 @@ def test_relaunch_does_not_reuse_changed_preparation_context(tmp_path, door, sta
     stages.forecast_result = 0
     second = door("go", config, *RECIPE_FLAGS, "--outdir", out)
     assert second.code == 0, second.text
-    assert [row["member"] for row in stages.prepared] == [0, 1, 0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1, 0, 1]
 
 
 def test_relaunch_into_explicit_failed_run_uses_new_forecast_directory(tmp_path, door, stages):
@@ -1231,7 +1405,7 @@ def test_relaunch_into_explicit_failed_run_uses_new_forecast_directory(tmp_path,
     stages.forecast_result = 0
     second = door("go", config, *RECIPE_FLAGS, "--outdir", run)
     assert second.code == 0, second.text
-    assert [row["member"] for row in stages.prepared] == [0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
     assert stages.sim[-1]["outdir"] == run / "forecast-attempts" / "run-001"
     assert (run / "run" / "ensemble-run.json").read_text() == '{"status":"failed"}'
 
@@ -1430,7 +1604,7 @@ def _admit_arguments(tmp_path, monkeypatch, *, members=2, free=None):
     monkeypatch.setattr(go_cli, "memory_gate", lambda plan, experiment=None: asked.append(
         ("memory", plan["source"], Path(plan["config"]).is_file())) or {
             "verdict": "fits", "refuse": False, "warn": False})
-    monkeypatch.setattr(go_cli, "geography_refusal", lambda root, **_: asked.append(("geography", root)))
+    monkeypatch.setattr(go_cli, "geography_refusal", lambda root, **kw: asked.append(("geography", root, kw.get("config"))))
     monkeypatch.setattr(rustwx, "find_renderer", lambda: asked.append(("renderer",)) or Path("rw_wrfbatch"))
     monkeypatch.setattr(go_cli, "admit_render_products",
                         lambda spec, section=None: asked.append(("products", spec)))
@@ -1444,11 +1618,12 @@ def _admit_arguments(tmp_path, monkeypatch, *, members=2, free=None):
 def test_the_gates_are_asked_in_the_ordinary_doors_order(tmp_path, monkeypatch):
     plans, arguments, asked = _admit_arguments(tmp_path, monkeypatch)
     recipe_door.admit(plans, **arguments)
-    assert [row[0] for row in asked] == ["install", "device", "memory", "geography", "renderer", "products"]
+    assert [row[0] for row in asked] == ["install", "device", "memory", "geography", "geography", "renderer", "products"]
     assert asked[0] == ("install", "gpuwm ensemble")
     # The memory gate is asked once per source, of that member's own reviewed config.
     assert asked[2] == ("memory", "hrrr", True)
-    assert asked[3] == ("geography", tmp_path / "GEOG") and asked[5] == ("products", "refl")
+    assert asked[3:5] == [("geography", tmp_path / "GEOG", plan.config) for plan in plans]
+    assert asked[6] == ("products", "refl")
     assert not (tmp_path / "out").exists()
     asked.clear()
     recipe_door.admit(plans, **{**arguments, "options": {"no_memory_gate": True}})
@@ -1482,7 +1657,7 @@ def test_each_gate_refuses_before_the_run_folder_is_claimed(gate, words, tmp_pat
             f"{door}: this command needs cupy", requirement=capabilities.GPU_RUNTIME, command=door)),
         "device": lambda: (_ for _ in ()).throw(go_cli.GoRefusal("GPU readiness is missing: no card")),
         "memory": lambda plan, experiment=None: {"verdict": "over", "refuse": True, "warn": False},
-        "geography": lambda root: "the staged WPS_GEOG tree is not usable",
+        "geography": lambda root, **_: "the staged WPS_GEOG tree is not usable",
         "renderer": lambda: None,
         "products": lambda spec, section=None: (_ for _ in ()).throw(go_cli.GoRefusal(
             "--products names 'bogus', which the renderer's catalog does not carry")),
@@ -1671,10 +1846,9 @@ def test_recipes_pass_the_calibration_check_on_every_door(table, tmp_path):
 
 @pytest.mark.parametrize("table", ['[ensemble]\nmembers=2\nrecipe="time-lagged"\n', MULTI_TOML],
                          ids=["time-lagged", "multi-model"])
-def test_a_recipe_does_not_admit_random_perturbations(table):
-    with pytest.raises(ValueError) as caught:
-        request_for_payload((table + "[ensemble.stochastic]\nsppt=true\n").encode())
-    assert str(caught.value) == UNCALIBRATED_SPREAD_REASON
+def test_a_recipe_can_add_connected_stochastic_physics(table):
+    request = request_for_payload((table + "[ensemble.stochastic]\nsppt=true\n").encode())
+    assert request.stochastic == {"sppt": True}
 
 
 def _guarded(argv):
@@ -1707,13 +1881,12 @@ def test_real_entry_point_admits_a_recipe_past_the_calibration_check(command, re
 
 
 @pytest.mark.parametrize("command", ["ensemble", "go", "run"])
-def test_real_entry_point_still_refuses_random_spread_beside_a_recipe(command, tmp_path):
+def test_real_entry_point_admits_connected_random_spread_beside_a_recipe(command, tmp_path):
     config = tmp_path / "case.toml"
     config.write_text('[ensemble]\nmembers=2\nrecipe="time-lagged"\n[ensemble.stochastic]\nsppt=true\n')
     argv = [command, str(config)] + (["--outdir", str(tmp_path / "out")] if command == "run" else [])
     result = _guarded(argv)
-    assert "GUARD_EVENTS=[]" in result.stdout, result.stdout + result.stderr
-    assert result.returncode == 2 and UNCALIBRATED_SPREAD_REASON in result.stderr
+    assert 'GUARD_EVENTS=["process spawn"]' in result.stdout, result.stdout + result.stderr
 
 
 def test_planning_command_takes_the_multi_model_list(tmp_path, capsys):
@@ -1785,14 +1958,14 @@ def test_prepare_only_prepares_every_member_and_the_forecast_launch_reuses_them(
     assert single == [], "roster prepare-only bypassed the member route"
     run, receipt = _receipt(out)
     assert receipt["status"] == "prepared"
-    assert [row["member"] for row in stages.prepared] == [0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
     assert stages.forecast == []
     assert receipt["preparation_status"] == "ready"
     assert len(receipt["members"]) == 2
     # The forecast launch into the same run folder prepares nothing again.
     result = door("go", config, *RECIPE_FLAGS, "--outdir", run, "--products", "none")
     assert result.code == 0, result.text
-    assert [row["member"] for row in stages.prepared] == [0, 1]
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
     assert len(stages.forecast) == 1
     assert "reuses its ready preparation" in result.text
     _, receipt = _receipt(out)
@@ -1818,3 +1991,352 @@ def test_prepare_only_admission_needs_geography_and_disk_but_no_forecast_device(
     with pytest.raises(recipe_door.RecipeRefusal, match="geography is missing"):
         recipe_door.admit([], config=tmp_path / "case.toml", geog_root=tmp_path,
                           case_root=tmp_path, request=None, options={"prepare_only": True})
+
+
+def test_member_preparations_overlap_with_independent_source_authorities(tmp_path, door, stages, monkeypatch):
+    from threading import Barrier
+    barrier = Barrier(2)
+    original = recipe_door.prepare_member
+    def prepare(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(recipe_door, "prepare_member", prepare)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
+    # Two cores and ample host memory: a 16 GB CI runner admits one member
+    # preparation at a time by memory, which is the admission working, not
+    # the overlap this test is about.
+    from gpuwm.ingest import preparation_workers
+    monkeypatch.setattr(preparation_workers, "host_available_bytes", lambda *a, **k: 1 << 40)
+    out = tmp_path / "out"
+    result = door("ensemble", _case(tmp_path), *RECIPE_FLAGS, "--outdir", out, "--prepare-only")
+    assert result.code == 0, result.text
+    _, receipt = _receipt(out)
+    assert receipt["preparation_execution"]["workers"] == 2
+    assert len({row["prepared_root"] for row in receipt["members"]}) == 2
+    assert [row["member_id"] for row in receipt["members"]] == [0, 1]
+
+
+def test_disk_admission_prices_the_hydro_preparation_before_building_it(tmp_path, monkeypatch):
+    """The default-on hydro preparation is priced into the members' disk admission and
+    built only after it passes. Breakage it prevents: the 4-member WoFS ensemble on a 16 GB card
+    spent 369 s on hydro sources and 276 s on initial water, then this admission refused
+    the run and said nothing was spent."""
+    from gpuwm import disk_budget
+    from gpuwm.hydro import runtime
+
+    gib = 2 ** 30
+    monkeypatch.setattr(disk_budget, "projected_run_bytes", lambda *args, **kwargs: {
+        "download_bytes": 10 * gib, "preparation_bytes": gib, "history_bytes": 2 * gib,
+        "compose_scratch_bytes": 0, "compose_scratch_min_bytes": 0, "compose_scratch": {},
+        "download": {"basis": "measured"}})
+    config = _case(tmp_path)
+    request = EnsembleRequest(2, recipe="time-lagged")
+    _recipe, plans = _reviewed(config, request, tmp_path / "scratch")
+    monkeypatch.setattr(disk_budget, "free_bytes", lambda path: 24 * gib)
+    monkeypatch.setattr(runtime, "hydro_disk_estimate", lambda config, args=None: (0, None))
+    assert recipe_door.disk_refusal(plans, case_root=tmp_path / "out", request=request) is None
+    monkeypatch.setattr(runtime, "hydro_disk_estimate", lambda config, args=None: (
+        5 * gib, "hydro preparation about 5.0 GiB over 65 square degrees"))
+    refusal = recipe_door.disk_refusal(plans, case_root=tmp_path / "out", request=request)
+    assert refusal is not None and "hydro preparation about 5.0 GiB" in refusal
+    assert "Refused before the first download and before the hydro preparation" in refusal
+
+
+def test_roster_review_loads_the_roster_config_once_and_each_document_once(tmp_path, monkeypatch):
+    """Breakage it prevents: `gpuwm ensemble --members 1000 --dry-run` took 10 min of one core
+    (3.0.13, 8 Dec 2026).  The review loaded the config, whose [ensemble] table carries the whole
+    roster, once per member, rebuilt the acquisition set once per member, and loaded and
+    chain-reviewed every byte-identical member document again; each is linear in members, so the
+    review was quadratic.  The plans stay what a per-member load gives."""
+    from gpuwm import experiment as experiment_module, regional_preparation
+    from gpuwm.ensemble.door import request_for_config
+    from gpuwm.ensemble.member_variants import preparation_binding_parts, preparation_binding_key
+    from gpuwm.ensemble.recipes import SourceRecipe
+
+    config = _roster_case(tmp_path)
+    request = request_for_config(config)
+    real_load = experiment_module.load_experiment
+    loads = []
+
+    def counted_load(path):
+        loads.append(Path(path).resolve())
+        return real_load(path)
+
+    monkeypatch.setattr(experiment_module, "load_experiment", counted_load)
+    real_acquisitions = SourceRecipe.acquisitions
+    acquisitions = []
+
+    def counted_acquisitions(self):
+        acquisitions.append(1)
+        return real_acquisitions(self)
+
+    monkeypatch.setattr(SourceRecipe, "acquisitions", counted_acquisitions)
+    reviews = []
+    real_reviews = regional_preparation.preparation_chain_reviews
+
+    def counted_reviews():
+        return {chain: (None if review is None else
+                        (lambda *a, _r=review, **k: (reviews.append(a[0]), _r(*a, **k))[1]))
+                for chain, review in real_reviews().items()}
+
+    monkeypatch.setattr(regional_preparation, "preparation_chain_reviews", counted_reviews)
+    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+    recipe = recipe_door.plan_recipe(request, raw, real_load(config))
+    plans = recipe_door.review_members(
+        raw, config, config.with_name(config.stem + ".namelist.wps"), recipe,
+        scratch=tmp_path / "review")
+    documents = {Path(plan.config).read_text(encoding="utf-8") for plan in plans}
+    assert len(plans) == 10 and len(documents) == 2
+    assert loads.count(config.resolve()) == 1
+    # One load by the member's configuration and one by its chain's review, per document.
+    assert len([path for path in loads if path != config.resolve()]) <= 2 * len(documents)
+    assert len(reviews) <= len(documents)
+    assert len(acquisitions) <= 1
+    for plan in plans:
+        document = tomllib.loads(Path(plan.config).read_text(encoding="utf-8"))
+        alone = real_load(plan.config)
+        assert repr(alone) == repr(plan.experiment)
+        binding = preparation_binding_parts(plan.member.trajectory.identity, document, experiment=alone)
+        assert (plan.preparation_key, plan.source_key, plan.physics_tail) == (
+            binding.key, binding.source_key, binding.physics_tail)
+        assert plan.memory_key == preparation_binding_key(
+            plan.member.trajectory.source,
+            {key: value for key, value in document.items() if key != "fetch"}, experiment=alone)
+
+
+def test_member_load_naming_its_folder_is_not_shared(tmp_path):
+    """A member experiment that carries its own folder's path (a relative file the loader
+    anchored there) would hand one member's path to another; it is loaded per member."""
+    folder = tmp_path / "member-007"
+    named = SimpleNamespace(table=str(folder / "farms.txt"))
+    assert recipe_door._names_folder(named, folder)
+    assert not recipe_door._names_folder(SimpleNamespace(table="/elsewhere/farms.txt"), folder)
+
+
+# ---- start-first: a member is bound as soon as its own preparation ends ----------
+
+def _blocking_chain(stages, gates, seen):
+    """The fixture's preparation stand-in, with members that wait on a gate."""
+    import threading
+
+    def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
+        index = int(Path(run_dir).parent.name.rsplit("-", 1)[1])
+        gate = gates.get(index)
+        if gate is not None:
+            # Opened by the test once the door has done what it checks: seconds of in-process door on a loaded
+            # host, so a minute before the member gives up on it.
+            seen[f"member {index} gate opened"] = gate.wait(timeout=60)
+        root = Path(run_dir) / "bundle"
+        root.mkdir(parents=True)
+        seen.setdefault("finished", []).append(index)
+        stages.prepared.append({"member": index, "config": Path(config_path)})
+        return {"prepared_root": str(root), "experiment_config": str(config_path),
+                "wps_namelist": str(Path(config_path).with_name("experiment.namelist.wps"))}
+    return chain
+
+
+def test_the_runner_starts_once_member_zero_is_prepared_and_waits_only_for_each_members_own(
+        tmp_path, door, stages, monkeypatch):
+    """Breakage it prevents: the door waited for every member's preparation
+    before the forecast runner started (recipe_door, the roster-order
+    ``future.result()`` loop), so the runner's own start and every member's
+    preflight came after the slowest preparation (an
+    8-member ensemble: 751.6 s of preparation, then 44.5 s before step 1)."""
+    import threading
+    from gpuwm import prepared_single_domain_forecast, regional_preparation
+
+    gates, seen = {1: threading.Event()}, {}
+    chain = _blocking_chain(stages, gates, seen)
+    monkeypatch.setattr(regional_preparation, "preparation_chains", lambda: {
+        key: chain for key in ("prepared:go", "prepared:hrrr", "prepared:staged")})
+    monkeypatch.setattr(recipe_door, "member_inputs", lambda shared, prepared: ("bound", prepared["prepared_root"]))
+
+    def runner(argv, observer=None):
+        provider = stages.session.input_provider
+        seen["runner started while member 1 prepared"] = 1 not in seen.get("finished", [])
+        assert provider(shared_inputs="shared", member_id=0, request=None) == "shared"
+        gates[1].set()
+        bound = provider(shared_inputs="shared", member_id=1, request=None)
+        seen["member 1 bound"] = bound[0] == "bound" and 1 in seen["finished"]
+        stages.forecast.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(prepared_single_domain_forecast, "main", runner)
+    out = tmp_path / "out"
+    result = door("ensemble", _case(tmp_path), *RECIPE_FLAGS, "--outdir", out, "--products", "none")
+    assert result.code == 0, result.text
+    assert seen["runner started while member 1 prepared"], seen
+    assert seen["member 1 bound"] and seen["member 1 gate opened"]
+    run, receipt = _receipt(out)
+    assert receipt["status"] == "complete" and receipt["preparation_status"] == "ready"
+    assert receipt["preparation_execution"]["start_first"] is True
+    execution = receipt["preparation_execution"]
+    assert execution["forecast_started_seconds"] < execution["complete_seconds"]
+    assert [row["member_id"] for row in receipt["members"]] == [0, 1]
+    for row in receipt["members"]:
+        assert row["preparation_started_seconds"] <= row["preparation_finished_seconds"] <= row["recorded_seconds"]
+        assert row["provenance"]["member"] == row["member_id"]
+
+
+def test_member_rows_are_written_as_each_preparation_ends_not_in_roster_order(
+        tmp_path, door, stages, monkeypatch):
+    """Breakage it prevents: rows were written in roster order after waiting,
+    so a run folder showed nothing about the members already prepared while
+    the first one was still preparing, and the receipt could not say when
+    each card could have started."""
+    import threading
+    import time
+    from gpuwm import regional_preparation
+
+    gates, seen = {0: threading.Event()}, {}
+    chain = _blocking_chain(stages, gates, seen)
+    monkeypatch.setattr(regional_preparation, "preparation_chains", lambda: {
+        key: chain for key in ("prepared:go", "prepared:hrrr", "prepared:staged")})
+    out = tmp_path / "out"
+
+    def release_member_zero():
+        # Member 1 has no gate and ends first; its row must reach the
+        # receipt on disk while member 0 is still preparing.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            runs = list(out.glob("run-*"))
+            if runs and (runs[0] / recipe_door.RECEIPT_NAME).is_file():
+                document = json.loads((runs[0] / recipe_door.RECEIPT_NAME).read_text(encoding="utf-8"))
+                if [row["member_id"] for row in document["members"]] == [1]:
+                    seen["member 1 row while member 0 prepared"] = True
+                    break
+            time.sleep(0.05)
+        gates[0].set()
+
+    helper = threading.Thread(target=release_member_zero)
+    helper.start()
+    result = door("ensemble", _case(tmp_path), *RECIPE_FLAGS, "--outdir", out, "--products", "none")
+    helper.join()
+    assert result.code == 0, result.text
+    assert seen.get("member 1 row while member 0 prepared"), seen
+    _, receipt = _receipt(out)
+    # The finished receipt is in roster order again.
+    assert [row["member_id"] for row in receipt["members"]] == [0, 1]
+
+
+def test_a_freed_preparation_slot_goes_to_the_lowest_waiting_member():
+    """Breakage it prevents: on a host that admits fewer preparations than
+    members, whichever thread woke first took a freed slot, so member 15
+    could prepare ahead of member 1 while the runner waited on member 1."""
+    import threading
+    import time
+    admission = recipe_door._PreparationAdmission(1)
+    admission.budget = None                      # the CPU bound alone: one slot
+    order = []
+    admission.acquire(0)
+
+    def member(index):
+        admission.acquire(index)
+        order.append(index)
+        admission.__exit__(None, None, None)
+
+    def waiting(members):
+        # Each thread inside its wait, not merely started: after a fixed 0.2 s
+        # a loaded host could free the slot before member 1 had asked for it.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            with admission.condition:
+                if admission._waiting == members:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    late = threading.Thread(target=member, args=(15,))
+    late.start()
+    assert waiting({15})                         # member 15 waits first
+    early = threading.Thread(target=member, args=(1,))
+    early.start()
+    assert waiting({1, 15})
+    admission.__exit__(None, None, None)         # member 0 ends
+    late.join(5)
+    early.join(5)
+    assert order == [1, 15]
+
+
+def test_member_inputs_bind_a_streamed_members_head_not_a_seal(tmp_path, monkeypatch):
+    from gpuwm import prepared_single_domain_forecast, stage_cli
+    seen = {}
+    monkeypatch.setattr(stage_cli, "resolve_bundle", lambda root: pytest.fail(
+        "a member streamed from its head has no seal to resolve yet"))
+    monkeypatch.setattr(stage_cli, "resolve_head_bundle", lambda root, head: {
+        "layout": "single", "source": "hrrr", "head_sha256": head, "source_manifest_sha256": "m" * 64})
+    monkeypatch.setattr(prepared_single_domain_forecast, "preflight_prepared_forecast",
+                        lambda **arguments: seen.update(arguments) or "head-inputs")
+    shared = SimpleNamespace(preflight_arguments={
+        "source": "hrrr", "prepared_root": tmp_path / "base", "source_manifest_sha256": "0" * 64,
+        "experiment_config": tmp_path / "base.toml", "wps_namelist": tmp_path / "base.wps",
+        "physics_profile": "profile", "run_seconds": 3600.0, "history_interval_seconds": 900.0})
+    prepared = {"prepared_root": str(tmp_path / "member"), "experiment_config": str(tmp_path / "m.toml"),
+                "wps_namelist": str(tmp_path / "m.wps"), "prepared_head_sha256": "h" * 64}
+    assert recipe_door.member_inputs(shared, prepared) == "head-inputs"
+    assert seen["prepared_root"] == (tmp_path / "member").resolve()
+    assert seen["prepared_head_sha256"] == "h" * 64 and seen["source_manifest_sha256"] == "m" * 64
+    assert "proof_sha256" not in seen and "prepared_content_sha256" not in seen
+    assert (seen["physics_profile"], seen["run_seconds"]) == ("profile", 3600.0)
+
+
+def test_members_step_on_their_chained_heads_before_their_preparations_seal(
+        tmp_path, door, stages, monkeypatch):
+    # Named breakage: the roster door built each member's whole 48 h boundary
+    # before step 1, 84.4-369.5 s per member (a storm-scale run,
+    # 2026-12-10).  A preparation that publishes a chained head hands the
+    # member to the forecast at once; the seal comes beside the forecast.
+    import threading
+    from gpuwm import prepared_single_domain_forecast, regional_preparation, stage_cli
+    from gpuwm.ingest import boundary_stream
+    forecast_started = threading.Event()
+    order = []
+
+    def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
+        root = Path(run_dir) / "bundle"
+        (root / "boundary-stream").mkdir(parents=True)
+        (root / "boundary-stream" / "head.json").write_text("{}", encoding="utf-8")
+        observer.events.emit("warning", code="preparation_progress", phase="prepare",
+                             message="Publish prepared head", preparation={
+                                 "schema": "gpuwm.prep-stage.v1", "stage": "prepared_head",
+                                 "event": "finished", "label": "Publish prepared head"})
+        # The rest of the boundary: sealed only once the forecast is stepping.
+        order.append(("sealed", forecast_started.wait(timeout=10)))
+        return {"prepared_root": str(root), "experiment_config": str(config_path),
+                "wps_namelist": str(Path(config_path).with_name("experiment.namelist.wps"))}
+
+    def runner(argv, observer=None):
+        order.append(("forecast",))
+        forecast_started.set()
+        return 0
+
+    monkeypatch.setattr(regional_preparation, "preparation_chains", lambda: {
+        key: chain for key in ("prepared:go", "prepared:hrrr", "prepared:staged")})
+    monkeypatch.setattr(boundary_stream, "fresh_chained_head", lambda root, since: (
+        {"head_sha256": "h" * 64, "decision": {"chained": True}}
+        if (Path(root) / "boundary-stream" / "head.json").is_file() else None))
+    monkeypatch.setattr(stage_cli, "resolve_head_bundle", lambda root, head: {
+        "layout": "single", "source": "hrrr", "root": Path(root), "head_sha256": head})
+    monkeypatch.setattr(prepared_single_domain_forecast, "main", runner)
+    config = _case(tmp_path)
+    out = tmp_path / "out"
+    result = door("ensemble", config, *RECIPE_FLAGS, "--outdir", out, "--products", "none")
+    assert result.code == 0, result.text
+    assert order[0] == ("forecast",), order
+    assert order[1:] == [("sealed", True), ("sealed", True)], order
+    run, receipt = _receipt(out)
+    assert receipt["status"] == "complete"
+    assert [member["prepared_head_sha256"] for member in receipt["members"]] == ["h" * 64] * 2
+    assert receipt["preparation_execution"]["streamed_members"] == [0, 1]
+    assert receipt["preparation_execution"]["sealed_after_forecast_seconds"] >= 0
+
+
+def test_members_that_compose_a_companion_run_prepare_one_at_a_time():
+    """Breakage it prevents: five REFS members of one wofs order were admitted three at a time at the 16 GiB a
+    member is priced before one is measured; each composed the whole CONUS RRFS beside its member, sized to the
+    host's headroom, and the kernel killed their engines (exit -9; a 24-core, 123 GB host, 17 Dec 2026).  Read from the packaged
+    composition, so a source without a companion (HRRR, GFS) keeps its side-by-side preparations."""
+    assert recipe_door._composes_companion("rrfs-ens")
+    assert recipe_door._composes_companion("rrfsens")
+    for source in ("hrrr", "rrfs", "gfs-pressure", "gefs", "no-such-source"):
+        assert not recipe_door._composes_companion(source), source

@@ -86,10 +86,6 @@ _GEOMETRY_ATTRS = (
 _STATIC_GEOMETRY_FIELDS = ("HGT", "XLAT", "XLONG", "MAPFAC_M", "ZNU", "ZNW")
 
 _MASS_FIELDS = ("qv", "qc", "qr", "qi", "qs", "qg")
-_NSSL_FIELDS = (
-    "qv", "qc", "qr", "qi", "qs", "qg", "qh", "qndrop", "qnr",
-    "qni", "qns", "qng", "qnh", "qnn", "qvolg", "qvolh",
-)
 _WRF_TO_STATE = MappingProxyType({
     "QVAPOR": "qv", "QCLOUD": "qc", "QRAIN": "qr",
     "QICE": "qi", "QSNOW": "qs", "QGRAUP": "qg",
@@ -112,6 +108,11 @@ _WRF_TO_STATE = MappingProxyType({
     # diagnostics every scheme (P3 included, module_mp_p3.F:2280-2282)
     # rebuilds before reading, never inherited state.
     "QIR": "qir", "QIB": "qib",
+    "QICE2": "qi2", "QNICE2": "ni2", "QIR2": "qir2", "QIB2": "qib2",
+    # mp_physics=53 (P3 three-moment ice, :3041): its droplet number rides
+    # QNCLOUD above; the advected ice moment (N*Z)**0.5 is QZI (:563).
+    "QZI": "qzi",
+    "QRIMEF": "qrimef",  # MP15: mass-weighted rime, transported with ice.
 })
 
 #: mp_physics=28 surface aerosol emission tendencies (# kg-1 s-1).  NOT
@@ -188,7 +189,11 @@ def _scheme_wrf_to_state(source_mp_physics: int) -> Mapping[str, str]:
         return _MY2_WRF_TO_STATE
     if source_mp == 16:
         return _WDM6_WRF_TO_STATE
-    return _WRF_TO_STATE
+    if source_mp == 56:
+        from gpuwm.io.wrf_output_schema import NTU_OUTPUT_FIELDS
+        return MappingProxyType({**_MY2_WRF_TO_STATE,
+                                 **{row.netcdf_name: name for name,row in NTU_OUTPUT_FIELDS.items()}})
+    return {**_WRF_TO_STATE, "RIMI": "rimi"} if source_mp == 13 else _WRF_TO_STATE
 
 
 #: Parent microphysics schemes this offline-child route can carry.
@@ -305,19 +310,6 @@ def _output_entries(path: Path) -> list[str]:
     return sorted(child.name for child in path.iterdir()
                   if child.name != OUTPUT_OWNER_NAME
                   and not child.name.startswith(OUTPUT_OWNER_NAME + "."))
-
-
-def release_output_owner(path) -> bool:
-    """Give up this process's claim on output folder ``path``, if held.
-
-    Only the owner file goes; the run's output stays.  True when a claim
-    this process held was released.
-    """
-
-    from gpuwm import ownership
-
-    held = ownership.held_claim(output_owner_path(path))
-    return held.release() if held is not None else False
 
 
 def reserve_output_root(path, *, flag: str = "--out") -> Path:
@@ -625,6 +617,204 @@ def resolve_child_streaming_options(child_config_path, flag_mode):
     return resolved
 
 
+def resolve_child_device_options(child_config_path, flag_count=None, *,
+                                 tiles=None, log=None):
+    """The ``[devices]`` split the child actually integrates under.
+
+    ONE resolution rule for the two doors (the plan review and the runner),
+    as for ``[tiles]``: the child config's ``[devices]`` table decides, and
+    ``--devices N`` replaces its count (the later and more specific
+    statement, said once).  A split beside an enabled ``[tiles]`` is refused
+    by name, as on every other route: one domain has one road.
+
+    Off (count 1, the default) is the object every config without the table
+    already carries, so a child that never mentions ``[devices]`` resolves
+    to exactly what it ran on before this door existed.
+    """
+    from gpuwm.config import load_device_options
+    from gpuwm.core.devices import (DevicesRefused, override_device_count,
+                                    validate_device_road)
+
+    options = load_device_options(child_config_path)
+    try:
+        if flag_count is not None:
+            options = override_device_count(
+                options, int(flag_count),
+                log=log or (lambda line: _warn_resolution_once(
+                    line, why="[devices] binds no restart identity")))
+        if tiles is None and options.enabled:
+            # The file's own [tiles], when the caller resolved none: a
+            # split and a streamed child cannot both be the road.
+            from gpuwm.config import load_streaming_options
+            tiles = load_streaming_options(child_config_path)
+        validate_device_road(options, tiles)
+    except DevicesRefused as error:
+        raise OfflineChildContractError(str(error)) from error
+    return options
+
+
+def child_envelope_km(spacing_m, seconds):
+    """Keep passing storms on fine or subhourly offline child boundaries.
+
+    A cell crossing a 1.5 km edge between 15-minute samples is resolved by
+    them, and the envelope would drop its hail with the cell.
+    Keep the established coarse hourly protection.
+    """
+    from gpuwm.ingest.lateral_bc import RING_CELL_SCALE_M
+
+    if spacing_m < 1500 or seconds < 3600 or seconds * 20 <= 4 * spacing_m:
+        return 0.0
+    return RING_CELL_SCALE_M / 1000
+
+
+def has_child_edge_setting(path):
+    """Check whether the child explicitly configured a boundary envelope."""
+    import tomllib
+    from gpuwm.config import _RUN_CONFIG_TABLES
+    from gpuwm.config_authority import read_config_authority
+
+    raw = tomllib.loads(read_config_authority(path).payload.decode())
+    return any("lbc_hydrometeor_envelope_km" in raw.get(t, {}) for t in _RUN_CONFIG_TABLES)
+
+
+def child_edge_config(cfg, path, seconds, *, edge_hold=None):
+    """Resolve an omitted key against the actual archive, preserving numeric overrides."""
+    from dataclasses import replace
+
+    if edge_hold is not None:
+        return replace(cfg, lbc_hydrometeor_envelope_km=edge_hold)
+    if has_child_edge_setting(path):
+        return cfg
+    return replace(cfg, lbc_hydrometeor_envelope_km=child_envelope_km(
+        min(cfg.dx, cfg.dy), seconds))
+
+
+def child_edge_plan(cfg, seconds, *, announce=False, plan=None):
+    import sys
+    from gpuwm.ingest.lateral_bc import ring_cell_radius, ring_envelope_km
+
+    km = ring_envelope_km(cfg)
+    radius = ring_cell_radius(cfg)
+    # A crossing-time advisory, not a claim about a particular storm.
+    travel = 20 * seconds
+    width = max(3000., 4 * min(cfg.dx, cfg.dy))
+    if announce:
+        action = (f"cap cloud and precipitation at their median over {km:g} km ({2*radius+1} columns)"
+                  if radius else "take the parent's cloud and precipitation linearly (0 km hold)")
+        if plan and plan.policy == "steering":
+            action = ("use experimental steering to move cloud and precipitation with the wind where travel exceeds "
+                      f"core width (0 km hold, tables every {plan.seconds:g} s)")
+        if plan and plan.policy == "auto":
+            action = ("use experimental two-way semi-Lagrangian transport where "
+                      f"travel exceeds core width (0 km hold, tables every {plan.seconds:g} s)")
+        print(f"Child edge at {cfg.dx:g} x {cfg.dy:g} m with {seconds:g} s parent "
+              f"frames will {action}.", file=sys.stderr, flush=True)
+        if travel > width:
+            print(f"WARNING: A storm moving at 20 m/s travels {travel/1000:g} km between "
+                  f"frames, farther than a {width/1000:g} km core is wide. Edge streaks "
+                  "are possible. Use a shorter parent output interval.",
+                  file=sys.stderr, flush=True)
+    return dict(envelope_km=km, radius_columns=radius, parent_interval_seconds=seconds,
+                **({"policy": plan.policy, "interval_seconds": plan.seconds} if plan else {}),
+                key="lbc_hydrometeor_envelope_km", streak_risk=travel > width)
+
+
+def child_condensate(cfg, fields):
+    """Transported water and moments in the active nest inventory, excluding CCN and aerosols."""
+    from types import SimpleNamespace
+    from gpuwm.core.nest_fields import nest_field_kinds
+    kinds = nest_field_kinds(SimpleNamespace(moist=cfg.moist, mp_physics=cfg.mp_physics))
+    if "qv" not in kinds:
+        return ()
+    return tuple(n for n in kinds[kinds.index("qv") + 1:]
+                 if n in fields and n not in {"nwfa", "nifa", "nn", "qnn"})
+
+
+def serve_child_edge(boundaries, cfg, seconds):
+    """Measure the actual FP32 outer rows before the first step, once per domain.
+
+    Apply a nonzero envelope on the complete edge before any tile slices
+    it (the root ring's rule,
+    :func:`gpuwm.ingest.lateral_bc.hold_hydrometeor_ring_envelope`). Moments
+    are diluted as their mass is in the same frame.
+    """
+    from dataclasses import replace
+    import sys
+    from gpuwm.ingest.lateral_bc import _median_along_edge, _outermost_row
+
+    report = child_edge_plan(cfg, seconds)
+    radius = report["radius_columns"]
+    names = child_condensate(cfg, boundaries.intervals[0].fields)
+    sides = ("west", "east", "south", "north")
+    source = np.zeros((len(names), len(sides)))
+    served = np.zeros_like(source)
+    intervals = []
+    for iv in boundaries.intervals:
+        duration = iv.end_seconds - iv.start_seconds
+        # A continuation reads the same supplied archive beyond this run.
+        # Clip the accounting window only, including a partial final step.
+        span = max(0., min(duration, cfg.run_seconds - iv.start_seconds))
+        if not span and not radius:
+            intervals.append(iv)
+            continue
+        fields = dict(iv.fields)
+        for i, name in enumerate(names):
+            # Match both nr/nh and qnr/qnh naming conventions. Volume
+            # moments use their own mass too. Other tracers limit themselves.
+            mass = {"qndrop": "qc", "qir": "qi", "qib": "qi"}.get(
+                name, "q" + name[-1] if name.startswith(("n", "qn", "qvol")) else name)
+            if mass not in names:
+                mass = name
+            held = {}
+            for j, side in enumerate(sides):
+                table = getattr(iv.fields[name], side)
+                start = _outermost_row(table.value, side)
+                end = start + _outermost_row(table.tendency, side)*np.float32(span)
+                total = 0.5*span*(np.maximum(start, 0).sum(dtype='d')
+                                  + np.maximum(end, 0).sum(dtype='d'))
+                source[i, j] += total
+                if not radius:
+                    served[i, j] += total
+                    continue
+                base = getattr(iv.fields[mass], side)
+                length = np.float32(duration)
+                frames = (np.maximum(base.value, 0),
+                          np.maximum(base.value + base.tendency*length, 0))
+                cap = _median_along_edge(0.5*(frames[0].astype('d') + frames[1]),
+                                         side, radius, np).astype(base.value.dtype)
+                kept = tuple(np.minimum(frame, cap) for frame in frames)
+                if name != mass:
+                    moments = (table.value, table.value + table.tendency*length)
+                    kept = tuple(
+                        np.where(frame > 0, np.maximum(moment, 0)
+                                 * (k / np.where(frame > 0, frame, 1)), 0)
+                        for moment, k, frame in zip(moments, kept, frames))
+                tendency = (kept[1] - kept[0]) / length
+                held[side] = SideBoundary(kept[0], tendency)
+                start = _outermost_row(kept[0], side)
+                end = start + _outermost_row(tendency, side)*np.float32(span)
+                served[i, j] += 0.5*span*(np.maximum(start, 0).sum(dtype='d')
+                                          + np.maximum(end, 0).sum(dtype='d'))
+            if held:
+                fields[name] = FieldBoundary(**held)
+        intervals.append(replace(iv, fields=fields, ring_prepared=True) if radius else iv)
+
+    def fraction(a, b):
+        return float(a/b) if b else None
+
+    rows = {n: {s: fraction(a, b) for s, a, b in zip(sides, values, parents)}
+            for n, values, parents in zip(names, served, source)}
+    lost = [f"{n}/{s}" for n, row in rows.items() for s, f in row.items()
+            if f is not None and f < 0.05]
+    if lost:
+        print("WARNING: Child edge serves less than 5% of the parent for "
+              + ", ".join(lost), file=sys.stderr, flush=True)
+    report.update(served_fraction_of_source_by_side=rows, near_zero=lost,
+                  served_fraction_of_source={n: fraction(a.sum(), b.sum())
+                                             for n, a, b in zip(names, served, source)})
+    return replace(boundaries, intervals=tuple(intervals)), report
+
+
 def resolve_child_run_config(child_config_path, *, child_levels=None):
     """The child ``RunConfig`` the run is actually built on.
 
@@ -646,16 +836,30 @@ def resolve_child_run_config(child_config_path, *, child_levels=None):
 
     from gpuwm.config import load_config, validate_run_config
 
-    from types import SimpleNamespace
-    from gpuwm.config import load_device_options
-    from gpuwm.core.devices import refuse_unrouted_devices
-    refuse_unrouted_devices(
-        SimpleNamespace(devices=load_device_options(child_config_path)),
-        "offline child and downscale")
+    # [devices] binds no RunConfig identity: it is resolved beside this
+    # config by resolve_child_device_options, and the runner routes a split
+    # child through the ranked road (gpuwm.offline_child_run).
     # "auto" is admitted: this route carries the label to the floor
     # (adapt_child_acoustics reads it with child_epssm_is_auto).
     cfg = load_config(child_config_path, accept_epssm_auto=True,
                       child_static=True)
+    # On the first relaxed row the Davies stencil's center weight is
+    # fcx + 4*gcx = 9/(5*tau). A full step can reverse an isolated
+    # mismatch above unit weight. This is an advisory, not a CFL limit.
+    if (cfg.specified and cfg.relax_zone > 1
+            and 0 < cfg.relax_timescale_s < 9 * cfg.dt / 5):
+        _warn_resolution_once(
+            f"{child_config_path} sets relax_timescale_s = "
+            f"{cfg.relax_timescale_s:g} s with dt = {cfg.dt:g} s. "
+            "The first relaxed row can overshoot the parent and "
+            "destabilize the child. Check the grid spacing and step "
+            "or set relax_timescale_s = 0 to use ten child steps.",
+            why="The full-step center weight of the boundary relaxation "
+                "exceeds one. The configured time scale is unchanged.")
+    # Admission can precede opening the archive. A fine child always
+    # defaults to zero, including on this configuration-only route.
+    if min(cfg.dx, cfg.dy) < 1500:
+        cfg = child_edge_config(cfg, child_config_path, 0.)
     if child_levels is None:
         return cfg
     # Imported here and not at module scope: ``gpuwm.downscale`` imports
@@ -1044,13 +1248,13 @@ class ParentPhysicsBinding:
                 _unsupported_parent_clause(self.mp_physics, what="bound"))
         if int(self.domain_id) < 1:
             raise OfflineChildContractError("bound parent domain_id must be >= 1")
-        if int(self.mp_physics) == 10 and self.morr_rimed_ice not in {0, 1}:
+        if int(self.mp_physics) in (10, 40) and self.morr_rimed_ice not in {0, 1}:
             raise OfflineChildContractError(
                 "bound Morrison parent requires morr_rimed_ice=0/1")
-        if (int(self.mp_physics) != 10
+        if (int(self.mp_physics) not in (10, 40)
                 and self.morr_rimed_ice is not None):
             raise OfflineChildContractError(
-                "morr_rimed_ice evidence is only valid for mp_physics=10")
+                "morr_rimed_ice evidence is only valid for mp_physics=10 or 40")
         if self.hail_opt is not None:
             if int(self.mp_physics) not in {6, 16}:
                 raise OfflineChildContractError(
@@ -1112,13 +1316,19 @@ def bind_parent_physics_from_gpuwm_restart(
     if int(microphysics.get("scheme_id", -2)) != mp_physics:
         raise OfflineChildContractError(
             f"{path} config and resolved microphysics identities disagree")
+    if mp_physics == 40 and int(config.get("aercu_opt", 0)) != 0:
+        raise OfflineChildContractError(
+            "MP40 offline parent requires aercu_opt=0; positive coupling "
+            "requires the CU11/aerosol coupling identity absent from the archived-parent binding; use an online coupled nest")
     domain_id = int(header.get("grid_id", config.get("grid_id", 0)))
     morr = None
-    if mp_physics == 10:
+    if mp_physics in (10, 40):
         morr = int(config.get("morr_rimed_ice", -1))
-        resolved = microphysics.get("morrison_rimed_ice")
+        resolved = microphysics.get("morrison_rimed_ice" if mp_physics == 10
+                                    else "morrison_aero")
+        selection = "selection" if mp_physics == 10 else "morr_rimed_ice"
         if (not isinstance(resolved, dict)
-                or int(resolved.get("selection", -2)) != morr):
+                or int(resolved.get(selection, -2)) != morr):
             raise OfflineChildContractError(
                 f"{path} Morrison rimed-ice config/setup identities disagree")
     evidence = {
@@ -1161,8 +1371,12 @@ def bind_parent_physics_from_wrf_namelist(
         return values[min(domain_id - 1, len(values) - 1)]
 
     mp_physics = int(domain_value("mp_physics", required=True))
+    if mp_physics == 40 and int(domain_value("aercu_opt", required=False, default=0)) != 0:
+        raise OfflineChildContractError(
+            "MP40 offline parent requires aercu_opt=0; positive coupling "
+            "requires the CU11/aerosol coupling identity absent from the archived-parent binding; use an online coupled nest")
     morr = None
-    if mp_physics == 10:
+    if mp_physics in (10, 40):
         morr = int(domain_value(
             "morr_rimed_ice", required=False, default=1))
     hail_opt = None
@@ -1233,6 +1447,10 @@ def _infer_mp_physics(
     # Without this arm an NSSL stream matched the Morrison arm below on
     # {QNSNOW, QNGRAUPEL} -- and NSSL is an ADMITTED offline parent, so
     # the mislabel reached a receipt for a supported configuration.
+    # NTU shares all six number names with MY2; its aerosol/shape moments
+    # identify it before the less specific mass-and-number inventories.
+    if {"QDCN", "QTCN", "QCCN", "QRCN", "QNIN", "I3M"} <= inventory:
+        return 56
     if {"QVGRAUPEL", "QVHAIL"} <= inventory:
         return 18
     # Milbrandt-Yau (Registry.EM_COMMON:3025) is the other package that
@@ -1630,7 +1848,11 @@ def validate_parent_history(
             "offline child forcing requires at least two parent history frames")
     if len({frame.geometry_sha256 for frame in frames}) != 1:
         raise OfflineChildContractError(
-            "parent history geometry/static state changes between frames")
+            "parent history geometry/static state changes between frames "
+            "(a moving parent, such as a storm run's following nest: a child "
+            "placed once on one frame's grid would read the others at the "
+            "wrong ground); gpuwm downscale --follow storm|parent|fixed "
+            "reads each frame on its own footprint")
     if len({frame.source_kind for frame in frames}) != 1:
         raise OfflineChildContractError(
             "parent history mixes gpuwm and stock-WRF producers")
@@ -1711,14 +1933,6 @@ def read_parent_microphysics(
     return MappingProxyType(fields)
 
 
-def _same_shape(fields: Mapping[str, np.ndarray]) -> tuple[int, ...]:
-    shapes = {tuple(np.asarray(value).shape) for value in fields.values()}
-    if len(shapes) != 1:
-        raise OfflineChildContractError(
-            f"microphysics fields have inconsistent shapes {sorted(shapes)}")
-    return next(iter(shapes))
-
-
 #: Cells per device round on the host-chunked conversion route.  The edge
 #: kernel is column-local (every output cell reads its own cell's planes
 #: and its own column's 2-D mass), so a parent is converted a band of
@@ -1792,6 +2006,11 @@ def _offline_transition_contract(
 
     source_mp, target_mp = int(source_mp_physics), int(target_mp_physics)
     _require_cross_scheme_contract(source_mp, target_mp)
+    # HN1 (correct-mode key hydrometeor_handover_numbers) rides to the
+    # resolver, which reads it off the child to decide whether the edge
+    # carries the parent's numbers; exact mode turns the carry off.
+    from gpuwm.ingest.handover_numbers import closure_active
+    handover_numbers = closure_active(child_cfg)
     parent = SimpleNamespace(
         mp_physics=source_mp, moist=True, moist_cq=True,
         morr_rimed_ice=(1 if morr_rimed_ice is None else int(morr_rimed_ice)),
@@ -1803,6 +2022,7 @@ def _offline_transition_contract(
             mp_physics=target_mp, moist=True, moist_cq=True,
             morr_rimed_ice=1, wsm6_hail_opt=0, wdm6_hail_opt=0,
             wdm6_ccn_conc=1.0e8,
+            hydrometeor_handover_numbers=handover_numbers,
             nest_microphysics_transition=_mt.SAME_SCHEME_POLICY)
     else:
         if int(getattr(child_cfg, "mp_physics")) != target_mp:
@@ -1817,6 +2037,7 @@ def _offline_transition_contract(
             wsm6_hail_opt=int(getattr(child_cfg, "wsm6_hail_opt", 0)),
             wdm6_hail_opt=int(getattr(child_cfg, "wdm6_hail_opt", 0)),
             wdm6_ccn_conc=float(getattr(child_cfg, "wdm6_ccn_conc", 1.0e8)),
+            hydrometeor_handover_numbers=handover_numbers,
             nest_microphysics_transition=_mt.SAME_SCHEME_POLICY)
     try:
         return _mt.resolve_microphysics_transition(parent, child)
@@ -1895,7 +2116,11 @@ def _parent_transition_donor(raw, moisture, coeffs, *, p_top: float,
         "c1h": np.ascontiguousarray(coeffs["c1h"], dtype=np.float32),
         "c2h": np.ascontiguousarray(coeffs["c2h"], dtype=np.float32),
     }
-    for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qir", "qib"):
+    # nr/ni: the numbers a mixed edge carries rather than re-diagnoses
+    # (microphysics_transition._CARRIED_NUMBERS); None when the parent
+    # scheme has none, and the kernel's closure then runs.
+    for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qir", "qib",
+                 "nr", "ni"):
         value = moisture.get(name)
         planes[name] = (None if value is None
                         else np.ascontiguousarray(value, dtype=np.float32))
@@ -2018,6 +2243,77 @@ _SURFACE_OPTIONAL_FIELDS = (
 _SURFACE_CATEGORY_FIELDS = frozenset({"LU_INDEX", "ISLTYP"})
 _SURFACE_SOIL_FIELDS = frozenset({"TSLB", "SMOIS", "SH2O"})
 
+#: Noah's four layer midpoints in whole centimetres (0-10, 10-40, 40-100 and
+#: 100-200 cm), the ladder a parent history without a ZS record is read on.
+NOAH_LAYER_MIDPOINTS_CM = (5, 25, 70, 150)
+
+
+def parent_soil_onto_child_levels(parent_layers: int,
+                                  num_soil_layers: int) -> bool:
+    """Whether a parent's soil column is rebuilt on the child LSM's levels.
+
+    One edge: a four-layer Noah parent under a RUC child (six or nine
+    levels), the child a refined nest-down takes when it runs the HRRR-shape
+    suite under a Noah parent (:func:`gpuwm.physics_menu.
+    convection_permitting_child_profile`).  Every other mismatch stays the
+    refusal it was.
+    """
+
+    from gpuwm.ingest.ruc_soil import RUC_LEVEL_DEPTHS_M
+
+    return (int(parent_layers) == len(NOAH_LAYER_MIDPOINTS_CM)
+            and int(num_soil_layers) in RUC_LEVEL_DEPTHS_M
+            and int(num_soil_layers) != int(parent_layers))
+
+
+def noah_soil_onto_ruc_levels(fields: dict, *, parent_zs_m,
+                              num_soil_layers: int) -> dict:
+    """``fields`` with TSLB/SMOIS rebuilt on RUC's levels, SH2O dropped.
+
+    The parent's four Noah layers are a LAYER source in WRF's sense, so the
+    column is real.exe's ``init_soil_3_real`` for a layer source
+    (:func:`gpuwm.ingest.ruc_soil.remap_soil_to_ruc_levels`): anchored at
+    0 m by the skin temperature and at 3 m by the child's deep temperature
+    (TMN), moisture extrapolated to the surface off the top two layers.
+    SH2O is left to the land model's own initialization, as a RUC cold start
+    has it.  Water columns take the skin temperature and saturated moisture,
+    as that routine writes them.
+    """
+
+    from gpuwm.ingest.ruc_soil import remap_soil_to_ruc_levels
+
+    if parent_zs_m is None:
+        levels_cm = np.asarray(NOAH_LAYER_MIDPOINTS_CM, dtype=np.int64)
+    else:
+        levels_cm = np.rint(np.asarray(parent_zs_m, dtype=np.float64)
+                            .reshape(-1) * 100.0).astype(np.int64)
+    columns = remap_soil_to_ruc_levels(
+        source_temperature=np.asarray(fields["TSLB"], dtype=np.float32),
+        source_moisture=np.asarray(fields["SMOIS"], dtype=np.float32),
+        source_levels_cm=levels_cm, source_geometry="layers",
+        skin_temperature=np.asarray(fields["TSK"], dtype=np.float32),
+        deep_temperature=np.asarray(fields["TMN"], dtype=np.float32),
+        landmask=np.asarray(fields["LANDMASK"], dtype=np.float32),
+        num_soil_layers=int(num_soil_layers))
+    out = {name: value for name, value in fields.items() if name != "SH2O"}
+    out["TSLB"] = columns.soil_temperature
+    out["SMOIS"] = columns.soil_moisture
+    out["TSK"] = columns.skin_temperature
+    return out
+
+
+def noah_soil_onto_ruc_receipt(parent_zs_m, num_soil_layers: int) -> dict:
+    return {
+        "law": "init_soil_3_real, layer source (module_soil_pre.F)",
+        "source_layer_midpoints_cm": (
+            list(NOAH_LAYER_MIDPOINTS_CM) if parent_zs_m is None else
+            [int(v) for v in np.rint(np.asarray(parent_zs_m).reshape(-1)
+                                     * 100.0)]),
+        "child_levels": int(num_soil_layers),
+        "sh2o": "dropped; the land model initializes it",
+    }
+
+
 #: The remedy half of the child-surface refusal, shared by the front
 #: door's early check (`gpuwm downscale`) and the runner's late guard so
 #: the two cannot drift.  It names the flag, the contract, AND an
@@ -2056,29 +2352,195 @@ def child_surface_requirement(cfg) -> str | None:
         + CHILD_SURFACE_SOURCE_REMEDY)
 
 
-def child_mosaic_refusal(cfg) -> str | None:
-    """Why this child config cannot run here, for Noah mosaic, or ``None``.
+#: The phrase ``gpuwm downscale --help`` carries while the offline child
+#: builds Noah mosaic's land-use tiles itself.  A caller (a runner that
+#: inherits the parent's physics) looks for it to know a mosaic parent's
+#: child runs mosaic too, without reading version strings; keep it stable.
+CHILD_MOSAIC_HELP_PHRASE = "child builds Noah mosaic tiles"
 
-    Noah mosaic's tiles are built from LANDUSEF by an initialisation door
-    (gpuwm/core/noah_mosaic_door.py), and this route builds its child's
-    physics driver (gpuwm.offline_child_run._initialize_child_physics)
-    from a child-grid surface file or from the parent's own history, with
-    no such door: a mosaic child was accepted, paid for the parent
-    interpolation, and then stopped on its first land-surface step ("this
-    initialisation door built no tile state").  A derived child copies
-    the parent's physics, so a mosaic parent's child arrives here too.
+_MOSAIC_ON_CHILD_REMEDY = (
+    "Give the child its own geography (the default: omit --parent-terrain, "
+    "with the WPS_GEOG tree at --geog-root), or a --child-surface-from file "
+    "that carries LANDUSEF (a real.exe wrfinput does), or pass "
+    "--child-config with sf_surface_mosaic = 0 (the parent keeps its "
+    "mosaic)")
+
+
+def _file_has_landusef(path) -> bool:
+    from gpuwm import netcdf_bridge
+
+    with netcdf_bridge.open_dataset(path) as dataset:
+        return "LANDUSEF" in dataset.variables
+
+
+_CHECKPOINT_TILE_KEYS = ("fields/landusef2", "fields/mosaic_cat_index")
+
+
+def _parent_checkpoint_mosaic_cat(path) -> int | None:
+    """How many Noah mosaic tiles a gpuwm checkpoint carries, or ``None``."""
+    if path is None:
+        return None
+    with np.load(path, allow_pickle=False) as data:
+        if not all(key in data.files for key in _CHECKPOINT_TILE_KEYS):
+            return None
+        return int(data["fields/landusef2"].shape[0])
+
+
+def _parent_tiles_as_landusef(path, *, num_land_cat: int) -> np.ndarray:
+    """The parent's tiles as a LANDUSEF: each tile's weight in its category.
+
+    A gpuwm parent writes no LANDUSEF to its history, but a mosaic parent's
+    checkpoint holds what the door built from it: ``landusef2`` (the tile
+    weights, after real.exe's edits and lsm_mosaic_init's water and ice
+    rotations) and ``mosaic_cat_index`` (the category of each tile).  Put
+    back into their categories they are a LANDUSEF whose ranking the door
+    reproduces, so a child cell runs its donor parent cell's tiles.
+    """
+    with np.load(path, allow_pickle=False) as data:
+        weights = np.asarray(data["fields/landusef2"], dtype=np.float32)
+        index = np.asarray(data["fields/mosaic_cat_index"], dtype=np.int64)
+    if (weights.ndim != 3 or weights.shape != index.shape
+            or not np.isfinite(weights).all() or np.any(weights < 0)
+            or np.any(index < 1) or np.any(index > (num_land_cat or 256))):
+        raise OfflineChildContractError(
+            "the parent checkpoint has invalid Noah mosaic weights or categories")
+    nlcat = max(int(num_land_cat), int(index.max()))
+    out = np.zeros((nlcat,) + weights.shape[1:], dtype=np.float32)
+    jj, ii = np.indices(weights.shape[1:])
+    for tile in range(weights.shape[0]):
+        # Added, not assigned: a cell lsm_mosaic_init gave its own IVGTYP
+        # at weight 1 (landless_tile_cells) can name that category twice.
+        out[index[tile] - 1, jj, ii] += weights[tile]
+    return out
+
+
+def child_mosaic_refusal(cfg, *, own_geography: bool, surface_from=None,
+                         parent_frame=None, parent_restart=None) -> str | None:
+    """Check the source of the dominant category for matching tile fractions."""
+    if int(getattr(cfg, "sf_surface_mosaic", 0) or 0) != 1:
+        return None
+    head = "child config sets sf_surface_mosaic = 1 (Noah mosaic), "
+    if surface_from is not None:
+        if _file_has_landusef(surface_from):
+            return None
+        return (
+            head + f"and the child-grid surface file {surface_from} carries "
+            "no LANDUSEF, so the child has no land-use fractions to build "
+            "its tiles from.  " + _MOSAIC_ON_CHILD_REMEDY + ".")
+    if own_geography:
+        return None
+    if parent_frame is not None and _file_has_landusef(parent_frame):
+        return None
+    tiles = _parent_checkpoint_mosaic_cat(parent_restart)
+    want = int(getattr(cfg, "mosaic_cat", 3))
+    if tiles is not None and tiles >= want:
+        return None
+    if tiles is not None:
+        why = (f"its checkpoint carries {tiles} Noah mosaic tiles a cell, "
+               f"fewer than the child's mosaic_cat = {want}")
+    elif parent_restart is not None:
+        why = ("its checkpoint carries no Noah mosaic tiles (the parent did "
+               "not run mosaic)")
+    else:
+        why = "no gpuwm checkpoint of the parent (--parent-restart) was given"
+    return (
+        head + "and this child takes its land use from the parent "
+        "(--parent-terrain), whose history carries no LANDUSEF (a gpuwm "
+        f"history never does) and {why}, so the child has no land-use "
+        "fractions to build its tiles from.  " + _MOSAIC_ON_CHILD_REMEDY
+        + ".")
+
+
+def _landuse_attrs_of(path, identity) -> dict:
+    """``identity`` plus the file's ISURBAN and NUM_LAND_CAT when declared."""
+    from gpuwm import netcdf_bridge
+
+    attrs = dict(identity)
+    with netcdf_bridge.open_dataset(path) as dataset:
+        for name in ("ISURBAN", "NUM_LAND_CAT"):
+            if name in dataset.ncattrs():
+                attrs[name] = int(dataset.getncattr(name))
+    return attrs
+
+
+def child_mosaic_landuse(cfg, *, surface, geography=None, surface_from=None,
+                         parent_frame=None, parent_restart=None,
+                         placement=None) -> dict | None:
+    """The LANDUSEF the child's Noah mosaic tiles are built from, or ``None``.
+
+    Taken from the source the child's LU_INDEX came from, so the tiles and
+    the dominant category describe the same land:
+
+    * ``--child-surface-from``: raw geogrid fractions or a wrfinput's
+      processed fractions, from the same read as LU_INDEX;
+    * own geography: the child's own static build from WPS_GEOG, raw, with
+      its LANDMASK and land-use identity -- exactly what the in-tree nest
+      door (gpuwm.runtime.prepare_child_case) hands the same builder;
+    * the parent: its history's LANDUSEF (a WRF wrfout), else the tiles its
+      gpuwm checkpoint carries (:func:`_parent_tiles_as_landusef`), copied
+      from the donor cell each child column sits in, the cell LU_INDEX and
+      LANDMASK are copied from.
+
+    The returned mapping is the keyword set of
+    :func:`gpuwm.core.noah_mosaic_door.attach_noah_mosaic_to_driver`
+    (without the driver, config and sea-ice setting).
     """
     if int(getattr(cfg, "sf_surface_mosaic", 0) or 0) != 1:
         return None
-    return (
-        "child config sets sf_surface_mosaic = 1 (Noah mosaic), which the "
-        "offline child cannot run: it builds the child's land surface from "
-        "a child-grid surface file or from the parent's history, and "
-        "neither path builds the land-use tiles mosaic integrates, so its "
-        "first land-surface step would stop.  Pass --child-config with "
-        "sf_surface_mosaic = 0 (the parent keeps its mosaic), or run the "
-        "nest in the same tree as its parent, where the nest door builds "
-        "the tiles.")
+    from gpuwm.core.noah_mosaic_door import read_file_landusef
+
+    ny, nx = int(cfg.ny), int(cfg.nx)
+    if surface_from is not None:
+        out = {"landusef": surface.fields.get("LANDUSEF"),
+               "processed": not surface.geogrid,
+               "landuse_attrs": dict(surface.identity),
+               "landmask": surface.fields["LANDMASK"] if surface.geogrid else None,
+               "source": f"child-grid surface file {Path(surface_from).name}"}
+    elif geography is not None:
+        out = {"landusef": geography.fields.get("LANDUSEF"),
+               "processed": False,
+               "landuse_attrs": dict(geography.landuse_attrs),
+               "landmask": np.asarray(geography.fields["LANDMASK"]),
+               "source": "the child's own static build (WPS_GEOG)"}
+    else:
+        from gpuwm.core.nest_interp import mask_donor_index
+
+        refusal = child_mosaic_refusal(
+            cfg, own_geography=False, parent_frame=parent_frame,
+            parent_restart=parent_restart)
+        if refusal is not None or placement is None:
+            raise OfflineChildContractError(
+                refusal or "the parent-history child has no placement")
+        attrs = _landuse_attrs_of(parent_frame, surface.identity)
+        parent = read_file_landusef(parent_frame)
+        source = "the parent's history LANDUSEF, donor cell"
+        if parent is None:
+            parent = _parent_tiles_as_landusef(
+                parent_restart,
+                num_land_cat=int(attrs.get("NUM_LAND_CAT", 0) or 0))
+            source = "the parent checkpoint's Noah mosaic tiles, donor cell"
+        if parent.shape[1:] != (placement.parent_ny, placement.parent_nx):
+            raise OfflineChildContractError(
+                "the parent mosaic fractions do not cover the parent grid")
+        ratio = int(placement.parent_grid_ratio)
+        ci, _ = mask_donor_index(nx, ratio, int(placement.i_parent_start))
+        cj, _ = mask_donor_index(ny, ratio, int(placement.j_parent_start))
+        out = {"landusef": _donor_copy(parent, ci=ci, cj=cj),
+               "processed": True, "landuse_attrs": attrs,
+               "landmask": None, "source": source}
+    landusef = None if out["landusef"] is None else np.ascontiguousarray(
+        out["landusef"], dtype=np.float32)
+    if landusef is None or landusef.ndim != 3 or landusef.shape[1:] != (ny, nx):
+        raise OfflineChildContractError(
+            f"the child's LANDUSEF from {out['source']} is "
+            f"{None if landusef is None else landusef.shape}, not "
+            f"(categories, {ny}, {nx}); its Noah mosaic tiles would be "
+            "built on the wrong cells")
+    if not np.all(np.isfinite(landusef)):
+        raise OfflineChildContractError(
+            f"the child's LANDUSEF from {out['source']} is not finite")
+    out["landusef"] = landusef
+    return out
 
 
 @dataclass(frozen=True)
@@ -2089,15 +2551,18 @@ class ChildSurfaceState:
     fields: Mapping[str, np.ndarray]
     identity: Mapping[str, object]
     receipt: Mapping[str, object]
+    geogrid: bool = False
 
 
 def read_child_surface_state(
         path: str | Path, *, child_ny: int, child_nx: int,
-        num_soil_layers: int) -> ChildSurfaceState:
+        num_soil_layers: int, mosaic: bool = False) -> ChildSurfaceState:
     """Read surface/soil warm-start fields from an exact-child-grid file.
 
     Accepts a stock-WRF ``wrfinput``/history file or a gpuwm history
-    file whose mass grid is exactly the child's.  This is the offline
+    file whose mass grid is exactly the child's. A geo_em file supplies
+    statics only. The runner interpolates the parent's soil state onto
+    those statics with surface_on_child_geography. This is the offline
     analogue of WRF ``ndown``'s requirement that the child's own
     ``wrfinput`` (from ``real.exe``) supplies static and soil state --
     downscaling replaces the meteorology, never the land identity.
@@ -2121,13 +2586,15 @@ def read_child_surface_state(
                     f"{path} {name}={actual} does not match the child "
                     f"grid {name}={expected}; the surface source must be "
                     "on the EXACT child grid")
-        if "soil_layers_stag" in dataset.dimensions:
+        geogrid = ("HGT_M" in dataset.variables and "TSLB" not in dataset.variables
+                   and "GREENFRAC" in dataset.variables)
+        if not geogrid and "soil_layers_stag" in dataset.dimensions:
             soil = len(dataset.dimensions["soil_layers_stag"])
             if soil != int(num_soil_layers):
                 raise OfflineChildContractError(
                     f"{path} soil_layers_stag={soil} does not match the "
                     f"child LSM's {num_soil_layers} soil layers")
-        elif int(num_soil_layers) > 0:
+        elif not geogrid and int(num_soil_layers) > 0:
             raise OfflineChildContractError(
                 f"{path} has no soil_layers_stag dimension; the child's "
                 "land-surface scheme requires child-grid soil state")
@@ -2145,12 +2612,30 @@ def read_child_surface_state(
             "ISOILWATER": int(dataset.getncattr("ISOILWATER"))
             if "ISOILWATER" in dataset.ncattrs() else 14,
         }
-        missing = [name for name in _SURFACE_REQUIRED_FIELDS
-                   if name not in dataset.variables]
+        if mosaic:
+            from gpuwm.core.noah_mosaic_door import read_landusef
+            try:
+                fractions = read_landusef(dataset)
+            except ValueError as error:
+                raise OfflineChildContractError(f"{path}: {error}") from error
+            if fractions is None:
+                raise OfflineChildContractError(
+                    f"{path} carries no LANDUSEF for Noah mosaic. " + _MOSAIC_ON_CHILD_REMEDY)
+            fields["LANDUSEF"] = np.ascontiguousarray(fractions, dtype=np.float32)
+            for name in ("ISURBAN", "NUM_LAND_CAT"):
+                if name in dataset.ncattrs():
+                    identity[name] = int(dataset.getncattr(name))
+        if geogrid:
+            required = ("LU_INDEX", "LANDMASK", "SCT_DOM", "SOILTEMP", "GREENFRAC",
+                        "HGT_M", "XLAT_M", "XLONG_M")
+            optional = ("LAI12M", "SNOALB", "ALBEDO12M", "VAR")
+        else:
+            required, optional = _SURFACE_REQUIRED_FIELDS, _SURFACE_OPTIONAL_FIELDS
+        missing = [name for name in required if name not in dataset.variables]
         if missing:
             raise OfflineChildContractError(
                 f"{path} lacks required child surface fields {missing}")
-        for name in _SURFACE_REQUIRED_FIELDS + _SURFACE_OPTIONAL_FIELDS:
+        for name in required + optional:
             if name not in dataset.variables:
                 continue
             value = np.asarray(dataset.variables[name][:])
@@ -2168,30 +2653,43 @@ def read_child_surface_state(
                 (int(num_soil_layers), int(child_ny), int(child_nx))
                 if name in _SURFACE_SOIL_FIELDS
                 else (int(child_ny), int(child_nx)))
+            if geogrid:
+                monthly = name in ("GREENFRAC", "LAI12M", "ALBEDO12M")
+                if monthly:
+                    expected_shape = (12,) + expected_shape
+                axes = (["month"] if monthly else []) + ["south_north", "west_east"]
+                if dimensions != axes:
+                    raise OfflineChildContractError(
+                        f"{path}/{name} has dimensions {dimensions}, expected {axes}")
             if tuple(value.shape) != expected_shape:
                 raise OfflineChildContractError(
                     f"{path}/{name} shape {tuple(value.shape)} != "
                     f"{expected_shape}")
-            if name in _SURFACE_CATEGORY_FIELDS and not np.array_equal(
+            if name in (*_SURFACE_CATEGORY_FIELDS, "SCT_DOM") and not np.array_equal(
                     value, np.rint(value)):
                 raise OfflineChildContractError(
                     f"{path}/{name} carries non-integer categories; a "
                     "smoothed/interpolated category field is not a valid "
                     "surface identity")
             fields[name] = value
+    if geogrid:
+        for source, target in (("XLAT_M", "XLAT"), ("XLONG_M", "XLONG"),
+                               ("SOILTEMP", "TMN")):
+            fields[target] = fields.pop(source)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     receipt = MappingProxyType({
         "path": str(path.resolve()),
         "sha256": digest,
         "identity": dict(identity),
         "carried_fields": tuple(sorted(fields)),
-        "policy": "child-grid-surface-source; downscaling replaces "
-                  "meteorology, land/soil identity comes from the child's "
-                  "own initialization (ndown-equivalent contract)",
+        "policy": ("geo_em static fields with parent soil state" if geogrid else
+                   "child-grid-surface-source; downscaling replaces "
+                   "meteorology, land/soil identity comes from the child's "
+                   "own initialization (ndown-equivalent contract)"),
     })
     return ChildSurfaceState(
         path=path.resolve(), fields=MappingProxyType(fields),
-        identity=MappingProxyType(identity), receipt=receipt)
+        identity=MappingProxyType(identity), receipt=receipt, geogrid=geogrid)
 
 
 #: Child-grid surface fields whose value IS a category or a mask, so they
@@ -2340,10 +2838,16 @@ def derive_child_surface_from_parent(
         if int(num_soil_layers) > 0:
             soil_dim = ("soil_layers_stag" in dataset.dimensions
                         and len(dataset.dimensions["soil_layers_stag"]))
-            if soil_dim != int(num_soil_layers):
+            remap_soil = bool(soil_dim) and parent_soil_onto_child_levels(
+                soil_dim, num_soil_layers)
+            if soil_dim != int(num_soil_layers) and not remap_soil:
                 raise OfflineChildContractError(
                     f"{path} soil_layers_stag={soil_dim} does not match "
                     f"the child LSM's {num_soil_layers} soil layers")
+        else:
+            remap_soil = False
+        parent_zs = (np.asarray(dataset.variables["ZS"][:]).reshape(-1)
+                     if remap_soil and "ZS" in dataset.variables else None)
         parent_fields: dict[str, np.ndarray] = {}
         for name in (_SURFACE_REQUIRED_FIELDS + _SURFACE_OPTIONAL_FIELDS):
             if name in _SURFACE_NOT_DERIVED_FIELDS:
@@ -2382,7 +2886,9 @@ def derive_child_surface_from_parent(
                 flag_category=flag)
             branch_counts[name] = dict(counts)
         result = np.ascontiguousarray(result, dtype=np.float32)
-        expected_shape = ((int(num_soil_layers), child_ny, child_nx)
+        soil_count = (result.shape[0] if remap_soil
+                      else int(num_soil_layers))
+        expected_shape = ((soil_count, child_ny, child_nx)
                           if name in _SURFACE_SOIL_FIELDS
                           else (child_ny, child_nx))
         if tuple(result.shape) != expected_shape:
@@ -2398,8 +2904,13 @@ def derive_child_surface_from_parent(
             raise OfflineChildContractError(
                 f"{path}/{name} derived a non-finite child value")
         fields[name] = result
+    if remap_soil:
+        fields = noah_soil_onto_ruc_levels(
+            fields, parent_zs_m=parent_zs, num_soil_layers=num_soil_layers)
 
     receipt = MappingProxyType({
+        **({"soil_levels_rebuilt": noah_soil_onto_ruc_receipt(
+            parent_zs, num_soil_layers)} if remap_soil else {}),
         "path": str(path.resolve()),
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "source": "parent-history-interpolated",
@@ -2453,8 +2964,61 @@ class OfflineChildPlacement:
         if self.parent_grid_ratio < 1:
             raise OfflineChildContractError("parent_grid_ratio must be >= 1")
         # Coverage checks include SINT's +-2 donor stencil.
-        for stagger in ("", "x", "y"):
-            self.registration(stagger, wrapper="bdy")
+        try:
+            for stagger in ("", "x", "y"):
+                self.registration(stagger, wrapper="bdy")
+        except ValueError as error:
+            raise ValueError(f"{error}. {self.fit_statement()}") from error
+
+    def start_range(self, axis: str) -> tuple[int, int]:
+        """The 1-based starts along ``axis`` ("i" or "j") the stencil admits.
+
+        The same arithmetic as :func:`gpuwm.core.nest_interp.register_nest`
+        under the boundary wrapper, for the unstaggered and the staggered
+        field along that axis: the child's outermost donor parent cell must
+        keep two parent cells beyond it on each side (WRF sint.F, ior=2).
+        An empty range comes back as ``low > high``.
+        """
+        from gpuwm.core.nest_interp import _wrapper_offset
+
+        ratio = int(self.parent_grid_ratio)
+        n_child, n_parent = ((self.child_nx, self.parent_nx) if axis == "i"
+                             else (self.child_ny, self.parent_ny))
+        low, high = -(10 ** 9), 10 ** 9
+        for staggered in (False, True):
+            nc = int(n_child) + staggered
+            npar = int(n_parent) + staggered
+            offset = _wrapper_offset("bdy", staggered, ratio)
+            first = offset // ratio              # (n1 - 1) // ratio at n1 = 1 + offset
+            last = (nc + offset - 1) // ratio    # at n1 = nc + offset
+            low = max(low, 3 - first)            # donor pos + first - 1 >= 2
+            high = min(high, npar - 2 - last)    # donor pos + last - 1 <= npar - 3
+        return low, high
+
+    def fit_statement(self) -> str:
+        """Which starts fit, and the parent cells to keep on each side."""
+        ratio = int(self.parent_grid_ratio)
+        parts = []
+        margins = []
+        for axis, span, n_parent, low_side, high_side in (
+                ("i", self.child_nx // ratio, self.parent_nx, "west", "east"),
+                ("j", self.child_ny // ratio, self.parent_ny, "south", "north")):
+            low, high = self.start_range(axis)
+            if low > high:
+                need = int(n_parent) + (low - high)
+                parts.append(f"no {axis}_parent_start fits: along {axis} this "
+                             f"child needs a parent of at least {need} cells "
+                             f"(this one has {n_parent})")
+            else:
+                parts.append(f"{axis}_parent_start {low} to {high}")
+            margins.append(f"{low - 1} {low_side}")
+            margins.append(f"{int(n_parent) - (high - 1 + span)} {high_side}")
+        return (f"A {self.child_nx}x{self.child_ny} child at ratio {ratio} in "
+                f"this {self.parent_nx}x{self.parent_ny} parent needs "
+                + " and ".join(parts)
+                + f": at least {', '.join(margins)} parent cells between the "
+                  "child and the parent's edges (two beyond its outermost "
+                  "donor cell for the +-2 SINT stencil)")
 
     def registration(self, stagger: str, *, wrapper: str):
         return register_nest(
@@ -2479,6 +3043,7 @@ class OfflineBoundaryResult:
     boundaries: LateralBoundaries
     frame_receipts: tuple[Mapping[str, object], ...]
     preparation_seconds: float
+    edge_receipt: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -2557,72 +3122,17 @@ def _to_host(value) -> np.ndarray:
 
 
 def _transported_source_fields(source_mp_physics: int) -> tuple[str, ...]:
-    source_mp = int(source_mp_physics)
-    # mp=0 (WRF's passiveqv package, Registry.EM_COMMON:3014) transports
-    # qv alone in STOCK WRF, but gpuwm's own mp=0 moist state allocates and
-    # advects the warm-rain pair beside it and the ONLINE forcing table
-    # (gpuwm/core/preflight.py::nest_field_kinds) forces all three -- so the
-    # offline mirror reads all three too.  The contract test pins the two
-    # lanes equal, and the lanes are what has to agree here.
-    names = ["qv", "qc", "qr"]
-    if source_mp in {6, 8, 10, 16, 28}:
-        names += ["qi", "qs", "qg"]
-    if source_mp == 8:
-        names += ["nr", "ni"]
-    elif source_mp == 16:
-        # WDM6 (Registry.EM_COMMON:3031): WSM6's six masses plus the CCN
-        # reservoir and the warm-rain number pair, in the online forcing
-        # table's order (gpuwm/core/nest_fields.py, mp==16 arm).
-        names += ["nn", "nc", "nr"]
-    elif source_mp == 28:
-        # Thompson aerosol-aware: classic Thompson's two moments plus the
-        # prognostic droplet number and the two aerosol tracers.  Order is
-        # nr/ni first so the shared prefix with mp=8 stays visible; the
-        # tuple is consumed by name everywhere.  nwfa2d/nifa2d are NOT here
-        # -- they are per-domain constants, not transported scalars, and are
-        # handled by _AEROSOL_SURFACE_EMISSION_WRF.
-        names += ["nr", "ni", "nc", "nwfa", "nifa"]
-    elif source_mp == 10:
-        names += ["nr", "ni", "ns", "ng"]
-    elif source_mp == 50:
-        # P3 one-category (Registry.EM_COMMON:3038): moist qv,qc,qr,qi
-        # with NO qs and NO qg -- 50 is deliberately absent from the
-        # six-species branch above -- plus the two number moments and the
-        # prognostic rime mass/volume pair, all four in the same 4-D
-        # scalar array.  Spelled in the online forcing table's own order
-        # (gpuwm/core/preflight.py::nest_field_kinds, mp==50 arm;
-        # gpuwm/core/moist.py::P3_SPECIES), and the offline-inventory
-        # contract test pins this tuple against that table so the two
-        # lanes cannot drift.
-        names += ["qi", "ni", "nr", "qir", "qib"]
-    elif source_mp == 18:
-        names = list(_NSSL_FIELDS)
-    elif source_mp == 9:
-        # Milbrandt-Yau (Registry.EM_COMMON:3025): the six-species mass set
-        # plus hail mass, and a number moment for every one of the six
-        # hydrometeors.  Imported from gpuwm.core.milbrandt2_constants
-        # rather than re-spelled, so the offline lane and the online forcing
-        # table (gpuwm.core.moist re-exports the same tuple) read one tuple.
-        # That module is pure numpy: gpuwm.core.moist imports cupy when it
-        # is imported, this function answers for `gpuwm --probe`, the
-        # sizing wizard and the offline-child inventory on boxes with no
-        # working CuPy, and reading the tuple through moist made every one
-        # of them die in an import (tests/test_runplan.py::
-        # test_probe_works_on_a_box_whose_cupy_will_not_load,
-        # tests/test_offline_child.py on a CPU node).
-        from gpuwm.core.milbrandt2_constants import MY2_SPECIES
+    """Read the admitted parent's online transported scalar inventory."""
+    from types import SimpleNamespace
+    from gpuwm.core.preflight import nest_field_kinds
 
-        names += list(MY2_SPECIES)
-    elif source_mp not in {0, 1, 6}:
-        # mp=0 (passiveqv), mp=1 (Kessler, Registry.EM_COMMON:3015) and
-        # mp=6 (WSM6) exit on the branches above: the first two ARE the
-        # qv/qc/qr prefix gpuwm advects for them, and WSM6 is that prefix
-        # plus the three frozen masses.  None may fall into this refusal --
-        # every member of OFFLINE_CHILD_MP_PHYSICS has to exit this chain
-        # with a mapping, which the contract test pins.
+    source_mp = int(source_mp_physics)
+    if source_mp not in OFFLINE_CHILD_MP_PHYSICS:
         raise OfflineChildContractError(
             _unsupported_parent_clause(source_mp, what="resolved"))
-    return tuple(names)
+    dynamics = {"u", "v", "w", "t", "ph", "mu"}
+    return tuple(name for name in nest_field_kinds(
+        SimpleNamespace(moist=True, mp_physics=source_mp)) if name not in dynamics)
 
 
 def _resolve_source_physics(
@@ -2668,7 +3178,7 @@ def _validate_parent_mass_fields(moisture):
                 f"parent history mass field {name} is non-finite or negative before interpolation")
 
 
-def _raw_parent_state(dataset, source_mp_physics: int):
+def _raw_parent_state(dataset, source_mp_physics: int, *, use_theta_m=0):
     raw = {
         name: _read_record(dataset, name)
         for name in (
@@ -2676,6 +3186,12 @@ def _raw_parent_state(dataset, source_mp_physics: int):
             "MAPFAC_U", "MAPFAC_V", "ZNU", "ZNW", "P_TOP",
         )
     }
+    if use_theta_m:
+        if int(getattr(dataset, "USE_THETA_M", 0)) != 1:
+            raise OfflineChildContractError(
+                "use_theta_m=1 offline child requires parent archive USE_THETA_M=1 "
+                "and native THM; dry history T cannot supply selected thermal interpolation")
+        raw["THM"] = _read_record(dataset, "THM")
     moisture = {}
     wrf_mapping = _scheme_wrf_to_state(int(source_mp_physics))
     inverse = {state_name: wrf_name for wrf_name, state_name in wrf_mapping.items()}
@@ -2814,10 +3330,11 @@ def _remap_initial_state_to_child_ladder(
 
     # Total potential temperature, then the perturbation against 300 K (the
     # child's own base theta is derived downstream from the new PB/PHB).
-    theta = remap_layer_means(tot_src, host["T"] + 300.0, tot_dst)
-    receipts.append(remap_receipt("theta", tot_src, host["T"] + 300.0,
+    thermal = "THM" if "THM" in host else "T"
+    theta = remap_layer_means(tot_src, host[thermal] + 300.0, tot_dst)
+    receipts.append(remap_receipt("theta", tot_src, host[thermal] + 300.0,
                                   tot_dst, theta))
-    out["T"] = theta - 300.0
+    out[thermal] = theta - 300.0
 
     out["W"] = remap_interface_values(tot_src, host["W"], tot_dst)
     if "P" in host:
@@ -2841,6 +3358,8 @@ def _remap_initial_state_to_child_ladder(
         receipts.append(remap_receipt(name, tot_src, array, tot_dst, remapped))
         child_mixing[name] = remapped
 
+    if thermal == "THM":
+        out["T"] = theta / (1.0 + float(c.RVOVRD) * child_mixing["qv"]) - 300.0
     znu = 0.5 * (np.asarray(child_znw)[:-1] + np.asarray(child_znw)[1:])
     out["ZNW"] = np.asarray(child_znw, dtype=np.float64)
     out["ZNU"] = znu
@@ -2889,7 +3408,7 @@ def interpolate_parent_initial_state(
         physics_binding: ParentPhysicsBinding | None = None,
         target_mp_physics: int | None = None,
         morr_rimed_ice: int | None = None, backend: str = "cpu",
-        child_eta_levels=None, child_cfg=None, geography=None,
+        child_eta_levels=None, child_cfg=None, geography=None, _donors=None,
 ) -> InterpolatedInitialState:
     """SINT one archived parent state into a standalone child cold start.
 
@@ -2926,26 +3445,33 @@ def interpolate_parent_initial_state(
                       else physics_binding.hail_opt),
             child_cfg=child_cfg)
     hypsometric_opt = int(getattr(child_cfg, "hypsometric_opt", 2))
-    info = inspect_parent_history_frame(path, source_mp_physics=source_mp_physics)
+    info = (_donors.info if _donors is not None else
+            inspect_parent_history_frame(path, source_mp_physics=source_mp_physics))
     expected = (placement.parent_ny, placement.parent_nx)
     actual = (info.dimensions["south_north"], info.dimensions["west_east"])
     if actual != expected:
         raise OfflineChildContractError(
             f"parent history mass grid {actual} != placement parent grid {expected}")
     started = time.perf_counter()
-    initial_fields = _INITIAL_CORE_FIELDS
+    use_theta_m = int(getattr(child_cfg, "use_theta_m", 0))
+    initial_fields = _INITIAL_CORE_FIELDS + (("THM",) if use_theta_m else ())
     if int(source_mp_physics) == 28:
         # Read them as REQUIRED.  A missing QNWFA2D is not a stream a child
         # may be silently built from: nothing downstream re-derives it (see
         # _AEROSOL_SURFACE_EMISSION_WRF), so tolerating the absence would
         # produce a finite, bounded, aerosol-emission-free forecast.
         initial_fields = initial_fields + _AEROSOL_SURFACE_EMISSION_WRF
-    with _ParentHistory(path) as dataset:
-        raw, moisture = _raw_parent_state(dataset, int(source_mp_physics))
-        for name in initial_fields:
-            if name not in raw:
-                raw[name] = _read_record(dataset, name)
-        coeffs, hybrid_opt, etac, p_top = _vertical_coefficients(raw, dataset)
+    if _donors is not None:
+        raw, moisture = _donors.raw, _donors.moisture
+        coeffs, hybrid_opt, etac, p_top = _donors.vertical
+    else:
+        with _ParentHistory(path) as dataset:
+            raw, moisture = _raw_parent_state(dataset, int(source_mp_physics),
+                                          use_theta_m=getattr(child_cfg, "use_theta_m", 0))
+            for name in initial_fields:
+                if name not in raw:
+                    raw[name] = _read_record(dataset, name)
+            coeffs, hybrid_opt, etac, p_top = _vertical_coefficients(raw, dataset)
     registrations = {
         "": placement.registration("", wrapper="interp"),
         "x": placement.registration("x", wrapper="interp"),
@@ -2972,6 +3498,21 @@ def interpolate_parent_initial_state(
             coupled=False, backend=backend, hypsometric_opt=hypsometric_opt)
         conversion_receipt = converted.receipt()
         donor = converted.fields
+        from gpuwm.ingest.handover_numbers import (
+            MORRISON_HANDOVER_NUMBERS, closure_active)
+        if target_mp == 10 and closure_active(child_cfg):
+            # The edge kernel enters Morrison at its slope limit (the N = 0
+            # Morrison would size by itself: morrison_edge_number), which is
+            # the very defect gpuwm/ingest/handover_numbers.py closes.  On
+            # this offline route the numbers are diagnosed from the
+            # converted masses instead, on the parent's own grid.
+            donor = {name: np.array(_to_host(value), dtype=np.float32)
+                     for name, value in donor.items()}
+            for _, number in MORRISON_HANDOVER_NUMBERS:
+                if number in donor:
+                    donor[number][...] = 0.0
+            close_child_numbers(10, donor, raw, morr_rimed_ice=morr_rimed_ice,
+                                cfg=child_cfg)
     source_mixing = {
         name: sint(_backend_array(value, backend), registrations[""])
         for name, value in donor.items()
@@ -2991,6 +3532,10 @@ def interpolate_parent_initial_state(
     fields = {name: _to_host(value) for name, value in interpolated.items()}
     fields.update({name: np.array(raw[name], copy=True, dtype=np.float32)
                    for name in constants})
+    if use_theta_m:
+        fields["T"] = ((fields["THM"] + np.float32(300.0))
+                       / (np.float32(1.0) + np.float32(c.RVOVRD)
+                          * _to_host(source_mixing["qv"])) - np.float32(300.0))
     # The child's own ladder, when it declares one.  A child that declares
     # nothing never reaches this branch and its state is bitwise what it was
     # before per-domain ladders existed.
@@ -3024,7 +3569,36 @@ def interpolate_parent_initial_state(
     if geography is not None:
         fields, terrain_receipt = _onto_child_terrain(
             fields, source_mixing, geography=geography, child_cfg=child_cfg,
-            hybrid_opt=hybrid_opt, etac=etac, p_top=p_top)
+            hybrid_opt=hybrid_opt, etac=etac, p_top=p_top,
+            boundary_only=_donors is not None)
+    # Every child number beside a mass, last, on the child's own state: the
+    # parent's numbers ride the interpolation, and what is still at zero
+    # beside a positive mass (a moment the parent's scheme does not carry,
+    # or a SINT clamp) is diagnosed (gpuwm/ingest/handover_numbers.py).
+    # This state is also every own-terrain boundary frame
+    # (_own_geography_boundary_snapshot), so the ring gets the same numbers.
+    # Exact mode (correct-mode key hydrometeor_handover_numbers off) hands
+    # back the interpolated species untouched, as before the closure.
+    from gpuwm.ingest.handover_numbers import closure_active
+    number_closure = None
+    if closure_active(child_cfg):
+        source_mixing = {name: np.array(_to_host(value), dtype=np.float32)
+                         for name, value in source_mixing.items()}
+        number_closure = close_child_numbers(
+            target_mp, source_mixing, fields,
+            morr_rimed_ice=(morr_rimed_ice if morr_rimed_ice is not None
+                            else getattr(child_cfg, "morr_rimed_ice", 1)),
+            cfg=child_cfg)
+    else:
+        source_mixing = {name: _to_host(value)
+                         for name, value in source_mixing.items()}
+    if use_theta_m:
+        # Derive history/closure theta from the exact FP32 fields the child
+        # stores, after any host FP64 vertical remap and terrain rebalance.
+        vapour = np.asarray(source_mixing["qv"], dtype=np.float32)
+        fields["T"] = ((np.asarray(fields["THM"], dtype=np.float32) + np.float32(300.0))
+                       / (np.float32(1.0) + np.float32(c.RVOVRD) * vapour)
+                       - np.float32(300.0))
     receipt = MappingProxyType({
         "path": str(Path(path).resolve()),
         "valid_time": info.valid_time.isoformat(),
@@ -3035,6 +3609,7 @@ def interpolate_parent_initial_state(
             None if physics_binding is None else dict(physics_binding.receipt())),
         "target_mp_physics": target_mp,
         "backend": backend,
+        **({"use_theta_m": 1} if use_theta_m else {}),
         "positive_definite_clamp": initial_clamp,
         "terrain_policy": ("sint-parent-inherited" if terrain_receipt is None
                            else terrain_receipt["policy"]),
@@ -3057,17 +3632,63 @@ def interpolate_parent_initial_state(
                 default=0.0),
         },
         "conversion": None if conversion_receipt is None else dict(conversion_receipt),
+        "number_closure": number_closure,
         "seconds": time.perf_counter() - started,
         **({} if terrain_receipt is None else {"terrain": terrain_receipt}),
     })
     return InterpolatedInitialState(
         info.valid_time, MappingProxyType(fields),
-        MappingProxyType({name: _to_host(value)
-                          for name, value in source_mixing.items()}), receipt)
+        MappingProxyType(source_mixing), receipt)
+
+
+def close_child_numbers(target_mp, mixing, fields, *, morr_rimed_ice=1, cfg):
+    """Diagnose the child's numbers that sit at zero beside a positive mass.
+
+    ``mixing`` holds the child's uncoupled species (per kg), changed in
+    place; ``fields`` the child's T (perturbation theta), P and PB on the
+    same grid; ``cfg`` the child's RunConfig.  Returns the closure receipt,
+    or None when the scheme closes nothing (single-moment, or the closure off:
+    exact mode or a strict WRF process).
+    """
+
+    from gpuwm.ingest import handover_numbers as hn
+
+    if not hn.closure_active(cfg):
+        return None
+    pairs = hn.handover_number_pairs(int(target_mp), cfg)
+    if not pairs:
+        return None
+    masses = {m: mixing[m] for m, _ in pairs if m in mixing}
+    numbers = {n: mixing[n] for _, n in pairs if n in mixing}
+    from gpuwm.boundary_fields import graupel_volume_field
+    volume = graupel_volume_field(target_mp)
+    if volume in mixing:
+        numbers[volume] = mixing[volume]
+    shape = next(iter(masses.values())).shape if masses else None
+
+    def temperature(idx):
+        theta = hn.take(fields["T"], idx, shape).astype(np.float64) + 300.0
+        pressure = (hn.take(fields["P"], idx, shape).astype(np.float64)
+                    + hn.take(fields["PB"], idx, shape).astype(np.float64))
+        return hn.temperature_from_theta(theta, pressure)
+
+    def density(idx):
+        pressure = (hn.take(fields["P"], idx, shape).astype(np.float64)
+                    + hn.take(fields["PB"], idx, shape).astype(np.float64))
+        return hn.density_from_state(pressure, temperature(idx),
+                                     hn.take(mixing["qv"], idx, shape))
+
+    xland = fields.get("XLAND")
+    return hn.close_numbers(
+        int(target_mp), masses, numbers, rho=density, temperature=temperature,
+        rimed=int(morr_rimed_ice if morr_rimed_ice is not None else 1),
+        nwfa=mixing.get("nwfa"),
+        xland=None if xland is None else np.asarray(xland)[None],
+        bound_thompson=True)
 
 
 def _onto_child_terrain(fields, source_mixing, *, geography, child_cfg,
-                        hybrid_opt, etac, p_top):
+                        hybrid_opt, etac, p_top, boundary_only=False):
     """Move one interpolated child state onto the child's own terrain.
 
     WRF ndown's two steps, in its order (main/ndown_em.F:586-710): the
@@ -3105,7 +3726,9 @@ def _onto_child_terrain(fields, source_mixing, *, geography, child_cfg,
     finalize_vertical_coord(coord, float(p_top))
     terrain_interpolated = np.asarray(fields["HGT"], dtype=np.float64)
     spec_bdy_width = int(child_cfg.spec_bdy_width)
-    terrain_child = blend_child_terrain(
+    # Throughout the specified and relaxation rows the blend is exactly
+    # the interpolated parent terrain. Packed windows contain only those rows.
+    terrain_child = terrain_interpolated if boundary_only else blend_child_terrain(
         terrain_interpolated, geography.terrain,
         spec_bdy_width=spec_bdy_width, blend_width=WRF_BLEND_WIDTH)
     columns = rebalance_to_child_terrain(
@@ -3126,6 +3749,11 @@ def _onto_child_terrain(fields, source_mixing, *, geography, child_cfg,
         "P": np.asarray(columns.p, dtype=np.float32),
         "PSFC": np.asarray(columns.psfc, dtype=np.float32),
     })
+    if getattr(child_cfg, "use_theta_m", 0):
+        out["THM"] = ((out["T"] + np.float32(300.0))
+                      * (np.float32(1.0) + np.float32(c.RVOVRD)
+                         * np.asarray(_to_host(source_mixing["qv"]), dtype=np.float32))
+                      - np.float32(300.0))
     change = terrain_child - terrain_interpolated
     receipt = {
         "policy": OWN_TERRAIN_POLICY,
@@ -3437,6 +4065,47 @@ def require_runnable_child_radiation_from_archive(cfg, parent_frame):
     return require_runnable_child_radiation(cfg, p_top)
 
 
+def _climatology_surface_emission(initial, cfg) -> dict:
+    """QNWFA2D/QNIFA2D for an mp=28 child of a parent of another scheme.
+
+    WRF's climatology branch (module_initialize_real.F:4530-4536, through
+    :func:`gpuwm.ingest.wif_climatology.wif_surface_emission`): the monthly
+    lowest-level water-friendly number on the child's mass points, dated to
+    the child's start, over the child's first-layer thickness; QNIFA2D is
+    zero, as WRF leaves it.  The dataset is staged by the pinned,
+    SHA-verified routine when it is not on the machine; with no dataset at
+    all the child is refused by name rather than run with zero emission.
+    """
+
+    from gpuwm.ingest.wif_climatology import (
+        load_wif_climatology, resolve_wif_climatology,
+        wif_lowest_number_for_grid, wif_surface_emission)
+
+    named = getattr(cfg, "wif_climatology_path", "") or None
+    resolution = resolve_wif_climatology(named)
+    if not resolution.resolved and named is None:
+        from gpuwm.table_assets import stage_wif_dataset
+
+        stage_wif_dataset()
+        resolution = resolve_wif_climatology(None)
+    if not resolution.resolved:
+        raise OfflineChildContractError(
+            "an mp_physics=28 child of a parent of another scheme takes its "
+            "surface aerosol emission (QNWFA2D) from WRF's monthly WIF "
+            "climatology, and none resolved: "
+            f"{resolution.fallback_reason}  Stage it with `gpuwm "
+            "fetch-tables --wif`, or name another suite with "
+            "--physics-profile")
+    number = wif_lowest_number_for_grid(
+        load_wif_climatology(resolution.path),
+        np.asarray(initial.fields["XLAT"], dtype=np.float32),
+        np.asarray(initial.fields["XLONG"], dtype=np.float32),
+        initial.valid_time.isoformat())
+    nwfa2d, nifa2d = wif_surface_emission(
+        number, np.asarray(initial.fields["PHB"], dtype=np.float32))
+    return {"QNWFA2D": nwfa2d, "QNIFA2D": nifa2d}
+
+
 def build_offline_child_domain_state(
         initial: InterpolatedInitialState, cfg, *, array_module=None):
     """Upload an interpolated parent-only cold start into ``DomainState``.
@@ -3497,7 +4166,12 @@ def build_offline_child_domain_state(
             ("u", "U"), ("v", "V"), ("w", "W"),
             ("php", "PH"), ("mup", "MU")):
         assign(state_name, initial.fields[wrf_name])
-    total_theta = np.asarray(initial.fields["T"], dtype=np.float32) + np.float32(300.0)
+    thermal = "THM" if cfg.use_theta_m else "T"
+    if int(initial.receipt.get("use_theta_m", 0)) != cfg.use_theta_m:
+        raise OfflineChildContractError(
+            "offline child thermal selector differs from its prepared archive interpolation; "
+            "prepare initial and boundary fields with the child use_theta_m value")
+    total_theta = np.asarray(initial.fields[thermal], dtype=np.float32) + np.float32(300.0)
     state.thp[...] = xp.asarray(
         total_theta - np.asarray(base.thb, dtype=np.float32), dtype=xp.float32)
     state.set_map_coriolis(
@@ -3515,18 +4189,30 @@ def build_offline_child_domain_state(
         # NOT in ``initial.microphysics`` because they are not transported
         # scalars; they arrive through ``initial.fields`` alongside the
         # geometry.  See _AEROSOL_SURFACE_EMISSION_WRF for why the child
-        # cannot re-derive them.
+        # cannot re-derive them from its own state.  A parent of another
+        # scheme has none to hand on, so a mixed edge into mp=28 takes them
+        # from WRF's monthly WIF climatology on the child's grid, as
+        # real.exe builds them for a cold mp=28 domain
+        # (:func:`_climatology_surface_emission`).
+        conversion = initial.receipt.get("conversion") or {}
+        mixed_into_28 = (conversion.get("source_mp_physics") is not None
+                         and int(conversion["source_mp_physics"]) != 28)
+        emission = (_climatology_surface_emission(initial, cfg)
+                    if mixed_into_28 and any(
+                        name not in initial.fields
+                        for name in _AEROSOL_SURFACE_EMISSION_WRF) else {})
         for wrf_name, state_name in _AEROSOL_SURFACE_EMISSION_STATE.items():
             if getattr(state, state_name, None) is None:
                 raise OfflineChildContractError(
                     "mp_physics=28 child DomainState has no surface aerosol "
                     f"emission field {state_name!r}")
-            if wrf_name not in initial.fields:
+            value = initial.fields.get(wrf_name, emission.get(wrf_name))
+            if value is None:
                 raise OfflineChildContractError(
                     "mp_physics=28 offline child requires the parent's "
                     f"{wrf_name}; without it the child would integrate with "
                     "zero surface aerosol emission and nothing would raise")
-            assign(state_name, initial.fields[wrf_name])
+            assign(state_name, value)
     # The online nest lane's own seeding table
     # (gpuwm/ingest/nest_init.py::RK_TIME_T_SEED_PAIRS), not a local copy.
     # The local copy this replaced had already drifted: it stopped at the
@@ -3538,10 +4224,19 @@ def build_offline_child_domain_state(
     # None-guarded, so schemes without a field skip it, as before.
     seed_rk_time_t_copies(state)
     update_diagnostics(state, cfg.hypsometric_opt)
+    if target_mp == 10 and getattr(state, "nc", None) is not None:
+        # Morrison's droplet number is not transported, so no parent value
+        # reaches it: it starts as the scheme writes it on every call
+        # (NDCNST per cm3 over the density), not at the zero the first
+        # frame used to publish beside the parent's cloud water.
+        from gpuwm.ingest import handover_numbers as hn
+        if hn.closure_active(cfg):
+            state.nc[...] = xp.asarray(
+                hn.MORRISON_NDCNST_PER_CM3 * 1.0e6 * state.alt, dtype=xp.float32)
     return state
 
 
-def _couple_parent(raw, moisture, coeffs, backend: str):
+def _couple_parent(raw, moisture, coeffs, backend: str, *, use_theta_m=0):
     arrays = {name: _backend_array(value, backend) for name, value in raw.items()}
     scalars = {name: _backend_array(value, backend)
                for name, value in moisture.items()}
@@ -3563,7 +4258,7 @@ def _couple_parent(raw, moisture, coeffs, backend: str):
         "u": (c1h * mux[None] + c2h) * arrays["U"] / arrays["MAPFAC_U"][None],
         "v": (c1h * muy[None] + c2h) * arrays["V"] / arrays["MAPFAC_V"][None],
         "w": chf * arrays["W"] / arrays["MAPFAC_M"][None],
-        "theta": chm * arrays["T"],
+        "theta": chm * arrays["THM" if use_theta_m else "T"],
         "phi": chf * arrays["PH"],
         "mu": arrays["MU"][None],
     }
@@ -3577,7 +4272,7 @@ def interpolate_parent_boundary_snapshot(
         physics_binding: ParentPhysicsBinding | None = None,
         target_mp_physics: int | None = None,
         morr_rimed_ice: int | None = None, backend: str = "cpu",
-        child_eta_levels=None, child_cfg=None, geography=None,
+        child_eta_levels=None, child_cfg=None, geography=None, _donors=None,
 ) -> InterpolatedBoundarySnapshot:
     """Conservatively SINT one archived parent state onto a child frame.
 
@@ -3599,11 +4294,12 @@ def interpolate_parent_boundary_snapshot(
             target_mp_physics=target_mp_physics,
             morr_rimed_ice=morr_rimed_ice, backend=backend,
             child_eta_levels=child_eta_levels, child_cfg=child_cfg,
-            geography=geography)
+            geography=geography, _donors=_donors)
     source_mp_physics, morr_rimed_ice = _resolve_source_physics(
         source_mp_physics, physics_binding, morr_rimed_ice)
     backend = str(backend).strip().lower()
-    info = inspect_parent_history_frame(path, source_mp_physics=source_mp_physics)
+    info = (_donors.info if _donors is not None else
+            inspect_parent_history_frame(path, source_mp_physics=source_mp_physics))
     expected = (placement.parent_ny, placement.parent_nx)
     actual = (info.dimensions["south_north"], info.dimensions["west_east"])
     if actual != expected:
@@ -3622,22 +4318,45 @@ def interpolate_parent_boundary_snapshot(
     hypsometric_opt = int(getattr(child_cfg, "hypsometric_opt", 2))
     started = time.perf_counter()
     child_znw = resolve_child_ladder(child_eta_levels)
-    with _ParentHistory(path) as dataset:
-        raw, moisture = _raw_parent_state(dataset, int(source_mp_physics))
-        coeffs, hybrid_opt, etac, p_top = _vertical_coefficients(raw, dataset)
-        if child_znw is not None or transition is not None:
-            # Needed to make the child's geopotential a perturbation
-            # against its OWN base, and for the parent density a
-            # cross-scheme conversion diagnoses moments against; read here
-            # rather than in _raw_parent_state so a child that inherits its
-            # parent's ladder and scheme still requires exactly the
-            # variables it always did.
-            raw["PHB"] = _read_record(dataset, "PHB")
-        if transition is not None and target_mp == 9:
-            # Entering Milbrandt-Yau the kernel forms the absolute
-            # temperature per cell from theta and the full pressure.
-            raw["P"] = _read_record(dataset, "P")
-            raw["PB"] = _read_record(dataset, "PB")
+    from gpuwm.ingest.handover_numbers import (closure_active,
+                                               handover_number_pairs)
+    close_ring = (transition is None and closure_active(child_cfg)
+                  and bool(handover_number_pairs(target_mp, child_cfg)))
+    if _donors is not None:
+        raw, moisture = _donors.raw, _donors.moisture
+        coeffs, hybrid_opt, etac, p_top = _donors.vertical
+    else:
+        with _ParentHistory(path) as dataset:
+            raw, moisture = _raw_parent_state(dataset, int(source_mp_physics),
+                                              use_theta_m=getattr(child_cfg, "use_theta_m", 0))
+            coeffs, hybrid_opt, etac, p_top = _vertical_coefficients(raw, dataset)
+            if child_znw is not None or transition is not None:
+                # Needed to make the child's geopotential a perturbation
+                # against its OWN base, and for the parent density a
+                # cross-scheme conversion diagnoses moments against; read here
+                # rather than in _raw_parent_state so a child that inherits its
+                # parent's ladder and scheme still requires exactly the
+                # variables it always did.
+                raw["PHB"] = _read_record(dataset, "PHB")
+            if transition is not None and target_mp == 9:
+                # Entering Milbrandt-Yau the kernel forms the absolute
+                # temperature per cell from theta and the full pressure.
+                raw["P"] = _read_record(dataset, "P")
+                raw["PB"] = _read_record(dataset, "PB")
+            if close_ring:
+                for name in ("P", "PB"):
+                    if name not in raw:
+                        raw[name] = _read_record(dataset, name)
+    if close_ring:
+        # A same-scheme ring: numbers the parent left at zero beside a mass
+        # are closed on the parent before coupling, so the ring never brings
+        # a mass in without its number (gpuwm/ingest/handover_numbers.py).
+        moisture = {name: np.array(value, dtype=np.float32)
+                    for name, value in moisture.items()}
+        close_child_numbers(target_mp, moisture, raw,
+                            morr_rimed_ice=(morr_rimed_ice if morr_rimed_ice is not None
+                                            else getattr(child_cfg, "morr_rimed_ice", 1)),
+                            cfg=child_cfg)
     conversion_receipt = None
     converted = None
     if transition is not None:
@@ -3649,7 +4368,8 @@ def interpolate_parent_boundary_snapshot(
             coupled=True, backend=backend, hypsometric_opt=hypsometric_opt)
         conversion_receipt = converted.receipt()
     coupled, raw_device, parent_chm = _couple_parent(
-        raw, {} if converted is not None else moisture, coeffs, backend)
+        raw, {} if converted is not None else moisture, coeffs, backend,
+        use_theta_m=getattr(child_cfg, "use_theta_m", 0))
     if converted is not None:
         # Already coupled by the kernel with the parent's own hybrid mass.
         coupled.update({name: _backend_array(value, backend)
@@ -3705,6 +4425,7 @@ def interpolate_parent_boundary_snapshot(
             None if physics_binding is None else dict(physics_binding.receipt())),
         "target_mp_physics": target_mp,
         "backend": backend,
+        **({"use_theta_m": 1} if getattr(child_cfg, "use_theta_m", 0) else {}),
         "positive_definite_clamp": boundary_clamp,
         "hybrid_opt": hybrid_opt,
         "etac": etac,
@@ -3727,7 +4448,7 @@ def interpolate_parent_boundary_snapshot(
 def _own_geography_boundary_snapshot(
         path, placement, *, source_mp_physics, physics_binding,
         target_mp_physics, morr_rimed_ice, backend, child_eta_levels,
-        child_cfg, geography) -> InterpolatedBoundarySnapshot:
+        child_cfg, geography, _donors=None) -> InterpolatedBoundarySnapshot:
     """One boundary frame of a child on its own terrain, as ndown makes it.
 
     ndown builds its boundary file from the fine grid's own rebalanced
@@ -3748,10 +4469,10 @@ def _own_geography_boundary_snapshot(
         physics_binding=physics_binding,
         target_mp_physics=target_mp_physics, morr_rimed_ice=morr_rimed_ice,
         backend=backend, child_eta_levels=child_eta_levels,
-        child_cfg=child_cfg, geography=geography)
+        child_cfg=child_cfg, geography=geography, _donors=_donors)
     receipt = state.receipt
-    info = inspect_parent_history_frame(
-        path, source_mp_physics=int(receipt["source_mp_physics"]))
+    info = (_donors.info if _donors is not None else inspect_parent_history_frame(
+        path, source_mp_physics=int(receipt["source_mp_physics"])))
     fields = state.fields
     znw = np.asarray(fields["ZNW"], dtype=np.float64).reshape(-1)
     coeffs = compute_hybrid_coeffs(znw, int(receipt["hybrid_opt"]),
@@ -3779,7 +4500,7 @@ def _own_geography_boundary_snapshot(
         "u": (c1h * mux[None] + c2h) * host("U") / host("MAPFAC_U")[None],
         "v": (c1h * muy[None] + c2h) * host("V") / host("MAPFAC_V")[None],
         "w": chf * host("W") / host("MAPFAC_M")[None],
-        "theta": chm * host("T"),
+        "theta": chm * host("THM" if getattr(child_cfg, "use_theta_m", 0) else "T"),
         "phi": chf * host("PH"),
         "mu": mu[None],
     }
@@ -3797,6 +4518,7 @@ def _own_geography_boundary_snapshot(
         "source_physics_binding": receipt["source_physics_binding"],
         "target_mp_physics": receipt["target_mp_physics"],
         "backend": receipt["backend"],
+        **({"use_theta_m": 1} if receipt.get("use_theta_m", 0) else {}),
         "positive_definite_clamp": receipt["positive_definite_clamp"],
         "hybrid_opt": receipt["hybrid_opt"],
         "etac": receipt["etac"],
@@ -3851,7 +4573,7 @@ def build_offline_lateral_boundaries(
         morr_rimed_ice: int | None = None, backend: str = "cpu",
         child_eta_levels=None, child_cfg=None,
         spec_bdy_width: int = 5, spec_zone: int = 1, relax_zone: int = 4,
-        geography=None,
+        geography=None, edge_plan=None,
 ) -> OfflineBoundaryResult:
     """Stream parent frames into compact child lateral value/tendency strips.
 
@@ -3874,8 +4596,9 @@ def build_offline_lateral_boundaries(
     intervals = []
     receipts = []
     origin = contract.start_time
-    for frame in contract.frames:
-        snapshot = interpolate_parent_boundary_snapshot(
+
+    def interpolate(frame):
+        return interpolate_parent_boundary_snapshot(
             frame.path, placement,
             source_mp_physics=contract.source_mp_physics,
             physics_binding=contract.physics_binding,
@@ -3884,6 +4607,23 @@ def build_offline_lateral_boundaries(
             child_eta_levels=child_eta_levels, child_cfg=child_cfg,
             geography=geography,
         )
+
+    if edge_plan is not None and edge_plan.policy == "auto":
+        from gpuwm.offline_transport import prepare
+        return prepare(contract, placement, child_cfg, edge_plan, interpolate,
+                       backend, spec_bdy_width, spec_zone, relax_zone)
+
+    if edge_plan is not None and edge_plan.policy == "steering":
+        from gpuwm.offline_edge import prepare_edge
+        args = (map(interpolate, contract.frames), contract, placement,
+                child_cfg, edge_plan, spec_bdy_width)
+        intervals, receipts, edge = prepare_edge(*args, backend)
+        return OfflineBoundaryResult(
+            LateralBoundaries(intervals, spec_bdy_width, spec_zone, relax_zone),
+            receipts, time.perf_counter()-started, edge)
+
+    for frame in contract.frames:
+        snapshot = interpolate(frame)
         sides = {
             side: extract_lateral_side(snapshot.fields, side, spec_bdy_width)
             for side in side_names

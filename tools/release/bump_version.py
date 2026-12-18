@@ -28,6 +28,29 @@ tool makes to the lock. Opening 2.7.5, 2.7.6 and 2.8.0 each left the old
 digest behind, so ``tests/test_vendored_cargo_registry.py`` refused the new
 line until a second commit re-pinned it by hand.
 
+And it moves the README's links into the public repository's tagged tree.
+The README is the PyPI page and the GitHub front page, and its links to the
+NOTICE, PROVENANCE, the changelog and the operator manuals name a release
+tag. Opening 2.7.5, 2.7.6 and 2.8.0 moved those tags by hand; 2.8.1 through
+2.9.0 did not, so 2.9.0 shipped a README whose NOTICE link showed the 2.8.0
+notice (41,394 bytes against 66,869, without the maths-library notices added
+since: Rust libm, the CORE-MATH transcriptions and further Arm
+optimized-routines files the wheel carries) and whose stage contract and
+changelog were three weeks old.
+``--check`` now names any such link whose tag is not ``pyproject.toml``'s
+version, so the release contract set refuses the stale tag. It also names a
+README link with a relative target, which is a 404 on the PyPI page.
+
+And it moves the install lines a user copies: every pinned install of the
+engine in the README, the AMD page and the setup guide, and the README's release
+notes and integration kit links. They named the last release by hand: the
+3.0.2 candidate's README said ``==3.0.1`` until the cut battery's front page
+caught it (fixed by hand, 84f22b9076), the sealed 3.0.3 candidate's said
+``==3.0.2``, which the public index did not have ("No matching distribution
+found for gpuwm==3.0.2"), and the setup guide still said ``==2.9.2``.
+``--check`` names each such line whose version is not ``pyproject.toml``'s,
+and the battery runs ``--check`` before the freeze.
+
 Usage:
   python tools/release/bump_version.py --to 2.7.5    # rewrite, open the changelog section
   python tools/release/bump_version.py --check       # exit 1 naming any file out of step
@@ -48,12 +71,43 @@ VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 DECLARATIONS = (
     ("pyproject.toml", re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.M), 1),
     ("pyproject.toml", re.compile(r'"gpuwm-data==(\d+\.\d+\.\d+)"'), 1),
+    ("pyproject.toml", re.compile(r'"gpuwm-kernels==(\d+\.\d+\.\d+)"'), 1),
+    ("pyproject.toml", re.compile(r'"gpuwm-kernels-startup==(\d+\.\d+\.\d+)"'), 1),
+    ("gpuwm-kernels-startup/gpuwm_kernels_startup/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
+    ("gpuwm-kernels/gpuwm_kernels/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
     ("gpuwm-data/gpuwm_data/VERSION", re.compile(r"^(\d+\.\d+\.\d+)\s*$"), 1),
     ("tools/arwen-tui/Cargo.toml", re.compile(r'^version = "(\d+\.\d+\.\d+)"$', re.M), 1),
     ("tools/arwen-tui/Cargo.lock", re.compile(r'name = "arwen-tui"\nversion = "(\d+\.\d+\.\d+)"'), 1),
 )
 
 CHANGELOG = "CHANGELOG.md"
+
+#: Files whose links into the public repository's tagged tree must name the
+#: release being cut, and the link pattern whose group 2 is the tag's version.
+#: The disclaimer receipt carries a verbatim copy of one item of
+#: docs/public/RESOLVED-SCALE.md, link included, so the page moves with it: with
+#: only the receipt here, the 3.0.14 bump moved the receipt's copy to v3.0.14
+#: while the page kept v2.9.2, and the receipt no longer regenerated from it.
+TAG_LINK_FILES = ("README.md", "docs/public/RESOLVED-SCALE.md",
+                  "docs/public/receipts/resolved-scale-disclaimer.json")
+TAG_LINK = re.compile(
+    r"(https://github\.com/(?:recastsystems/arwen|FahrenheitResearch/arwen)/(?:blob|tree|raw)/v)(\d+\.\d+\.\d+)(/)")
+
+#: What a user is told to install, where the version is the release being cut:
+#: (files, pattern, the groups that carry the version, what the line is).
+#: ``gpuwm-hex==`` and ``gpuwm-data==`` are other packages and do not match;
+#: the desktop downloads keep their own release and are not matched either.
+INSTALL_PIN = re.compile(r"((?<![\w.-])gpuwm(?:\[[\w,-]+\])?==)(\d+\.\d+\.\d+)(?![\w.+-])")
+RELEASE_TAG_LINK = re.compile(
+    r"(https://github\.com/(?:recastsystems/arwen|FahrenheitResearch/arwen)/releases/tag/v)(\d+\.\d+\.\d+)(?![\w.])")
+KIT_LINK = re.compile(
+    r"(https://github\.com/(?:recastsystems/arwen|FahrenheitResearch/arwen)/releases/download/v)(\d+\.\d+\.\d+)"
+    r"(/ArWen-)(\d+\.\d+\.\d+)(-Integration-Kit\.zip)")
+RELEASE_PINS = (
+    (("README.md", "docs/amd-backend.md", "docs/public/SETUP.md"), INSTALL_PIN, (2,), "a pip install of gpuwm"),
+    (("README.md",), RELEASE_TAG_LINK, (2,), "the release notes link"),
+    (("README.md",), KIT_LINK, (2, 4), "the integration kit link"),
+)
 
 #: The generator of the two binary licence notices, and the notices it writes.
 NOTICE_TOOL = "tools/update_tui_license_notice.py"
@@ -86,10 +140,91 @@ def declared(root: Path) -> list[tuple[str, str]]:
     return found
 
 
+def tag_links(root: Path) -> list[tuple[str, int, str]]:
+    """Every (file, line, version) link into a tagged tree of the public repository."""
+    found = []
+    for relative in TAG_LINK_FILES:
+        path = root / relative
+        if not path.is_file():
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            found.extend((relative, number, m.group(2)) for m in TAG_LINK.finditer(line))
+    return found
+
+
+def release_pins(root: Path) -> list[tuple[str, int, str, str]]:
+    """Every (file, line, version, what) install line or release link that names a release."""
+    found = []
+    for files, pattern, groups, what in RELEASE_PINS:
+        for relative in files:
+            path = root / relative
+            if not path.is_file():
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                for match in pattern.finditer(line):
+                    versions = dict.fromkeys(match.group(g) for g in groups)
+                    found.extend((relative, number, version, what) for version in versions)
+    return found
+
+
+def _move_pins(root: Path, to: str) -> list[str]:
+    """Rewrite every release pin to ``to``; the files changed."""
+    touched = []
+    for relative in dict.fromkeys(r for files, _, _, _ in RELEASE_PINS for r in files):
+        path = root / relative
+        if not path.is_file():
+            continue
+        text = path.read_bytes().decode("utf-8")
+        moved = text
+        for files, pattern, groups, _ in RELEASE_PINS:
+            if relative not in files:
+                continue
+
+            def sub(match: re.Match, groups=groups) -> str:
+                whole, base, out, last = match.group(0), match.start(0), [], 0
+                for g in sorted(groups):
+                    start, end = match.span(g)
+                    out.extend((whole[last:start - base], to))
+                    last = end - base
+                return "".join(out) + whole[last:]
+
+            moved = pattern.sub(sub, moved)
+        if moved != text:
+            path.write_bytes(moved.encode("utf-8"))
+            touched.append(relative)
+    return touched
+
+
+#: A Markdown link or HTML href/src target in the README that is not absolute.
+#: The README is also the PyPI page, where a relative target resolves under
+#: pypi.org/project/gpuwm/ and is a 404: the 2.9.3 page carried eleven such
+#: links (docs/public/SOURCES.md, SETUP.md, CONFIGURATION.md, ...). A README
+#: link names the tagged tree instead, which TAG_LINK then keeps in step.
+RELATIVE_LINK = re.compile(r'\]\((?!https?:|mailto:|#)([^)\s]+)\)|(?:href|src)="(?!https?:|mailto:|#)([^"]+)"')
+
+
+def relative_links(root: Path) -> list[tuple[int, str]]:
+    """Every (line, target) in README.md that would not resolve on the PyPI page."""
+    path = root / "README.md"
+    if not path.is_file():
+        return []
+    return [(number, match.group(1) or match.group(2))
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            for match in RELATIVE_LINK.finditer(line)]
+
+
 def disagreements(root: Path) -> list[str]:
     found = declared(root)
     lead = found[0][1]
-    return [f"{relative} says {version}, pyproject.toml says {lead}" for relative, version in found if version != lead]
+    wrong = [f"{relative} says {version}, pyproject.toml says {lead}" for relative, version in found if version != lead]
+    wrong.extend(f"{relative}:{number} links the v{version} tree, pyproject.toml says {lead}"
+                 for relative, number, version in tag_links(root) if version != lead)
+    wrong.extend(f"{relative}:{number}: {what} names {version}, pyproject.toml says {lead}"
+                 for relative, number, version, what in release_pins(root) if version != lead)
+    wrong.extend(f"README.md:{number} links {target} relatively, a 404 on the PyPI page; "
+                 f"link https://github.com/recastsystems/arwen/blob/v{lead}/{target}"
+                 for number, target in relative_links(root))
+    return wrong
 
 
 def _rewrite(path: Path, pattern: re.Pattern, to: str) -> None:
@@ -128,6 +263,13 @@ def bump(root: Path, to: str) -> list[str]:
         _rewrite(root / relative, pattern, to)
         if relative not in touched:
             touched.append(relative)
+    for relative in TAG_LINK_FILES:
+        path = root / relative
+        if path.is_file() and any(version != to for r, _, version in tag_links(root) if r == relative):
+            text = path.read_bytes().decode("utf-8")
+            path.write_bytes(TAG_LINK.sub(lambda m: m.group(1) + to + m.group(3), text).encode("utf-8"))
+            touched.append(relative)
+    touched.extend(r for r in _move_pins(root, to) if r not in touched)
     if open_changelog(root, to):
         touched.append(CHANGELOG)
     touched.extend(refresh_terminal_notices(root))

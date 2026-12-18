@@ -212,7 +212,13 @@ class TestLane2BuildParity:
 
         table = json.loads(FULL_BUILD_BOUNDS.read_text(encoding="utf-8"))
         assert table["grid_spec"] == PARENT_SPEC
-        selection = GeogSelection.fallback(geog_root)
+        # The measured fixture predates the permissive default soil set.
+        # Compare the same named reference inputs; never apply its bounds
+        # to a different climatology or include reference data in releases.
+        from dataclasses import replace
+        selection = replace(GeogSelection.fallback(geog_root),
+                            resolution_tokens=("qualification-reference",),
+                            **table["geography"])
         grid = _python_parent_grid()
         observed_coverage, expected_coverage = {}, {}
         monkeypatch.delenv(rust_bridge.STATIC_PYTHON_ENV, raising=False)
@@ -224,14 +230,6 @@ class TestLane2BuildParity:
         _assert_full_build_bounds(observed, expected, table["fields"])
         assert observed_coverage == expected_coverage, (
             "full-build source coverage differs from the independent reference")
-
-    def test_build_static_is_faster_than_python(self, geog_root):
-        """The Prove lane owns the real measurement on real domains;
-        this scaffold just pins that a timing hook EXISTS: the build
-        must be reachable twice (Python, Rust) on one process so the
-        comparison is apples to apples."""
-        bridge = _bridge_or_fail()
-        assert bridge.unavailable_reason() is None
 
 
 #: The lane-3 golden fixtures (real Copernicus DEM windows + the
@@ -375,6 +373,35 @@ class TestLane3HighresParity:
                 np.asarray(python_terrain[name]),
                 err_msg=f"{name}: terrain-only merge differs")
         assert rust_terrain_audit == python_terrain_audit
+
+    def test_a_merge_with_no_land_to_donate_matches_in_the_library(
+            self, monkeypatch):
+        """The library's own merge on a grid with no baseline land: open
+        sea, and open sea with an islet the land cover finds.  It searches
+        no donor, keeps the islet as the baseline's water, and matches the
+        Python reference at the byte.  (The merge does not route this case
+        to the library, which the 2.9.13 and 3.0.3 builds refuse; this
+        holds the library itself to the same answer.)"""
+        bridge = _bridge_or_fail()
+        from gpuwm.static.highres import (_merge_via_rust,
+                                          merge_highres_overrides)
+        from test_highres_geog import _sea_inputs, _with_islet
+
+        baseline, sea = _sea_inputs()
+        for overrides in (sea, _with_islet(baseline, sea, [(1, 1), (4, 2)])):
+            rust_merged, rust_audit = _merge_via_rust(
+                bridge, baseline, overrides, mode="all")
+            monkeypatch.setenv(bridge.STATIC_PYTHON_ENV, "1")
+            python_merged, python_audit = merge_highres_overrides(
+                baseline, overrides)
+            monkeypatch.delenv(bridge.STATIC_PYTHON_ENV)
+            assert sorted(rust_merged) == sorted(python_merged)
+            for name in sorted(python_merged):
+                np.testing.assert_array_equal(
+                    np.asarray(rust_merged[name]),
+                    np.asarray(python_merged[name]), err_msg=name)
+            for key, value in python_audit.items():
+                assert int(rust_audit[key]) == value, key
 
     def test_merge_refusal_decisions_match_through_the_dll(
             self, monkeypatch):

@@ -1,5 +1,6 @@
 # Promote a complete prepared packet without rebuilding its bytes.
-# Both PyPI projects retain the publish.yml / pypi Trusted Publisher binding.
+# gpuwm, gpuwm-data and gpuwm-kernels use the publish.yml / pypi Trusted Publisher
+# binding; gpuwm-kernels-startup uses publish.yml / pypi-startup (job publish_startup).
 # See docs/dev/prepared-publication.md for preparation and retry procedure.
 name: publish
 
@@ -36,55 +37,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
+  # Capture one controller before downloading packet bytes. Its hash is
+  # checked again by test before any public mutation can run.
+  controller:
     runs-on: ubuntu-24.04
-    env:
-      GPUWM_NO_LOCAL_GPU: '1'
     outputs:
       controller_sha256: ${{ steps.controller.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-      # These are unpinned validation fixtures. Only the captured packet can
-      # flow to upload jobs; the test installation is never a release input.
-      - name: install the companion from the tree, then gpuwm editable
-        env:
-          GPUWM_ALLOW_UNPINNED_WHEEL: '1'
-        run: |
-          python -m pip install build pyyaml
-          python -m build --outdir companion-dist gpuwm-data
-          python -m pip install companion-dist/*.whl
-          python -m pip install -e ".[dev]"
-      - name: packaging and contract tests
-        run: |
-          python tools/verify_source_bridge_pins.py
-          python -m pytest -q -m "not gpu and not slow and not network" \
-            tests/test_bridge_fetch.py \
-            tests/test_table_fetch.py \
-            tests/test_package_data_coverage.py \
-            tests/test_companion_distribution.py \
-            tests/test_configs_are_packaged.py \
-            tests/test_doctor.py \
-            tests/test_doctor_nexrad.py \
-            tests/test_cli.py \
-            tests/test_tui_cli.py \
-            tests/test_source_adapters.py \
-            tests/test_namelist_compat.py \
-            tests/test_native_wrf_distribution.py \
-            tests/test_prepared_publication.py \
-            tests/test_carried_channel.py tests/test_carried_release_packet.py \
-            tests/test_publish_workflow_state_machine.py \
-            tests/test_publish_dist_shape_agreement.py \
-            tests/test_release_version_declaration.py tests/test_release_bump_version.py \
-            tests/test_precut_gate_completion.py tests/test_gpu_pin_set.py \
-            tests/test_bridge_bundle_adopt.py \
-            tests/test_verify_source_bridge_pins.py \
-            tests/test_verify_release_artifacts.py \
-            tests/test_native_build_inputs.py
       - id: controller
         name: capture the tested controller hash
         shell: bash
@@ -95,11 +57,59 @@ jobs:
           path: tools/promote_prepared_release.py
           if-no-files-found: error
 
+  # prepare supplies the exact distributions later staged for PyPI. Building
+  # an editable fixture here repeated the local packet gates for 26 minutes.
+  test:
+    if: github.event_name != 'pull_request'
+    needs: [controller, release_authority, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GPUWM_NO_LOCAL_GPU: '1'
+      RELEASE_VERSION: ${{ needs.release_authority.outputs.version }}
+    outputs:
+      controller_sha256: ${{ steps.controller.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.release_authority.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-proof
+          path: ${{ runner.temp }}/release-proof
+      - name: verify the captured controller
+        env:
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
+        run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
+      - name: install the exact packet wheels in a fresh venv
+        run: python tools/publish_packet_smoke.py install --dists "$RUNNER_TEMP/release-proof/dists" --version "$RELEASE_VERSION" --out "$RUNNER_TEMP/packet-smoke"
+      - name: import version and doctor from the installed packet
+        run: python tools/publish_packet_smoke.py check --dists "$RUNNER_TEMP/release-proof/dists" --version "$RELEASE_VERSION" --out "$RUNNER_TEMP/packet-smoke"
+      - name: publication contracts
+        run: |
+          # Shared autouse fixtures import NumPy even for metadata-only tests.
+          python -m pip install pytest pyyaml 'setuptools>=77' wheel 'numpy>=2'
+          python -m pytest -q -m "not gpu and not slow and not network" \
+            tests/test_publish_workflow_state_machine.py \
+            tests/test_release_version_declaration.py \
+            tests/test_publish_dist_shape_agreement.py \
+            tests/test_verify_release_artifacts.py \
+            tests/test_package_data_coverage.py \
+            tests/test_prepared_publication.py
+      - id: controller
+        name: capture the tested controller hash
+        shell: bash
+        run: echo "sha256=$(sha256sum tools/promote_prepared_release.py | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
   # Authenticated reads capture the complete draft/public release. This job
   # cannot upload to PyPI and executes only the same-run tested controller.
   release_authority:
     if: github.event_name != 'pull_request'
-    needs: test
+    needs: controller
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -119,7 +129,7 @@ jobs:
           path: controller
       - name: verify the tested controller
         env:
-          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
       - id: capture
         name: capture exact prepared assets and release authority
@@ -141,23 +151,24 @@ jobs:
           path: ${{ runner.temp }}/prepared-packet
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
 
   # Nothing is published from a commit whose ci did not pass: ci failed on
   # 2.7.6, 2.7.7 and 2.8.0 while this workflow succeeded on all three. The
   # tested controller waits, bounded, for the latest push or dispatch ci run
-  # of the captured publication commit. A successful retry supersedes an
-  # earlier failure; a PR merge check cannot qualify the released bytes.
+  # of the tagged publication commit ($GITHUB_SHA, verified equal to
+  # release_authority's commit in prepare). Runs in parallel with
+  # release_authority's ~2 GB asset capture instead of waiting for it.
   # Every job that reads or writes a public index waits here.
   ci:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority]
+    needs: [controller]
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     permissions:
       actions: read
     env:
-      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
-      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+      PUBLICATION_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -168,7 +179,7 @@ jobs:
           path: controller
       - name: verify the tested controller
         env:
-          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
       - name: ci passed on the commit being published
         env:
@@ -177,7 +188,7 @@ jobs:
 
   prepare:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, ci]
+    needs: [controller, release_authority, ci]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -200,10 +211,11 @@ jobs:
           path: ${{ runner.temp }}/prepared-packet
       - name: verify the tested controller
         env:
-          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
       - name: prove all six distributions and exact native bundles
         run: |
+          [ "$PUBLICATION_COMMIT" = "$GITHUB_SHA" ]
           python -m pip install 'twine>=7,<8' 'setuptools>=77' packaging
           python tools/promote_prepared_release.py verify --packet "$RUNNER_TEMP/prepared-packet" --repo "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/release-proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -212,10 +224,24 @@ jobs:
           path: ${{ runner.temp }}/release-proof
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-meta
+          path: |
+            ${{ runner.temp }}/release-proof/PROOF.json
+            ${{ runner.temp }}/release-proof/PUBLICATION-ASSETS.json
+            ${{ runner.temp }}/release-proof/bridge-pins.json
+            ${{ runner.temp }}/release-proof/bridge-bundle-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
+  # Runs in parallel with test immediately after prepare; assets still gates on
+  # both test and both qualify legs before any public mutation can happen.
   qualify:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, prepare]
+    needs: [controller, release_authority, prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -251,11 +277,11 @@ jobs:
           path: ${{ runner.temp }}/prepared-packet
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - name: verify the tested controller
         env:
-          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+          CONTROLLER_SHA256: ${{ needs.controller.outputs.controller_sha256 }}
         run: echo "$CONTROLLER_SHA256  tools/promote_prepared_release.py" | sha256sum --check --strict
       - name: qualify a fresh platform installation without a forecast
         env:
@@ -287,7 +313,7 @@ jobs:
           path: controller
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -307,8 +333,53 @@ jobs:
           path: ${{ runner.temp }}/PUBLIC-ASSETS.json
           if-no-files-found: error
 
-  # OIDC alone: no checkout, GitHub credential, build or asset mutation here.
-  publish:
+  # OIDC alone, like publish below. gpuwm-kernels-startup has its own job because
+  # PyPI refuses two identical pending trusted publishers (same repository,
+  # workflow and environment): its publisher is bound to environment pypi-startup,
+  # gpuwm-kernels' to pypi. It runs before publish, so every companion is indexed
+  # before the engine wheels that depend on it.
+  publish_startup:
+    if: github.event_name != 'pull_request'
+    needs: [test, release_authority, prepare, assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment: pypi-startup
+    env:
+      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
+      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: publication-controller
+          path: controller
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-proof
+          path: ${{ runner.temp }}/release-proof
+      - name: verify the tested controller
+        env:
+          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+        run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
+      - id: startup
+        name: reconcile and stage only missing startup companion files
+        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm-kernels-startup --out upload-startup
+      - name: upload startup companion files
+        if: steps.startup.outputs.upload_required == 'true'
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
+        with:
+          packages-dir: upload-startup/
+      - name: prove both startup companion index entries
+        run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-kernels-startup --out "$RUNNER_TEMP/STARTUP-INDEX.json"
+
+  # OIDC alone: gpuwm-data and gpuwm-kernels have no dependency on
+  # gpuwm-kernels-startup, so they publish in parallel with publish_startup
+  # (separate environments: pypi vs pypi-startup) and both finish before publish
+  # uploads the first engine wheel.
+  publish_companions:
     if: github.event_name != 'pull_request'
     needs: [test, release_authority, prepare, assets]
     runs-on: ubuntu-24.04
@@ -344,6 +415,46 @@ jobs:
           packages-dir: upload-data/
       - name: prove both companion index entries
         run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-data --out "$RUNNER_TEMP/DATA-INDEX.json"
+      - id: kernels
+        name: reconcile and stage only missing kernel companion files
+        run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm-kernels --out upload-kernels
+      - name: upload kernel companion files
+        if: steps.kernels.outputs.upload_required == 'true'
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
+        with:
+          packages-dir: upload-kernels/
+      - name: prove both kernel companion index entries
+        run: python controller/promote_prepared_release.py wait-index --proof "$RUNNER_TEMP/release-proof" --project gpuwm-kernels --out "$RUNNER_TEMP/KERNELS-INDEX.json"
+
+  # OIDC alone: no checkout, GitHub credential, build or asset mutation here.
+  # Runs only after all three companions (publish_startup and publish_companions)
+  # are indexed on PyPI.
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [test, release_authority, prepare, assets, publish_startup, publish_companions]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment: pypi
+    env:
+      PUBLICATION_COMMIT: ${{ needs.release_authority.outputs.commit }}
+      PUBLICATION_MANIFEST_SHA256: ${{ needs.release_authority.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: publication-controller
+          path: controller
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-proof
+          path: ${{ runner.temp }}/release-proof
+      - name: verify the tested controller
+        env:
+          CONTROLLER_SHA256: ${{ needs.test.outputs.controller_sha256 }}
+        run: echo "$CONTROLLER_SHA256  controller/promote_prepared_release.py" | sha256sum --check --strict
       - id: native
         name: reconcile and stage only missing platform engine wheels
         run: python controller/promote_prepared_release.py stage-missing --proof "$RUNNER_TEMP/release-proof" --dists "$RUNNER_TEMP/release-proof/dists" --project gpuwm --phase native --out upload-native
@@ -367,7 +478,7 @@ jobs:
 
   release:
     if: github.event_name != 'pull_request'
-    needs: [test, release_authority, publish]
+    needs: [test, release_authority, publish_startup, publish_companions, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -384,7 +495,7 @@ jobs:
           path: controller
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-proof
+          name: release-proof-meta
           path: ${{ runner.temp }}/release-proof
       - name: verify the tested controller
         env:

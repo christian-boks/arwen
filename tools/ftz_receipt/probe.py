@@ -53,6 +53,11 @@ os.environ.setdefault("CUPY_CACHE_IN_MEMORY", "1")
 
 import numpy as np  # noqa: E402
 
+if not __package__:
+    # Run by file name: make `tools` resolve to this tree, not to another
+    # installed checkout (D1; see route_inventory.require_same_tree).
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from tools.ftz_receipt import route_inventory as ri  # noqa: E402
 from tools.ftz_receipt import sass  # noqa: E402
 
@@ -337,6 +342,15 @@ def _probe_source() -> str:
             encoding="utf-8")
 
 
+def _site_ref(site: dict) -> str:
+    """``file:line`` of an inventory site as the tree stands now.
+
+    The inventory pins a site by symbol and carries no line; the receipt
+    records where the measured call sat when it was measured.
+    """
+    return f"{site['file']}:{ri.locate(site)}"
+
+
 def _site_options(inventory: dict, **spec) -> tuple[dict, list]:
     site = ri.find_site(inventory, **spec)
     return site, list(site["options"] or [])
@@ -365,7 +379,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R1",
         "label": "loader RawModule",
         "constructor": "gpuwm.core.kernels.load_module",
-        "site": f"{r1_site['file']}:{r1_site['line']}",
+        "site": _site_ref(r1_site),
         "site_options": r1_options,
         "arm_options": r1_options,
         "kind": "module",
@@ -384,7 +398,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R1-ftztrue",
         "label": "loader RawModule + explicit --ftz=true (control)",
         "constructor": "cupy.RawModule",
-        "site": f"{r1_site['file']}:{r1_site['line']} + control flag",
+        "site": _site_ref(r1_site) + " + control flag",
         "site_options": r1_options,
         "arm_options": control_options,
         "kind": "module",
@@ -411,7 +425,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R2",
         "label": "direct NVRTC with the shortwave option tuple",
         "constructor": "cupy.cuda.compiler.compile_using_nvrtc",
-        "site": f"{r2_site['file']}:{r2_site['line']}",
+        "site": _site_ref(r2_site),
         "site_options": r2_options,
         "arm_options": r2_options,
         "kind": "module",
@@ -424,7 +438,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
     # element as dynamic and this arm supplies it the same way the site does.
     r3_site = ri.find_site(
         inventory, file="gpuwm/core/rrtmg_lw.py",
-        constructor_kind="cupy.cuda.compiler.compile_using_nvrtc")
+        constructor_kind="cupy.cuda.compiler.compile_using_nvrtc", enclosing="_gpu_module")
     arch = cc._get_arch()
     r3_options = [item if item is not None else f"-arch=compute_{arch}"
                   for item in r3_site["options"]]
@@ -437,7 +451,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R3",
         "label": "direct NVRTC + cuda.function.Module",
         "constructor": "cupy.cuda.compiler.compile_using_nvrtc",
-        "site": f"{r3_site['file']}:{r3_site['line']}",
+        "site": _site_ref(r3_site),
         "site_options": r3_site["options"],
         "arm_options": r3_options,
         "kind": "module",
@@ -454,7 +468,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R4",
         "label": "CuPy-generated ReductionKernel",
         "constructor": "cupy.ReductionKernel",
-        "site": f"{r4_site['file']}:{r4_site['line']}",
+        "site": _site_ref(r4_site),
         "site_options": r4_site["options"],
         "arm_options": [],
         "kind": "reduction",
@@ -466,7 +480,7 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "id": "R5",
         "label": "inline PTX without .ftz",
         "constructor": "gpuwm.core.kernels.load_module",
-        "site": f"{r1_site['file']}:{r1_site['line']}",
+        "site": _site_ref(r1_site),
         "site_options": r1_options,
         "arm_options": r1_options,
         "kind": "module",
@@ -474,6 +488,27 @@ def build_routes(inventory: dict, capture: NvrtcCapture) -> dict:
         "kernels": PTX_KERNELS,
         "not_applicable": PTX_NOT_APPLICABLE,
     }
+    # R6 follows the unflushed production column loader, including its cache.
+    r6_site = ri.find_site(inventory, file="gpuwm/core/kernels/__init__.py",
+                          constructor_kind="cupy.cuda.compiler.compile_using_nvrtc",
+                          enclosing="load_module_unflushed")
+    capture.label = "R6"
+    original = gpuwm_kernels._unit_text
+    def probe_unit(name, kernel_dir=gpuwm_kernels._KDIR, **kw):
+        return source.removeprefix(gpuwm_kernels._preamble()) if name == "wsm5" else original(name, kernel_dir, **kw)
+    gpuwm_kernels._unit_text = probe_unit
+    try:
+        gpuwm_kernels.load_module_unflushed.cache_clear()
+        r6_module = gpuwm_kernels.load_module_unflushed("wsm5")
+    finally:
+        gpuwm_kernels._unit_text = original
+        gpuwm_kernels.load_module_unflushed.cache_clear()
+    r6_options = list(gpuwm_kernels.UNFLUSHED_OPTIONS)
+    routes["R6"] = {"id": "R6", "label": "unflushed column loader",
+        "constructor": "gpuwm.core.kernels.load_module_unflushed",
+        "site": _site_ref(r6_site),
+        "site_options": r6_options, "arm_options": r6_options,
+        "kind": "module", "module": r6_module, "kernels": MODULE_KERNELS}
     capture.label = None
     return routes
 
@@ -882,6 +917,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=None)
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
+    ri.require_same_tree(__file__)
     root = Path(args.root).resolve() if args.root else ri.repo_root()
     inventory = ri.load_inventory(root)
     out_dir = (Path(args.out) if args.out

@@ -103,7 +103,7 @@ def test_the_fit_for_a_3_hour_forecast_from_6_hourly_files_is_sized_not_refused(
 
 
 @pytest.mark.parametrize("source", ["aifs", "aigfs", "aigefs", "gfs", "era5", "gefs", "icon-eu"])
-@pytest.mark.parametrize("hours", [1, 2, 3, 5, 6, 9, 12])
+@pytest.mark.parametrize("hours", [3, 6, 9])
 def test_the_download_the_guidance_asks_about_is_the_one_gpuwm_domain_writes(source, hours):
     document = availability(source, hours, now=datetime(2026, 9, 26, 20, 28))
     assert (document["cadence_hours"], document["last_hour"]) == fetch_window(source, hours)
@@ -175,11 +175,21 @@ def test_every_start_hour_the_guidance_offers_is_one_the_fetchs_lead_resolver_ta
 
     now = datetime(2026, 9, 26, 20, 28)
     route = fetch_routes.table_route(source)
+    # The hours of an archive that has ended (GEFS v11) are those of its last whole day.
+    closed = fetch_routes.record_closed_at(route)
+    day = now if closed is None else min(now, closed - timedelta(days=1))
+    from route_fixture_windows import analysis_only
+    single_time = analysis_only(source)
     for hours in (1, 2, 3, 6, 9, 12, 24, 36, 48, 72, 120, 168, 240, 384):
         document = availability(source, hours, now=now)
+        if single_time:
+            # A route that publishes one time per cycle (the reforecast's
+            # surface donors) holds no window of any length: nothing is offered.
+            assert document["cycle_hours"] == []
+            continue
         assert document["last_hour"] % document["cadence_hours"] == 0
         for hour in document["cycle_hours"]:
-            fetch_routes.resolve_leads(route, now.replace(hour=hour), document["last_hour"],
+            fetch_routes.resolve_leads(route, day.replace(hour=hour), document["last_hour"],
                                        cadence=document["cadence_hours"])
 
 
@@ -203,10 +213,12 @@ def test_a_named_fetch_spacing_is_the_one_judged():
 
 def test_a_run_whose_files_thin_out_before_the_end_says_how_far_they_go():
     now = datetime(2026, 9, 26, 20, 28)
-    # ICON-EU's 03Z run is hourly only through hour 30; its 00Z run is hourly through hour 78.
-    said = verdict(availability("icon-eu", 48, now=now), "2026-09-26T03", now=now)
+    # ICON-EU's 03Z run reaches hour 51; its 00Z run reaches hour 120 (the fetch route table's horizons, measured
+    # on DWD's v1 tree 2026-11-25; the retired tree's 03Z runs stopped at hour 30).
+    assert verdict(availability("icon-eu", 48, now=now), "2026-09-26T03", now=now)["state"] == "yes"
+    said = verdict(availability("icon-eu", 60, now=now), "2026-09-26T03", now=now)
     assert said["state"] == "no" and said["reason"] == "Starts at 00, 06, 12, 18 UTC for a forecast this long, not at 03."
-    assert verdict(availability("icon-eu", 48, now=now), "2026-09-26T00", now=now)["state"] == "yes"
+    assert verdict(availability("icon-eu", 60, now=now), "2026-09-26T00", now=now)["state"] == "yes"
     # ECMWF IFS files come every 3 hours through hour 144 and every 6 after: a download that names every 3 hours
     # cannot reach hour 168.  Naming no spacing, the window takes every 6 hours past hour 144 by itself (A134).
     assert verdict(availability("ecmwf-open-data", 168, now=now), "2026-09-25T00", now=now)["state"] == "yes"

@@ -24,7 +24,7 @@ _PREFLIGHTED = set()
 
 
 @lru_cache(maxsize=None)
-def _gpu_module(device, cloud_form="wrf_461"):
+def _gpu_module(device, cloud_form="wrf_461", radii_units="meters"):
     """Direct NVRTC PTX load, no RawModule and no explicit -arch option.
 
     CuPy supplies the architecture itself. Duplicating it fails on NVRTC
@@ -34,16 +34,21 @@ def _gpu_module(device, cloud_form="wrf_461"):
     from gpuwm import nvrtc_ptx_cache as compiler
     source = (Path(__file__).parent / "kernels" /
               "rrtmg_legacy_prep.cu").read_text(encoding="utf-8")
+    from gpuwm.physics_params import edit_kernel_source, note_compiled
+    source = edit_kernel_source("rrtmg_legacy_prep", source)
     fork_cloud = ref.cloud_form_is_fork(cloud_form)
     options = ("-std=c++17", "--ftz=false")
     if fork_cloud:
         options += ("-DRP_CLOUD_FORM=1",)
+    if radii_units == "microns":
+        options += ("-DRP_RADIUS_MICRONS=1",)
     with cp.cuda.Device(device):
         ptx, _ = compiler.compile_using_nvrtc(
             source, options, None,
             "rrtmg_legacy_prep.cu")
         mod = cp.cuda.function.Module()
         mod.load(ptx.encode() if isinstance(ptx, str) else ptx)
+    note_compiled("rrtmg_legacy_prep", mod)
     return mod
 
 
@@ -132,6 +137,18 @@ def _surface(cp, value, ncol, name):
 
 def _prep(sw, kw):
     import cupy as cp
+    # Deferral is an adapter-side option, not an argument of the NumPy
+    # oracle whose signature the rest of ``kw`` binds against.
+    kw = dict(kw)
+    defer = bool(kw.pop("defer_subcolumns", False))
+    cam_lradius = kw.pop("cam_lradius", None)
+    cam_iradius = kw.pop("cam_iradius", None)
+    cam = int(kw.get("mp_physics", 0)) == 11
+    if cam and (cam_lradius is None or cam_iradius is None):
+        raise ValueError("CAMMGMP radiation requires LRADIUS and IRADIUS")
+    radii_units = kw.pop("radii_units", "meters")
+    if radii_units not in ("meters", "microns"):
+        raise ValueError("radii_units must be meters or microns")
     bound = _SIGNATURES[sw].bind(**kw)
     bound.apply_defaults()
     k = bound.arguments
@@ -140,9 +157,7 @@ def _prep(sw, kw):
     ref._require_radii(name, hc, hi, hs, k["re_cloud"], k["re_ice"], k["re_snow"])
     if sw:
         ref._mp_guard(k["mp_physics"], allowed_extra=(85,))
-        if int(k["sf_surface_physics"]) == 8:
-            raise NotImplementedError("sf_surface_physics=8 selects the SSiB "
-                                      "albedo split outside this port's contract")
+        ref._require_spectral_albedo(k["sf_surface_physics"], k["spectral_albedo"])
     else:
         ref._mp_guard(k["mp_physics"])
     p = k["p3d"]
@@ -170,7 +185,7 @@ def _prep(sw, kw):
                       ("tsk", "emiss", "xland", "xice", "snow", "xlat"))}
     device = cp.cuda.runtime.getDevice()
     gpu_preflight()
-    mod = _gpu_module(device, k["rrtmg_cloud_optics_form"])
+    mod = _gpu_module(device, k["rrtmg_cloud_optics_form"], radii_units)
     if sw:
         night = cp.empty(ncol, cp.uint8)
         mod.get_function("rp_day")(((ncol+127)//128,), (128,),
@@ -181,8 +196,8 @@ def _prep(sw, kw):
                                  "takes pre-gathered day columns only; route night "
                                  "columns through swrad_night_outputs")
         # Read now, or once per radiation call (deferred_device_checks).
-        from gpuwm.core.deferred_device_checks import check
-        check(night.any(), _night_verdict)
+        from gpuwm.core.deferred_device_checks import any_set, check
+        check(any_set(night), _night_verdict)
     inflg, iceflg = 2, 3
     if k["icloud"] != 0:
         if hc: inflg = 3
@@ -207,10 +222,13 @@ def _prep(sw, kw):
              for n in ("cldfrac", "clwpth", "ciwpth", "cswpth", "rel", "rei", "res")}
     args = (ncol, nk, nl, int(sw), int(k["icloud"]), int(k["warm_rain"]),
             *(int(k[n]) for n in ("f_qc", "f_qr", "f_qi", "f_qs")),
-            hc, hi, hs, inflg, iceflg, int(k["o3input"]), np.float32(k["g"]),
+            hc, hi, hs, inflg, iceflg, int(k["o3input"]),
+            (2 if int(k["mp_physics"]) == 95 else int(ref._is_ferrier(k["mp_physics"]))), int(cam), np.float32(k["g"]),
             *(prof[n] for n in ("p3d", "p8w", "t3d", "t8w", "dz8w", "qv3d",
                                "qc3d", "qr3d", "qi3d", "qs3d", "cldfra3d", "o33d",
                                "re_cloud", "re_ice", "re_snow")),
+            zero if not cam else _profile(cp, cam_lradius, zero.shape, "cam_lradius"),
+            zero if not cam else _profile(cp, cam_iradius, zero.shape, "cam_iradius"),
             *(surf[n] for n in ("xland", "xice", "snow")), *_tables(device),
             *(out[n] for n in ("plev", "tlev", "play", "tlay", "hgt", "h2ovmr",
                               "o3vmr", "o31d", "pdel")),
@@ -224,23 +242,54 @@ def _prep(sw, kw):
     if generate is None:
         generate = (rrtmg_mcica.gpu_generate_sw_subcolumns if sw else
                     rrtmg_mcica.gpu_generate_lw_subcolumns)
-    bands = _bands(sw, ncol, nl)
-    mc = generate(1, ncol, nl, icld,
-                  rrtmg_mcica.SW_PERMUTESEED if sw else rrtmg_mcica.LW_PERMUTESEED,
-                  0, out["play"], cloud["cldfrac"], cloud["ciwpth"], cloud["clwpth"],
-                  cloud["cswpth"], cloud["rei"], cloud["rel"], cloud["res"], *bands,
-                  out["hgt"], int(k["idcor"]), juldat, surf["xlat"],
-                  layout="column")
     mc_keys = ("cldfmcl", "taucmcl", "ciwpmcl", "clwpmcl", "cswpmcl",
                "reicmcl", "relqmcl", "resnmcl")
     if sw:
         mc_keys += ("ssacmcl", "asmcmcl", "fsfcmcl")
-    out.update((name, mc[name]) for name in mc_keys)
+    hgt = out["hgt"]
+    idcor = int(k["idcor"])
+    seed = rrtmg_mcica.SW_PERMUTESEED if sw else rrtmg_mcica.LW_PERMUTESEED
+    ngpt = rrtmg_mcica.NGPTSW if sw else rrtmg_mcica.NGPTLW
+    # Deferred windows of the real device generator share one states pass
+    # over the whole batch (each column's stream depends on its own play
+    # only), instead of a one-thread-per-column launch per window.
+    base = getattr(generate, "func", generate)
+    span_states = (rrtmg_mcica.gpu_subcolumn_states(
+        ncol, nl, ngpt, seed, out["play"], cloud["cldfrac"])
+        if defer and icld == rrtmg_mcica.MCICA_DEVICE_ICLD
+        and base in rrtmg_mcica.DEVICE_GENERATORS else None)
+
+    def subcolumns(w0, w1):
+        """The McICA slabs of prep columns [w0, w1).  Each column's
+        kissvec stream depends only on that column's own play profile and
+        the permute seed (rrtmg_mcica's chunking contract), so a window
+        holds the same bits as the same columns of a whole-batch call."""
+        rows = slice(int(w0), int(w1))
+        nw = int(w1) - int(w0)
+        extra = {} if span_states is None else {"states": span_states[rows]}
+        mc = generate(1, nw, nl, icld, seed, 0, out["play"][rows],
+                      cloud["cldfrac"][rows], cloud["ciwpth"][rows],
+                      cloud["clwpth"][rows], cloud["cswpth"][rows],
+                      cloud["rei"][rows], cloud["rel"][rows],
+                      cloud["res"][rows], *_bands(sw, nw, nl), hgt[rows],
+                      idcor, juldat, surf["xlat"][rows], layout="column",
+                      **extra)
+        return {name: mc[name] for name in mc_keys}
+
+    if defer:
+        # The adapter generates the slabs one engine window at a time, so
+        # this prep can span many engine chunks without holding
+        # (column, layer, g-point) slabs for all of them at once.
+        out["mcica_window"] = subcolumns
+    else:
+        out.update(subcolumns(0, ncol))
     side = "sw" if sw else "lw"
     out.update({"inflg"+side: inflg, "iceflg"+side: iceflg, "liqflg"+side: 1})
     if sw:
+        spectral_albedo = k.get("spectral_albedo")
         for n in ("asdir", "asdif", "aldir", "aldif"):
-            out[n] = surf["albedo"].copy()
+            out[n] = (surf["albedo"].copy() if spectral_albedo is None
+                      else _surface(cp, spectral_albedo[n], ncol, n).copy())
         out.update(coszen=surf["xcoszen"].copy(), coszr=surf["xcoszen"].copy(),
                    adjes=np.float32(1), dyofyr=0)
         out["scon"] = cp.empty(ncol, np.float32)
@@ -261,10 +310,16 @@ def _prep(sw, kw):
 
 
 def lwrad_prep_batch_device(**kw):
-    """LW prep with unchanged keys and five (column, layer, g-point) slabs."""
+    """LW prep with unchanged keys and five (column, layer, g-point) slabs.
+
+    ``defer_subcolumns=True`` returns, in place of the McICA slabs, a
+    callable ``mcica_window(w0, w1)`` that builds the slabs of prep
+    columns [w0, w1) on demand (same bits as the eager slabs' rows)."""
     return _prep(False, kw)
 
 
 def swrad_prep_batch_device(**kw):
-    """SW day batch prep, same keywords and return keys as the NumPy oracle."""
+    """SW day batch prep, same keywords and return keys as the NumPy oracle.
+
+    ``defer_subcolumns=True``: see :func:`lwrad_prep_batch_device`."""
     return _prep(True, kw)

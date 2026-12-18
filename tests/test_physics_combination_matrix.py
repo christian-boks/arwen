@@ -1,9 +1,9 @@
 """Every physics combination a plan can name is launchable, or refused by name.
 
 THE QUESTION.  The physics registry (``gpuwm/physics_registry_v2.json``) is
-the one inventory of what ArWen implements.  A user composes seven
+the one inventory of what ArWen implements.  A user composes eight
 components from it -- cumulus, land surface, microphysics, PBL, radiation,
-surface layer, turbulence -- on one of the registered runner routes, for
+surface layer, turbulence, urban -- on one of the registered runner routes, for
 one of the registered sources.  For every such composition exactly one of
 two things must be true at the two doors a launch passes through
 (:func:`gpuwm.physics_registry.validate_physics_plan`, the plan door every
@@ -27,14 +27,47 @@ sources off ``runner_routes``; the base template a plan starts from is
 chosen from the templates the route reaches for that source.  A scheme
 added to the registry is in the matrix the day it lands.
 
-BOUNDED, STATED.  The full product is 144,000 tuples per route and source
-and would say nothing the pairs do not.  The matrix is: every PAIR of
-components exhaustively (the other five held at the shipped default
-template's choice), a deterministic SAMPLE of full tuples (seeded, so a
-failure reproduces), and the USER-REPORT tuples always -- the pinned-tile
-forecast that was priced at 2.4x its resident run and the Milbrandt-Yau,
-New Tiedtke, RUC forecast that died at its first checkpoint.  Each tuple is
-crossed with every implemented route and every source that route registers.
+BOUNDED, STATED.  The full product of the implemented options is about 181
+million tuples per route and source and would say nothing the pairs do
+not.  The matrix is: every PAIR of components exhaustively (the others held
+at the shipped default template's choice), a deterministic SAMPLE of full
+tuples (seeded, so a failure reproduces), and the USER-REPORT tuples always
+-- the pinned-tile forecast that was priced at 2.4x its resident run and
+the Milbrandt-Yau, New Tiedtke, RUC forecast that died at its first
+checkpoint.  On the 3.0.16 registry that is 4,424 tuples, plus the
+user report's RRTMG arm: 4,425 walked per full walk.
+
+Each tuple is crossed with every implemented route and every source that
+route registers: 143 cells (71 sources on each prepared route, one on the
+HRRR benchmark route).  Walking all 143 in full was 632,775 plan
+validations, ten to twenty CPU hours on one worker, and most of it asked
+the same question again: the plan door reads a source only through what
+the registry says about it BY NAME -- the route's entries keyed by that
+source (its templates, its expert templates), and any rule whose
+``sources`` clause names it -- and the run door reads no source at all.
+So the cells fall into CLASSES, read off the registry by
+:func:`behaviour_class`: 11 today (65 starts that declare one template
+list on the single-domain route, 67 that declare none on the tree route,
+HRRR in a class of its own on each of the three routes because a rule
+refuses microphysics off on HRRR starts by name, and six smaller ones).  Each class's first source is
+walked over every tuple; every other source is walked over its own
+WITNESS set, the user-report tuples and 48 more drawn by a generator
+seeded with its own name, and each witness outcome -- verdict, each
+door's codes, the law's reading, the doors' full text and the resolved
+domains -- must EQUAL its representative's on the same tuple.  The
+grouping proves itself on every run, and a source that starts to behave
+apart fails by name, with the tuple.  That is 48,675 full-walk tuples
+and 6,732 witness tuples, about 55,000 validations in place of 632,775.
+
+A walk is bounded: one that passes :data:`WALK_DEADLINE_SECONDS` inside a
+test item fails, naming how many tuples it walked, instead of holding a
+worker for hours.  Measured on a test host at load 70 to 115 on 24 cores, the
+whole file took 15.6 and 17.5 minutes on one worker (no xdist, the shape
+``--dist loadfile`` gives it), 50 to 100 s per full walk, 70 to 85 s for
+the pricing test, 1 to 2 s per witness; with ``-n 4``, 8.6 and 9.4
+minutes, up to 210 s per full walk.
+Most of a tuple is the plan door's own copy of the registry and the run
+door's RunConfig checks.
 
 THE PRICING INVARIANT.  For every launchable tuple that prices both ways,
 a streamed forecast of the user-report width whose two buffers hold a
@@ -56,11 +89,14 @@ so the instrument cannot pass everything or fail everything.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import hashlib
 import itertools
 import json
 import random
 import re
 import sys
+import time
 import tomllib
 import warnings
 from pathlib import Path
@@ -83,11 +119,25 @@ from gpuwm.physics_registry import (
 )
 
 REGISTRY = physics_registry()
+REGISTRY_SHA256 = registry_sha256(REGISTRY)
 COMPONENTS: tuple[str, ...] = tuple(sorted(REGISTRY["components"]))
 
 #: Deterministic sample: a failure names its tuple and reproduces.
 SEED = 20260910
 SAMPLE_SIZE = 400
+
+#: A class member's witness: the user-report tuples and this many more,
+#: drawn by a generator seeded with the member's own runner and source, so
+#: the 66 members of the largest class together cover most of the matrix.
+WITNESS_SAMPLE_SIZE = 48
+WITNESS_SEED = 20261215
+
+#: The bound on the walking one test item does.  A full walk measured 50
+#: to 100 s alone and up to 210 s beside three others (``-n 4``) on a test host
+#: at load 70 to 115 on 24 cores; a walk past this has slowed four- to
+#: tenfold and fails, naming how far it got, where an unbounded one held
+#: an xdist worker for hours.
+WALK_DEADLINE_SECONDS = 15 * 60
 
 #: The two user reports this matrix exists for, as registry option ids.
 #: The first is the pinned-tile forecast priced at 2.4x its resident run;
@@ -174,6 +224,74 @@ def route_cells() -> list[tuple[str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# Which sources the doors can tell apart, read off the registry.
+# ---------------------------------------------------------------------------
+
+@functools.cache
+def _source_rules() -> dict[str, tuple[str, ...]]:
+    """Source id -> the path of every registry rule whose ``sources``
+    clause names it.  validate_physics_plan applies such a rule only to the
+    sources it names (``component-source-refusal``); microphysics off on
+    HRRR starts is one today."""
+    rules: dict[str, list[str]] = {}
+
+    def visit(node: object, path: str) -> None:
+        if isinstance(node, dict):
+            sources = node.get("sources")
+            if isinstance(sources, list):
+                for source_id in sources:
+                    if isinstance(source_id, str):
+                        rules.setdefault(source_id, []).append(path)
+            for key, value in node.items():
+                visit(value, f"{path}/{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                visit(value, f"{path}[{index}]")
+
+    visit(REGISTRY, "")
+    return {source_id: tuple(paths) for source_id, paths in rules.items()}
+
+
+def behaviour_class(runner_id: str, source_id: str) -> tuple:
+    """Everything the two doors read about ``source_id`` on this route.
+
+    The plan door reads the source through the registry by name only: the
+    route's entries keyed by it (``source_template_ids``,
+    ``expert_template_ids``, any later per-source mapping), the templates
+    and expert set those make reachable, and every rule whose ``sources``
+    clause names it (validate_physics_plan: route registration, declared
+    and expert templates, ``component-source-refusal``).  The run door
+    reads no source; it reads the settings the plan door resolved, which
+    follow from the same template choice.  Two sources with one key send
+    the same plan, but for ``context.source_id``, through the same reads.
+    """
+    route = REGISTRY["runner_routes"][runner_id]
+    keyed = tuple(sorted(
+        (key, json.dumps(value[source_id], sort_keys=True))
+        for key, value in route.items()
+        if isinstance(value, dict) and source_id in value))
+    candidates, expert = reachable_templates(route, source_id)
+    return (runner_id, keyed, tuple(sorted(candidates)), tuple(sorted(expert)),
+            _source_rules().get(source_id, ()))
+
+
+@functools.cache
+def source_classes() -> dict[tuple, tuple[tuple[str, str], ...]]:
+    """Class key -> its cells, in route_cells order (the first one is the
+    class's representative, walked in full)."""
+    classes: dict[tuple, list[tuple[str, str]]] = {}
+    for runner_id, source_id in route_cells():
+        classes.setdefault(behaviour_class(runner_id, source_id), []).append(
+            (runner_id, source_id))
+    return {key: tuple(cells) for key, cells in classes.items()}
+
+
+def representative(runner_id: str, source_id: str) -> str:
+    """The source walked in full for this cell's class."""
+    return source_classes()[behaviour_class(runner_id, source_id)][0][1]
+
+
+# ---------------------------------------------------------------------------
 # One plan per tuple, route and source.
 # ---------------------------------------------------------------------------
 
@@ -244,7 +362,7 @@ def plan_for(route_id: str, route: dict, source_id: str,
     plan: dict = {
         "schema": PLAN_SCHEMA,
         "plan_id": "physics-combination-matrix-v1",
-        "registry_sha256": registry_sha256(REGISTRY),
+        "registry_sha256": REGISTRY_SHA256,
         "context": {"source_id": source_id, "runner_id": route_id,
                     "topology_id": route["topology_ids"][0]},
         "domains": [domain("d01", True)] + ([domain("d02", False)] if nested else []),
@@ -282,7 +400,12 @@ _LABEL_NOISE = frozenset(
     # Fragments of a selector KEY quoted inside a label ("no km_opt
     # operator"): the word splitter breaks on the underscore, and "opt"
     # is not a scheme.
-    "opt".split())
+    "opt "
+    # "(WRF option 91)" in the MM5 surface-layer labels: "option" is the
+    # word every refusal uses for any scheme, so as a marker it made the
+    # bare control "runner route does not allow this component option to
+    # vary per domain" read as naming one.
+    "option".split())
 
 
 def _scheme_markers() -> list[str]:
@@ -337,6 +460,37 @@ def obeys_the_law(text: str) -> bool:
 # The walk, and its receipt.
 # ---------------------------------------------------------------------------
 
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """What the two doors said about one tuple, as two sources of one class
+    must both say it: the verdict, each door's codes, the law's reading of
+    every refusal, and digests of the doors' full text (the source's own id
+    masked) and of the resolved domains the run door was handed."""
+    launchable: bool
+    plan_launchable: bool
+    plan_codes: tuple[str, ...]
+    warning_codes: tuple[str, ...]
+    run_refused: tuple[bool, ...]
+    plan_law: tuple[bool, bool, bool] | None
+    run_law: tuple[tuple[bool, bool, bool], ...]
+    text_sha256: str
+    resolved_sha256: str
+
+    def differences(self, other: "Outcome") -> list[str]:
+        return [field.name for field in dataclasses.fields(self)
+                if getattr(self, field.name) != getattr(other, field.name)]
+
+
+def _masked_sha256(value: object, source_id: str) -> str:
+    """Digest of ``value`` with the one phrase the plan door writes a source
+    into ("source 'era5'") masked.  Only that phrase: a source id can also
+    be an option id ('gfs' is a PBL scheme), and masking it bare would hide
+    a real difference or invent one."""
+    text = json.dumps(value, sort_keys=True, default=repr)
+    text = text.replace(f"source {source_id!r}", "source '<source>'")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 @dataclasses.dataclass
 class Cell:
     runner_id: str
@@ -348,31 +502,91 @@ class Cell:
     plan_refused_run_ok: int = 0
     violations: list = dataclasses.field(default_factory=list)
     launchable_settings: dict = dataclasses.field(default_factory=dict)
+    #: (component options in COMPONENTS order..., variant) -> Outcome.
+    outcomes: dict = dataclasses.field(default_factory=dict)
 
 
-def walk_cell(runner_id: str, source_id: str) -> Cell:
-    route = REGISTRY["runner_routes"][runner_id]
-    cell = Cell(runner_id, source_id)
-    tuples = matrix_tuples()
-    variants: list[tuple[dict[str, str], str | None]] = [
-        (dict(zip(COMPONENTS, key)), None) for key in tuples]
+Variant = tuple[dict[str, str], str | None]
+
+
+def every_variant() -> list[Variant]:
+    """The full walk: every matrix tuple, and the user report's RRTMG arm."""
+    variants: list[Variant] = [
+        (dict(zip(COMPONENTS, key)), None) for key in matrix_tuples()]
     variants += [(choice, variant) for choice, variant in USER_REPORT_TUPLES
                  if variant is not None]
+    return variants
+
+
+def witness_variants(runner_id: str, source_id: str) -> list[Variant]:
+    """A class member's witness set: every user-report tuple, and
+    WITNESS_SAMPLE_SIZE other matrix tuples drawn by a generator seeded
+    with the member's runner and source (str seeds are hashed with
+    SHA-512, so the draw does not move with PYTHONHASHSEED)."""
+    variants: list[Variant] = [(dict(choice), variant)
+                               for choice, variant in USER_REPORT_TUPLES]
+    reported = {tuple(choice[c] for c in COMPONENTS)
+                for choice, _variant in USER_REPORT_TUPLES}
+    pool = [key for key in matrix_tuples() if key not in reported]
+    rng = random.Random(f"{WITNESS_SEED}/{runner_id}/{source_id}")
+    variants += [(dict(zip(COMPONENTS, key)), None)
+                 for key in rng.sample(pool, WITNESS_SAMPLE_SIZE)]
+    return variants
+
+
+def variant_key(choice: dict[str, str], variant: str | None) -> tuple:
+    return tuple(choice[c] for c in COMPONENTS) + (variant,)
+
+
+def walk_cell(runner_id: str, source_id: str,
+              variants: list[Variant] | None = None, *,
+              deadline: float | None = None) -> Cell:
+    """Walk ``variants`` (every one when None) through both doors.
+
+    ``deadline`` is a :func:`time.perf_counter` value; a walk still going
+    past it fails, naming how many tuples it walked."""
+    route = REGISTRY["runner_routes"][runner_id]
+    cell = Cell(runner_id, source_id)
+    if variants is None:
+        variants = every_variant()
+    started = time.perf_counter()
     for choice, variant in variants:
+        now = time.perf_counter()
+        if deadline is not None and now > deadline:
+            raise AssertionError(
+                f"{runner_id} / {source_id}: walked {cell.tuples} of "
+                f"{len(variants)} tuples in {now - started:.0f} s and passed "
+                f"the bound of {WALK_DEADLINE_SECONDS} s per test item "
+                f"({cell.tuples / max(now - started, 1e-9):.1f} tuples/s). "
+                "A full walk measured 50 to 210 s on a loaded host, so "
+                "the doors have slowed four- to tenfold: profile one tuple "
+                "(validate_physics_plan, validate_run_config) before "
+                "raising WALK_DEADLINE_SECONDS.")
         cell.tuples += 1
         plan = plan_for(runner_id, route, source_id, choice, variant)
         report = validate_physics_plan(plan)
         plan_text = "\n".join(error["message"] for error in report["errors"])
-        run_refusals = []
-        for index, resolved in enumerate(report["resolved_domains"]):
-            refusal = run_door(resolved["settings"], nested=index > 0)
-            if refusal is not None:
-                run_refusals.append(refusal)
+        run_answers = [run_door(resolved["settings"], nested=index > 0)
+                       for index, resolved
+                       in enumerate(report["resolved_domains"])]
+        run_refusals = [answer for answer in run_answers if answer is not None]
+        key = variant_key(choice, variant)
+        cell.outcomes[key] = Outcome(
+            launchable=bool(report["launchable"] and not run_refusals),
+            plan_launchable=bool(report["launchable"]),
+            plan_codes=tuple(error["code"] for error in report["errors"]),
+            warning_codes=tuple(issue["code"] for issue in report["warnings"]),
+            run_refused=tuple(answer is not None for answer in run_answers),
+            plan_law=law_verdict(plan_text) if report["errors"] else None,
+            run_law=tuple(law_verdict(refusal) for refusal in run_refusals),
+            text_sha256=_masked_sha256(
+                [report["errors"], report["warnings"], run_answers], source_id),
+            resolved_sha256=_masked_sha256(
+                report["resolved_domains"], source_id))
         label = json.dumps(choice, sort_keys=True) + (
             f" variant={variant}" if variant else "")
         if report["launchable"] and not run_refusals:
             cell.launchable += 1
-            key = tuple(choice[c] for c in COMPONENTS) + (variant,)
             cell.launchable_settings.setdefault(
                 key, report["resolved_domains"][0]["settings"])
             continue
@@ -483,10 +697,99 @@ def test_a_mutated_plan_is_still_refused():
 # The matrix.
 # ---------------------------------------------------------------------------
 
+#: Full walks done in this process, by (runner, source).  A class member
+#: reads its representative's outcomes here, and the pricing test the era5
+#: cell's launchable settings, when that item ran earlier in this process
+#: (the representative is first in its class in route_cells order, so it
+#: has under ``--dist loadfile`` and without xdist).  Otherwise the member
+#: walks its representative over its own witness set.
+_FULL_WALKS: dict[tuple[str, str], Cell] = {}
+
+
+def full_walk(runner_id: str, source_id: str, *,
+              deadline: float | None = None) -> Cell:
+    cell = _FULL_WALKS.get((runner_id, source_id))
+    if cell is None:
+        cell = walk_cell(runner_id, source_id, deadline=deadline)
+        _FULL_WALKS[(runner_id, source_id)] = cell
+    return cell
+
+
+def test_the_source_classes_partition_the_cells():
+    """Every cell is in exactly one class, on its own route, and the classes
+    are what makes the matrix affordable: far fewer than the cells.  Each
+    class costs one full walk (about a minute on a test host), and no single
+    item's deadline sees the sum, so this is where a registry that splits
+    the sources into many more classes is told the file's price."""
+    classes = source_classes()
+    members = [cell for group in classes.values() for cell in group]
+    assert sorted(members) == sorted(route_cells())
+    assert len(members) == len(set(members))
+    for key, group in classes.items():
+        assert {runner_id for runner_id, _source in group} == {key[0]}, key
+    assert len(classes) * 4 < len(members), (
+        f"{len(classes)} classes for {len(members)} cells: each class is "
+        f"walked in full ({len(every_variant())} tuples), so the file is back "
+        "toward hours on one worker.  Find what splits the sources "
+        "(behaviour_class) before raising this bound.")
+
+
+def test_the_witness_tells_a_source_scoped_refusal_apart():
+    """The class key reads ``sources`` clauses, and the witness comparison
+    sees what one changes.
+
+    Microphysics off is refused on HRRR starts by a ``sources`` clause.  On
+    the single-domain route HRRR declares the same templates as the AI-model
+    starts, so that clause alone sets it apart; walked side by side over
+    the microphysics-off tuples, the comparison the matrix runs on a class
+    member must find the two answering differently."""
+    runner_id = "tools.prepared_single_domain_forecast"
+    hrrr = behaviour_class(runner_id, "hrrr")
+    aifs = behaviour_class(runner_id, "aifs")
+    assert hrrr[2:4] == aifs[2:4], "the two no longer reach one template set"
+    assert hrrr[4] and not aifs[4], (hrrr[4], aifs[4])
+    assert representative(runner_id, "hrrr") == "hrrr"
+    variants = [(dict(zip(COMPONENTS, key)), None) for key in matrix_tuples()
+                if dict(zip(COMPONENTS, key))["microphysics"] == "off"]
+    assert variants
+    deadline = time.perf_counter() + WALK_DEADLINE_SECONDS
+    walked = {source_id: walk_cell(runner_id, source_id, variants,
+                                   deadline=deadline)
+              for source_id in ("hrrr", "aifs")}
+    apart = [key for key, outcome in walked["hrrr"].outcomes.items()
+             if outcome != walked["aifs"].outcomes[key]]
+    assert apart, "the witness comparison cannot see a source-scoped refusal"
+    for key in apart:
+        assert "component-source-refusal" in walked["hrrr"].outcomes[key].plan_codes
+        assert "component-source-refusal" not in walked["aifs"].outcomes[key].plan_codes
+
+
+def test_a_walk_past_its_bound_fails_by_name():
+    """The bound is live: a walk whose deadline has passed fails before its
+    next tuple and says how far it got."""
+    runner_id = "tools.prepared_single_domain_forecast"
+    variants = witness_variants(runner_id, "aifs")
+    with pytest.raises(AssertionError, match=(
+            rf"walked 0 of {len(variants)} tuples .* passed the bound of "
+            rf"{WALK_DEADLINE_SECONDS} s per test item")):
+        walk_cell(runner_id, "aifs", variants,
+                  deadline=time.perf_counter() - 1.0)
+
+
 @pytest.mark.parametrize("runner_id, source_id", route_cells())
 def test_every_tuple_is_launchable_or_refused_by_name(runner_id, source_id):
-    cell = walk_cell(runner_id, source_id)
-    assert cell.tuples > 500
+    """Each class's representative walks every tuple.  Every other member
+    walks its witness set under the same law, and must answer each witness
+    tuple exactly as the representative does."""
+    deadline = time.perf_counter() + WALK_DEADLINE_SECONDS
+    reference_id = representative(runner_id, source_id)
+    if source_id == reference_id:
+        cell = full_walk(runner_id, source_id, deadline=deadline)
+        assert cell.tuples > 500
+    else:
+        witness = witness_variants(runner_id, source_id)
+        cell = walk_cell(runner_id, source_id, witness, deadline=deadline)
+        assert cell.tuples == len(USER_REPORT_TUPLES) + WITNESS_SAMPLE_SIZE
     assert cell.launchable + cell.refused == cell.tuples
     assert cell.violations == [], (
         f"{runner_id} / {source_id}: {len(cell.violations)} of {cell.tuples} "
@@ -494,6 +797,35 @@ def test_every_tuple_is_launchable_or_refused_by_name(runner_id, source_id):
         f"(launchable {cell.launchable}, refused {cell.refused}, "
         f"plan-ok-run-refused {cell.plan_ok_run_refused}):\n  "
         + "\n  ".join(cell.violations[:40]))
+    if source_id == reference_id:
+        return
+    reference = _FULL_WALKS.get((runner_id, reference_id))
+    if reference is None:
+        reference = walk_cell(runner_id, reference_id, witness,
+                              deadline=deadline)
+    split = []
+    for choice, variant in witness:
+        key = variant_key(choice, variant)
+        mine, theirs = cell.outcomes[key], reference.outcomes[key]
+        if mine != theirs:
+            split.append(
+                f"{json.dumps(choice, sort_keys=True)}"
+                + (f" variant={variant}" if variant else "")
+                + f": differs in {mine.differences(theirs)}; {source_id} "
+                f"launchable={mine.launchable} plan={mine.plan_codes} "
+                f"run-refused={mine.run_refused}; {reference_id} "
+                f"launchable={theirs.launchable} plan={theirs.plan_codes} "
+                f"run-refused={theirs.run_refused}")
+    assert split == [], (
+        f"{runner_id} / {source_id} answers {len(split)} of {len(witness)} "
+        f"witness tuples unlike {reference_id}, the source its class walks "
+        f"in full.  The class is what the registry says about the source by "
+        f"name (behaviour_class: the route's entries keyed by it, the "
+        f"templates and expert set they reach, the rules whose `sources` "
+        f"clause names it), so a door now reads something else about "
+        f"{source_id}.  Add that reading to behaviour_class, which puts "
+        f"{source_id} in a class of its own and walks it in full:\n  "
+        + "\n  ".join(split[:20]))
 
 
 def test_the_user_report_tuples_are_launchable_where_their_route_reaches_them():
@@ -524,23 +856,193 @@ def test_a_radiation_override_on_an_rrtmg_template_resolves_the_receipt_token():
             continue
         probe = dict(choice, radiation=radiation)
         plan = plan_for(route_id, route, "era5", probe)
-        template_id = plan["domains"][0]["template_id"]
+        # Exercise an override on the original template even when a named
+        # sibling already matches this tuple and plan_for selects it.
+        for domain in plan["domains"]:
+            domain["template_id"] = DEFAULT_TEMPLATE_ID
+            domain["components"] = dict(probe)
+        assert plan["domains"][0]["template_id"] == DEFAULT_TEMPLATE_ID
         report = validate_physics_plan(plan)
         settings = report["resolved_domains"][0]["settings"]
-        if template_id != DEFAULT_TEMPLATE_ID:
-            # Since ca920cb60 a template that carries this radiation itself
-            # (the Dudhia daytime suite) is reachable on this route, so the
-            # nearest plan overrides nothing; it still has to launch.
-            assert REGISTRY["templates"][template_id]["components"][
-                "radiation"] == radiation, radiation
-        else:
-            overridden.append(radiation)
-            if REGISTRY["components"]["radiation"]["options"][radiation]["selectors"] != {
-                    "ra_lw_physics": 4, "ra_sw_physics": 4}:
-                assert settings.get("wrf_rrtmg_compatibility") == "none", radiation
+        # Since ca920cb60 a template that carries this radiation itself (the
+        # Dudhia daytime suite) is reachable on this route and plan_for may
+        # pick it; the plan is pinned back to the RRTMG template above, so
+        # every option here is a real override of it.
+        overridden.append(radiation)
+        if REGISTRY["components"]["radiation"]["options"][radiation]["selectors"] != {
+                "ra_lw_physics": 4, "ra_sw_physics": 4}:
+            assert settings.get("wrf_rrtmg_compatibility") == "none", radiation
         if report["launchable"]:
             assert run_door(settings, nested=False) is None, radiation
     assert overridden, "no radiation option overrode the RRTMG template"
+
+
+def _both_doors(choice: dict[str, str]) -> tuple[dict, str, list[str]]:
+    route_id = "tools.prepared_domain_tree_forecast"
+    route = REGISTRY["runner_routes"][route_id]
+    report = validate_physics_plan(plan_for(route_id, route, "era5", choice))
+    plan_text = "\n".join(error["message"] for error in report["errors"])
+    run_refusals = [
+        refusal for index, resolved in enumerate(report["resolved_domains"])
+        if (refusal := run_door(resolved["settings"], nested=index > 0))]
+    return report, plan_text, run_refusals
+
+
+def test_the_two_doors_agree_on_the_tuples_3_0_1_split():
+    """The 3.0.1 split, one tuple per family, fast.
+
+    The matrix above found 85 to 101 tuples per cell that plan review
+    called LAUNCHABLE and validate_run_config refused, in three families:
+    RCON (mp=29) on anything, refused only at run start by its speed guard
+    RCON-SPEED-01; and UDM (27) and MAD-WRF (96) on RTE+RRTMGP, whose
+    refused_when rule tools/build_registry.py wrote before the passes that
+    rewrite those two options whole, so the registry shipped without it.
+
+    Now RCON launches at both doors (its guard named a speed gap, not a
+    breakage), and UDM and MAD-WRF are refused at both, each door leading
+    with the RTE+RRTMGP adapter's own recorded reason.
+    """
+    from gpuwm.core.rrtmgp import _NO_CLOUD_OPTICS_COUPLING
+
+    anchor = anchor_components()
+    assert anchor["radiation"] == "rte-rrtmgp", anchor
+
+    report, plan_text, run_refusals = _both_doors(
+        dict(anchor, microphysics="rcon-mp29"))
+    assert report["launchable"] is True, plan_text
+    assert run_refusals == []
+
+    for option_id, selector in (("udm-mp27", 27), ("madwrf-mp96", 96)):
+        report, plan_text, run_refusals = _both_doors(
+            dict(anchor, microphysics=option_id))
+        assert report["launchable"] is False, (option_id, run_refusals)
+        assert run_refusals, (option_id, plan_text)
+        reason = _NO_CLOUD_OPTICS_COUPLING[selector]
+        assert reason in plan_text, (option_id, plan_text)
+        assert all(reason in refusal for refusal in run_refusals), (
+            option_id, run_refusals)
+        assert "rrtmg_legacy" in plan_text and obeys_the_law(plan_text)
+        # The remedy the plan door names clears both doors.
+        legacy = validate_physics_plan(plan_for(
+            "tools.prepared_domain_tree_forecast",
+            REGISTRY["runner_routes"]["tools.prepared_domain_tree_forecast"],
+            "era5", dict(anchor, microphysics=option_id), "rrtmg_legacy"))
+        assert legacy["launchable"] is True, (option_id, legacy["errors"])
+        for index, resolved in enumerate(legacy["resolved_domains"]):
+            assert run_door(resolved["settings"], nested=index > 0) is None
+
+
+def test_pleim_xiu_land_needs_a_surface_layer_at_both_doors():
+    """The fourth 3.0.1 family: Pleim-Xiu land with the surface layer off.
+
+    validate_run_config refuses every active land surface with
+    sf_sfclay_physics=0 (the exchange fields it reads would stay zero);
+    plan review carried that rule for Noah, Noah-MP, RUC and the slab but
+    not for Pleim-Xiu land, whose option the builder writes whole with no
+    constraints, so a sampled PX tuple with PBL and surface layer off was
+    LAUNCHABLE at the plan and refused at run start.
+    """
+    anchor = anchor_components()
+    report, plan_text, run_refusals = _both_doors(dict(
+        anchor, land_surface="pleim-xiu", surface_layer="off", pbl="off"))
+    assert run_refusals and "requires a surface layer" in run_refusals[0]
+    assert report["launchable"] is False, run_refusals
+    assert "exchange fields" in plan_text and obeys_the_law(plan_text)
+    # With its own surface layer and PBL the pairing launches at both.
+    report, plan_text, run_refusals = _both_doors(dict(
+        anchor, land_surface="pleim-xiu", surface_layer="pleim-xiu",
+        pbl="acm2"))
+    assert report["launchable"] is True, plan_text
+    assert run_refusals == []
+
+
+def test_plan_review_names_the_rcon_table_stream_the_run_refuses_without(
+        tmp_path, monkeypatch):
+    """RCON's other door: the table stream the run cannot start without.
+
+    With its speed guard gone the run admits mp_physics=29 and then needs
+    one 381 MB stream gpuwm neither ships nor builds.  Absent, the run
+    refuses by name before any step (gpuwm.tables); the option declared no
+    asset row, so plan review said nothing at all about it.  It now reports
+    the same file, and every root it searched, in ``install_state`` (which
+    by the registry's rule does not change ``launchable``).
+    """
+    from gpuwm.core.rcon import TABLE_BYTES, TABLE_FILENAME
+    from gpuwm.table_assets import MissingTableAssets
+    from gpuwm.tables import _ensure_for_load
+
+    monkeypatch.setenv("GPUWM_RCON_TABLE_ROOT", str(tmp_path))
+    choice = dict(anchor_components(), microphysics="rcon-mp29")
+
+    def unresolved(report: dict) -> list[dict]:
+        return [note for note in report["install_state"]
+                if note["code"] == "asset-unresolved"
+                and "rcon" in note["path"]]
+
+    report, plan_text, run_refusals = _both_doors(choice)
+    assert report["launchable"] is True, plan_text
+    assert run_refusals == []
+    notes = unresolved(report)
+    assert len(notes) == len(report["resolved_domains"]), report["install_state"]
+    for note in notes:
+        assert TABLE_FILENAME in note["message"]
+        assert str(tmp_path) in note["message"]
+        assert "fetch-tables" in note["message"]
+    # What the run does with the same settings on the same machine.
+    for resolved in report["resolved_domains"]:
+        with pytest.raises(MissingTableAssets) as refusal:
+            _ensure_for_load(resolved["settings"], fetch=False)
+        assert str(tmp_path / TABLE_FILENAME) in str(refusal.value)
+        assert "fetch-tables --schemes rcon" in str(refusal.value)
+
+    # A file of the pinned size answers plan review (it checks existence
+    # and size; the loader verifies SHA-256 before any table is used).
+    with open(tmp_path / TABLE_FILENAME, "wb") as stream:
+        stream.truncate(TABLE_BYTES)
+    report, plan_text, run_refusals = _both_doors(choice)
+    assert report["launchable"] is True, plan_text
+    assert unresolved(report) == []
+
+
+def test_plan_review_gives_spp_conv_on_grell_freitas_the_run_s_verdict():
+    """The one spp_conv pairing with a consumer gets a verdict, not a crash.
+
+    Plan review calls validate_spp_config on a stand-in that carried no
+    ``cu_gf_version``.  The check reads it only once cu_physics is 3, so
+    spp_conv=1 with Grell-Freitas -- the only pairing the run can accept --
+    ended plan review in an AttributeError.  Both doors now give the same
+    answer: refused by name on the default generation (GFL carries no SPP
+    pattern), launchable where the run itself selects wrf_461 GFDRV.
+    """
+    route_id = "tools.prepared_domain_tree_forecast"
+    route = REGISTRY["runner_routes"][route_id]
+    assert {"spp_conv", "lightning_option"} <= set(
+        route["allowed_parameter_keys"])
+    choice = dict(anchor_components(), cumulus="grell-freitas")
+
+    def both(parameters: dict) -> tuple[dict, list[str]]:
+        plan = plan_for(route_id, route, "era5", choice)
+        for domain in plan["domains"]:
+            domain.setdefault("parameters", {}).update(parameters)
+        report = validate_physics_plan(plan)
+        return report, [
+            refusal for index, resolved in enumerate(report["resolved_domains"])
+            if (refusal := run_door(resolved["settings"], nested=index > 0))]
+
+    report, run_refusals = both({"spp_conv": 1})
+    assert report["launchable"] is False
+    plan_text = "\n".join(error["message"] for error in report["errors"])
+    assert {error["code"] for error in report["errors"]} == {"spp-consumer"}
+    assert run_refusals and all(
+        "spp_conv=1 requires cu_gf_version=wrf_461" in refusal
+        for refusal in run_refusals), run_refusals
+    assert "spp_conv=1 requires cu_gf_version=wrf_461" in plan_text
+
+    # PR92 lightning from the cumulus cloud top makes RunConfig select the
+    # wrf_461 GFDRV, which reads the pattern: launchable at both doors.
+    report, run_refusals = both({"spp_conv": 1, "lightning_option": 11})
+    assert report["launchable"] is True, report["errors"]
+    assert run_refusals == []
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +1173,9 @@ def test_a_streamed_forecast_never_prices_above_the_resident_one():
     cases are recorded and must all be the large tiling."""
     from gpuwm.core import preflight as pf
 
-    cell = walk_cell("tools.prepared_domain_tree_forecast", "era5")
+    deadline = time.perf_counter() + WALK_DEADLINE_SECONDS
+    cell = full_walk("tools.prepared_domain_tree_forecast", "era5",
+                     deadline=deadline)
     assert cell.launchable_settings, "no launchable tuple to price"
     profile, machine = _pricing_machine()
     priced = 0
@@ -681,6 +1185,10 @@ def test_a_streamed_forecast_never_prices_above_the_resident_one():
     for key, settings in sorted(cell.launchable_settings.items(),
                                 key=lambda item: json.dumps(item[0])):
         label = json.dumps(key)
+        assert time.perf_counter() < deadline, (
+            f"priced {priced} cases of {len(cell.launchable_settings)} "
+            f"launchable tuples and passed the bound of "
+            f"{WALK_DEADLINE_SECONDS} s per test item")
         for tile in _PRICING_TILINGS:
             try:
                 experiment = _pricing_experiment(settings, tile)

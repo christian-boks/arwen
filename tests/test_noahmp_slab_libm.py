@@ -147,9 +147,23 @@ def _numpy_power_is_glibc_powf_here() -> bool:
     sweep" is not a fact about numpy that can be asserted.  Every stack
     measured before it (Windows UCRT numpy 2.2.6: 20 differing points,
     re-measured 2026-08-03) disagrees somewhere.
+
+    The class also needs a CPU without numpy's AVX512_SKX dispatch: there
+    numpy's float32 ``power`` is its own SIMD routine, not glibc's ``powf``.
+    Measured 2026-12-08 on the release box (8 x RTX PRO 6000, Intel Xeon
+    Platinum 8559C, AVX512_SKX, numpy 2.5.5, glibc 2.39): 4,539 sweep points
+    differ; on the
+    a test host 5090 host (Intel Core Ultra 7 270K Plus, AVX2 only, the same
+    numpy and glibc) none differ.
     """
     libc, version = platform.libc_ver()
     if libc != "glibc":
+        return False
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__ as features
+    except ImportError:
+        features = {}
+    if features.get("AVX512_SKX"):
         return False
     try:
         glibc = tuple(int(part) for part in version.split(".")[:2])
@@ -452,9 +466,19 @@ def test_the_hardware_conversion_still_flushes_which_is_why_the_fix_exists():
     kernel((1,), (32,), (device, hardware, fixed, np.int32(values.size)))
     hardware = cp.asnumpy(hardware)
     fixed = cp.asnumpy(fixed)
-    assert (hardware.view(np.int32) != want.view(np.int32)).any(), (
-        "__double2float_rn no longer flushes subnormals on this toolchain; "
-        "nmp_d2f_rn in noahmp_leaves.cu can be retired")
+    from gpuwm import wrf_exact
+    if wrf_exact.ENABLED:
+        # GPUWM_WRF_EXACT=1 replaces cupy's -ftz=true with --ftz=false at
+        # the NVRTC boundary (gpuwm/wrf_exact.py), so the strict build has
+        # no flush to observe: the measurement there is that it keeps the
+        # subnormals.  Asserting the default route's flush under the strict
+        # build failed this control on every strict run (W1, 2026-10-07).
+        np.testing.assert_array_equal(hardware.view(np.int32),
+                                      want.view(np.int32))
+    else:
+        assert (hardware.view(np.int32) != want.view(np.int32)).any(), (
+            "__double2float_rn no longer flushes subnormals on this "
+            "toolchain; nmp_d2f_rn in noahmp_leaves.cu can be retired")
     np.testing.assert_array_equal(fixed.view(np.int32), want.view(np.int32))
 
 

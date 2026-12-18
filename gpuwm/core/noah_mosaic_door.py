@@ -128,15 +128,25 @@ def apply_every_tile_urban_canopy(driver, cfg, fractional_seaice: bool) -> None:
 def _door_isurban(landuse_attrs) -> int:
     """ISURBAN from the door's land-use identity, else the Noah launcher's.
 
-    Older prepared identities carry no ISURBAN; the dominant-category column
-    then runs with :func:`gpuwm.core.noah.launch_noah`'s ``isurban`` default,
-    and the tiles must use the same category.
+    Older prepared identities, and the HRRR prepared-tree door, carry no
+    ISURBAN; the dominant-category column then takes it from the land-use
+    dataset (:func:`gpuwm.core.noah.launch_noah` with ``isurban=None`` reads
+    :data:`gpuwm.core.noah.NOAH_LANDUSE_CATEGORY_IDS`), and the tiles must
+    use the same category.  Named breakage: since launch_noah's default
+    became ``None`` (30f396c9f6), reading that default here raised
+    ``int() argument ... not 'NoneType'`` and every ``sf_surface_mosaic = 1``
+    run on the HRRR route failed before its first step.
     """
     if "ISURBAN" in landuse_attrs:
         return int(landuse_attrs["ISURBAN"])
-    from inspect import signature
-    from gpuwm.core.noah import launch_noah
-    return int(signature(launch_noah).parameters["isurban"].default)
+    from gpuwm.core.noah import NOAH_LANDUSE_CATEGORY_IDS
+    mminlu = str(landuse_attrs["MMINLU"]).strip()
+    try:
+        return int(NOAH_LANDUSE_CATEGORY_IDS[mminlu][0])
+    except KeyError:
+        raise ValueError(
+            f"Noah mosaic has no ISURBAN for land-use dataset {mminlu!r}: add "
+            "its pair to gpuwm.core.noah.NOAH_LANDUSE_CATEGORY_IDS") from None
 
 
 def attach_wrfinput_noah_mosaic(driver, cfg, restored, *,
@@ -147,26 +157,43 @@ def attach_wrfinput_noah_mosaic(driver, cfg, restored, *,
     change the tile ranking before lsm_mosaic_init
     (module_physics_init.F:3366-3398).
     """
-    from gpuwm import netcdf_bridge
-    from gpuwm.ingest.wrfinput import _read_numeric
-
     landusef = restored.raw.get("LANDUSEF")
     attrs = restored.global_attributes
     if landusef is None:
-        with netcdf_bridge.open_dataset(restored.path) as dataset:
-            variable = dataset.variables.get("LANDUSEF")
-            if variable is not None:
-                dimensions = tuple(variable.dimensions)
-                if dimensions and dimensions[0] == "Time":
-                    dimensions = dimensions[1:]
-                # real.exe writes land_cat_stag (Registry stagger Z; see
-                # gpuwm.ingest.ruc_mosaic), WPS's geo_em land_cat.
-                if dimensions not in (
-                        ("land_cat_stag", "south_north", "west_east"),
-                        ("land_cat", "south_north", "west_east")):
-                    raise ValueError("LANDUSEF has wrong axes; tile fractions "
-                                     "would be assigned to the wrong cells")
-                landusef = _read_numeric(variable)
+        landusef = read_file_landusef(restored.path)
     attach_noah_mosaic_to_driver(
         driver, cfg, landusef=landusef, processed=True, landuse_attrs=attrs,
         fractional_seaice=fractional_seaice)
+
+
+def read_file_landusef(path):
+    """A WRF-shaped file's LANDUSEF as (category, y, x), or ``None``.
+
+    Read through Rust with the axis check the wrfinput door has always
+    made; also what the offline child reads a ``--child-surface-from`` file
+    or a WRF parent history with, so both doors take one reader.
+    """
+    from gpuwm import netcdf_bridge
+
+    with netcdf_bridge.open_dataset(path) as dataset:
+        return read_landusef(dataset)
+
+
+def read_landusef(dataset):
+    """Read the fractions from an open dataset after checking the category axis."""
+    from gpuwm.ingest.wrfinput import _read_numeric
+
+    variable = dataset.variables.get("LANDUSEF")
+    if variable is None:
+        return None
+    dimensions = tuple(variable.dimensions)
+    if dimensions and dimensions[0] == "Time":
+        dimensions = dimensions[1:]
+    # real.exe writes land_cat_stag (Registry stagger Z; see
+    # gpuwm.ingest.ruc_mosaic), WPS's geo_em land_cat.
+    if dimensions not in (
+            ("land_cat_stag", "south_north", "west_east"),
+            ("land_cat", "south_north", "west_east")):
+        raise ValueError("LANDUSEF has wrong axes; tile fractions "
+                         "would be assigned to the wrong cells")
+    return _read_numeric(variable)

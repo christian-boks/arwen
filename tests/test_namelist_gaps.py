@@ -54,10 +54,10 @@ def _domains(text):
 # ---------------------------------------------------------------------------
 
 def test_every_refusal_of_a_pair_is_named_in_one_error(tmp_path):
-    inp = _with(physics=" sf_lake_physics = 2, 2,\n shcu_physics = 1, 1,\n",
+    inp = _with(physics=" sf_lake_physics = 2, 2,\n shcu_physics = 9, 9,\n",
                 domains=" interp_method_type = 1,\n",
                 time_control=" history_frobnicate = 1,\n",
-                dynamics=" rk_ord = 2,\n")
+                dynamics=" rk_ord = 4,\n")
     with pytest.raises(ValueError) as caught:
         _import(tmp_path, inp)
     text = str(caught.value)
@@ -81,7 +81,7 @@ def test_one_refusal_is_raised_unchanged(tmp_path):
 def test_a_refused_required_selector_does_not_hide_the_rest(tmp_path):
     """mp_physics is required; its refusal used to end the check."""
     inp = _with(physics=" sf_lake_physics = 2, 2,\n",
-                replace=((" mp_physics = 55, 55,", " mp_physics = 3, 3,"),))
+                replace=((" mp_physics = 10, 10,", " mp_physics = 999, 999,"),))
     problems = namelist_refusals(parse_namelist_text(WPS_TEXT),
                                  parse_namelist_text(inp))
     texts = [str(p) for p in problems]
@@ -93,6 +93,11 @@ def test_an_unmapped_key_names_where_wrf_declares_it(tmp_path):
     inp = _with(time_control=" gwd_opt = 0,\n")
     with pytest.raises(NamelistRefusal) as caught:
         _import(tmp_path, inp)
+    # A bare line reads WRF 4.8.0's Registry (gpuwm.wrf_reference).
+    assert ("WRF v4.8.0 declares gwd_opt in &dynamics, not in "
+            "&time_control") in str(caught.value)
+    with pytest.raises(NamelistRefusal) as caught:
+        _import(tmp_path, inp, wrf_version="4.7.1")
     assert ("WRF v4.7.1 declares gwd_opt in &dynamics, not in "
             "&time_control") in str(caught.value)
 
@@ -102,7 +107,7 @@ def test_an_unmapped_key_names_where_wrf_declares_it(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_gwd_opt_in_dynamics_imports_and_gwd_diags_is_output_only(tmp_path):
-    # lane/282-terrain-drag: gwd_opt 1 and 3 are ported, so the &dynamics
+    # development branch: gwd_opt 1 and 3 are ported, so the &dynamics
     # key (WRF v4's placement) imports instead of being pinned to 0.
     text, report = _import(tmp_path, _with(dynamics=" gwd_opt = 0, 0,\n"
                                                     " gwd_diags = 1,\n"))
@@ -373,7 +378,8 @@ def test_every_rule_carries_its_measured_reach(contract):
     assert keys["physics"]["keys"]["use_mp_re"]["reach"] == "first"
     # &fdda is read whole, and its nudging selectors still refuse.
     assert keys["fdda"]["any_key"] is True
-    assert keys["fdda"]["keys"]["grid_fdda"]["values"] == [0]
+    # labs/nudging (2.9.11): grid_fdda = 1/2 import as analysis nudging.
+    assert keys["fdda"]["keys"]["grid_fdda"]["values"] == [0, 1, 2]
 
 
 # ---------------------------------------------------------------------------

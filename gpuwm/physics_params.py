@@ -17,6 +17,12 @@ Two kinds of constant exist, each a registry row:
     default.  If an anchor does not occur exactly ``count`` times the set
     is refused: the kernel was edited and the constant no longer reaches
     the literal it names.
+``kernel-transform``
+    A structural opt-in (default 0, off): the row names a Python function
+    (``transform = "module:function"``) and the exact source texts it
+    rewrites, with their counts.  Only an active set that changes the value
+    calls it, so with no set the unit's source string is today's; a count
+    that no longer matches refuses, as for a literal.
 ``table-multiplier``
     One column of one parameter table scaled for the listed categories,
     applied to the bundle AFTER its pinned-hash check (the pinned bytes are
@@ -52,7 +58,7 @@ REGISTRY_SCHEMA = "gpuwm.physics-params-registry/v1"
 REGISTRY_PATH = Path(__file__).with_name("physics_params_registry_v1.json")
 
 #: Keys a [physics_params] table may carry.
-TABLE_KEYS = ("name", "values", "set")
+TABLE_KEYS = ("name", "values", "set", "knobs")
 
 WRFOUT_NAME_ATTR = "GPUWM_PHYSICS_PARAMS"
 WRFOUT_SHA_ATTR = "GPUWM_PHYSICS_PARAMS_SHA256"
@@ -85,6 +91,7 @@ class TunableConstant:
     sites: tuple[KernelSite, ...] = ()
     table: str | None = None
     column: str | None = None
+    transform: str | None = None
     categories: Mapping[str, tuple[int, ...]] = field(
         default_factory=lambda: MappingProxyType({}))
 
@@ -142,6 +149,21 @@ def registry() -> Mapping[str, TunableConstant]:
                 kind=kind, default=default, lower=lower, upper=upper,
                 units=str(row["units"]),
                 description=str(row["description"]), sites=sites)
+        elif kind == "kernel-transform":
+            # A structural opt-in: a named Python transformation rewrites
+            # its sites only while the set changes the row's value.  The
+            # default stays the row's ``default`` and no default source moves.
+            sites = tuple(
+                KernelSite(module=str(site["module"]),
+                           anchor=str(site["anchor"]), literal="",
+                           count=int(site["count"]))
+                for site in row["sites"])
+            rows[name] = TunableConstant(
+                name=name, scheme=str(row["scheme"]), requires=requires,
+                kind=kind, default=default, lower=lower, upper=upper,
+                units=str(row["units"]),
+                description=str(row["description"]), sites=sites,
+                transform=str(row["transform"]))
         elif kind == "table-multiplier":
             if default != 1.0:
                 raise PhysicsParamsError(
@@ -261,7 +283,7 @@ def make_set(name: str, values: Mapping[str, object], *,
 
 def parse_table(table, *, source: str,
                 base_dir: Path | None = None,
-                _set_paths: tuple[Path, ...] = ()) -> PhysicsParamSet:
+                _set_paths: tuple[Path, ...] = ()) -> PhysicsParamSet | None:
     """``[physics_params]`` of an experiment: ``name`` and ``values``, or
     ``set = "file.toml"`` naming a set file that carries both."""
     if not isinstance(table, Mapping):
@@ -273,6 +295,9 @@ def parse_table(table, *, source: str,
             f"[physics_params] of {source}: unknown key(s) {unknown}; known "
             f"{list(TABLE_KEYS)}. No key is ignored, because an ignored key "
             "runs the default under the set's name.")
+    if "knobs" in table:
+        from gpuwm.knobs.physics import parse_parameter_table
+        return parse_parameter_table(table, source=source)
     if "set" in table:
         if "values" in table:
             raise PhysicsParamsError(
@@ -295,10 +320,11 @@ def parse_table(table, *, source: str,
         inner = document.get("physics_params", document)
         pset = parse_table(inner, source=f"{source} (set file {path})",
                            base_dir=path.parent, _set_paths=(*_set_paths, path))
-        if "name" in table and table["name"] != pset.name:
+        resolved_name = None if pset is None else pset.name
+        if "name" in table and table["name"] != resolved_name:
             raise PhysicsParamsError(
                 f"[physics_params] of {source} names the set "
-                f"{table['name']!r} but {path} is {pset.name!r}")
+                f"{table['name']!r} but {path} is {resolved_name!r}")
         return pset
     return make_set(table.get("name"), table.get("values", {}), source=source)
 
@@ -422,7 +448,7 @@ def reset_for_tests() -> None:
 
 
 # --------------------------------------------------------------------------- kernel source
-def edit_kernel_source(module: str, text: str) -> str:
+def edit_kernel_source(module: str, text: str, *, value_expressions=None) -> str:
     """``text`` with the active set's literals written in.
 
     With no active set, or a set that edits nothing in ``module``, the
@@ -432,11 +458,25 @@ def edit_kernel_source(module: str, text: str) -> str:
     if pset is None:
         return text
     edits = []
+    transforms = []
     for name in pset.changed():
         row = registry()[name]
+        # Family-owned source transformations retain sites in the registry
+        # for validation and process binding, and apply their own edits.
+        if row.kind == "family-source":
+            continue
+        if row.kind == "kernel-transform":
+            if any(site.module == module for site in row.sites):
+                transforms.append(row)
+            continue
         for site in row.sites:
             if site.module == module:
                 edits.append((row, site))
+    for row in transforms:
+        import importlib
+        module_name, _, function = row.transform.partition(":")
+        text = getattr(importlib.import_module(module_name), function)(
+            module, text, pset.value(row.name))
     if not edits:
         return text
     for row, site in edits:
@@ -448,14 +488,20 @@ def edit_kernel_source(module: str, text: str) -> str:
                 f"expects {site.count}. The kernel changed and the constant "
                 "no longer reaches the literal it names; update the registry "
                 "row against the new source.")
-        replacement = site.anchor.replace(
-            site.literal, c_float_literal(pset.value(row.name)))
+        expression = ((value_expressions or {}).get(row.name)
+                      or c_float_literal(pset.value(row.name)))
+        replacement = site.anchor.replace(site.literal, expression)
         text = text.replace(site.anchor, replacement)
     return text
 
 
-def note_compiled(module: str) -> None:
+def note_compiled(module: str, compiled_module=None) -> None:
     """Record which set a kernel module was compiled under."""
+    from gpuwm.kernel_plan import refuse_while_capturing
+    refuse_while_capturing()  # a static-plan capture compiled nothing for the run
+    binder = getattr(edit_kernel_source, "bind_module", None)
+    if binder is not None and compiled_module is not None:
+        binder(module, compiled_module)
     compiled = dict(_STATE["compiled"])
     compiled[module] = _active_sha()
     _STATE["compiled"] = compiled

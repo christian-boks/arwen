@@ -26,7 +26,7 @@ the shape of the path will not.
   (venvs, data, outputs) reached 7.6 GB, dominated by hourly output
   frames at ~198 MB each.
 - Static geography: the WPS_GEOG tree, staged by `gpuwm fetch-geog`
-  (~1.3 GB one-time download, ~16 GB unpacked; see
+  (~2.7 GB one-time download, ~32 GB unpacked; see
   [DATA.md](DATA.md#static-geography-wps_geog)).
 
 ## 1. Install (measured: a few minutes from clean)
@@ -35,7 +35,7 @@ the shape of the path will not.
 |---|---|
 | `git clone` (local) | 3.0 s |
 | `python -m venv` + `pip install -e gpuwm-data` + `pip install -e '.[gpu-cu12,render]'` | ~25 s cached; a fresh machine downloads ~150 MB (numpy, matplotlib, netCDF4, CuPy) |
-| `gpuwm fetch-tables` (externalized Thompson tables, a one-time ~243 MiB release-asset download from a checkout, SHA-256 verified; a no-op once staged) | connection-speed bound; instant when already present |
+| Optional `gpuwm fetch-tables` (stage Thompson tables ahead of first use, a one-time ~243 MiB release-asset download from a checkout, SHA-256 verified; a no-op once staged). `--wif` adds WRF's monthly aerosol climatology (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`, 225 MB), which the default suite finer than 4 km reads; without it the first such run stages it itself before its forecast, or stops by name when it cannot | connection-speed bound; instant when already present |
 | `cargo build --release --locked --offline` in `tools/grib1_bridge` | ~8 s (vendored workspace, no network) |
 | `cargo build --release --locked --offline` in `tools/rustwx` (the production render engine; `--no-render` skips it) | 67 s from clean (measured 2026-07-29, same box; vendored workspace, no network) |
 | `cargo build --release --locked --offline` in `tools/arwen-tui`, `tools/zarr_bridge`, `tools/rw_wps` and `tools/region_global_dealias` (terminal, Zarr reader, mapped decode engine, dealiasing library) | 114 s together from clean, 78 s of it the Zarr reader (measured 2026-09-27 on a Linux node; vendored, no network) |
@@ -46,11 +46,15 @@ form, mode-bit independent) or `.\install.ps1`
 (PowerShell) from the checkout root: a venv on free-threaded Python 3.14t
 (found on PATH or installed with uv; multi-card forecasts run about twice
 as fast on it, and `--python` / `-Python` picks another interpreter), the checkout's `gpuwm-data`
-companion, `[gpu-cu12,render]` extras, the offline Rust builds of all six
-vendored workspaces (the `tools/grib1_bridge` GRIB bridges, the
+companion, `[gpu-cu12,render]` extras, the offline Rust builds of all nine
+native workspaces (the `tools/grib1_bridge` GRIB bridges, the
 `tools/rustwx` render engine, the `tools/arwen-tui` terminal, the
-`tools/zarr_bridge` Zarr reader, the `tools/rw_wps` mapped decode engine
-and the `tools/region_global_dealias` dealiasing library; `--no-render` /
+`tools/zarr_bridge` Zarr reader, the `tools/rw_wps` mapped decode engine,
+the `tools/region_global_dealias` dealiasing library, the
+`tools/nextgen_hydrofabric` hydro payload, `tools/nextgen_forcing` forcing
+`tools/nextgen_verify` gauge verification and `tools/hydro_world`, `tools/hydro_world_params`,
+`tools/nextgen_reservoir_prepare` and `tools/hydro_world_init` hydro preparation and `tools/ocean_prepare` and `tools/rw-bathy` ocean preparation, `tools/wind-table` wind-turbine tables, `tools/nextgen_output` hydro output and `tools/rw_icechunk` Icechunk store and `tools/cam_tables`, `tools/waves_data`, `tools/dfi-runtime` and `tools/tslist_bridge` CAM initialization workspaces, `tools/aerosol_grid` aerosol preparation and the `tools/storm_merge`, `tools/tc_vitals`, `tools/tc_frames_io` and `tools/tc-verify` tropical-cyclone workspaces, fetching their
+locked dependencies first; `--no-render` /
 `-NoRender` skips the renderer, the long pole of install), and a closing
 `gpuwm doctor`; it offers rustup if `cargo` is missing and is safe to
 re-run. The equivalent manual steps install the checkout's own
@@ -60,14 +64,14 @@ version:
 POSIX:
 
 ```bash
-git clone https://github.com/FahrenheitResearch/arwen gpuwm && cd gpuwm
+git clone https://github.com/recastsystems/arwen gpuwm && cd gpuwm
 python -m venv .venv && source .venv/bin/activate
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
-gpuwm fetch-tables
-gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
-for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias; do
-  (cd "$workspace" && cargo build --release --locked --offline)
+gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
+gpuwm fetch-geog       # WPS_GEOG static tree: ~2.7 GB down, ~32 GB unpacked
+for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
+  (cd "$workspace" && cargo fetch --locked && cargo build --release --locked --offline)
 done
 gpuwm doctor
 ```
@@ -75,14 +79,14 @@ gpuwm doctor
 Windows (PowerShell):
 
 ```powershell
-git clone https://github.com/FahrenheitResearch/arwen gpuwm; cd gpuwm
+git clone https://github.com/recastsystems/arwen gpuwm; cd gpuwm
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
-gpuwm fetch-tables
-gpuwm fetch-geog       # WPS_GEOG static tree: ~1.3 GB down, ~16 GB unpacked
-foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias') {
-  Push-Location $workspace; cargo build --release --locked --offline; Pop-Location
+gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
+gpuwm fetch-geog       # WPS_GEOG static tree: ~2.7 GB down, ~32 GB unpacked
+foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
+  Push-Location $workspace; cargo fetch --locked; cargo build --release --locked --offline; Pop-Location
 }
 gpuwm doctor
 ```
@@ -279,7 +283,10 @@ different cycle, source or area selects a separate cache; repeating a matching
 request reuses verified inputs. Existing data are preserved, including the flat
 data folders created by older versions. You do not need to choose another folder
 between forecasts. Use `--data-dir DIR` only when deliberately managing a specific
-download directory yourself.
+download directory yourself. Files in DIR that match the run are used as they are,
+downloaded by hand or not, and the rest is downloaded. No file there is moved: the
+run names each one that does not match, and keeps its own files in a `request-*`
+folder inside DIR.
 
 Configs that declare `[case_data]` use the same `gpuwm go CONFIG.toml`
 command. Their named inputs go directly through preparation and the
@@ -475,7 +482,7 @@ ensemble/probabilistic families): reflectivity composite and 1 km,
 the 2 m temperature/dewpoint/RH families with 10 m wind variants,
 MSLP + winds, PWAT, cloud cover, the 200/250/300/500/700/850 mb chart
 families (height/temperature/dewpoint/RH/absolute vorticity with
-winds), SB/ML/MU CAPE and CIN, SRH, bulk shear, STP, the heavy ECAPE
+winds) and the 600 mb temperature/height/winds map, SB/ML/MU CAPE and CIN, SRH, bulk shear, STP, the heavy ECAPE
 family (`--heavy`), and multi-hour windowed accumulations (run-total
 QPF, wind/UH maxima, ...) on whole-hour multi-frame runs.  Whatever
 your output fields prove out renders -- measured on the committed

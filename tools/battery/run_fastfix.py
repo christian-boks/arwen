@@ -102,15 +102,16 @@ def unexecuted_suites(report, selected):
 
 SOURCE_PROBE = r'''
 import importlib.metadata as md, json, pathlib, sys
-import gpuwm, gpuwm_data
+import gpuwm, gpuwm_data, gpuwm_kernels, gpuwm_kernels_startup
 root = pathlib.Path(sys.argv[1]).resolve()
-for module, directory in ((gpuwm, root / "gpuwm"), (gpuwm_data, root / "gpuwm-data/gpuwm_data")):
+for module, directory in ((gpuwm, root / "gpuwm"), (gpuwm_data, root / "gpuwm-data/gpuwm_data"),
+                          (gpuwm_kernels, root / "gpuwm-kernels/gpuwm_kernels"), (gpuwm_kernels_startup, root / "gpuwm-kernels-startup/gpuwm_kernels_startup")):
     if pathlib.Path(module.__file__).resolve().parent != directory:
         raise RuntimeError("test environment imports another source tree: " + str(module.__file__))
-for name in ("gpuwm", "gpuwm-data"):
+for name in ("gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"):
     if md.version(name) != sys.argv[2]:
         raise RuntimeError("test environment has mismatched metadata: " + name + " " + md.version(name))
-print(json.dumps({"python": sys.executable, "engine": gpuwm.__file__, "companion": gpuwm_data.__file__, "version": sys.argv[2], "packages": sorted((d.metadata.get("Name", ""), d.version) for d in md.distributions())}))
+print(json.dumps({"python": sys.executable, "engine": gpuwm.__file__, "companion": gpuwm_data.__file__, "kernels": gpuwm_kernels.__file__, "version": sys.argv[2], "packages": sorted((d.metadata.get("Name", ""), d.version) for d in md.distributions())}))
 '''
 
 
@@ -119,30 +120,33 @@ print(json.dumps({"python": sys.executable, "engine": gpuwm.__file__, "companion
 # missed by a stale handwritten list. Parsing --help never runs a handler.
 INSTALLED_SWEEP = r'''
 import argparse, contextlib, hashlib, importlib.metadata as md, io, json, pathlib, subprocess, sys, zipfile
-import gpuwm, gpuwm_data
+import gpuwm, gpuwm_data, gpuwm_kernels, gpuwm_kernels_startup
 from gpuwm.cli import build_parser
 from gpuwm import bridge_assets, tui_cli
 prefix = pathlib.Path(sys.prefix).resolve()
-for module in (gpuwm, gpuwm_data):
+for module in (gpuwm, gpuwm_data, gpuwm_kernels, gpuwm_kernels_startup):
     if not pathlib.Path(module.__file__).resolve().is_relative_to(prefix):
         raise RuntimeError("expected a wheel installed in this environment: " + str(module.__file__))
-for name in ("gpuwm", "gpuwm-data"):
+for name in ("gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"):
     direct = md.distribution(name).read_text("direct_url.json")
     if direct and json.loads(direct).get("dir_info", {}).get("editable"):
         raise RuntimeError("editable installation is not an installed artifact check: " + name)
-if md.version("gpuwm") != md.version("gpuwm-data") or md.version("gpuwm") != sys.argv[2]:
+if any(md.version(name) != sys.argv[2] for name in ("gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup")):
     raise RuntimeError("engine and companion versions disagree")
 proof = json.loads(pathlib.Path(sys.argv[5]).read_text())
 if proof.get("schema") != "gpuwm-release-artifact-proof-v2" or proof.get("status") != "PASS" or proof.get("mode") != "cut" or proof.get("source_rev") != sys.argv[1]:
     raise RuntimeError("artifact proof does not qualify this revision")
 wheel_records = [proof["wheel"], *proof.get("distributions", [])]
 engine_wheel = pathlib.Path(sys.argv[3])
-for wheel in (engine_wheel, pathlib.Path(sys.argv[4])):
+kernels_wheel = engine_wheel.parent / ("gpuwm_kernels-" + sys.argv[2] + "-py3-none-any.whl")
+startup_wheel = engine_wheel.parent / ("gpuwm_kernels_startup-" + sys.argv[2] + "-py3-none-any.whl")
+for wheel in (engine_wheel, pathlib.Path(sys.argv[4]), kernels_wheel, startup_wheel):
     wheel_sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
     if not any(r.get("filename") == wheel.name and r.get("sha256") == wheel_sha for r in wheel_records):
         raise RuntimeError("wheel does not match artifact proof: " + str(wheel))
 wheel_checks = []
-for name, package, wheel in (("gpuwm", "gpuwm", engine_wheel), ("gpuwm-data", "gpuwm_data", pathlib.Path(sys.argv[4]))):
+for name, package, wheel in (("gpuwm", "gpuwm", engine_wheel), ("gpuwm-data", "gpuwm_data", pathlib.Path(sys.argv[4])),
+                             ("gpuwm-kernels", "gpuwm_kernels", kernels_wheel), ("gpuwm-kernels-startup", "gpuwm_kernels_startup", startup_wheel)):
     distribution = md.distribution(name)
     checked = 0
     with zipfile.ZipFile(wheel) as archive:
@@ -188,6 +192,18 @@ for name in ("terminal.html", "terminal.cells.json"):
     if not path.is_file() or not path.stat().st_size: raise RuntimeError("missing native TUI output: " + name)
 print(json.dumps({"python": sys.executable, "engine": md.version("gpuwm"), "companion": md.version("gpuwm-data"), "wheels": wheel_checks, "tui_path": str(binary), "tui_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "commands": commands, "snapshot_sha256": hashlib.sha256(pathlib.Path("terminal.html").read_bytes()).hexdigest()}))
 '''
+
+
+def interpreter(path):
+    """An interpreter as given, made absolute, never with its symlinks followed.
+
+    A venv's bin/python is a symlink to the base interpreter; resolving it ran
+    the base interpreter outside the venv, so the source probe could not import
+    the venv's packages ("No module named gpuwm_data")."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"interpreter not found: {path}")
+    return path.absolute()
 
 
 def run_command(argv, cwd, env, log):
@@ -256,12 +272,12 @@ def main(argv=None):
         env.pop(key, None)
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     report = output / "pytest.xml"
-    pytest = [args.python.resolve(strict=True), "-m", "pytest", "-q", "-p", "no:cacheprovider",
+    pytest = [interpreter(args.python), "-m", "pytest", "-q", "-p", "no:cacheprovider",
               "-m", MARKS, "--durations=0", "--junitxml=" + str(report), *[p for p, _, _ in rows]]
     started = time.monotonic()
     save("RUNNING")
     try:
-        runtime = run_command([args.python.resolve(strict=True), "-c", SOURCE_PROBE, ROOT, version], ROOT, env, output / "source-environment.log")
+        runtime = run_command([interpreter(args.python), "-c", SOURCE_PROBE, ROOT, version], ROOT, env, output / "source-environment.log")
         plan["steps"].append(runtime)
         if runtime["returncode"]:
             raise RuntimeError("source test environment is bound to the wrong tree or version; see source-environment.log")
@@ -270,7 +286,7 @@ def main(argv=None):
             if args.installed_python:
                 installed_env = {k: v for k, v in env.items() if not k.upper().startswith(("GPUWM_", "CUPY_"))}
                 installed_env["GPUWM_NO_LOCAL_GPU"] = "1"
-                jobs.append(pool.submit(run_command, [args.installed_python.resolve(strict=True), "-I", "-c", INSTALLED_SWEEP,
+                jobs.append(pool.submit(run_command, [interpreter(args.installed_python), "-I", "-c", INSTALLED_SWEEP,
                                         before["revision"], version, args.engine_wheel.resolve(strict=True),
                                         args.companion_wheel.resolve(strict=True), args.artifact_proof.resolve(strict=True)],
                                         output, installed_env, output / "installed-commands.log"))

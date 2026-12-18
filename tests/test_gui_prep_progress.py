@@ -5,7 +5,7 @@ list said only "Preparing the grid · forecast hour 0 of 15 · 12 / 3 / 1 km"
 and nothing moved for minutes, although the engine was downloading, reading
 the starting data, building each grid's start state and writing boundary
 times.  Each test replays a real run's recorded events (tests/data/
-gui-prep-progress, trimmed from runs on the node-4 page) or records written
+gui-prep-progress, trimmed from runs on the test host 4 page) or records written
 by the engine's own step reporters, into a live run folder, and reads what
 the page server says about it; the last ones draw the words with the page's
 own script.
@@ -153,7 +153,7 @@ def test_a_nested_preparation_names_its_phase_step_and_grid(tmp_path):
 
 
 def test_a_real_nested_run_reads_step_by_step_from_download_to_the_first_model_step(tmp_path):
-    # Recorded on node-4 from this change's engine: the 8 GB 12 / 3 / 1 km ERA5 run an event page starts, from
+    # Recorded on test host 4 from this change's engine: the 8 GB 12 / 3 / 1 km ERA5 run an event page starts, from
     # its download to its third model step (a card with no kernel cache compiles through the first one).
     def at(sequence, heartbeat=None):
         run = live_run(tmp_path / str(sequence), "real", recorded("nested-run.jsonl", through=sequence),
@@ -354,7 +354,9 @@ def _builder_to_the_first_nest(monkeypatch):
             ("gpuwm.core.model._forcing_cadence_seconds", lambda catalog: 10800.0),
             ("gpuwm.experiment.pre_spawn_experiment", lambda e: active),
             ("gpuwm.vertical_adaptation.refuse_tree_off_the_experiment_coordinate", lambda *a, **k: None),
-            ("gpuwm.core.clock.resolve_clock", lambda *a, **k: SimpleNamespace(clocks=lambda: clocks)),
+            # A real TickClock carries tick_den; the builder reads the declared tree's (dormant d02 included)
+            # as the startup tree's tick floor since 801ccab134.
+            ("gpuwm.core.clock.resolve_clock", lambda *a, **k: SimpleNamespace(clocks=lambda: clocks, tick_den=1)),
             ("gpuwm.core.clock.build_schedule", lambda *a, **k: None),
             ("gpuwm.core.preflight.estimate_experiment", lambda *a, **k: estimate),
             ("gpuwm.core.state.build_shared_dycore_state_workspace", lambda domains: empty),

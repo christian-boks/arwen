@@ -3,7 +3,7 @@
 //! ## Schema by example, values by computation
 //! The container's shape — its seventeen dimensions, its 110 float, 21 int and
 //! 3 char variables and their attributes — is read from the capsule and
-//! re-emitted unchanged.  What each variable *holds* is then one of exactly
+//! re-emitted; native Thompson package activation can add nifa/nwfa. What each variable *holds* is then one of exactly
 //! two things, and the receipt says which for every single one:
 //!
 //! * **computed** — this port produced the numbers, and they are what the
@@ -31,8 +31,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use rayon::prelude::*;
+use rw_store::error::RwStoreError;
 use rw_store::netcdf_classic::{
-    NcAttr, NcAttrValue, NcClassicWriter, NcData, NcDim, NcFormat, NcType, NcVarDef,
+    NcAttr, NcAttrValue, NcClassicWriter, NcCopy, NcData, NcDim, NcFormat, NcOwned, NcSlab, NcType,
+    NcVarDef,
 };
 
 use crate::error::{MpasError, MpasResult};
@@ -79,7 +82,7 @@ const COORDINATE_ARRAYS: [&str; 15] = [
     "latVertex", "lonVertex", "xVertex", "yVertex", "zVertex",
 ];
 
-fn nc_type_of(dtype: &netcrust::DataType) -> MpasResult<NcType> {
+pub(super) fn nc_type_of(dtype: &netcrust::DataType) -> MpasResult<NcType> {
     Ok(match dtype {
         netcrust::DataType::Char | netcrust::DataType::I8 | netcrust::DataType::U8 => NcType::Char,
         netcrust::DataType::I16 => NcType::Short,
@@ -94,7 +97,7 @@ fn nc_type_of(dtype: &netcrust::DataType) -> MpasResult<NcType> {
     })
 }
 
-fn attr_of(a: &netcrust::Attribute) -> Option<NcAttr> {
+pub(super) fn attr_of(a: &netcrust::Attribute) -> Option<NcAttr> {
     let value = match a.value() {
         netcrust::AttributeValue::Chars(s) => NcAttrValue::Text(s.clone()),
         netcrust::AttributeValue::Strings(v) if v.len() == 1 => NcAttrValue::Text(v[0].clone()),
@@ -136,10 +139,43 @@ pub fn write_init(
     provenance: &str,
     lineage: &crate::init::Lineage,
 ) -> MpasResult<EmitLedger> {
+    write_init_declaring(out_path, capsule_path, computed, &[], file_id, parent_chain, provenance, lineage)
+}
+
+/// [`write_init`] for a caller that DECLARES transported species: each name in
+/// `declared_species` that has a computed value and no capsule variable gets a
+/// `(Time, nCells, nVertLevels)` float32 variable, as the fixed suite species do.
+///
+/// THE BREAKAGE THIS PREVENTS (2026-11-09, an ERA5 1957-12-18T12 zoom globe on the ArWen suite
+/// with NSSL two-moment picked): the fixed list below knew the species of the suites of
+/// 2026-10-12 only, so the door's own `--scalar-names` for a microphysics chosen later (NSSL's
+/// qh qndrop qng qnh qni qnn qnr qns qvolg qvolh, P3's qib qir) met the "no variable for"
+/// refusal and no forecast with that scheme could start.  The refusal itself stays for every
+/// name nobody declared: a computed value with no variable is still never dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn write_init_declaring(
+    out_path: &Path,
+    capsule_path: &Path,
+    computed: BTreeMap<String, Computed>,
+    declared_species: &[String],
+    file_id: &str,
+    parent_chain: &[String],
+    provenance: &str,
+    lineage: &crate::init::Lineage,
+) -> MpasResult<EmitLedger> {
     let capsule = netcrust::File::open(capsule_path)?;
+    // The capsule's own classic layout and a plain handle on it: a carried variable is copied as
+    // the bytes the capsule stores (NcSlab::Copy), not decoded and re-encoded.  A capsule that is
+    // not classic NetCDF keeps the decode path.
+    let capsule_layout = netcdf_reader::NcFile::open(capsule_path).ok();
+    let capsule_bytes = std::fs::File::open(capsule_path)?;
 
     // Dimensions, in the capsule's own order, so dimids line up.
     let cap_dims = capsule.dimensions()?;
+    let cells = cap_dims.iter().find(|d| d.name() == "nCells").map(|d| d.len()).unwrap_or(0);
+    let soil_levels = match computed.get("tslb") {
+        Some(Computed::Floats(v)) if cells > 0 => Some(v.len()/cells), _ => None,
+    };
     let mut dims: Vec<NcDim> = Vec::with_capacity(cap_dims.len());
     let mut dimid_of: BTreeMap<String, usize> = BTreeMap::new();
     let mut record_len = 0u64;
@@ -149,7 +185,7 @@ pub fn write_init(
             record_len = d.len().max(1) as u64;
             dims.push(NcDim::record(d.name()));
         } else {
-            dims.push(NcDim::fixed(d.name(), d.len()));
+            dims.push(NcDim::fixed(d.name(), if d.name() == "nSoilLevels" {soil_levels.unwrap_or(d.len())} else {d.len()}));
         }
     }
     if record_len == 0 {
@@ -197,6 +233,8 @@ pub fn write_init(
             gattrs.push(NcAttr::text("file_id", file_id));
         } else if name == "parent_id" {
             gattrs.push(NcAttr::text("parent_id", parent_id.clone()));
+        } else if name == "config_nsoillevels" && soil_levels.is_some() {
+            gattrs.push(NcAttr {name: name.clone(), value: NcAttrValue::Ints(vec![soil_levels.unwrap() as i32])});
         } else if let Some(attr) = attr_of(&a) {
             gattrs.push(attr);
         } else {
@@ -225,7 +263,9 @@ pub fn write_init(
     if !seen.contains("parent_id") {
         gattrs.push(NcAttr::text("parent_id", parent_id.clone()));
     }
-    gattrs.push(NcAttr::text("gpuwm_provenance", provenance));
+    if !seen.contains("gpuwm_provenance") {
+        gattrs.push(NcAttr::text("gpuwm_provenance", provenance));
+    }
 
     // Variable definitions, in the capsule's order.
     let cap_vars = capsule.variables()?;
@@ -247,6 +287,62 @@ pub fn write_init(
         vars.push(NcVarDef::new(v.name(), ty, dimids).with_attrs(attrs));
     }
 
+    // MPAS: mpas_init_atm_core_interface.F:229-231;
+    // core_init_atmosphere/Registry.xml:1153-1173. Native file presence
+    // activates the pair even when the input stream has no aerosol slots.
+    let mut added_aerosols = Vec::new();
+    let has_computed_pair = computed.contains_key("nifa") && computed.contains_key("nwfa");
+    for (name, description) in [
+        ("nifa", "Gocart ice-friendly aerosol number concentration"),
+        ("nwfa", "Gocart water-friendly aerosol number concentration"),
+    ] {
+        if has_computed_pair && !cap_vars.iter().any(|v| v.name() == name) {
+            let dimensions: Vec<usize> = ["Time", "nCells", "nVertLevels"].iter()
+                .map(|name| dimid_of.get(*name).copied().ok_or_else(|| MpasError::Refusal(
+                    format!("Thompson aerosol output requires init dimension {name}"))))
+                .collect::<MpasResult<_>>()?;
+            let expected = dims[dimensions[1]].len as usize * dims[dimensions[2]].len as usize;
+            let Some(Computed::Floats(values)) = computed.get(name) else {
+                return Err(MpasError::Refusal(format!("native Thompson scalar {name} must be binary32")));
+            };
+            if values.len() != expected {
+                return Err(MpasError::Refusal(format!("Thompson scalar {name} has {} words, expected {expected}", values.len())));
+            }
+            vars.push(NcVarDef::new(name, NcType::Float, dimensions).with_attrs(vec![
+                NcAttr::text("units", "nb kg^{-1}"), NcAttr::text("long_name", description),
+            ]));
+            added_aerosols.push(name);
+        }
+    }
+
+    let present: BTreeSet<String> = cap_vars.iter().map(|v| v.name().to_string()).collect();
+    // Only the transported species a physics suite may add are created here;
+    // any other computed name without a capsule variable stays a stray and
+    // meets the "no variable for" refusal below, which the door keys on.
+    let admitted = ["qi","qs","qg","ni","nr","nc","nwfa","nifa","ng","volg"];
+    let extra: Vec<String> = computed.keys()
+        .filter(|name| !present.contains(*name) && !added_aerosols.contains(&name.as_str())
+            && (admitted.contains(&name.as_str()) || declared_species.contains(*name))).cloned().collect();
+    for name in &extra {
+        // A declared species lands as a level field or not at all: the wrong size would be
+        // written as a file that opens cleanly and reads another field's numbers.
+        if declared_species.contains(name) {
+            let expected: usize = ["nCells", "nVertLevels"].iter()
+                .map(|d| dimid_of.get(*d).map(|&i| dims[i].len as usize).unwrap_or(0)).product();
+            match computed.get(name) {
+                Some(Computed::Floats(values)) if values.len() == expected => {}
+                Some(Computed::Floats(values)) => return Err(MpasError::Refusal(format!(
+                    "declared species {name} has {} words, expected {expected} (nCells x nVertLevels)", values.len()))),
+                _ => return Err(MpasError::Refusal(format!("declared species {name} must be binary32"))),
+            }
+        }
+        let mut ids = vec![];
+        if let Some(&id) = dimid_of.get("Time") { ids.push(id); }
+        for dim in ["nCells", "nVertLevels"] {
+            ids.push(*dimid_of.get(dim).ok_or_else(|| MpasError::Refusal(format!("init lacks {dim}")))?);
+        }
+        vars.push(NcVarDef::new(name, NcType::Float, ids));
+    }
     let mut writer = NcClassicWriter::create(
         out_path,
         NcFormat::Data64,
@@ -262,7 +358,7 @@ pub fn write_init(
     // left at whatever the capsule held.  Refuse instead.
     {
         let present: BTreeSet<String> = cap_vars.iter().map(|v| v.name().to_string()).collect();
-        let stray: Vec<&String> = computed.keys().filter(|k| !present.contains(*k)).collect();
+        let stray: Vec<&String> = computed.keys().filter(|k| !present.contains(*k) && !extra.contains(*k) && !added_aerosols.contains(&k.as_str())).collect();
         if !stray.is_empty() {
             return Err(MpasError::Refusal(format!(
                 "this run computed {} value(s) the init file has no variable for: {:?}.  Writing                  the file anyway would silently drop them and leave the capsule's own numbers in                  their place",
@@ -278,6 +374,21 @@ pub fn write_init(
         ..Default::default()
     };
 
+    // Every slab's checks run here, in file order; the bytes are then
+    // produced (carried slabs read from the capsule), encoded and written on
+    // rayon workers, each at its own fixed offset in the file.
+    enum Source {
+        Computed,
+        Text(Vec<u8>),
+        CarriedInt,
+        CarriedFloat,
+        CarriedDouble,
+        /// A carried variable whose stored bytes are copied whole: the capsule offset of the
+        /// slab, its type and its value count (the writer refuses a count or type that is not
+        /// the init's own).
+        CarriedBytes(u64, NcType, u64),
+    }
+    let mut jobs: Vec<(String, Option<u64>, Source)> = Vec::with_capacity(cap_vars.len());
     for v in &cap_vars {
         let name = v.name().to_string();
         let is_record = v
@@ -285,15 +396,14 @@ pub fn write_init(
             .first()
             .map(|d| d.is_unlimited())
             .unwrap_or(false);
+        let record = if is_record { Some(0) } else { None };
 
         if let Some(value) = computed.get(&name) {
-            // One slab: the product of every dimension except a leading
-            // record axis.
             let expected: usize = v
                 .dimensions()
                 .iter()
                 .skip(usize::from(is_record))
-                .map(|d| d.len().max(1))
+                .map(|d| if d.name() == "nSoilLevels" {soil_levels.unwrap_or(d.len())} else {d.len().max(1)})
                 .product();
             if !matches!(value, Computed::Text(_)) && value.len() != expected {
                 return Err(MpasError::Refusal(format!(
@@ -303,16 +413,8 @@ pub fn write_init(
                     value.len()
                 )));
             }
-            let text_bytes;
-            let data = match value {
-                Computed::Floats(f) => NcData::Floats(f),
-                Computed::Ints(i) => NcData::Ints(i),
+            let source = match value {
                 Computed::Text(t) => {
-                    // A char slab is a fixed-width field: MPAS writes a
-                    // 19-character stamp into a 64-character StrLen and leaves
-                    // the rest blank.  Pad to the declared width here, and
-                    // refuse a label too long to fit rather than truncate one
-                    // into a different, still-readable value.
                     if t.len() > expected {
                         return Err(MpasError::Refusal(format!(
                             "computed {name} is {} character(s); the file's field is {expected}. \
@@ -322,87 +424,45 @@ pub fn write_init(
                     }
                     let mut bytes = t.as_bytes().to_vec();
                     bytes.resize(expected, b' ');
-                    text_bytes = bytes;
-                    NcData::Chars(&text_bytes)
+                    Source::Text(bytes)
                 }
+                _ => Source::Computed,
             };
-            if is_record {
-                writer.put_record(&name, 0, data)
-            } else {
-                writer.put(&name, data)
-            }
-            .map_err(|e| MpasError::Refusal(format!("cannot write {name}: {e}")))?;
+            jobs.push((name.clone(), record, source));
             ledger.computed.push(name);
             continue;
         }
 
-        // Carried straight through from the capsule.
         let ty = nc_type_of(v.dtype())?;
-        match ty {
+        let source = match ty {
             NcType::Char => {
-                // The three char variables in an MPAS init are identity
-                // labels the caller owns: the valid time, twice, and the
-                // land-use table name.  Carrying one out of the capsule would
-                // stamp this file with the capsule's identity instead of its
-                // own — a file dated to somebody else's cycle that opens and
-                // reads perfectly — so an unsupplied one refuses.
                 return Err(MpasError::Refusal(format!(
                     "char variable {name} was not supplied by the caller.  Char variables in an \
                      MPAS init are identity labels; copying one from the capsule would date this \
                      file to the capsule's cycle"
                 )));
             }
-            NcType::Int => {
-                let values: Vec<i32> = capsule
-                    .read_array_f64(&name)?
-                    .into_values()
-                    .into_iter()
-                    .map(|v| v.round() as i32)
-                    .collect();
-                if is_record {
-                    writer.put_record(&name, 0, NcData::Ints(&values))
-                } else {
-                    writer.put(&name, NcData::Ints(&values))
+            NcType::Int | NcType::Float
+            | NcType::Double if ty != NcType::Double || COORDINATE_ARRAYS.contains(&name.as_str()) =>
+            {
+                // The whole of a fixed variable, or the one record of a record variable; any other
+                // record count keeps the decode path and the slab-length refusal it meets.
+                let elems: u64 = v
+                    .dimensions()
+                    .iter()
+                    .skip(usize::from(is_record))
+                    .map(|d| d.len() as u64)
+                    .product();
+                match capsule_layout.as_ref().and_then(|file| file.classic_extent(&name)) {
+                    Some(extent) if extent.is_record == is_record && (!is_record || extent.numrecs == 1) => {
+                        Source::CarriedBytes(extent.offset, ty, elems)
+                    }
+                    _ => match ty {
+                        NcType::Int => Source::CarriedInt,
+                        NcType::Float => Source::CarriedFloat,
+                        _ => Source::CarriedDouble,
+                    },
                 }
-                .map_err(|e| MpasError::Refusal(format!("cannot write {name}: {e}")))?;
-            }
-            NcType::Float => {
-                let values: Vec<f32> = capsule
-                    .read_array_f64(&name)?
-                    .into_values()
-                    .into_iter()
-                    .map(|v| v as f32)
-                    .collect();
-                if is_record {
-                    writer.put_record(&name, 0, NcData::Floats(&values))
-                } else {
-                    writer.put(&name, NcData::Floats(&values))
-                }
-                .map_err(|e| MpasError::Refusal(format!("cannot write {name}: {e}")))?;
-            }
-            // A Double is carried ONLY where a Double is the mesh's own
-            // representation, which is the fifteen coordinate arrays of a
-            // static built for a mesh with no native MPAS-A counterpart (see
-            // `staticfile::coordframe`).  Copying such an array as f32 would
-            // put the 0.5 m coordinate quantum back into the init file the
-            // dycore actually runs, which is the whole of what the binary64
-            // representation exists to remove.  A binary32 static reaches the
-            // `NcType::Float` arm above and its bytes do not move.
-            //
-            // Everywhere ELSE a Double still refuses by type name, and that
-            // refusal is what disciplines the native-free init door to
-            // pre-declare its whole vertical contract as float32 zero slots
-            // (`tests/init_capsule_abi.rs`).  Widening it to every variable
-            // would let a met-state slot arrive as a Double and be copied,
-            // which is the thing that gate exists to stop.
-            NcType::Double if COORDINATE_ARRAYS.contains(&name.as_str()) => {
-                let values: Vec<f64> = capsule.read_array_f64(&name)?.into_values();
-                if is_record {
-                    writer.put_record(&name, 0, NcData::Doubles(&values))
-                } else {
-                    writer.put(&name, NcData::Doubles(&values))
-                }
-                .map_err(|e| MpasError::Refusal(format!("cannot write {name}: {e}")))?;
             }
             other => {
                 return Err(MpasError::Refusal(format!(
@@ -413,14 +473,97 @@ pub fn write_init(
                      -- is pre-declared as a float32 zero slot by the door that mints the capsule"
                 )))
             }
-        }
+        };
+        jobs.push((name.clone(), record, source));
         ledger.carried.push(name);
     }
+    {
+        let failure: std::sync::Mutex<Option<MpasError>> = std::sync::Mutex::new(None);
+        let keys: Vec<(&str, Option<u64>)> =
+            jobs.iter().map(|(name, record, _)| (name.as_str(), *record)).collect();
+        // A wave owns at most 512 MiB of estimated carried/encoded scratch,
+        // except a single larger field. That field still decodes/encodes on
+        // Rayon workers. Previously all large fields could allocate together.
+        // A copied slab holds no scratch: the kernel moves its bytes.
+        let mut batches = Vec::new();
+        let mut start = 0;
+        let mut bytes = 0usize;
+        for (i, variable) in cap_vars.iter().enumerate() {
+            let words = variable.dimensions().iter().map(|d| d.len().max(1)).product::<usize>();
+            let cost = if matches!(jobs[i].2, Source::CarriedBytes(..)) { 0 } else { words.saturating_mul(32) };
+            if i > start && bytes.saturating_add(cost) > (512 << 20) {
+                batches.push(start..i);
+                start = i;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(cost);
+        }
+        if start < jobs.len() { batches.push(start..jobs.len()); }
+        let written = (|| -> Result<(), RwStoreError> {
+            for batch in batches {
+                let first = batch.start;
+                writer.put_parallel(&keys[batch], |offset| {
+                    let (name, _, source) = &jobs[first + offset];
+                    let carried = || -> Result<Vec<f64>, RwStoreError> {
+                        match super::capsule::read_f64_par(&capsule, name) {
+                            Ok(values) => Ok(values),
+                            Err(e) => {
+                                failure.lock().unwrap().get_or_insert(MpasError::from(e));
+                                Err(RwStoreError::Format(format!("cannot read {name} from the capsule")))
+                            }
+                        }
+                    };
+                    Ok(match source {
+                        Source::Computed => match &computed[name] {
+                            Computed::Floats(f) => NcSlab::Borrowed(NcData::Floats(f)),
+                            Computed::Ints(v) => NcSlab::Borrowed(NcData::Ints(v)),
+                            Computed::Text(_) => unreachable!("text is carried as Source::Text"),
+                        },
+                        Source::Text(bytes) => NcSlab::Borrowed(NcData::Chars(bytes)),
+                        Source::CarriedInt => NcSlab::Owned(NcOwned::Ints(
+                            carried()?.into_par_iter().map(|v| v.round() as i32).collect(),
+                        )),
+                        Source::CarriedFloat => NcSlab::Owned(NcOwned::Floats(
+                            carried()?.into_par_iter().map(|v| v as f32).collect(),
+                        )),
+                        Source::CarriedDouble => NcSlab::Owned(NcOwned::Doubles(carried()?)),
+                        Source::CarriedBytes(offset, ty, elems) => NcSlab::Copy(NcCopy {
+                            file: &capsule_bytes,
+                            offset: *offset,
+                            ty: *ty,
+                            elems: *elems,
+                        }),
+                    })
+                })?;
+            }
+            Ok(())
+        })();
+        if let Some(e) = failure.into_inner().unwrap() {
+            return Err(e);
+        }
+        written.map_err(|e| MpasError::Refusal(format!("cannot write the init variables: {e}")))?;
+    }
 
+    for name in added_aerosols {
+        let Some(Computed::Floats(values)) = computed.get(name) else { unreachable!() };
+        writer.put_record(name, 0, NcData::Floats(values))
+            .map_err(|e| MpasError::Refusal(format!("cannot write native Thompson scalar {name}: {e}")))?;
+        ledger.computed.push(name.to_string());
+    }
+
+    for name in extra {
+        let Computed::Floats(values) = &computed[&name] else { return Err(MpasError::Refusal("added species must be float32".into())); };
+        let levels = cap_dims.iter().find(|d| d.name()=="nVertLevels").unwrap().len();
+        if values.len()!=cells*levels || values.iter().any(|x| !x.is_finite() || *x<0.) {
+            return Err(MpasError::Refusal(format!("added species {name} is invalid or has a wrong shape")));
+        }
+        if dimid_of.contains_key("Time") { writer.put_record(&name,0,NcData::Floats(values)) }
+        else { writer.put(&name,NcData::Floats(values)) }.map_err(|e| MpasError::Refusal(e.to_string()))?;
+        ledger.computed.push(name);
+    }
     ledger.bytes = writer.file_len();
-    writer
-        .finish()
-        .map_err(|e| MpasError::Refusal(format!("cannot finish {}: {e}", out_path.display())))?;
+    writer.finish()
+    .map_err(|e| MpasError::Refusal(format!("cannot finish {}: {e}", out_path.display())))?;
     Ok(ledger)
 }
 

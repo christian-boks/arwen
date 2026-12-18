@@ -34,10 +34,12 @@ declared one.
 | Thompson | 8 | wrf-matched-run (historical) | one matched 6 h four-domain comparison against WRF v4.6.1 to 500 m on 2026-07-28, with legacy RRTMG and unequal initial states (t=0 FAIL). Its tables do not measure later kernel changes or a different radiation tuple; no observation score. WRF tables are SHA-256-checked at load |
 | Milbrandt-Yau 2-moment | 9 | implemented-unverified | no oracle has been run; line-by-line transcription, column smoke with water budget closing to 1.3e-4 relative or better on three seeding layouts, plus a mutation control; graupel and hail separate categories, all twelve moments transported |
 | Morrison 2-moment | 10 | implemented-unverified | 28-column oracle vs unmodified WRF `MP_MORR_TWO_MOMENT`: theta within 154 ULP; hydrometeor fields cross branch points and are not bitwise |
-| WDM6 | 16 | implemented-unverified | no oracle comparison has been run; column smoke only. WDM5 (14) and WDM7 (26) refused by name |
+| WDM5 double-moment warm rain | 14 | implemented-unverified | Stock WRF 4.6.1 diagnostic fixture: 60,260 words, zero differences under strict numerics. Real-input replay and forecast qualification are separate gates. [Conformance notes](../wdm5_oracle_known_deltas.md) |
+| WDM6 | 16 | implemented-unverified | no oracle comparison has been run; column smoke only. |
+| WDM7 warm rain with hail | 26 | implemented-unverified | Separate CUDA unit with hail mass and accumulators. Stock WRF diagnostic fixture: 91,080 words, zero differences under strict numerics. [Conformance notes](../wdm7_oracle_known_deltas.md) |
 | NSSL 2-moment | 18 | wrf-matched-run-candidate (its default variant) / implemented-unverified (other variants) | full CUDA port with fused-process oracles and a 500 m WRF comparison accepted by the project, with no published receipt linked here; explicitly not the default and not an observation-validation result |
 | Thompson aerosol-aware | 28 | implemented-unverified | 22 WRF column fixtures, 23 quantities each, flat 2.0e-6 relative and 2.0e-4 dB gate: 18 clear the flat gate, 3 miss it field by field, and 1 clears only under one named allowance. These are component comparisons, not successful forecast-scale gates [docs/public/PHYSICS.md:186, 396-414; tests/test_thompson_aerosol_adapter.py] |
-| P3 one-category | 50 | implemented-unverified | twelve-fixture oracle vs unmodified WRF `module_mp_p3.F` (v4.5.2, -O0 -ffp-contract=off): 4/12 bit-identical, five more within 2-7 ULP, F12 at 829 ULP; the two long mixed-phase cases bifurcate after the first steps, a measured property of the system, not the port; runs on the card by default (`p3_backend` = cuda/fused/reference, device arms byte-identical to each other); open: a 1-6 ULP CUDA-specific `qib` residual and F09; no matched WRF forecast run, no obs comparison |
+| P3 one-category | 50 | implemented-unverified | column oracle vs unmodified WRF 4.6.1 `module_mp_p3.F` (v4.5.2, -O0 -ffp-contract=off, correctly rounded tgammaf/log10f): 0 ULP on all 22 fields, every step, 78 columns in nine regimes plus the thirteen older fixtures, every device arm, default and strict builds alike (tools/p3_wrf461_oracle); two declared WRF-defect divergences, not copied (WRF's first-call 0/0 in sup/supi; WRF's float32 overflow to NaN in immersion freezing on a real-forecast column); runs on the card by default (`p3_backend` = cuda/fused/reference, device arms byte-identical to each other); no matched WRF forecast run, no obs comparison |
 
 P3 facts a modeller needs: an mp=50 run has no `QSNOW`, no `QGRAUP`, and no
 `GRAUPELNC` accumulator; they are not zero, they do not exist. Its inventory is
@@ -63,7 +65,7 @@ domain build and on every microphysics step, ahead of the nested boundary ring
 | scheme | WRF id | maturity | evidence |
 |---|---|---|---|
 | YSU | 1 | implemented-unverified | 24-column oracle vs unmodified `bl_ysu.F90`: theta tendency 1 ULP, exchange coefficients 7 ULP, PBLH 1 ULP; momentum/moisture tendencies 4.2e-8 m/s2 and 3.1e-11 kg/kg/s (near-total cancellations); part of the option set used in the historical matched WRF case alongside Thompson; its own maturity remains implemented-unverified |
-| MYJ (Mellor-Yamada-Janjic 2.5) | 2 | implemented-unverified | float32 CPU authority transcribed from byte-frozen source; no oracle comparison run. TKE cold-starts at WRF's `epsq2 = 0.2`, not zero. Declared divergence: interface heights carried above ground rather than above sea level, cancelling to within 69 ULP in float32 over 4.4 km terrain, `KPBL` unchanged. Selectable only as the 2/2 pair with Eta similarity |
+| MYJ (Mellor-Yamada-Janjic 2.5) | 2 | implemented-unverified | CUDA kernel bit-identical to WRF v4.6.1's MYJPBL on a 176-column gfortran oracle (every output, strict build; default arithmetic differs only in condensate tendencies, by less than 1.2e-38, from subnormal flushing). Interface heights start at the terrain height as in WRF. TKE cold-starts at WRF's `epsq2 = 0.2`, not zero. Selectable only as the 2/2 pair with Eta similarity |
 | MYNN (EDMF) | 5 | implemented-unverified | assembled driver bitwise on the warm step vs unmodified `module_bl_mynn.F`; 300-step coupled forecast gate |
 | Shin-Hong (scale-aware) | 11 | implemented-unverified | float32 CPU authority reproduces every output field of both `ctopo` arms at max ULP 0 over 30 cases x 6 grid spacings x 40 levels; CUDA kernel bitwise against WRF except flushed subnormal tendencies; resolved/subgrid partition scored across a 3200-100 m ladder against pre-registered Honnert (2011) envelope bands, every gated rung inside, 100 m LES anchor held |
 | SASE | 900 (ArWen-only) | implemented-unverified, permanently | see section 3.8 |
@@ -85,6 +87,80 @@ genuine WRF-inherited pairing rule: the MYNN surface layer requires the PBL slot
 be MYNN or off, WRF v4.6.1's own restriction, with the refusal naming the Fortran
 lines [docs/public/PHYSICS.md:940-952].
 
+### Column arithmetic options for SA-TKE-EDMF and GFS SAS (experimental, opt-in)
+
+Two `RunConfig` settings choose the arithmetic of the CCPP SA-TKE-EDMF column
+(`bl_pbl_physics = 901`) and of the GFS SAS column (`cu_physics = 94`):
+
+| setting | values | default | what `"single"` changes |
+|---|---|---|---|
+| `satmedmf_precision` | `"double"`, `"single"` | `"double"` | the column's state, workspace and saturation table in binary32; `exp`, `log` and `pow` from CUDA's fast intrinsics; FMA contraction; the humidity recovery after the column kept in binary64 (`gpuwm/core/satmedmf_fast.py`) |
+| `gfs_sas_precision` | `"double"`, `"single"` | `"double"` | the `kind_phys` arithmetic in binary32 (`SAS_FAST_F32` in `gpuwm/core/kernels/gfs_sas.cu`), CUDA's fast `exp` and `pow`, the funcphys tables in binary32 |
+
+`"double"` is the binary64 column every release has run, the only one strict
+numerics runs. `"single"` is faster and changes the forecast's values; it has
+not been compared against observations, and strict numerics refuses it. Each
+setting is refused unless its scheme is selected. In gpuwm-hex they are
+`--physics satmedmf_precision=single` and `--physics gfs_sas_precision=single`
+on a suite that runs the scheme (`tempo_edmf`). The developer words
+`GPUWM_SATMEDMF_FAST_FLOAT=1` and `GPUWM_SAS_FAST_FLOAT=1` select `"single"` for
+a run that names nothing.
+
+### TEMPO arithmetic (experimental, opt-in)
+
+`tempo_precision` chooses the arithmetic of TEMPO (`mp_physics = 900`), both
+generations:
+
+| value | v3.2.5 | v3.0.3 |
+|---|---|---|
+| `"auto"` (default) | single precision in fast numerics (`gpuwm/core/tempo_fast.py`), double in strict | double precision |
+| `"mixed"` | the mixed column below | the mixed column below |
+
+The mixed column (`gpuwm/core/tempo_mixed.py`) keeps the column state, the
+work area, the tendencies, the lookup tables and the process rates in single
+precision with CUDA's fast `exp`, `log` and `pow`, as the single-precision
+column does, and computes in double precision the saturation mixing ratios,
+the condensation Newton balance, the snow moments, the incomplete gamma
+functions, Koop nucleation, the Berry-Reinhardt autoconversion difference,
+the radar reflectivity, freezing rain and the surface precipitation totals.
+It is a source transform of the same TEMPO headers, so the closed limiters
+(`tempo_rain_snow_limiter`), the closed sedimentation, cloud fallout booked
+as rain and the absent droplet-number arrays when `aerosolaware` is off are
+in it. It changes the forecast's values and has not been compared against
+observations; strict numerics refuses it, and it is refused unless TEMPO is
+the microphysics. Through the column-suite seam it is the generation
+selector `tempo_precision` (in gpuwm-hex, `--physics tempo_precision=mixed` on
+`tempo_edmf`); the developer word `GPUWM_TEMPO_MIXED_PRECISION=1`
+selects `"mixed"` for a run that names nothing.
+
+### Mass and ice number (3.0.16)
+
+Two fixes are on by default in fast numerics at ArWen's own doors. Strict numerics and `GPUWM_WRF_EXACT=1` run the
+schemes as WRF and NCAR wrote them. The regional adjoint records the closed Thompson limiter a forecast runs and
+differentiates it (docs/adjoint.md); TEMPO's ice-number fix has no derivative and stays off under its tape.
+
+- **Closed mass limiting in Thompson** (`mp_physics` 8, 28 and 38; `gpuwm/core/thompson_closed.py`). WRF bounds each
+  collection rate on its own, so a call can put more graupel into a cell than it took from rain and snow. Each source
+  network now bounds all of its sinks together, and the new mixing ratios are the old ones plus exactly what the scaled
+  processes moved. On a 3 km convective case (19 May 2025 18Z, 192 x 160 x 49, 2 h) the most water one call
+  created in a column fell from 0.87 to 0.00006 kg m-2 with scheme 28 and from 0.72 to 0.00003 with 8.
+  It also books one heat WRF leaves out: at or above 0 C, cloud water collected by snow or graupel joins the frozen
+  mass, and its heat of fusion (334,000 J per kg) now goes to the air.
+  `GPUWM_THOMPSON_CLOSED=0` keeps WRF's limiter. TEMPO has had a closed limiter since 3.0.6
+  (`tempo_rain_snow_limiter`).
+- **A number for ice the transport left without one** (TEMPO, `mp_physics = 900`;
+  `gpuwm.core.microphysics.renumber_transported_ice`). The positive-definite transport can cut the ice number of a cell
+  to zero and leave its mass, and TEMPO sizes such ice at 5 microns. It takes `make_IceNumber` instead, WRF's own
+  cold-start relation, before TEMPO runs. On a 3 km winter stratus case (10 Dec 2025 14Z, 4 h) the domain's
+  cloud-ice path after 30 minutes was 0.220 kg m-2 without it and 0.0029 with it, from 0.0024 at the start; on the
+  convective case the cloud ice warmer than -15 C after 2 h fell from 0.0032 to 0.00006 kg m-2. It is the in-run half
+  of correct-mode finding HN1 and follows `hydrometeor_handover_numbers`.
+
+`GPUWM_MICRO_W30=1` (experimental, opt-in, off by default; `gpuwm/core/micro_w30.py`) runs TEMPO v3.2.5 and classic
+Thompson with a rewritten sedimentation and, in TEMPO, coupled limiting of every process's mass and number and one
+density for the whole call. It changes the forecast's values and has not been compared against observations; strict
+numerics and `tempo_profile = "gfs_v17"` refuse it, and schemes 28 and 38 do not read it.
+
 ## 3.4 Surface layer (`sf_sfclay_physics`)
 
 [docs/public/PHYSICS.md:975-982]
@@ -96,8 +172,10 @@ lines [docs/public/PHYSICS.md:940-952].
   `UZ0`/`VZ0` and no `MOL`/`ZOL`/`PSIM`/`PSIH`, which is why it is admitted only as
   the 2/2 pair with MYJ. `isftcflx`/`iz0tlnd` are refused: WRF passes them in and
   never reads them (CZIL hard-coded 0.1). No oracle comparison run.
-- MYNN (5), implemented-unverified: column solver oracle-matched over land and
-  water (max relative error 4.3e-7); `isftcflx` 0-3 ported.
+- MYNN (5), implemented-unverified: bitwise WRF v4.6.1 at column level. Over a
+  110-column oracle, 11 option sets (3 with SPP) and 2-3 steps, all 35 outputs equal the
+  unmodified `SFCLAY1D_mynn` word for word, under the strict build and default
+  arithmetic; `isftcflx` 0-3 ported. No matched WRF forecast yet.
 
 ## 3.5 Land surface (`sf_surface_physics`)
 
@@ -105,14 +183,26 @@ lines [docs/public/PHYSICS.md:940-952].
 
 | scheme | WRF id | maturity | evidence |
 |---|---|---|---|
-| Noah (4-layer) | 2 | implemented-unverified | 42-column oracle vs unmodified `module_sf_noahdrv.F`: 7 of 31 outputs bit-identical including the whole TSLB profile; TSK within 2 ULP, HFX worst at 375 ULP; part of the option set used in the historical matched WRF case; its own maturity remains implemented-unverified |
+| Noah (4-layer) | 2 | implemented-unverified | 80-column oracle vs unmodified `module_sf_noahdrv.F` and `module_sf_sfcdiags.F`: under strict arithmetic (`GPUWM_WRF_EXACT=1`) every driver output and T2/TH2/Q2 0 ULP on all graded columns (sm_120); default arithmetic (FMA contraction, flushed subnormals) within the per-field maxima pinned in tests/test_noah_wrf461_parity.py (TSK 1 ULP, HFX 802 ULP); land ice (`SFLX_GLACIAL`, 14 columns of those fixtures plus 48 land-ice fixture columns) and sea ice 0 ULP on their own oracles in both; held out: one subnormal-CHS column where WRF reads an uninitialised variable, and the declared positive-Q2 bound; part of the option set used in the historical matched WRF case; its own maturity remains implemented-unverified |
 | RUC (9-level) | 3 | implemented-unverified | column family oracle-matched; full device residency measured at production width (0.47 s per call at 360,000 columns, snow-free) |
 | Noah-MP | 4 | implemented-unverified | `NOAHMP_SFLX` bitwise on all four whole-column fixtures; device slab path max ULP 0 vs the scalar authority at 360,000 columns; expert route pinned to the exact WRF Registry default option identity; cold start runs on the CUDA driver kernel by default, byte-identical across all 28 state carriers (host-vs-device timing in the commit receipt), `GPUWM_NOAHMP_HOST_COLD_START` the named escape [commit f4889208f] |
 
-Divergences stated on the page: Noah's glacial land-ice column (`SFLX_GLACIAL`) is
-not ported, so a domain with land-ice points must not use Noah; frozen-ground
-infiltration on simultaneously-frozen-and-melting columns differs through CUDA vs
-glibc `expf`/`powf` (water redistributed, not lost). Noah-MP refuses glacier columns
+Noah-MP's land solve runs as one CUDA graph per domain (and per rank of a split run), captured
+on its second call and replayed after (since 3.0.12). History and checkpoint bytes are those of
+the eager solve in default and strict numerics, at a fixed or adaptive time step, so strict
+numerics keeps it on. The graph takes a grid of up to 262,144 columns in one chunk (the eager
+solve launches `GPUWM_NOAHMP_SLAB_CHUNK` columns at a time, 65,536 by default) and keeps that
+chunk's working set on the card between calls, which the memory preflight prices at 8,192 bytes per
+column (the pool held 3,121 to 6,453 bytes per column over the grids measured). `GPUWM_NOAHMP_CUDA_GRAPH=0` runs every call eagerly; any value other than
+`0`/`1` (or `false`/`true`, `off`/`on`, `no`/`yes`) is refused by name. Snow papers albedo
+(`opt_alb = 3`), crops, irrigation, wetlands, `opt_scf = 2` and urban runs keep the eager solve.
+
+Divergences stated on the page: Noah's land-ice columns run `SFLX_GLACIAL` as in WRF
+(since 2.9.0; word for word with WRF v4.6.1 on the land-ice oracle columns since 2.9.1);
+frozen-ground
+infiltration on simultaneously-frozen-and-melting columns differs from WRF in default
+arithmetic (SFCRUNOFF up to 505 ULP; water redistributed, not lost) and is WRF's word
+under `GPUWM_WRF_EXACT=1`. Noah-MP refuses glacier columns
 during post-static initialization rather than silently skipping; sea ice takes WRF's
 own skip. RUC does not reproduce WRF's uninitialized-`ilnb` read on thin snow (a
 real WRF defect in which the answer depends on grid traversal order); ArWen passes
@@ -125,10 +215,10 @@ the defined one-layer answer and documents the divergence (D11)
 
 | option | selection | maturity | note |
 |---|---|---|---|
-| RTE+RRTMGP | 4/4 (default) | supported | the default modern k-distribution path; substitution token recorded in every config it touches |
+| RTE+RRTMGP | 4/4 (default) | supported | the default modern k-distribution path; substitution token recorded in every config it touches. WRF has no RTE+RRTMGP (its option 4 is RRTMG), so the referee is the upstream RTE+RRTMGP Fortran at the commit WOOF transcribes (fa107a1, single precision, gfortran): gas optics, Planck sources, cloud optics, McICA-masked increment, delta scaling and both solvers' broadband fluxes are bit for bit equal on 584 oracle columns, except at three table edges where the upstream code reads the wrong table node (a layer at exactly 355 K, eta exactly 1); WOOF reads the right one (tools/rrtmgp_rte_upstream_oracle) |
 | legacy RRTMG | 4/4 + `ra_rrtmg_variant = "rrtmg_legacy"` | page's own term "verification tier" (not registry vocabulary) | line transcription of WRF v4.6.1 option 4/4; batched LW/SW engines bit-identical (max ULP 0) to the port oracle over the full fixture decks; McICA generators match every stored WRF Fortran mask; used for all matched-run comparisons |
 | Dudhia SW (LW off) | 0/1 | supported | certified-slice shortwave |
-| WRF RRTM + Dudhia | 1/1 | implemented-unverified | line transcription; column smoke of the shipped seams only, no oracle comparison against the Fortran |
+| WRF RRTM + Dudhia | 1/1 | implemented-unverified | RRTM longwave equals the unmodified WRF v4.6.1 Fortran word for word (0 ULP) on a 79-column oracle, every output and intermediate (tests/test_rrtm_lw_wrf461_parity.py); no matched forecast run; the Dudhia half is graded on its own |
 
 The two 4/4 paths are firewalled: a restart written under one refuses to resume
 under the other, and the RTE+RRTMGP path is byte-unchanged by the legacy port's
@@ -249,7 +339,7 @@ transfer varies on cloud timescales, not grid scales, so nothing about halving d
 makes a shorter radiation interval more correct; WRF's own namelist guidance says to
 set `radt` once for the coarsest domain and use the same value for every nest. The
 wizard's `radt_ladder_minutes` returns the root's `radt` for every domain
-[gpuwm/domain_wizard.py:2210-2242]. The rule it replaced, `radt = max(1.0, dx_km)`
+[gpuwm/domain_wizard.py:2526-2558]. The rule it replaced, `radt = max(1.0, dx_km)`
 per nest (shipped in v2.4.1), was wrong in both directions: under the 12-minute
 suites a 12-3-1-0.5 ladder emitted 12/3/1/1, radiation once a simulated minute on
 both sub-km rungs, and the floor flattened the bottom of the ladder (1 km and 500 m

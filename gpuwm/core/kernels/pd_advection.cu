@@ -62,6 +62,10 @@
 // map scale factor").  has_msf == 0 keeps the original expressions
 // verbatim (bitwise Phase 2, regression-pinned).
 
+#ifndef GPUWM_HORDER
+#define GPUWM_HORDER 5
+#endif
+
 // Periodic indices retain the original normalization in the exact build.
 __device__ __forceinline__
 int pd_periodic(int index, int extent)
@@ -81,6 +85,17 @@ __device__ __forceinline__
 real pd_flux5(real qm3, real qm2, real qm1, real q0, real qp1, real qp2,
               real vel)
 {
+#if GPUWM_HORDER == 2
+    return 0.5f*vel*(q0+qm1);
+#elif GPUWM_HORDER == 3
+    real center=0.5833333134651184f*(q0+qm1)-0.0833333358168602f*(qp1+qm2);
+    real dissipation=copysignf(1.0f,vel)*0.0833333358168602f*((qp1-qm2)-3.0f*(q0-qm1));
+    return vel*(center+dissipation);
+#elif GPUWM_HORDER == 4
+    return vel*(0.5833333134651184f*(q0+qm1)-0.0833333358168602f*(qp1+qm2));
+#elif GPUWM_HORDER == 6
+    return vel*(0.6166666746139526f*(q0+qm1)-0.13333334028720856f*(qp1+qm2)+0.01666666753590107f*(qp2+qm3));
+#else
 #if GPUWM_WRF_EXACT_C_ADVECTION
     real center = 0.6166666746139526f * (q0 + qm1)
                 - 0.13333334028720856f * (qp1 + qm2)
@@ -92,6 +107,7 @@ real pd_flux5(real qm3, real qm2, real qm1, real q0, real qp1, real qp2,
     return __fdiv_rn((vel * (37.0f * (q0 + qm1) - 8.0f * (qp1 + qm2) + (qp2 + qm3))
             - fabsf(vel) * (10.0f * (q0 - qm1) - 5.0f * (qp1 - qm2)
                             + (qp2 - qm3))), 60.0f);
+#endif
 #endif
 }
 
@@ -136,6 +152,9 @@ real pd_flux5v(real qm3, real qm2, real qm1, real q0, real qp1, real qp2,
 __device__ __forceinline__
 real pd_flux3h(real qm2, real qm1, real q0, real qp1, real vel)
 {
+#if GPUWM_HORDER == 4 || GPUWM_HORDER == 6
+    return vel*(0.5833333134651184f*(q0+qm1)-0.0833333358168602f*(qp1+qm2));
+#else
 #if GPUWM_WRF_EXACT_C_ADVECTION
     real center = 0.5833333134651184f * (q0 + qm1)
                 - 0.0833333358168602f * (qp1 + qm2);
@@ -145,6 +164,7 @@ real pd_flux3h(real qm2, real qm1, real q0, real qp1, real vel)
 #else
     return __fdiv_rn((vel * (7.0f * (q0 + qm1) - (qp1 + qm2))
             - fabsf(vel) * (3.0f * (q0 - qm1) - (qp1 - qm2))), 12.0f);
+#endif
 #endif
 }
 
@@ -161,9 +181,21 @@ real pd_zface_half(const real* q, real vel, int kf, int j, int i,
                    const real* fnm, const real* fnp, int vorder)
 {
     if (kf == 0 || kf == nz) return 0.0f;
-    if (kf == 1 || kf == nz - 1)
+    if (vorder == 2 || kf == 1 || kf == nz - 1)
         return vel * (fnm[kf] * q[I3S(kf, j, i, ny, nxs)]
                       + fnp[kf] * q[I3S(kf - 1, j, i, ny, nxs)]);
+    if (vorder == 6 && kf >= 3 && kf <= nz - 3)
+        return vel * (0.6166666746139526f *
+                          (q[I3S(kf,j,i,ny,nxs)] + q[I3S(kf-1,j,i,ny,nxs)])
+                      - 0.13333334028720856f *
+                          (q[I3S(kf+1,j,i,ny,nxs)] + q[I3S(kf-2,j,i,ny,nxs)])
+                      + 0.01666666753590107f *
+                          (q[I3S(kf+2,j,i,ny,nxs)] + q[I3S(kf-3,j,i,ny,nxs)]));
+    if (vorder == 4 || vorder == 6)
+        return vel * (0.5833333134651184f *
+                          (q[I3S(kf,j,i,ny,nxs)] + q[I3S(kf-1,j,i,ny,nxs)])
+                      - 0.0833333358168602f *
+                          (q[I3S(kf+1,j,i,ny,nxs)] + q[I3S(kf-2,j,i,ny,nxs)]));
     if (vorder == 5 && kf >= 3 && kf <= nz - 3)
         return pd_flux5v(q[I3S(kf - 3, j, i, ny, nxs)],
                          q[I3S(kf - 2, j, i, ny, nxs)],
@@ -244,14 +276,14 @@ dxp = dx * 2.0f / (msft[(size_t)j * nx + i]
 #if GPUWM_WRF_EXACT_C_ADVECTION
             // The western second-order face divides the velocity by its
             // face mass before constructing its Courant number in WRF.
-            if (i == 1) cr = __fdiv_rn(__fdiv_rn(vel, muf) * dt, dxp);
+            if (i == 1 && GPUWM_HORDER != 2) cr = __fdiv_rn(__fdiv_rn(vel, muf) * dt, dxp);
 #endif
             real fl = muf * (dxp / dt)
                     * flux_upwind(q0[IDX3(k, j, i - 1)],
                                   q0[IDX3(k, j, i)], cr);
             int d = min(i, nx - i);
             real fh;
-            if (d == 1)                           // 2nd order at the edge
+            if (d == 1 || GPUWM_HORDER == 2)                           // 2nd order at the edge
                 fh = 0.5f * vel * (q[IDX3(k, j, i)] + q[IDX3(k, j, i - 1)]);
             else if (d == 2)                      // 3rd order one face in
                 fh = pd_flux3h(q[IDX3(k, j, i - 2)], q[IDX3(k, j, i - 1)],
@@ -322,7 +354,7 @@ dyp = dy * 2.0f / (msft[(size_t)j * nx + i]
                                   q0[IDX3(k, j, i)], cr);
             int d = min(j, ny - j);
             real fh;
-            if (d == 1)
+            if (d == 1 || GPUWM_HORDER == 2)
                 fh = 0.5f * vel * (q[IDX3(k, j, i)] + q[IDX3(k, j - 1, i)]);
             else if (d == 2)
                 fh = pd_flux3h(q[IDX3(k, j - 2, i)], q[IDX3(k, j - 1, i)],
@@ -612,3 +644,124 @@ void pd_renorm_apply(const real* __restrict__ q0,      // (nz, ny, nx)
     tend_out[IDX3(k, j, i)] += t;
 #endif
 }
+
+
+#if !GPUWM_WRF_EXACT_C_ADVECTION
+// ---------------------------------------------------------------------------
+// Kernel 2, in two passes.  pd_renorm_apply evaluates pd_scale for its own
+// cell and again, on demand, for up to five face donors (the x pair is
+// shared through the warp, the y and z donors are recomputed), so most cells
+// form their scale several times.  pd_scale_field stores each cell's scale
+// once and pd_renorm_apply_scaled is pd_renorm_apply's default-numerics body
+// with every PD_SCALE(k, j, i) read from that field: pd_scale is a pure
+// function of the fluxes, so the field holds the word each call would return
+// and the applied tendency is the same word.  The strict advection build
+// keeps pd_renorm_apply.
+// ---------------------------------------------------------------------------
+extern "C" __global__
+void pd_scale_field(const real* __restrict__ q0,
+                    const real* __restrict__ mu_old,
+                    const real* __restrict__ fxl,
+                    const real* __restrict__ fxc,
+                    const real* __restrict__ fyl,
+                    const real* __restrict__ fyc,
+                    const real* __restrict__ fzl,
+                    const real* __restrict__ fzc,
+                    const real* __restrict__ c1h,
+                    const real* __restrict__ c2h,
+                    const real* __restrict__ rdnw,
+                    const real* __restrict__ msft,
+                    real dx_inv, real dy_inv, real dt,
+                    real* __restrict__ sc_out,      // (nz, ny, nx)
+                    int nz, int ny, int nx, int has_msf,
+                    int open_x, int open_y)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    int k = blockIdx.z;
+    if (i >= nx || j >= ny || k >= nz) return;
+    sc_out[IDX3(k, j, i)] = pd_scale(k, j, i, q0, mu_old, c1h, c2h, rdnw,
+                                     fxl, fxc, fyl, fyc, fzl, fzc, msft,
+                                     dx_inv, dy_inv, dt, ny, nx, has_msf,
+                                     open_x, open_y);
+}
+
+extern "C" __global__
+void pd_renorm_apply_scaled(const real* __restrict__ sc_arr,   // pd_scale_field
+                            const real* __restrict__ fxl,
+                            const real* __restrict__ fxc,
+                            const real* __restrict__ fyl,
+                            const real* __restrict__ fyc,
+                            const real* __restrict__ fzl,
+                            const real* __restrict__ fzc,
+                            const real* __restrict__ rdnw,
+                            const real* __restrict__ msft,    // (ny, nx)
+                            real dx_inv, real dy_inv,
+                            real* __restrict__ tend_out,      // (nz, ny, nx) +=
+                            int nz, int ny, int nx, int has_msf,
+                            int open_x, int open_y)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    int k = blockIdx.z;
+    if (i >= nx || j >= ny || k >= nz) return;
+#define PD_SCALE(kk, jj, ii) sc_arr[IDX3((kk), (jj), (ii))]
+
+    real sc = PD_SCALE(k, j, i);
+
+    real fxc_l = fxc[I3(k, j, i, ny, nx + 1)];
+    real sx_l = (fxc_l > 0.0f) ? PD_SCALE(k, j, pd_periodic(i - 1, nx))
+              : ((fxc_l < 0.0f) ? sc : 1.0f);
+    real fxc_r = fxc[I3(k, j, i + 1, ny, nx + 1)];
+    real sx_r = (fxc_r > 0.0f) ? sc
+              : ((fxc_r < 0.0f) ? PD_SCALE(k, j, pd_periodic(i + 1, nx)) : 1.0f);
+
+    real fyc_l = fyc[I3(k, j, i, ny + 1, nx)];
+    real sy_l = (fyc_l > 0.0f) ? PD_SCALE(k, pd_periodic(j - 1, ny), i)
+              : ((fyc_l < 0.0f) ? sc : 1.0f);
+    real fyc_r = fyc[I3(k, j + 1, i, ny + 1, nx)];
+    real sy_r = (fyc_r > 0.0f) ? sc
+              : ((fyc_r < 0.0f) ? PD_SCALE(k, pd_periodic(j + 1, ny), i) : 1.0f);
+
+    real fzc_b = fzc[IDX3(k, j, i)];
+    real sz_b = (fzc_b > 0.0f) ? sc
+              : ((fzc_b < 0.0f) ? PD_SCALE(k - 1, j, i) : 1.0f);
+    real fzc_t = fzc[IDX3(k + 1, j, i)];
+    real sz_t = (fzc_t < 0.0f) ? sc
+              : ((fzc_t > 0.0f) ? PD_SCALE(k + 1, j, i) : 1.0f);
+#undef PD_SCALE
+
+    if (!open_x && !open_y) {            // pd_renorm_apply's periodic apply
+        if (has_msf) {
+            real m = msft[(size_t)j * nx + i];
+            tend_out[IDX3(k, j, i)] +=
+                -m * dx_inv * ((sx_r * fxc_r + fxl[I3(k, j, i + 1, ny, nx + 1)])
+                               - (sx_l * fxc_l + fxl[I3(k, j, i, ny, nx + 1)]))
+                - m * dy_inv * ((sy_r * fyc_r + fyl[I3(k, j + 1, i, ny + 1, nx)])
+                                - (sy_l * fyc_l + fyl[I3(k, j, i, ny + 1, nx)]))
+                - rdnw[k] * ((sz_t * fzc_t + fzl[IDX3(k + 1, j, i)])
+                             - (sz_b * fzc_b + fzl[IDX3(k, j, i)]));
+        } else {
+            tend_out[IDX3(k, j, i)] +=
+                -dx_inv * ((sx_r * fxc_r + fxl[I3(k, j, i + 1, ny, nx + 1)])
+                           - (sx_l * fxc_l + fxl[I3(k, j, i, ny, nx + 1)]))
+                - dy_inv * ((sy_r * fyc_r + fyl[I3(k, j + 1, i, ny + 1, nx)])
+                            - (sy_l * fyc_l + fyl[I3(k, j, i, ny + 1, nx)]))
+                - rdnw[k] * ((sz_t * fzc_t + fzl[IDX3(k + 1, j, i)])
+                             - (sz_b * fzc_b + fzl[IDX3(k, j, i)]));
+        }
+        return;
+    }
+
+    real m = has_msf ? msft[(size_t)j * nx + i] : 1.0f;
+    real t = -rdnw[k] * ((sz_t * fzc_t + fzl[IDX3(k + 1, j, i)])
+                         - (sz_b * fzc_b + fzl[IDX3(k, j, i)]));
+    if (!open_x || (i >= 1 && i <= nx - 2))
+        t += -m * dx_inv * ((sx_r * fxc_r + fxl[I3(k, j, i + 1, ny, nx + 1)])
+                            - (sx_l * fxc_l + fxl[I3(k, j, i, ny, nx + 1)]));
+    if (!open_y || (j >= 1 && j <= ny - 2))
+        t += -m * dy_inv * ((sy_r * fyc_r + fyl[I3(k, j + 1, i, ny + 1, nx)])
+                            - (sy_l * fyc_l + fyl[I3(k, j, i, ny + 1, nx)]));
+    tend_out[IDX3(k, j, i)] += t;
+}
+#endif

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 const REQUEST_SCHEMA: &str = "gpuwm-ensemble-diagnostic-reduce.request.v1";
 pub const ABI: &str =
-    "gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\tmember-order\tsha256";
+    "gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\tmember-order\tsha256\tmember-weights-v1";
 const RESPONSE_SCHEMA: &str = "gpuwm-ensemble-diagnostic-reduce.v1";
 const PACK_CONTRACT: &str = "gpuwm-ensemble-diagnostic-spool.v1";
 const MISSING: f32 = f32::from_bits(0x7fc00000);
@@ -48,6 +48,8 @@ fn cuda_demote(value: f64) -> f32 {
 struct Request {
     schema: String,
     member_order: Vec<u64>,
+    #[serde(default)]
+    member_weights: Option<Vec<f64>>,
     shape: [usize; 2],
     valid_time: String,
     packs: Vec<PackRequest>,
@@ -70,6 +72,11 @@ struct FieldRequest {
     paintball: bool,
     spaghetti: bool,
     postage_stamp: bool,
+    /// Percentile levels (0 to 100, float32 words), experimental and opt-in. Absent from every default request, so
+    /// a default request's bytes and its buffers are unchanged; a binary that has it says so with the `percentile`
+    /// token of `--ensemble-products-abi` (the reducer's own ABI line is unchanged, so an older Python accepts it).
+    #[serde(default)]
+    percentile_bits: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -116,6 +123,8 @@ struct Receipt {
     members: usize,
     shape: [usize; 2],
     buffers: Vec<BufferReceipt>,
+    member_weights: Vec<f64>,
+    normalized_member_weights: Vec<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,6 +167,11 @@ fn validate_request(request: &Request) -> Result<(), String> {
             "member_order must be a nonempty unique roster within the kernel member range".into(),
         );
     }
+    if let Some(weights) = &request.member_weights {
+        if weights.len() != request.member_order.len() || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+            return Err("member_weights needs one finite positive mass per member".into());
+        }
+    }
     checked_elements(&[
         request.member_order.len(),
         request.shape[0],
@@ -183,6 +197,15 @@ fn validate_request(request: &Request) -> Result<(), String> {
             if !threshold.is_finite() || thresholds[..index].contains(&threshold) {
                 return Err(format!(
                     "{} thresholds must be unique finite float32 values",
+                    field.field
+                ));
+            }
+        }
+        let levels: Vec<_> = field.percentile_bits.iter().copied().map(f32::from_bits).collect();
+        for (index, &level) in levels.iter().enumerate() {
+            if !level.is_finite() || !(0.0..=100.0).contains(&level) || levels[..index].contains(&level) {
+                return Err(format!(
+                    "{} percentile levels must be unique finite float32 values from 0 to 100",
                     field.field
                 ));
             }
@@ -419,6 +442,137 @@ fn probability(
     cuda_demote(f64::from(count) / members as f64)
 }
 
+// Equal declared masses use the original arithmetic, including float rounding.
+fn scaled_weights(request: &Request) -> Option<Vec<f64>> {
+    request.member_weights.as_ref().and_then(|weights| {
+        if weights.iter().all(|w| *w == weights[0]) { return None; }
+        let scale = weights.iter().copied().fold(0.0, f64::max);
+        Some(weights.iter().map(|w| w / scale).collect())
+    })
+}
+
+fn weighted_statistics(values: &[f32], cell: usize, cells: usize, members: usize,
+                       weights: Option<&[f64]>) -> Statistics {
+    let Some(weights) = weights else { return statistics(values, cell, cells, members); };
+    let mut stat = statistics(values, cell, cells, members);
+    if stat.finite_count != members as u32 { return stat; }
+    let mut total = 0.0;
+    let mut mass = 0.0;
+    let mut pairs = 0.0;
+    for (member, &w) in weights.iter().enumerate() {
+        total += w * cuda_promote(values[member * cells + cell]);
+        pairs += mass * w;
+        mass += w;
+    }
+    let mean = total / mass;
+    let mut deviations = 0.0;
+    for (member, &w) in weights.iter().enumerate() {
+        let delta = cuda_promote(values[member * cells + cell]) - mean;
+        deviations += w * (delta * delta);
+    }
+    stat.mean = cuda_demote(mean);
+    stat.spread = if members == 1 { 0.0 } else { cuda_demote((deviations / (2.0 * pairs / mass)).sqrt()) };
+    stat
+}
+
+fn weighted_probability(values: &[f32], cell: usize, cells: usize, members: usize,
+                        threshold: f32, relation: Comparison, complete: bool,
+                        weights: Option<&[f64]>) -> f32 {
+    let Some(weights) = weights else { return probability(values, cell, cells, members, threshold, relation, complete); };
+    if !complete { return MISSING; }
+    let mut mass = 0.0;
+    let mut event = 0.0;
+    for (member, &w) in weights.iter().enumerate() {
+        mass += w;
+        if relation.selected(values[member * cells + cell], threshold) { event += w; }
+    }
+    cuda_demote(event / mass)
+}
+
+// Ensemble percentiles (experimental, opt-in), the same arithmetic as batch_products._PERCENTILE_SOURCE.
+//
+// Members are ordered by value, ties by member index (a stable sort). With equal weights the p-th percentile of n
+// members is numpy's default ("linear", Hyndman and Fan type 7): h = (n - 1) * p / 100, k = floor(h), and
+// x(k) + (h - k) * (x(k+1) - x(k)) between the order statistics x(0) <= ... <= x(n-1).
+// With unequal member weights w (members of zero weight take no part) the order statistic x(i) sits at
+//     c(i) = (S(i) - w(i)/2 - w(0)/2) / (W - w(0)/2 - w(n-1)/2),
+// S(i) the weight of x(0) .. x(i) (summed in member order), W the total, and the percentile is the linear
+// interpolation of x over c at p / 100. With equal weights c(i) = i / (n - 1), which is type 7 exactly; c(0) = 0 and
+// c(n-1) = 1 always. A cell where any member is not finite is the canonical NaN, as mean, min and max are.
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    // numpy's _lerp: from the nearer end, so t = 1 gives b exactly.
+    let d = b - a;
+    if t >= 0.5 { b - d * (1.0 - t) } else { a + d * t }
+}
+
+fn percentile_order(values: &[f32], cell: usize, cells: usize, members: usize,
+                    weights: Option<&[f64]>, order: &mut Vec<(f32, usize)>) {
+    order.clear();
+    for member in 0..members {
+        if weights.is_some_and(|w| w[member] <= 0.0) { continue; }
+        order.push((cuda_float(values[member * cells + cell]), member));
+    }
+    // Finite keys: partial_cmp never fails; sort_by is stable, so ties keep member order.
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite member values"));
+}
+
+fn cell_percentiles(values: &[f32], cell: usize, cells: usize, members: usize, levels: &[f32],
+                    weights: Option<&[f64]>, complete: bool, order: &mut Vec<(f32, usize)>, out: &mut [f32]) {
+    if !complete {
+        out.iter_mut().for_each(|value| *value = MISSING);
+        return;
+    }
+    percentile_order(values, cell, cells, members, weights, order);
+    let n = order.len();
+    let value = |position: usize| cuda_promote(values[order[position].1 * cells + cell]);
+    let Some(weights) = weights else {
+        for (slot, &level) in out.iter_mut().zip(levels) {
+            let h = (n - 1) as f64 * (f64::from(level) / 100.0);
+            let lo = (h.floor() as usize).min(n - 1);
+            let hi = (lo + 1).min(n - 1);
+            *slot = cuda_demote(lerp(value(lo), value(hi), h - lo as f64));
+        }
+        return;
+    };
+    if n == 1 {
+        out.iter_mut().for_each(|slot| *slot = cuda_demote(value(0)));
+        return;
+    }
+    // S(i) in member order: the weight of every member at or before x(i) in the stable order.
+    let rank_key = |position: usize| (order[position].0, order[position].1);
+    let mut total = 0.0f64;
+    for member in 0..members {
+        if weights[member] > 0.0 { total += weights[member]; }
+    }
+    let first = weights[order[0].1];
+    let last = weights[order[n - 1].1];
+    let denominator = (total - 0.5 * first) - 0.5 * last;
+    let positions: Vec<f64> = (0..n).map(|position| {
+        let (key, member) = rank_key(position);
+        let mut through = 0.0f64;
+        for other in 0..members {
+            if weights[other] <= 0.0 { continue; }
+            let other_key = cuda_float(values[other * cells + cell]);
+            if other_key < key || (other_key == key && other <= member) { through += weights[other]; }
+        }
+        ((through - 0.5 * weights[member]) - 0.5 * first) / denominator
+    }).collect();
+    for (slot, &level) in out.iter_mut().zip(levels) {
+        let q = f64::from(level) / 100.0;
+        let mut a = 0;
+        for (position, &c) in positions.iter().enumerate() {
+            if c <= q { a = position; }
+        }
+        *slot = if a + 1 >= n {
+            cuda_demote(value(a))
+        } else {
+            let span = positions[a + 1] - positions[a];
+            let t = if span > 0.0 { ((q - positions[a]) / span).min(1.0) } else { 0.0 };
+            cuda_demote(lerp(value(a), value(a + 1), t))
+        };
+    }
+}
+
 fn paintball(
     values: &[f32],
     cell: usize,
@@ -558,6 +712,55 @@ fn write_buffer<T: StoredWord>(
     })
 }
 
+// Global intensity distribution matched to the mean's spatial ranks. Equal
+// mean ranks share their assigned intensities, avoiding row-major artifacts.
+fn probability_matched_mean(values: &[f32], means: &[f32]) -> Vec<f32> {
+    let mut pool: Vec<f32> = values.par_iter().copied().filter(|v| v.is_finite()).collect();
+    pool.par_sort_unstable_by(|a, b| b.total_cmp(a));
+    let mut order: Vec<usize> = (0..means.len()).into_par_iter().filter(|&i| means[i].is_finite()).collect();
+    order.par_sort_unstable_by(|&a, &b| means[b].total_cmp(&means[a]).then(a.cmp(&b)));
+    let mut out = vec![f32::NAN; means.len()];
+    let mut start = 0;
+    while start < order.len() && !pool.is_empty() {
+        let mut end = start + 1;
+        while end < order.len() && means[order[start]] == means[order[end]] { end += 1; }
+        let sum: f64 = (start..end)
+            .map(|rank| f64::from(pool[rank * pool.len() / order.len()])).sum();
+        let matched = (sum / (end - start) as f64) as f32;
+        for &cell in &order[start..end] { out[cell] = matched; }
+        start = end;
+    }
+    out
+}
+
+fn weighted_pmm(values: &[f32], means: &[f32], weights: Option<&[f64]>) -> Vec<f32> {
+    let Some(weights) = weights else { return probability_matched_mean(values, means); };
+    let cells = means.len();
+    let mut pool: Vec<_> = values.iter().copied().enumerate().filter(|(_, v)| v.is_finite())
+        .map(|(i, v)| (v, weights[i / cells], i)).collect();
+    pool.par_sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)));
+    let mut cumulative = Vec::with_capacity(pool.len());
+    let mut mass = 0.0;
+    for (_, w, _) in &pool { mass += w; cumulative.push(mass); }
+    let mut order: Vec<_> = (0..cells).filter(|&i| means[i].is_finite()).collect();
+    order.par_sort_unstable_by(|&a,&b| means[b].total_cmp(&means[a]).then(a.cmp(&b)));
+    let mut out = vec![MISSING; cells];
+    let mut start = 0;
+    while start < order.len() && !pool.is_empty() {
+        let mut end = start + 1;
+        while end < order.len() && means[order[start]] == means[order[end]] { end += 1; }
+        let sum: f64 = (start..end).map(|rank| {
+            let target = rank as f64 * (mass / order.len() as f64);
+            let pick = cumulative.partition_point(|v| *v <= target).min(pool.len()-1);
+            f64::from(pool[pick].0)
+        }).sum();
+        let value = (sum / (end-start) as f64) as f32;
+        for &cell in &order[start..end] { out[cell] = value; }
+        start = end;
+    }
+    out
+}
+
 fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
     // Validate every pack and requested plane before creating any output.
     let packs = load_packs(request)?;
@@ -570,42 +773,31 @@ fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
     let output = output.canonicalize().map_err(|error| error.to_string())?;
     let members = request.member_order.len();
     let cells = checked_elements(&request.shape)?;
+    let weights = scaled_weights(request);
     let mut buffers = Vec::new();
     for field in &request.fields {
         let values = member_values(&packs, &field.field, members, cells)?;
         let stats: Vec<_> = (0..cells)
             .into_par_iter()
-            .map(|cell| statistics(&values, cell, cells, members))
+            .map(|cell| weighted_statistics(&values, cell, cells, members, weights.as_deref()))
             .collect();
         let shape = request.shape.to_vec();
-        buffers.push(write_buffer(
-            &output,
-            &field.field,
-            "mean",
-            shape.clone(),
-            stats.iter().map(|stat| stat.mean),
-        )?);
-        buffers.push(write_buffer(
-            &output,
-            &field.field,
-            "spread",
-            shape.clone(),
-            stats.iter().map(|stat| stat.spread),
-        )?);
-        buffers.push(write_buffer(
-            &output,
-            &field.field,
-            "min",
-            shape.clone(),
-            stats.iter().map(|stat| stat.minimum),
-        )?);
-        buffers.push(write_buffer(
-            &output,
-            &field.field,
-            "max",
-            shape.clone(),
-            stats.iter().map(|stat| stat.maximum),
-        )?);
+        if matches!(field.field.as_str(), "refl" | "rain_total") {
+            let means: Vec<_> = stats.iter().map(|stat| stat.mean).collect();
+            buffers.push(write_buffer(&output, &field.field, "pmm", shape.clone(),
+                                      weighted_pmm(&values, &means, weights.as_deref()))?);
+        }
+        for (index, kind) in ["mean", "spread", "min", "max"].into_iter().enumerate() {
+            buffers.push(write_buffer(
+                &output,
+                &field.field,
+                kind,
+                shape.clone(),
+                stats.iter().map(|stat| {
+                    [stat.mean, stat.spread, stat.minimum, stat.maximum][index]
+                }),
+            )?);
+        }
         buffers.push(write_buffer(
             &output,
             &field.field,
@@ -631,7 +823,7 @@ fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
                 .into_par_iter()
                 .map(|index| {
                     let cell = index % cells;
-                    probability(
+                    weighted_probability(
                         &values,
                         cell,
                         cells,
@@ -639,6 +831,7 @@ fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
                         thresholds[index / cells],
                         field.comparison,
                         stats[cell].finite_count == members as u32,
+                        weights.as_deref(),
                     )
                 })
                 .collect();
@@ -648,6 +841,36 @@ fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
                 "probability",
                 vec![thresholds.len(), request.shape[0], request.shape[1]],
                 probabilities,
+            )?);
+        }
+        let levels: Vec<f32> = field.percentile_bits.iter().copied().map(f32::from_bits).collect();
+        if !levels.is_empty() {
+            buffers.push(write_buffer(
+                &output,
+                &field.field,
+                "percentiles",
+                vec![levels.len()],
+                levels.iter().copied(),
+            )?);
+            // Cell-major while reducing (one member order per cell), written level-major (P, ny, nx).
+            let mut by_cell = vec![0.0f32; cells * levels.len()];
+            by_cell
+                .par_chunks_mut(levels.len())
+                .enumerate()
+                .for_each_init(
+                    || Vec::with_capacity(members),
+                    |order, (cell, out)| {
+                        cell_percentiles(&values, cell, cells, members, &levels, weights.as_deref(),
+                                         stats[cell].finite_count == members as u32, order, out)
+                    },
+                );
+            let count = levels.len();
+            buffers.push(write_buffer(
+                &output,
+                &field.field,
+                "percentile",
+                vec![count, request.shape[0], request.shape[1]],
+                (0..count * cells).map(|index| by_cell[(index % cells) * count + index / cells]),
             )?);
         }
         if field.paintball {
@@ -712,7 +935,13 @@ fn reduce(request: &Request, output: &Path) -> Result<Receipt, String> {
             )?);
         }
     }
+    let raw = request.member_weights.clone().unwrap_or_else(|| vec![1.0; members]);
+    let scale = raw.iter().copied().fold(0.0, f64::max);
+    let sum: f64 = raw.iter().map(|w| w/scale).sum();
+    let normalized = raw.iter().map(|w| (w/scale)/sum).collect();
     Ok(Receipt {
+        member_weights: raw,
+        normalized_member_weights: normalized,
         schema: RESPONSE_SCHEMA,
         members,
         shape: request.shape,
@@ -741,6 +970,15 @@ pub fn cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmm_preserves_missing_cells_and_averages_tied_ranks() {
+        let values = [100.0, 1.0, f32::NAN, 90.0, 2.0, f32::NAN];
+        let result = probability_matched_mean(&values, &[95.0, 1.5, f32::NAN]);
+        assert_eq!(&result[..2], &[100.0, 2.0]);
+        assert!(result[2].is_nan());
+        assert_eq!(probability_matched_mean(&[4.0, 0.0, 0.0, 4.0], &[2.0, 2.0]), vec![2.0, 2.0]);
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -851,10 +1089,105 @@ mod tests {
         })).unwrap()
     }
 
+    /// numpy.percentile(x, p) ("linear", type 7) written out plainly, in f64.
+    fn type7(sorted: &[f64], p: f64) -> f64 {
+        let h = (sorted.len() - 1) as f64 * (p / 100.0);
+        let lo = h.floor() as usize;
+        let hi = (lo + 1).min(sorted.len() - 1);
+        let t = h - lo as f64;
+        let d = sorted[hi] - sorted[lo];
+        if t >= 0.5 { sorted[hi] - d * (1.0 - t) } else { sorted[lo] + d * t }
+    }
+
+    fn one_cell(values: &[f32], levels: &[f32], weights: Option<&[f64]>) -> Vec<f32> {
+        let mut out = vec![0.0; levels.len()];
+        let mut order = Vec::new();
+        let complete = values.iter().all(|v| v.is_finite());
+        cell_percentiles(values, 0, 1, values.len(), levels, weights, complete, &mut order, &mut out);
+        out
+    }
+
+    #[test]
+    fn percentiles_are_numpy_type_7_with_ties_and_any_roster_size() {
+        let levels = [10.0f32, 25.0, 50.0, 75.0, 90.0, 0.0, 100.0];
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+        for members in [1usize, 2, 5, 8, 16, 31] {
+            for trial in 0..50 {
+                let values: Vec<f32> = (0..members).map(|_| {
+                    let r = next();
+                    // Every third trial draws from four values, so ties are common.
+                    if trial % 3 == 0 { (r % 4) as f32 * 2.5 } else { ((r >> 11) as f64 / (1u64 << 53) as f64 * 60.0 - 10.0) as f32 }
+                }).collect();
+                let mut sorted: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let got = one_cell(&values, &levels, None);
+                for (k, &p) in levels.iter().enumerate() {
+                    assert_eq!(got[k].to_bits(), (type7(&sorted, f64::from(p)) as f32).to_bits(), "{members} {values:?} p{p}");
+                }
+                // Equal weights take the same unweighted arithmetic (scaled_weights returns None for them); forced
+                // through the weighted form they agree to round-off.
+                let weighted = one_cell(&values, &levels, Some(&vec![0.5; members]));
+                for (k, &p) in levels.iter().enumerate() {
+                    let want = type7(&sorted, f64::from(p));
+                    assert!((f64::from(weighted[k]) - want).abs() <= 1e-5 * want.abs().max(1.0), "{members} p{p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_percentiles_follow_the_documented_positions_and_mask_nonfinite_cells() {
+        // x = 0, 10, 20 with w = 1, 2, 1: c = (0, 0.5, 1); the median is the heavy member, p25 halfway to it.
+        let got = one_cell(&[20.0, 0.0, 10.0], &[25.0, 50.0, 75.0, 100.0], Some(&[1.0, 1.0, 2.0]));
+        assert_eq!(got, vec![5.0, 10.0, 15.0, 20.0]);
+        // x = 0, 10 with w = 1, 3: W - 1/2 - 3/2 = 2, c = (0, (4 - 1.5 - 0.5)/2) = (0, 1): linear in p.
+        assert_eq!(one_cell(&[0.0, 10.0], &[40.0], Some(&[1.0, 3.0])), vec![4.0]);
+        // One member: every level is it.
+        assert_eq!(one_cell(&[7.5], &[10.0, 90.0], Some(&[2.0])), vec![7.5, 7.5]);
+        for missing in [f32::NAN, f32::INFINITY] {
+            for weights in [None, Some(&[1.0, 2.0, 3.0][..])] {
+                let got = one_cell(&[1.0, missing, 2.0], &[50.0], weights);
+                assert_eq!(got[0].to_bits(), 0x7fc00000);
+            }
+        }
+    }
+
+    #[test]
+    fn percentile_request_field_is_optional_and_validated() {
+        let mut declared = request();
+        assert!(declared.fields[0].percentile_bits.is_empty(), "a default request names no percentile");
+        declared.fields[0].percentile_bits = [10.0f32, 50.0, 90.0].map(f32::to_bits).to_vec();
+        assert!(validate_request(&declared).is_ok());
+        for bad in [[10.0f32, 10.0], [-1.0, 50.0], [50.0, 100.5], [f32::NAN, 1.0]] {
+            declared.fields[0].percentile_bits = bad.map(f32::to_bits).to_vec();
+            assert!(validate_request(&declared).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unequal_roster_masses_weight_all_reductions() {
+        let weights = [1.0, 3.0];
+        let stat = weighted_statistics(&[0.0, 8.0], 0, 1, 2, Some(&weights));
+        assert_eq!(stat.mean, 6.0);
+        assert_eq!(stat.spread, (32.0f32).sqrt());
+        assert_eq!(weighted_probability(&[0.0,8.0], 0,1,2,4.0,Comparison::Ge,true,Some(&weights)), 0.75);
+        assert_eq!(weighted_pmm(&[8.0,0.0,4.0,2.0], &[5.0,1.0], Some(&weights)), vec![8.0,2.0]);
+    }
+
     #[test]
     fn statistics_use_serial_double_accumulation_and_sample_spread() {
         let values = [16777216.0, 1.0, -16777216.0];
         let stat = statistics(&values, 0, 1, 3);
+        let mut declared = request();
+        declared.member_order = vec![0,1,2];
+        declared.member_weights = Some(vec![0.25; 3]);
+        let weighted = weighted_statistics(&values, 0, 1, 3, scaled_weights(&declared).as_deref());
+        assert_eq!(weighted.mean.to_bits(), stat.mean.to_bits());
+        assert_eq!(weighted.spread.to_bits(), stat.spread.to_bits());
+        assert_eq!(weighted_probability(&values, 0, 1, 3, 0.0, Comparison::Ge, true,
+            scaled_weights(&declared).as_deref()).to_bits(),
+            probability(&values, 0, 1, 3, 0.0, Comparison::Ge, true).to_bits());
         assert_eq!(stat.mean.to_bits(), ((1.0f64 / 3.0) as f32).to_bits());
         let average = 1.0f64 / 3.0;
         let mut deviations = 0.0f64;

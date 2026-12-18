@@ -67,6 +67,40 @@ MEASURED = (
 
 GIB = 1024 ** 3
 
+#: Lossless compressed history frames (the default since gpuwm 2.9.10:
+#: :func:`gpuwm.io.wrfout.resolve_history_compression` ``deflate``, byte
+#: shuffle + zlib 4) are priced at this fraction of the frame's classic
+#: layout.  Measured on all 105 frames of a 12-3-1 km GFS run
+#: (2026-10-28):
+#: the least compressible frame stored 1/2.74 = 0.365 of its classic bytes
+#: (12 km, mean 1/3.04), 3 km 1/3.04 at worst, 1 km 1/3.36 at worst
+#: (mean 1/3.54), 1 km quick look 1/3.90 at worst.  0.45 keeps a quarter
+#: more than the worst frame measured, for weather that compresses less
+#: (widespread hydrometeors), and still stops pricing a compressed run at
+#: 2.7-3.9x the disk it fills, which refused runs that fit.
+COMPRESSED_HISTORY_FRACTION = 0.45
+
+
+def history_stored_fraction() -> float:
+    """What one history frame's classic layout bytes become on the disk.
+
+    :data:`COMPRESSED_HISTORY_FRACTION` when this process writes lossless
+    compressed frames (the default; ``--history-compression none`` or
+    ``GPUWM_HISTORY_COMPRESSION=none`` writes classic frames, and so does
+    the ``python`` wrfout engine, which stores NETCDF4_CLASSIC uncompressed),
+    else 1.  ``gpuwm`` applies ``--history-compression`` to the process
+    environment before any projection, so the price follows the writer.
+    """
+    from gpuwm.io.wrfout import resolve_history_compression, resolve_wrfout_engine
+
+    try:
+        compressed = (resolve_history_compression() == "deflate"
+                      and resolve_wrfout_engine() == "rust")
+    except ValueError:
+        # An unknown setting is refused by the writer itself; price it whole.
+        return 1.0
+    return COMPRESSED_HISTORY_FRACTION if compressed else 1.0
+
 
 def history_frame_bytes(cfg, selection=None, *, include_reflectivity=True) -> int:
     """One frame's selected writer inventory, including its container header.
@@ -198,8 +232,13 @@ def _frames_after_resume(exp, domain, run_seconds: float,
 
 
 def history_frames(exp, domain, run_seconds: float | None = None, *,
-                   after_seconds: float | None = None) -> int:
+                   after_seconds: float | None = None,
+                   full_interval: float | None = None) -> int:
     """Count the writer's domain-local alarms, including begin/end and resume.
+
+    With ``full_interval`` (an [output] full_history_interval_s), count only
+    the alarms the writer gives the full history; the others are the
+    between-hours subset.
 
     The first alarm rounds onto the same step lattice as DomainClock.
     Counting the closed interval algebraically avoids materializing a
@@ -220,11 +259,100 @@ def history_frames(exp, domain, run_seconds: float | None = None, *,
     interval = Fraction(str(domain.history_interval_s))
     if interval <= 0:
         return int(after_seconds is None or start + begin > Fraction(str(after_seconds)))
+    after = None if after_seconds is None else Fraction(str(after_seconds)) - start
+
+    def count(origin, period, limit):
+        last = (limit - origin) // period
+        # Inclusive begin and exclusive resume, on the same alarm lattice.
+        first = max(0, -((origin - begin) // period))
+        if after is not None:
+            first = max(first, (after - origin) // period + 1)
+        return max(0, int(last - first + 1))
+
+    run = getattr(domain, "run", None)
+    interval2 = Fraction(str(getattr(run, "history_interval2_s", 0)))
+    if full_interval is not None:
+        # Only the alarms on a full-history lead: the writer's own rule
+        # (HistorySelection.for_lead, leads from the run's START_DATE).
+        full = Fraction(str(full_interval))
+
+        def on_full(origin, period, limit):
+            last = (limit - origin) // period
+            first = max(0, -((origin - begin) // period))
+            if after is not None:
+                first = max(first, (after - origin) // period + 1)
+            hits = 0
+            for k in range(int(first), int(last) + 1):
+                lead = start + origin + k * period
+                steps = lead / full
+                if abs(float(steps - round(steps))) * float(full) < 0.5:
+                    hits += 1
+            return hits
+        if interval2 <= 0:
+            return on_full(begin, interval, end)
+        change = Fraction(str(run.history_interval_change_s))
+        return (on_full(begin, interval, min(end, change))
+                + on_full(change + interval2, interval2, end))
+    if interval2 <= 0:
+        return count(begin, interval, end)
+    change = Fraction(str(run.history_interval_change_s))
+    return (count(begin, interval, min(end, change))
+            + count(change + interval2, interval2, end))
+
+
+def quicklook_frames(exp, domain, run_seconds: float | None = None, *,
+                     after_seconds: float | None = None) -> int:
+    """How many of ``domain``'s history alarms write only the quick-look subset.
+
+    A domain with a quick-look stream (``quicklook = {...}``: its
+    DomainConfig carries ``full_history_interval_s`` and
+    ``quicklook_output``) rings its history alarm at the quick-look cadence.
+    An alarm whose time since the domain's first history instant is a whole
+    number of full intervals writes an ordinary full frame; every other one
+    writes the quick-look subset to ``quicklook/``
+    (:func:`gpuwm.io.wrfout.quicklook_selection`).  0 for a domain without
+    the stream, and for one whose run changes its history interval partway
+    (``history_interval2_s``), which stays priced as full frames.
+
+    Breakage it prevents: a WOOF run (GFS, 12-3-1 km, 1164 x 714 x 49 on
+    the 1 km grid, 6 h, full frames hourly, quick-look every minute) was
+    priced at 361 full frames on its 1 km grid, 1607.4 GiB of history, and
+    refused on a disk with 1611.1 GiB free; it writes about 213 GiB.
+    """
+    if (getattr(domain, "full_history_interval_s", None) is None
+            or getattr(domain, "quicklook_output", None) is None):
+        return 0
+    run = getattr(domain, "run", None)
+    if Fraction(str(getattr(run, "history_interval2_s", 0) or 0)) > 0:
+        return 0
+    interval = Fraction(str(domain.history_interval_s))
+    full = Fraction(str(domain.full_history_interval_s))
+    if interval <= 0 or full <= interval or (full / interval).denominator != 1:
+        return 0
+    stop = Fraction(str(exp.run_seconds if run_seconds is None else run_seconds))
+    offset = getattr(exp, "domain_start_offset_exact", None)
+    start = Fraction(0) if offset is None else offset(int(domain.grid_id))
+    start = max(Fraction(0), Fraction(start))
+    if start > stop:
+        return 0
+    begin, window_end = _history_window_seconds(exp, domain)
+    end = stop - start
+    if window_end is not None:
+        end = min(end, window_end)
+    if end < begin:
+        return 0
+    # The alarms are begin + k * interval, k = first .. last (history_frames'
+    # own lattice); alarm k is full when k is a multiple of full / interval.
     last = (end - begin) // interval
     first = 0
     if after_seconds is not None:
-        first = max(0, (Fraction(str(after_seconds)) - start - begin) // interval + 1)
-    return max(0, int(last - first + 1))
+        after = Fraction(str(after_seconds)) - start
+        first = max(first, (after - begin) // interval + 1)
+    if last < first:
+        return 0
+    every = int(full / interval)
+    on_full = last // every - (-(-first // every)) + 1
+    return int(last - first + 1) - max(0, int(on_full))
 
 
 def _history_window_seconds(exp, domain):
@@ -262,7 +390,8 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
                         fetch: Mapping[str, Any] | None, chain: str | None,
                         render: bool, render_products: str = "all",
                         download_present_bytes: int = 0,
-                        resume_seconds: float | None = None) -> dict[str, Any]:
+                        resume_seconds: float | None = None,
+                        stop_seconds: float | None = None) -> dict[str, Any]:
     """Every byte ``exp`` will write: download, preparation, history, checkpoints and pictures.
 
     The domain with the lowest grid id is the outermost grid.
@@ -297,6 +426,15 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
     from gpuwm import download_budget
 
     run_seconds = float(exp.run_seconds)
+    if stop_seconds is not None:
+        # A bounded restart cycle writes only through its stop. Keep the
+        # experiment intact: its full horizon still owns trajectory identity.
+        stop = float(stop_seconds)
+        if not math.isfinite(stop) or not 0 < stop <= run_seconds:
+            raise ValueError("output stop must be within the configured run")
+        if resume_seconds is not None and stop < float(resume_seconds):
+            raise ValueError("output stop precedes the restart")
+        run_seconds = stop
     restart = float(getattr(exp, "restart_interval_s", 0.0) or 0.0)
     written = int(math.floor(run_seconds / restart + 1e-9)) if restart > 0 else 0
     resumed = resume_seconds is not None and float(resume_seconds) > 0.0
@@ -305,6 +443,7 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
     held = written if keep_checkpoints is None else min(written, int(keep_checkpoints) + 1)
     rows, history, checkpoints, pictures = [], 0, 0.0, 0.0
     root_id = min((int(domain.grid_id) for domain in exp.domains), default=1)
+    stored = history_stored_fraction()
     for domain in exp.domains:
         run = domain.run
         cells = int(run.nx) * int(run.ny) * int(run.nz)
@@ -322,7 +461,27 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
         from gpuwm.io.history_selection import resolve
         selection = resolve(getattr(exp, "output", None), getattr(domain, "output", None))
         frame_bytes = history_frame_bytes(run, selection)
-        h = frame_bytes * frames
+        # A quick-look stream's subset frames (quicklook_frames) are priced
+        # at the subset's own inventory; the rest are the domain's frames.
+        quick = quicklook_frames(exp, domain, run_seconds,
+                                 after_seconds=(float(resume_seconds) if resumed else None))
+        regular = frames - quick
+        h = frame_bytes * regular
+        if selection.subhourly and regular:
+            # Frames between full-history leads carry only the 2-D subset
+            # (development branch). Breakage it prevents: the HRRR
+            # recipe's 15-minute cadence priced every frame as full history,
+            # 147.7 GiB for a 2 h full-CONUS run that writes about a third of
+            # that, and refused on a disk it fits (2.9.7 straggler fold, box J).
+            interval = selection.full_history_interval_s
+            full = min(regular, history_frames(
+                exp, domain, run_seconds, full_interval=interval,
+                after_seconds=(float(resume_seconds) if resumed else None)))
+            between = history_frame_bytes(run, selection.for_lead(interval / 2.0))
+            h = frame_bytes * full + between * (regular - full)
+        quick_frame_bytes = (history_frame_bytes(run, domain.quicklook_output)
+                             if quick else 0)
+        h += quick_frame_bytes * quick
         c = cells * per_cell * held
         begin, end = _history_window_seconds(exp, domain)
         # A tick-zero analysis writes the zero reflectivity array. Only a
@@ -330,19 +489,36 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
         start = run_seconds - live if live is not None else run_seconds + 1
         if frames and start > 0 and begin == 0 and (not resumed or float(resume_seconds) < start):
             h -= frame_bytes - history_frame_bytes(run, selection, include_reflectivity=False)
-        p = (_picture_projection(run.nx, run.ny, live, float(domain.history_interval_s),
+        # Compressed frames (the default) store the same words in a fraction of the layout.
+        h = math.ceil(h * stored)
+        # Full frames draw the run's products on the full cadence; a
+        # quick-look frame draws only the maps its subset makes
+        # (gpuwm.live_products.quicklook_products), never a windowed one.
+        picture_interval = float(domain.full_history_interval_s if quick
+                                 else domain.history_interval_s)
+        p = (_picture_projection(run.nx, run.ny, live, picture_interval,
                                  render_products,
-                                 history_frames=frames,
+                                 history_frames=regular,
                                  after_seconds=drawn_before,
                                  begin_seconds=float(begin),
                                  end_seconds=None if end is None else float(end))[0]
              if render and live is not None else 0)
+        if quick and render and live is not None:
+            from gpuwm.live_products import quicklook_products
+            p += _picture_projection(run.nx, run.ny, live, float(domain.history_interval_s),
+                                     quicklook_products(render_products),
+                                     history_frames=quick,
+                                     after_seconds=drawn_before,
+                                     begin_seconds=float(begin),
+                                     end_seconds=None if end is None else float(end))[0]
         history += h
         checkpoints += c
         pictures += p
         rows.append({"grid_id": int(domain.grid_id), "cells": cells, "history_frames": frames,
                      "history_bytes": int(h), "history_frame_bytes": frame_bytes,
                      "history_selection": selection.spelling(),
+                     **({"quicklook_frames": quick, "quicklook_frame_bytes": quick_frame_bytes}
+                        if quick else {}),
                      "checkpoint_bytes": int(c), "picture_bytes": int(p)})
     download = download_budget.download_estimate(fetch)
     preparation = download_budget.preparation_estimate(
@@ -384,8 +560,9 @@ def projected_run_bytes(exp, *, keep_checkpoints: int | None,
             "resume_seconds": float(resume_seconds) if resumed else None,
             "download": dict(download, present_bytes=int(download_present_bytes or 0)),
             "preparation": preparation, "compose_scratch": scratch, "unpriced": unpriced,
+            "history_stored_fraction": stored,
             "domains": rows, "basis": ("history uses the selected writer inventory and "
-                "CDF-2 header allowance; checkpoints: " + MEASURED),
+                "CDF-2 header allowance" + _stored_basis(stored) + "; checkpoints: " + MEASURED),
             "picture_basis": _picture_table()["basis"] if render else None}
 
 
@@ -421,13 +598,17 @@ def _picture_products(render_products, *, run_hours=None, measured=False):
         word = token.strip().casefold()
         if not word or word == "none":
             continue
+        if word == "percentile":
+            # The ensemble percentile keyword names no single-run picture (rustwx.single_run_products).
+            continue
         if word == VARIABLES_KEYWORD:
             result[VARIABLES_KEYWORD] = ("generic", 0, STORED_VARIABLE_PICTURES)
         elif word in groups or word in GROUP_KEYWORDS:
             if local is None:
                 return None
+            # `all` leaves the experimental rows out (the renderer's `all` does), and `experimental` is their kind.
             members = [(name, kind, first) for name, kind, first in local
-                       if word == "all" or kind == word]
+                       if (word == "all" and kind != "experimental") or kind == word]
             if not members and word != "all":
                 if not measured:
                     return None
@@ -495,7 +676,8 @@ def projected_child_bytes(cfg, *, history_frames: int, checkpoints_written: int,
     cells = int(cfg.nx) * int(cfg.ny) * int(cfg.nz)
     frames = int(history_frames)
     frame_bytes = history_frame_bytes(cfg, history_selection)
-    history = frame_bytes * frames
+    stored = history_stored_fraction()
+    history = math.ceil(frame_bytes * frames * stored)
     checkpoints = cells * CHECKPOINT_BYTES_PER_CELL * held
     drawn, count = _picture_projection(
         cfg.nx, cfg.ny, float(cfg.run_seconds), float(cfg.output_interval_s),
@@ -513,9 +695,16 @@ def projected_child_bytes(cfg, *, history_frames: int, checkpoints_written: int,
                          "history_frame_bytes": frame_bytes,
                          "checkpoint_bytes": int(checkpoints),
                          "picture_bytes": int(drawn)}],
+            "history_stored_fraction": stored,
             "basis": ("history uses the selected writer inventory and CDF-2 header "
-                      "allowance; checkpoints: " + MEASURED),
+                      "allowance" + _stored_basis(stored) + "; checkpoints: " + MEASURED),
             "picture_basis": picture_basis}
+
+
+def _stored_basis(stored: float) -> str:
+    return ("" if stored == 1.0 else
+            f", times {stored:g} for lossless compressed frames "
+            "(COMPRESSED_HISTORY_FRACTION, measured)")
 
 
 def free_bytes(path: Path) -> int | None:
@@ -635,6 +824,73 @@ def disk_refusal(projection: dict[str, Any], free: int | None, *,
             f"partway when the disk fills.  {remedy}")
 
 
+#: The parts of a projection the forecast writes, as against the download and
+#: the preparation: what a ``gpuwm go --prepare-only`` run never writes itself.
+FORECAST_PARTS = (("history_bytes", "of history"), ("checkpoint_bytes", "of checkpoints"),
+                  ("picture_bytes", "of pictures"), ("radar_bytes", "of simulated radar"))
+
+#: The ways out of :func:`disk_refusal` for a preparation that stops at its seal.
+PREPARATION_DISK_REMEDY = ("Free some disk, or prepare into a folder on a disk with room "
+                           "(--outdir; --data-dir for the download)")
+
+
+def preparation_only(projection: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+    """``(what a preparation that stops at its seal writes, what its forecast writes later)``.
+
+    ``gpuwm go --prepare-only`` writes the download and the prepared bundle
+    and stops; the history, checkpoints and pictures are written by the
+    forecast that ``gpuwm go --prepared-root`` runs from that bundle later,
+    into its own run folder, and that door prices them itself
+    (:func:`gpuwm.output_disk.require_output_space`).  THE BREAKAGE: the
+    preparation was refused for the forecast's output too -- a 168 h 6 km
+    CONUS preparation of 37.2 GiB was refused on a disk with 156.3 GiB free
+    for "165.1 GiB ... 116.6 GiB of history, 11.3 GiB of pictures"
+    (2026-12-08), so a long case could not be prepared on a disk that
+    holds its preparation.
+    """
+    later = {key: int(projection.get(key) or 0) for key, _ in FORECAST_PARTS}
+    return dict(projection, **{key: 0 for key in later}), later
+
+
+def preparation_disk_line(projection: dict[str, Any], later: dict[str, int], free: int | None, *,
+                          download_free: int | None = None,
+                          scratch_free: int | None = None) -> str:
+    """The whole disk need of a preparation and of the forecast it is made for, in one line.
+
+    ``projection`` is :func:`preparation_only`'s first half, ``later`` its
+    second; ``free`` is the free space of the disk that holds the run
+    directory.  Said before the download, so a user preparing a long case
+    sees the forecast's share before the preparation is spent, and is told
+    when the two together do not fit on this disk.
+    """
+    stream = int(projection.get("compose_scratch_min_bytes") or 0)
+    prepare, _base, _ = _disk_need(projection, stream, download_free=download_free,
+                                   scratch_free=scratch_free)
+    whole, _base, forecast = _disk_need(dict(projection, **later), stream,
+                                        download_free=download_free, scratch_free=scratch_free)
+    download = int(projection.get("download_bytes") or 0)
+    parts = [(download if download_free is None else 0, "of download"),
+             (int(projection.get("preparation_bytes") or 0), "of preparation"),
+             (stream if scratch_free is None and stream > 0 else 0,
+              "of decoded frame stream while it prepares")]
+    words = ", ".join(f"{value / GIB:.1f} GiB {what}" for value, what in parts if value)
+    later_words = ", ".join(f"{later[key] / GIB:.1f} GiB {what}"
+                            for key, what in FORECAST_PARTS if later.get(key))
+    line = (f"disk: this preparation writes about {prepare / GIB:.1f} GiB"
+            + (f" ({words})" if words else "")
+            + f"; the forecast from it writes about {forecast / GIB:.1f} GiB more"
+            + (f" ({later_words})" if later_words else "")
+            + ", priced again by `gpuwm go --prepared-root` where it runs")
+    if free is None:
+        return line
+    line += f"; the disk that holds the run directory has {free / GIB:.1f} GiB free"
+    if whole > free:
+        line += (f", so the forecast from this preparation would not fit beside it on this "
+                 f"disk (about {whole / GIB:.1f} GiB together): run it with --outdir on a disk "
+                 "with room, free some disk, or write history less often")
+    return line
+
+
 def disk_warning(projection: dict[str, Any], free: int | None, *,
                  download_free: int | None = None, scratch_free: int | None = None,
                  scratch_folder=None) -> str | None:
@@ -663,8 +919,11 @@ def disk_warning(projection: dict[str, Any], free: int | None, *,
                                             shares_run_disk=True)
 
 
-__all__ = ["CHECKPOINT_BYTES_PER_CELL", "GIB", "MEASURED",
+__all__ = ["CHECKPOINT_BYTES_PER_CELL", "FORECAST_PARTS", "GIB", "MEASURED",
+           "PREPARATION_DISK_REMEDY", "preparation_disk_line", "preparation_only",
            "ROOT_CHECKPOINT_BYTES_PER_CELL", "RUN_DISK_REMEDY", "STORED_VARIABLE_PICTURES",
            "PICTURES_MEASURED", "picture_table_path", "projected_picture_bytes",
            "disk_refusal", "disk_warning", "free_bytes", "pictures_per_frame",
-           "history_frame_bytes", "history_frames", "projected_child_bytes", "projected_run_bytes", "same_disk"]
+           "history_frame_bytes", "history_frames", "history_stored_fraction",
+           "COMPRESSED_HISTORY_FRACTION", "projected_child_bytes", "projected_run_bytes",
+           "quicklook_frames", "same_disk"]

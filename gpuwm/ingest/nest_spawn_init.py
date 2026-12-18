@@ -162,7 +162,7 @@ SPAWN_LAND_SOURCE = (
 
 def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
                                  parent_static_fields, landuse_attrs,
-                                 names=None) -> dict[str, object]:
+                                 names=None, window=None) -> dict[str, object]:
     """Interpolate the live parent's land-surface state onto the newborn.
 
     THE ESTABLISHED PRACTICE, and the one WRF has no alternative to here.
@@ -209,10 +209,10 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
     Returns ``{"fields": {name: host ndarray}, "receipt": {...}}``.
     """
     from gpuwm.core.nest_interp import interp_mask_field
-    from gpuwm.ingest.relocation_init import LAND_SURFACE_CONTINUATION_FIELDS
+    from gpuwm.ingest.relocation_init import surface_continuation_fields
 
     if names is None:
-        names = LAND_SURFACE_CONTINUATION_FIELDS
+        names = surface_continuation_fields(child_dc.run, interpolate=True)
     driver = getattr(parent_node.state, "physics", None)
     if driver is None or not getattr(driver, "fields", None):
         raise SpawnInitRefusal(
@@ -237,6 +237,7 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
         "i_parent_start": int(child_dc.i_parent_start),
         "j_parent_start": int(child_dc.j_parent_start),
         "child_landuse": child_lu, "parent_landuse": parent_lu,
+        "window": window,
     }
 
     fields: dict[str, np.ndarray] = {}
@@ -292,7 +293,8 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
 
 
 def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
-                       static_fields, *, blend_width: int) -> dict[str, object]:
+                       static_fields, *, blend_width: int,
+                       vertical=None, window=None) -> dict[str, object]:
     """Swap the parent-SINT ground for the own-grid statics, WRF-order.
 
     Runs the real-path adjustment sequence on the parent_only_init
@@ -303,7 +305,24 @@ def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
 
     state = initialized.state
     cfg = child_dc.run
-    coord = initialized.coord
+    if window is not None:
+        from dataclasses import replace
+        ny, nx = state.ht.shape
+        cfg = replace(cfg, ny=ny, nx=nx)
+    # The experiment's ONE shared coordinate when the route hands it over,
+    # exactly the coordinate a relocation re-derives this nest's base state
+    # on (gpuwm.ingest.relocation_init: _shared_vertical_coord).  The SINT
+    # product's own coord is the parent's copy; on a prepared tree it carries
+    # the preparation's arithmetic, and a spawned nest born on it could not
+    # follow its storm: the first move's donor alignment refused pb/alb/thb/
+    # phb on the overlap (a rented box, 2026-10-21 18:16Z).
+    if vertical is not None and not getattr(vertical, "eta_levels", None):
+        vertical = None          # no shared ladder declared: the SINT coord stands
+    if vertical is not None:
+        from gpuwm.ingest.nest_init import _shared_vertical_coord
+        coord = _shared_vertical_coord(vertical, int(child_dc.run.nz))
+    else:
+        coord = initialized.coord
     if not cfg.terrain_opt:
         raise SpawnInitRefusal(
             "own-grid statics adoption requires terrain_opt != 0: a "
@@ -344,8 +363,9 @@ def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
     # child's own terrain -- exactly what real.exe supplies on the
     # declared-child path.
     fine_base = _make_real_base(
-        coord, fine_terrain, float(state.p_top), float(cfg.base_temp),
-        int(cfg.hypsometric_opt))
+        coord, fine_terrain,
+        float(state.p_top if vertical is None else vertical.p_top),
+        float(cfg.base_temp), int(cfg.hypsometric_opt))
     state.ht[...] = _as_like(fine_terrain, state.ht)
     state.mub2d[...] = _as_like(fine_base.mub, state.mub2d)
     # Through the setter, so the child's EOS reads the float64 base layer
@@ -362,9 +382,15 @@ def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
     # (_blend_terrain_triple), so the re-derived base keeps its EOS
     # correction over the rim too.
     spec_width = int(cfg.spec_bdy_width)
+    blend_geometry = {}
+    if window is not None:
+        sy, sx = window
+        blend_geometry = dict(domain_shape=(child_dc.run.ny, child_dc.run.nx),
+                              origin=(sy.start, sx.start))
     blended = _blend_terrain_triple(
         state, (ht_capture, mub_capture, phb_capture), fine_base,
-        spec_bdy_width=spec_width, blend_width=int(blend_width))
+        spec_bdy_width=spec_width, blend_width=int(blend_width),
+        **blend_geometry)
 
     # theta/qv adjustment for the column-mass change, start_domain
     # base/EOS re-derivation, then the real-nest press_adj MU correction
@@ -414,7 +440,7 @@ def spawned_child_device_bytes(child_dc, parent_dc, *, scratch_arena=None,
     estimate = estimate_domain(
         child_dc, spec_bdy_width=int(run.spec_bdy_width),
         cam_ozone=cam_ozone, parent=parent_dc, urban_columns=urban_columns)
-    shared_state = (shared_dycore_state_symbols()
+    shared_state = (shared_dycore_state_symbols(run)
                     if dycore_state_workspace is not None else frozenset())
 
     def arena_backed(slot: str) -> bool:
@@ -537,7 +563,8 @@ def spawn_child_from_parent(child_dc, parent_node, *,
                             array_module=None, on_child_built=None,
                             state_digest=None,
                             trigger_receipt=None,
-                            device_free_bytes=None) -> dict[str, object]:
+                            device_free_bytes=None,
+                            vertical=None) -> dict[str, object]:
     """Materialize one fired nest from the LIVE parent, and account for it.
 
     ``child_dc`` carries the FIRED placement
@@ -602,7 +629,8 @@ def spawn_child_from_parent(child_dc, parent_node, *,
                        if isinstance(static_fields, dict) else None)
     if fields is not None:
         adoption = _adopt_own_terrain(
-            initialized, child_dc, fields, blend_width=blend_width)
+            initialized, child_dc, fields, blend_width=blend_width,
+            vertical=vertical)
         # The RK time-t copies were seeded from the parent-frame state
         # inside parent_only_init; the adoption changed thp/mup, so the
         # seeds are taken again (WRF start_domain's post-condition, the

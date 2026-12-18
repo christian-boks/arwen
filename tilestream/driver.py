@@ -139,7 +139,7 @@ that working and looking like it works:
   (legacy RRTMG, Noah-MP) are HOST numpy rather than device.
 
 :func:`assert_geography_gathered` refuses anything the gather cannot reach.
-Its one known customer is legacy RRTMG's ozone cache, which is interpolated
+Its one known user is legacy RRTMG's ozone cache, which is interpolated
 to the domain's latitudes at CONSTRUCTION and stored ``(ny*nx, 59, 12)`` --
 horizontal axes FLATTENED and LEADING, so the transport cannot window it and
 gathering ``latitude_deg`` would not fix it.  That configuration is refused,
@@ -191,6 +191,7 @@ the solar clock, and ``cen_lat``
 from __future__ import annotations
 
 import time as _time
+import types as _types
 import warnings
 
 import numpy as np
@@ -406,7 +407,8 @@ def reflectivity_run_kwargs(kwargs: dict, store) -> dict:
             "reflectivity route needs its own (streaming.refl_handoff_hook, "
             "which clears each tile's one-frame REFL stash); compose them "
             "at the call site rather than losing one silently")
-    out["post_step_hook"] = refl_handoff_hook()
+    # Dry history T under use_theta_m, as streaming.attach and the ranked road.
+    out["post_step_hook"] = refl_handoff_hook(dry_history_temperature=True)
     return out
 
 
@@ -503,13 +505,21 @@ def setup_window_mismatches(tile_state, parent_state, spec) -> dict[str, float]:
 #: as cupy DEVICE arrays, legacy RRTMG and Noah-MP as HOST numpy.
 _SCHEME_GEOGRAPHY: tuple[tuple[str, str], ...] = (
     ("radiation", "radiation_callable"),
+    # OSAS's counter draw follows domain column identity through tile reuse.
+    ("cumulus", "cumulus_callable"),
     ("noahmp", "noahmp_geometry"),
     ("cam_ozone", "cam_ozone"),
     # WRF's swint_opt = 1 carrier (gpuwm.core.swint): its per-step zenith
     # cosine reads its own device latitude/longitude grids.
     ("swint", "swint"),
+    ("farms", "farms"),
 )
-_SCHEME_GEOGRAPHY_ATTRS: tuple[str, ...] = ("latitude_deg", "longitude_deg")
+_SCHEME_GEOGRAPHY_ATTRS: tuple[str, ...] = (
+    # momentum_v_active: selector 31 relaxes no v face on a domain boundary.
+    # A tile builds its own mask, zero on its WINDOW edges, so without this
+    # gather a tile relaxed the domain boundary faces a resident run leaves
+    # alone (the 2 Nov 2026 port/all merge 4a48eeca68 dropped it here).
+    "latitude_deg", "longitude_deg", "column_indices", "momentum_v_active")
 
 
 def _scheme_geography_owners(driver):
@@ -594,6 +604,12 @@ def geography_inventory(obj, names=None) -> dict:
                 value = getattr(scheme, field, None)
                 if isinstance(value, (cp.ndarray, np.ndarray)):
                     out[f"{prefix}/{field}"] = value
+        # WRF v4.8.0 kim_tofd's VAR plane (PhysicsDriver.sfclay_varf): a
+        # static (ny, nx) input the revised MM5 surface layer reads column
+        # by column, gathered like the drag statistics.
+        varf = getattr(phys, "sfclay_varf", None)
+        if isinstance(varf, (cp.ndarray, np.ndarray)):
+            out["sfclay/varf"] = varf
         terrain_drag = getattr(phys, "terrain_drag", None)
         # Both lanes' gathers name the same keys; an object without the
         # TerrainDrag accessor is covered by the attribute walk above.
@@ -763,6 +779,14 @@ def assert_geography_gathered(state, driver=None, *, keys=None,
         if depth > 4 or id(obj) in seen:
             return
         seen.add(id(obj))
+        # A module bound on a scheme (legacy RRTMG keeps gpuwm.ingest.wrf_ozone
+        # as self._ozone) is code, not per-domain state.  Walking into it
+        # reached ctypes.cdll, whose attribute lookup dlopen()s the name: on
+        # Python 3.11 that raised OSError "geography_cache_dependencies:
+        # cannot open shared object file" and failed every ranked build with
+        # legacy RRTMG and o3input on (3.12 turns it into AttributeError).
+        if isinstance(obj, _types.ModuleType):
+            return
         if isinstance(obj, (cp.ndarray, np.ndarray)):
             shape = tuple(int(s) for s in obj.shape)
             if ncol > 1 and shape and shape[0] == ncol:
@@ -808,8 +832,19 @@ def assert_geography_gathered(state, driver=None, *, keys=None,
             value = members.get(field)
             if isinstance(value, (cp.ndarray, np.ndarray)):
                 note(value, f"{path}.{field}", "scheme lat/lon")
+        # A cache an owner derives from CARRIERS and compares with them on
+        # every read, refusing when they changed, is not geography: every
+        # tile gathers those carriers, and a list built for another footprint
+        # refuses before a step uses it.  Noah-MP's compacted land list is one
+        # (NoahmpRuntimeParameters.carrier_checked_caches); on an all-land
+        # domain its length is the column count, so the walk took it for a
+        # flattened-column geography cache and refused the parent of every
+        # Noah-MP row of tilestream.test_gate (3.0.12 to 3.0.15).
+        checked = set(getattr(obj, "carrier_checked_caches", ()))
         for key, value in list(members.items()):
             if depth == 0 and key in _physics.OUTPUT_ONLY_DRIVER_ATTRS:
+                continue
+            if key in checked:
                 continue
             walk(value, f"{path}.{key}", depth + 1)
 
@@ -1115,6 +1150,96 @@ def _copy_into(dst_arrays, src_arrays) -> None:
 # --------------------------------------------------------------------------
 # the loop
 # --------------------------------------------------------------------------
+
+class _RetainedOzone:
+    """Legacy RRTMG's retained ozone grid for a tiled domain, joined from its windows.
+
+    One card writes ``radiation/o33d_grid`` (``restart.RESTART_ONLY_DRIVER_SLOTS``)
+    into every checkpoint: the ozone field of the last radiation call, which the
+    resident reader reattaches to the radiation adapter.  No sweep carries it,
+    because every radiation call rebuilds it from the column pressure of that
+    call, and on the tiled road each buffer's adapter holds only the window it
+    served last.  So a tiled checkpoint had no such member and was not the
+    one-card file, and a tiled run refused every one-card checkpoint of a legacy
+    RRTMG run ("carries 1 members this store has no slot for").
+
+    Here each window's owned part of the field is copied into one page-locked
+    domain array on the buffer's compute stream, right after a step in which
+    that buffer's radiation ran (its ``call_counts["radiation"]`` moved), so the
+    array holds, window by window, what the resident run's adapter holds.  One
+    3-D field per radiation step, beside the whole store every sweep moves.  A
+    restore replaces the array, so a checkpoint written before the next
+    radiation call carries the field it resumed, as on one card.
+    """
+
+    KEY = "radiation/o33d_grid"
+
+    def __init__(self, shape, nwindows):
+        self.shape = tuple(int(n) for n in shape)
+        self.grid = None
+        self.held = [False] * int(nwindows)
+
+    @classmethod
+    def of(cls, tiles, store, shape, nwindows):
+        """The holder, or None when this domain keeps no such restart-only field:
+        the store already carries it (a tree whose ozone owner is a swept device
+        carrier), or the buffers' radiation keeps no legacy RRTMG ozone grid."""
+        if cls.KEY in store:
+            return None
+        from gpuwm.core.radiation_composition import legacy_radiation_adapter
+        drivers = [getattr(tile, "physics", None) for tile in tiles]
+        if not drivers or any(
+                driver is None or getattr(driver, "o3rad", None) is not None
+                or legacy_radiation_adapter(getattr(driver, "radiation_callable", None)) is None
+                for driver in drivers):
+            return None
+        return cls(shape, nwindows)
+
+    @staticmethod
+    def before(tile):
+        return int(tile.physics.call_counts.get("radiation", 0))
+
+    def after(self, tile, tspec, itile, stream, mark, nz):
+        """Inside the buffer's stream, after its step: keep the window's field."""
+        if int(tile.physics.call_counts.get("radiation", 0)) == mark:
+            return
+        import cupy as cp
+        from gpuwm.io.restart import radiation_o33d_carrier
+        field = radiation_o33d_carrier(tile.physics)
+        if field is None:          # o3input = 0 keeps no field, as on one card
+            return
+        if self.grid is None:
+            self.grid = _gather.pinned_empty(self.shape, np.float32)
+        src = {self.KEY: cp.asarray(field, dtype=cp.float32)}
+        dst = {self.KEY: self.grid}
+        _gather.make_plan(src, dst, tspec, "scatter", nz=nz).execute(src, dst, stream)
+        self.held[itile] = True
+
+    def members(self):
+        """The domain field for a checkpoint; the caller has drained the run.
+
+        Not copied: on this road the checkpoint is published before the next
+        sweep (``StreamedDomain.prepare_restart``)."""
+        if not any(self.held):
+            return {}               # no radiation call yet, as on one card
+        if not all(self.held):
+            raise TiledRunError(
+                f"only {sum(self.held)} of {len(self.held)} windows hold a legacy "
+                f"RRTMG ozone field; a checkpoint would write part of {self.KEY} "
+                "from nothing")
+        return {self.KEY: self.grid}
+
+    def install(self, stored):
+        if self.KEY not in stored:
+            return
+        if self.grid is None:
+            self.grid = _gather.pinned_empty(self.shape, np.float32)
+        np.copyto(self.grid, np.asarray(stored[self.KEY], dtype=np.float32))
+        self.held = [True] * len(self.held)
+
+    def slots(self):
+        return {self.KEY: (self.shape, np.dtype(np.float32))}
+
 
 class TiledRun:
     """A domain streamed tile-by-tile through the GPU, one SWEEP per call.
@@ -1549,6 +1674,12 @@ class TiledRun:
 
         home = _arrays_of(store, names, inventory_fn)
         global_keys = tuple(global_keys)
+        if not global_keys:
+            # The 0-d domain-owned carriers (tilestream.global_inventory:
+            # the SCM forcing scalars) when the caller names none.
+            from tilestream.global_inventory import global_keys as _owned
+            global_keys = tuple(key for key in _owned(home)
+                                if getattr(home[key], "ndim", 1) == 0)
         if global_keys:
             from tilestream.global_inventory import global_keys as domain_global_keys
             if set(global_keys) != set(domain_global_keys(home)):
@@ -1633,6 +1764,20 @@ class TiledRun:
                     "tile buffers must be built from a state that has "
                     "already run one step.")
 
+        # Noah-MP's compacted land list (gpuwm.core.noahmp_surface_device)
+        # belongs to the footprint a buffer last stepped: its own neutral
+        # surface after a factory warm-up step, or another plan's tile when
+        # lent.  Neither is this run's, so every buffer drops it here, before
+        # the geography walk below would find it.  A buffer handed between
+        # footprints keeps the full-grid layout (compacts); a buffer serving
+        # one tile compacts again from that tile's gathered surface.
+        from gpuwm.core.noahmp_surface_device import forget_compact_layout
+        for t in tiles:
+            params = getattr(getattr(t, "physics", None), "noahmp_params", None)
+            if params is not None:
+                params.surface_footprints_rotate = len(specs) > nbuffers
+                forget_compact_layout(params)
+
         # GEOGRAPHY. Bound before any buffer is stepped, because a step reads
         # msft/f/ht on its very first kernel. Never scattered: it is INPUT, and
         # MEASURED read-only across 8 steps at the 229-carrier rung with a real
@@ -1675,6 +1820,32 @@ class TiledRun:
             geo_fields = len(geo_home)
             if check_geography:
                 assert_geography_gathered(tiles[0], keys=geography_names)
+
+        # Noah-MP's sparse land layout belongs to a footprint, not a reusable
+        # GPU buffer. Classify all footprints once before integration. Only
+        # pinned 2-D metadata survives here; parameter expansion stays on GPU.
+        noahmp_footprints = {}
+        for itile, tspec in enumerate(specs):
+            b = itile % nbuffers
+            physics = getattr(tiles[b], "physics", None)
+            params = getattr(physics, "noahmp_params", None)
+            # The device-resident layout needs no footprint (the buffers were
+            # marked above), so its identity fields are not gathered here: the
+            # store's carriers reach them with each tile, and a store that
+            # does not hold them (a carrier-subset control) is not a KeyError.
+            if (params is None or not getattr(params, "static_surface_identity", False)
+                    or params.uses_device_surface_layout()):
+                continue
+            identity_names = ("xland", "xice", "ivgtyp", "isltyp")
+            source = {name: home["fields/" + name] for name in identity_names}
+            target = {name: physics.fields[name] for name in identity_names}
+            plan = _gather.make_plan(source, target, tspec, "gather",
+                                     allow_pageable=allow_pageable, nz=nz)
+            plan.execute(source, target)
+            if params.prepare_surface_footprint(
+                    itile, physics.fields, nsoil=physics.fields["tslb"].shape[0],
+                    sf_urban_physics=int(getattr(cfg, "sf_urban_physics", 0))):
+                noahmp_footprints[b] = params
 
         ring = None
         fire_shadow = None
@@ -1727,7 +1898,7 @@ class TiledRun:
         # reason -- a shared status word is a cross-stream read-modify-write that
         # can only lose a fault flag.
         graph_steppers = None
-        if use_graph:
+        if use_graph and not cfg.diag_print:
             from tilestream import graphcap as _graphcap
             from tilestream import physics_inventory as _pi
 
@@ -1792,6 +1963,9 @@ class TiledRun:
             origin.synchronize()
 
         streams = [cp.cuda.Stream(non_blocking=True) for _ in range(nbuffers)]
+        #: Recorded on the caller's stream at the top of every sweep step;
+        #: every stream this run owns waits on it (see the sweep below).
+        caller_ready = cp.cuda.Event(disable_timing=True)
         # One event per tile, recorded after that tile's gather AND its ring
         # save. Both cross-tile hazards are covered by that single point: a
         # later tile's scatter needs this tile's READ of the store to have
@@ -2017,6 +2191,8 @@ class TiledRun:
                         # never early.
                         for k in sched.gather_seam_waits[itile]:
                             stream.wait_event(ev_scatter[k])
+                if b in noahmp_footprints:
+                    noahmp_footprints[b].bind_surface_footprint(itile)
                 # GEOGRAPHY FIRST, and only when this buffer changes tile. With
                 # nbuffers >= len(specs) each buffer serves one tile for the
                 # whole run and this fires exactly once per buffer -- the
@@ -2161,7 +2337,13 @@ class TiledRun:
             sweep_seconds: list[float] = []
             sweep_clocks: list[dict] = []
             stochastic = getattr(self, "_ensemble_stochastic_lease", None)
-            execution_graphs = None if stochastic is not None else graph_steppers
+            # The domain's IAU (gpuwm.da.iau.IauSweepLease): each window's
+            # step folds the forcing cut to it, and a door's post-step acts
+            # reach the window before its scatter.  A captured graph has no
+            # place for a per-window forcing, so it steps ordinarily.
+            iau = getattr(self, "_iau_sweep_lease", None)
+            execution_graphs = (None if stochastic is not None or iau is not None
+                                else graph_steppers)
             if stochastic is not None and graph_steppers is not None:
                 self._ensemble_stochastic_graph_fallback = "ordinary window step preserves the live full-domain stochastic pattern"
             for istep in range(nsteps):
@@ -2173,6 +2355,8 @@ class TiledRun:
                 _t_sweep = _time.perf_counter()
                 if stochastic is not None:
                     stochastic.begin(cfg, windows=len(specs))
+                if iau is not None:
+                    iau.begin(windows=len(specs))
                 begin_wrf_cfl_domain_step(cfg)
                 if execution_graphs is not None:
                     # Under graph_reuse="sweep" the sweep index IS the cache
@@ -2195,6 +2379,25 @@ class TiledRun:
                         gstepper.set_sweep(sweep_sequence)
                 if health is not None and health.enabled:
                     health.begin()
+                # THE CALLER'S STREAM, ordered in.  Every stream this run
+                # owns is non-blocking, so none of them waits for what the
+                # caller queued on ITS stream before this sweep -- and a tile
+                # reads some of that: a streamed child's tile buffers copy
+                # the domain's rolling nest tables, which the executor's
+                # FORCE wrote on the caller's stream immediately before this
+                # STEP (gpuwm.core.nest_stream.nested_reload).  Without this
+                # wait that copy raced the FORCE kernels and a nested
+                # [tiles] run's d02 could differ run to run while d01 stayed
+                # identical.  The copy streams wait too: a gather reads, and
+                # a scatter overwrites, a device store the caller may have
+                # just written or still be reading on its stream.  One event
+                # and a wait per owned stream: no host synchronisation.  The
+                # same edge as tilestream.ranks.RankedRun._order_after_caller.
+                # From jacobbieker/woof#85.
+                caller_ready.record(cp.cuda.get_current_stream())
+                for group in (streams, copy_in, copy_out):
+                    for owned in group or ():
+                        owned.wait_event(caller_ready)
                 # Prime the pipeline.  Never across a sweep boundary: the
                 # buffers
                 # swap there, so a tile gathered early would read the wrong
@@ -2216,6 +2419,10 @@ class TiledRun:
                         _physics.set_carrier_scalars(tiles[b], clock)
                     if physics_control is not None:
                         physics_control.apply(tiles[b])
+                    # After the domain clock (and its call counts) reached the
+                    # buffer: did this window's step call radiation?
+                    ozone = self._retained_ozone
+                    ozone_mark = None if ozone is None else ozone.before(tiles[b])
                     with stream:
                         if sched is not None and chained:
                             # The step reads the window the copy-in stream
@@ -2227,7 +2434,17 @@ class TiledRun:
                             stream.wait_event(compute_done)
                         if stochastic is not None:
                             stochastic.bind_window(tiles[b], tile_cfg, tspec, itile, stream=stream)
+                        if iau is not None:
+                            iau.bind_window(tiles[b], tspec, itile)
+                        elif "_iau_forcing" in vars(tiles[b]):
+                            # a released lease's last window forcing
+                            del tiles[b]._iau_forcing
+                        if cfg.diag_print:
+                            from gpuwm.core.misc_diag_print import bind_window
+                            bind_window(tiles[b], tspec, cfg.nx)
                         set_wrf_cfl_tile_window(cfg.grid_id, tspec)
+                        if self.pre_step_hook is not None:
+                            self.pre_step_hook(tiles[b], tspec, itile, stream)
                         if timeline:
                             began = cp.cuda.Event()
                             began.record(stream)
@@ -2310,6 +2527,8 @@ class TiledRun:
                                     "step that takes them.")
                             execution_graphs[b].run(tiles[b], stream)
                         finish_wrf_cfl_tile(cfg.grid_id)
+                        if ozone is not None:
+                            ozone.after(tiles[b], tspec, itile, stream, ozone_mark, nz)
                         fire = getattr(getattr(tiles[b], "physics", None), "fire", None)
                         if fire is not None:
                             from tilestream.sfire import GRID_DIAGNOSTICS
@@ -2346,11 +2565,17 @@ class TiledRun:
                             # the buffer's own stream; the tile's INTERIOR is
                             # exactly what the scatter below will write.
                             health.tile(tiles[b], tspec, itile)
-                        if post_step_hook is not None:
+                        if iau is not None:
+                            # After the readers above, as the resident door
+                            # acts after the step's health checks: the
+                            # window's share of a post-step increment, ahead
+                            # of the scatter (ev_stepped below orders it).
+                            iau.after_window(tiles[b], tspec, itile, stream=stream)
+                        if self.post_step_hook is not None:
                             # The WRITER at the same instant: it clears the
                             # tile's one-frame REFL_10CM handoff, after the
                             # readers above have folded the buffer.
-                            post_step_hook(tiles[b], tspec, itile, stream)
+                            self.post_step_hook(tiles[b], tspec, itile, stream)
                         if sched is not None and chained:
                             # Recorded BEHIND the observers and hooks, so
                             # anything they issued into this stream is
@@ -2391,6 +2616,10 @@ class TiledRun:
                     for stream in streams:
                         stream.synchronize()
                     stochastic.finish()
+                if iau is not None:
+                    # host bookkeeping only: the step is booked once, after
+                    # every window issued it
+                    iau.finish()
                 if defer_seam:
                     # THE DEFERRED SEAM: nothing here waits.  The last
                     # tiles' scatters drain UNDER the next step's gathers
@@ -2440,8 +2669,8 @@ class TiledRun:
                     # output write -- from inside a multi-step sweep.  (A
                     # caller that drives one model step per call already has
                     # that seam for free: it is the return of ``sweep``.  This
-                    # is for the callers that do not, and tilestream/
-                    # run_case_hrrr.py is one.)  Before the shadow swap, so
+                    # is for callers driving multi-step sweeps.)
+                    # Before the shadow swap, so
                     # ``dst`` is the generation just written in every
                     # write_mode.
                     on_sweep(istep, dst, clock)
@@ -2640,6 +2869,8 @@ class TiledRun:
         self._closed = False
         self.scalars = scalars
         self.observer = observer
+        self.post_step_hook = post_step_hook
+        self.pre_step_hook = None
         self.nz = int(nz)
         # Recorded PER AXIS, because since feat-open-lateral-bc the two can
         # differ and a single ``periodic`` attribute would answer the wrong
@@ -2661,6 +2892,10 @@ class TiledRun:
         #: the buffer build is followed by a full device synchronization so
         #: an asynchronous allocation cannot be billed to the first sweep.
         self.factory_seconds = _t_factory - _t_call
+        #: Legacy RRTMG's retained ozone grid, joined from the windows for a
+        #: checkpoint (:class:`_RetainedOzone`), or None.
+        self._retained_ozone = _RetainedOzone.of(
+            tiles, home, (self.nz, int(cfg.ny), int(cfg.nx)), len(specs))
         self.setup_seconds = _time.perf_counter() - _t_call
 
     @property
@@ -2708,9 +2943,31 @@ class TiledRun:
         self.drain()
         for name in ("_sweep", "_set_live_config", "_reseed_clock", "tiles",
                      "_home", "_streams", "_copy_in", "_copy_out",
-                     "graph_steppers", "health", "observer"):
+                     "graph_steppers", "health", "observer", "_retained_ozone"):
             setattr(self, name, None)
         self._closed = True
+
+    def restart_only_slots(self):
+        """``{key: (shape, dtype)}`` of the restart-only driver members this
+        run restores (:meth:`install_restart_only_members`)."""
+        ozone = getattr(self, "_retained_ozone", None)
+        return {} if ozone is None else ozone.slots()
+
+    def restart_only_members(self):
+        """The domain's restart-only driver members for a checkpoint: legacy
+        RRTMG's ozone grid, as the resident writer records it."""
+        ozone = getattr(self, "_retained_ozone", None)
+        if ozone is None:
+            return {}
+        self.drain()
+        return ozone.members()
+
+    def install_restart_only_members(self, stored):
+        """A checkpoint's restart-only members, validated against
+        :meth:`restart_only_slots` before anything was restored."""
+        ozone = getattr(self, "_retained_ozone", None)
+        if ozone is not None:
+            ozone.install(stored)
 
     def drain(self) -> None:
         """Wait until nothing this run issued is still in flight.
@@ -2945,7 +3202,9 @@ def _advance_clock(clock, tiles, last_b, _physics, *, fire_records=()) -> dict:
     for got in per_buffer:
         fires += int(got.get("ysu_nan_guard_fires", 0)) \
             - int(clock.get("ysu_nan_guard_fires", 0))
-        for key in ("elapsed_seconds", "call_counts", "microphysics_updates", "fire_clocks"):
+        for key in ("elapsed_seconds", "call_counts", "microphysics_updates", "fire_clocks",
+                    "wrf_mass_carriers_cold", "radiation_owned", "lightning_clock",
+                    *_physics.SCHEME_STEP_COUNTERS):
             if key in ref and got.get(key) != ref[key]:
                 raise TiledRunError(
                     f"tile buffers disagree on the scalar carrier {key!r} "

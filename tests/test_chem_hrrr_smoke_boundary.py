@@ -131,10 +131,73 @@ def test_targets_land_on_hrrrs_own_grid_points():
         _horizontal_plan(backend, ROW, [field], None, None, far)
 
 
-def test_mass_density_becomes_mixing_ratio_on_the_models_levels():
+def test_hrrrs_own_outer_rows_land_on_its_edge_points():
+    """The recipe runs HRRR's own 1799 x 1059 grid, so its outer rows ARE the
+    source's outer rows.  Projection round-off put them a hair past the edge
+    and the start state was refused ("the domain reaches outside its 1799 x
+    1059 grid"); they now land exactly on the edge, and a point a real cell
+    outside is still refused."""
+    from gpuwm.chem_boundary_remap import TargetGrid, _horizontal_plan
+    from gpuwm.static.lambert import LambertGrid
+    from gpuwm.ingest.hrrr import hrrr_source_grid
+    grid = hrrr_source_grid()
+    i = np.array([[1.0, 1799.0, 1.0, 1799.0, 900.0]])
+    j = np.array([[1.0, 1.0, 1059.0, 1059.0, 530.0]])
+    lat, lon = grid.ij_to_latlon(i, j)   # 1-based, as the grid declares (known_x = 1)
+    # As the static file stores them: float32.
+    lat, lon = (np.asarray(v, np.float32).astype(np.float64) for v in (lat, lon))
+    seen = {}
+    backend = SimpleNamespace(indexed_plan=lambda shape, y, x: seen.update(shape=shape, y=y, x=x) or "plan")
+    field = SimpleNamespace(projection=_hrrr_projection())
+    target = TargetGrid(lat, lon, np.ones((2, 1, 5), np.float32))
+    assert _horizontal_plan(backend, ROW, [field], None, None, target) == "plan"
+    assert seen["x"].min() >= 0.0 and seen["x"].max() <= 1798.0
+    assert seen["y"].min() >= 0.0 and seen["y"].max() <= 1058.0
+    assert np.allclose(seen["x"], i - 1.0, atol=1e-2)
+    assert np.allclose(seen["y"], j - 1.0, atol=1e-2)
+    lat, lon = grid.ij_to_latlon(np.array([[-1.0]]), np.array([[500.0]]))
+    with pytest.raises(ValueError, match="outside"):
+        _horizontal_plan(backend, ROW, [field], None, None,
+                         TargetGrid(lat, lon, np.ones((2, 1, 1), np.float32)))
+
+
+def test_the_full_hrrr_grid_copies_its_own_cells_index_for_index():
+    """The recipe's 1799 x 1059 grid as WPS builds it (dx 3000 m on the
+    6370 km sphere, the static file's float32 latitude/longitude) against
+    HRRR's GRIB header (3000 m on 6371229 m): the two descriptions drift to
+    0.35 cell at the north-east corner, and the start state was refused
+    ("target x 0..1798.35, y 0..1058.2").  It now takes the identity route:
+    every point its own cell, exactly."""
+    from gpuwm.chem_boundary_remap import TargetGrid, _horizontal_plan
+    from gpuwm.static.lambert import LambertGrid
+    wps = LambertGrid(ref_lat=21.138123, ref_lon=-122.719528, truelat1=38.5,
+                      truelat2=38.5, stand_lon=-97.5, dx=3000.0, dy=3000.0,
+                      e_we=1800, e_sn=1060, known_x=1.0, known_y=1.0)
+    j, i = np.meshgrid(np.arange(1, 1060, dtype=np.float64),
+                       np.arange(1, 1800, dtype=np.float64), indexing="ij")
+    lat, lon = wps.ij_to_latlon(i, j)
+    lat, lon = (np.asarray(v, np.float32).astype(np.float64) for v in (lat, lon))
+    seen = {}
+    backend = SimpleNamespace(indexed_plan=lambda shape, y, x: seen.update(shape=shape, y=y, x=x) or "plan")
+    field = SimpleNamespace(projection=_hrrr_projection())
+    target = TargetGrid(lat, lon, np.ones((2, 1059, 1799), np.float32))
+    assert _horizontal_plan(backend, ROW, [field], None, None, target) == "plan"
+    assert np.array_equal(seen["x"], i - 1.0) and np.array_equal(seen["y"], j - 1.0)
+    # An index-aligned window of it (columns 349.., every row) is its own
+    # cells too.
+    window = TargetGrid(lat[:, 349:1450], lon[:, 349:1450],
+                        np.ones((2, 1059, 1101), np.float32))
+    assert _horizontal_plan(backend, ROW, [field], None, None, window) == "plan"
+    assert np.array_equal(seen["x"], i[:, 349:1450] - 1.0)
+    assert np.array_equal(seen["y"], j[:, 349:1450] - 1.0)
+
+
+def _smoke_column(*, cycle, unit_factor=1.0, row=ROW):
     """A synthetic HRRR column end to end on the real Rust operators: smoke
     density rho*q with rho = P/(R T) on four hybrid levels numbered from the
-    ground, onto target pressures inside the source column."""
+    ground, onto target pressures inside the source column.  ``unit_factor``
+    is what the producer multiplied the kg m-3 density by (1e9 for the
+    ug m-3 bytes NOAA wrote before 2021-12-21 14Z)."""
     from gpuwm.chem_boundary_remap import SourceFrames, TargetGrid, boundary_fields_for_grid
     from gpuwm.chem_table import load_sets
     try:
@@ -150,14 +213,14 @@ def test_mass_density_becomes_mixing_ratio_on_the_models_levels():
     tmp = np.full((nz, ny, nx), 280.0, np.float32)
     q = np.float32(20.0)                                    # ug/kg
     rho = pres / (np.float32(287.04) * tmp)
-    massden = (q * 1e-9 * rho).astype(np.float32)
+    massden = (q * 1e-9 * rho * unit_factor).astype(np.float32)
     psfc = np.full((ny, nx), 100000.0, np.float32)
 
     def fld(values, levels):
         return SimpleNamespace(values=values, levels=levels, latitude=np.arange(ny, dtype=float),
                                longitude=np.arange(nx, dtype=float), coordinate_values=(),
                                projection=proj)
-    when = datetime(2025, 1, 8, 12, tzinfo=timezone.utc)
+    when = cycle or datetime(2025, 1, 8, 12, tzinfo=timezone.utc)
     levels = tuple(float(k) for k in range(1, nz + 1))
     frame = {"MASSDEN": fld(massden, levels), "PRES": fld(pres, levels), "TMP": fld(tmp, levels),
              "PSFC": fld(psfc[None], (0.0,))}
@@ -167,12 +230,72 @@ def test_mass_density_becomes_mixing_ratio_on_the_models_levels():
     target = TargetGrid(lat, lon, np.broadcast_to(
         np.array([90000.0, 80000.0, 60000.0], np.float32)[:, None, None], (3, 1, 2)).copy())
     table = load_sets(["smoke"], ["rave-3km", "hrrr-native-smoke"])
-    out, receipt = boundary_fields_for_grid(table, ROW, frames, target, when, backend=backend,
-                                            available=("rave-3km", "hrrr-native-smoke"))
+    return boundary_fields_for_grid(table, row, frames, target, when, backend=backend,
+                                    available=("rave-3km", "hrrr-native-smoke"), cycle=cycle)
+
+
+def test_mass_density_becomes_mixing_ratio_on_the_models_levels():
+    out, receipt = _smoke_column(cycle=datetime(2025, 1, 8, 12, tzinfo=timezone.utc))
     assert set(out) == {"smoke"}
     assert np.allclose(out["smoke"], 20.0, rtol=1e-4)
     assert "kg_m3_to_ug_kg_dry" in receipt["operators"]["convert_and_time"]
     assert "Lambert" in receipt["operators"]["horizontal"]
+
+
+def test_massden_before_the_units_epoch_is_read_as_ug_m3():
+    """NOAA HRRR wrfnat and RAP awp130bgrb wrote MASSDEN in ug m-3 through
+    the 2021-12-21 13Z cycle (same kg m-3 label), kg m-3 from 14Z.  A
+    2021-07-28 start read as kg m-3 began with 8e8 ug/kg smoke and failed
+    its initial health check (nwfa ~6e17)."""
+    out, _ = _smoke_column(cycle=datetime(2021, 7, 28, 12, tzinfo=timezone.utc), unit_factor=1e9)
+    assert np.allclose(out["smoke"], 20.0, rtol=1e-4)
+    last_old, _ = _smoke_column(cycle=datetime(2021, 12, 21, 13, tzinfo=timezone.utc), unit_factor=1e9)
+    first_new, _ = _smoke_column(cycle=datetime(2021, 12, 21, 14, tzinfo=timezone.utc))
+    assert np.allclose(last_old["smoke"], 20.0, rtol=1e-4)
+    assert np.allclose(first_new["smoke"], 20.0, rtol=1e-4)
+
+
+def test_a_cycle_after_the_epoch_is_read_bitwise_as_before():
+    """The epoch scale is 1.0 after 2021-12-21 14Z: the smoke field is
+    bitwise the field of the same row without any units_epochs row."""
+    import dataclasses
+    when = datetime(2023, 6, 7, 18, tzinfo=timezone.utc)
+    variables = dict(ROW.variables)
+    variables["MASSDEN"] = {k: v for k, v in variables["MASSDEN"].items() if k != "units_epochs"}
+    plain = dataclasses.replace(ROW, variables=variables)
+    with_epochs, _ = _smoke_column(cycle=when)
+    without, _ = _smoke_column(cycle=None, row=plain)
+    assert with_epochs["smoke"].tobytes() == without["smoke"].tobytes()
+
+
+def test_a_read_without_a_cycle_is_refused_by_name():
+    from gpuwm.chem_boundary_remap import BoundaryRemapError
+    with pytest.raises(BoundaryRemapError, match=r"MASSDEN: its units changed at cycle 2021-12-21T14:00:00Z.*carries no file cycle"):
+        _smoke_column(cycle=None)
+
+
+def test_the_files_cycle_comes_from_the_fetch_receipts(tmp_path):
+    import json
+    from gpuwm.chem_source_init import ChemSourceUnavailable, files_cycle
+    files = {}
+    for stem, cycle in (("a", "12:00"), ("b", "12:00")):
+        (tmp_path / f"{stem}.json").write_text(json.dumps({"dataset": "hrrr-wrfnat", "request": {
+            "date": "2021-07-28/2021-07-28", "time": [cycle], "leadtime_hour": ["0"]}}))
+        files[stem] = tmp_path / f"{stem}.grib2"
+    assert files_cycle(ROW, files) == datetime(2021, 7, 28, 12, tzinfo=timezone.utc)
+    (tmp_path / "b.json").write_text(json.dumps({"dataset": "hrrr-wrfnat", "request": {
+        "date": "2021-07-28/2021-07-28", "time": ["13:00"], "leadtime_hour": ["0"]}}))
+    with pytest.raises(ChemSourceUnavailable, match="cycles"):
+        files_cycle(ROW, files)
+    assert files_cycle(ROW, {"x": tmp_path / "none.grib2"}) is None
+
+
+def test_the_rap_row_carries_the_same_epoch():
+    from gpuwm.chem_conversions import units_epoch_scale
+    rap = catalog().sources["rap-native-smoke"].variables["MASSDEN"]
+    for row in (ROW.variables["MASSDEN"], rap):
+        assert units_epoch_scale(row, datetime(2021, 12, 21, 13, tzinfo=timezone.utc)) == 1e-9
+        assert units_epoch_scale(row, "2021-12-21T14:00:00Z") == 1.0
 
 
 def test_a_run_started_from_hrrr_takes_hrrr_smoke_without_naming_it():
@@ -206,3 +329,51 @@ def test_the_hrrr_smoke_row_is_a_data_store_boundary_source_with_its_own_levels(
     validate_chem_config(cfg)          # the old "no forcing-frame fill" refusal is retired
     table = load_sets(["smoke"], ["rave-3km", "hrrr-native-smoke"])
     assert chem_boundary_fields(table, cfg) == ("chem_smoke",)
+
+
+def test_the_surface_group_never_takes_the_hybrid_level_file(tmp_path):
+    """Both receipts of one HRRR fetch name PRES; only the surface one holds
+    PRES at the surface.  The hybrid-level file's content-addressed name
+    sorted first and was handed to the surface group, so PSFC stacked from it
+    matched zero records (box D 2026-10-21 06Z and 2024-04-27 18Z)."""
+    import json
+    from gpuwm.chem_source_init import covering_files
+    area = [53.001, -135.0, 20.979, -59.994]
+    common = {"date": "2026-10-21/2026-10-21", "time": ["06:00"],
+              "leadtime_hour": ["0", "1"], "product": "wrfnat", "area": area}
+    receipts = {
+        "0hybrid": dict(common, variable=["MASSDEN", "PRES", "TMP"],
+                        hybrid_level=[str(k) for k in range(1, 51)]),
+        "1surface": dict(common, variable=["PRES"]),
+    }
+    for stem, request in receipts.items():
+        (tmp_path / f"{stem}.json").write_text(json.dumps(
+            {"dataset": "hrrr-wrfnat", "request": request}))
+        (tmp_path / f"{stem}.grib2").write_bytes(b"GRIB")
+    files = covering_files(ROW, ("MASSDEN", "PRES", "TMP", "PSFC"),
+                           datetime(2026, 10, 21, 6, tzinfo=timezone.utc),
+                           cache_root=tmp_path)
+    assert files == {"hybrid_level": tmp_path / "0hybrid.grib2",
+                     "surface": tmp_path / "1surface.grib2"}
+
+
+def test_initial_frame_prefers_smallest_covering_receipt(tmp_path):
+    import json
+    from gpuwm.chem_source_init import covering_files
+    common = {"date": "2026-10-21/2026-10-21", "time": ["06:00"],
+              "product": "wrfnat", "area": [53.001, -135.0, 20.979, -59.994]}
+    for stem, leads in (("0full", [str(k) for k in range(25)]), ("1initial", ["0"])):
+        for group, extra in (("hybrid", {"variable": ["MASSDEN", "PRES", "TMP"],
+                                        "hybrid_level": [str(k) for k in range(1, 51)]}),
+                             ("surface", {"variable": ["PRES"]})):
+            path = tmp_path / f"{stem}-{group}"
+            path.with_suffix(".json").write_text(json.dumps({"dataset": "hrrr-wrfnat",
+                "request": dict(common, leadtime_hour=leads, **extra)}))
+            path.with_suffix(".grib2").write_bytes(b"GRIB")
+
+    def select(hour):
+        return covering_files(ROW, ("MASSDEN", "PRES", "TMP", "PSFC"),
+            datetime(2026, 10, 21, hour, tzinfo=timezone.utc), cache_root=tmp_path)
+
+    assert all(path.name.startswith("1initial") for path in select(6).values())
+    assert all(path.name.startswith("0full") for path in select(7).values())

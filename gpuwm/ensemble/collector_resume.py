@@ -25,6 +25,26 @@ def save(collector):
             arrays[name] = value
             entries.append({"tick": tick, "variable": name})
         rain.append({"key": list(key), "initial_tick": collector.rain_initial_ticks[key], "entries": entries})
+    ice = []
+    for number, (key, history) in enumerate(getattr(getattr(collector, "ice", None), "history", {}).items()):
+        row = {"key": list(key), "tick": history["tick"], "variables": {}}
+        for field, value in history.items():
+            if field == "tick":
+                continue
+            name = f"ice_{number}_{field}"
+            arrays[name] = value
+            row["variables"][field] = name
+        ice.append(row)
+    ptype = []
+    for number, (key, history) in enumerate(getattr(getattr(collector, "ptype", None), "history", {}).items()):
+        row = {"key": list(key), "tick": history["tick"], "variables": {}}
+        for field, value in history.items():
+            if field == "tick":
+                continue
+            name = f"ptype_{number}_{field}"
+            arrays[name] = value
+            row["variables"][field] = name
+        ptype.append(row)
     for number, (key, spool) in enumerate(collector.spools.items()):
         names = (f"latitude_{number}", f"longitude_{number}")
         arrays[names[0]], arrays[names[1]] = spool.latitude, spool.longitude
@@ -68,13 +88,79 @@ def save(collector):
         "member_metadata": list(collector.member_metadata), "start_time": collector.start_time.isoformat(),
         "requests": [request.describe() for request in collector.requests],
         "arrays": array_file, "rain": rain, "spools": spools,
+        "rain_relocations": collector.rain_relocations,
+        "rain_placements": [[list(key), list(value)] for key, value in getattr(collector, "_placements", {}).items()],
+        "ice": ice, "ptype": ptype, "ice_intervals_hours": sorted(getattr(getattr(collector, "ice", None), "intervals", set())) ,
         "output_ticks": [[list(key), tick] for key, tick in collector.output_ticks],
         "member_files": collector.member_files, "archive": archive, "files": sorted(files),
         "replay": {"gpu_replay": collector.gpu_replay, "defer_replay": collector.defer_replay,
             "render_products": list(collector.render_products)},
         "history_ledger": ledger}
-    atomic_json(directory / "collector.json", document)
+    _write_document(directory / "collector.json", document)
+    retire_superseded_arrays(root, keep=array_file)
     return document
+
+
+def _write_document(path, document):
+    """atomic_json(path, document), the same bytes, with the long sorted file list joined rather than walked.
+
+    THE BREAKAGE THIS PREVENTS (10-member 3 -> 1 km 48 h ensemble, 2026-11-17/18, replayed at its full shape
+    on 2026-11-18): this save runs inside the checkpoint hold every member waits on, and by the run's end its file list
+    named every map, product and kept history (258 maps a frame), so Python 3.12's item-by-item indented encoder made
+    it the larger part of each hourly hold.
+    """
+    import json.encoder
+    import uuid
+    slot = "gpuwm-collector-files-" + uuid.uuid4().hex
+    text = json.dumps(dict(document, files=slot), sort_keys=True, indent=2, default=str) + "\n"
+    names = [json.encoder.encode_basestring_ascii(str(name)) for name in document["files"]]
+    listed = ("[\n    " + ",\n    ".join(names) + "\n  ]") if names else "[]"
+    head, tail = text.split(json.dumps(slot), 1)
+    path = Path(path)
+    pending = path.with_suffix(path.suffix + ".pending")
+    pending.write_text(head + listed + tail, encoding="utf-8")
+    pending.replace(path)
+
+
+def retire_superseded_arrays(root, *, keep):
+    """Delete the arrays snapshots an earlier save wrote and nothing names any more.
+
+    THE BREAKAGE THIS PREVENTS: every save wrote a new digest-named arrays file
+    and never retired the previous one, about 100 MB per checkpoint per domain.
+    The 30-member, 48 h ice-storm ensemble (test host, 2026-10-21) held 1,039 of them,
+    59.9 GB, while the live collector.json named one.  The current file, and
+    any file the sealed restart roster names, are kept.  Each roster generation
+    snapshot holds its own link, so a sealed roster still restores.
+    """
+    import re
+    directory = Path(root) / ".ensemble-resume"
+    named = set()
+    roster = Path(root) / "ensemble-restart.json"
+    if roster.is_file():
+        # The roster this process sealed last, if it is the file on disk
+        # (restart_roster._ROSTER_MEMO keeps it): no read and scan of the whole roster
+        # inside the checkpoint hold (0.8 s of each hold by the end of the
+        # same 48 h job's replay).
+        import sys
+        memo = getattr(sys.modules.get("gpuwm.ensemble.restart_roster"), "_ROSTER_MEMO", {}).get(
+            str(roster.resolve()))
+        status = roster.stat()
+        if memo is not None and list(memo[0]) == [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns]:
+            for item in memo[1]["files"]:
+                for name in (item["path"], item.get("snapshot", "")):
+                    tail = name.rsplit("/", 1)[-1]
+                    if tail.endswith(".nc") and re.fullmatch(r"[0-9a-f]{64}\.nc", tail):
+                        named.add(tail)
+        else:
+            named.update(re.findall(r"[0-9a-f]{64}\.nc", roster.read_text(encoding="utf-8")))
+    if keep is not None:
+        named.add(Path(keep).name)
+    removed = []
+    for path in directory.glob("*.nc"):
+        if re.fullmatch(r"[0-9a-f]{64}\.nc", path.name) and path.name not in named:
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+    return removed
 
 
 def restore(collector):
@@ -87,7 +173,12 @@ def restore(collector):
         "requests": [request.describe() for request in collector.requests],
         "replay": {"gpu_replay": collector.gpu_replay, "defer_replay": collector.defer_replay,
             "render_products": list(collector.render_products)}}
-    if any(document.get(key) != value for key, value in expected.items()):
+    from gpuwm.ensemble.batch_product_output import _normalize_product_descriptions
+    mismatched = any(
+        (_normalize_product_descriptions(document.get(key)) != value if key == "requests" else document.get(key) != value)
+        for key, value in expected.items()
+    )
+    if mismatched:
         raise ValueError("ensemble output continuation has different members, seeds, products or accumulation start")
     arrays = {}
     if document["arrays"] is not None:
@@ -98,6 +189,30 @@ def restore(collector):
         key = tuple(row["key"])
         collector.rain_initial_ticks[key] = row["initial_tick"]
         collector.rain_history[key] = {entry["tick"]: arrays[entry["variable"]] for entry in row["entries"]}
+    collector.rain_relocations = document.get("rain_relocations", [])
+    collector._placements = {tuple(key): tuple(value) for key, value in document.get("rain_placements", [])}
+    # Older snapshots did not store placement state. Placement sequence is part
+    # of a moving nest's counter identity: recover the latest visit, including
+    # A -> B -> A, ordered by sequence then clock (relocation may capture both
+    # footprints at the same model clock), instead of comparing a return to an
+    # old footprint. Four-part keys from older checkpoints count as sequence 0.
+    placements = {}
+    for key, history in collector.rain_history.items():
+        tick = max((entry for entry in history if isinstance(entry, int)), default=-1)
+        sequence = key[4] if len(key) > 4 else 0
+        order = (sequence, tick)
+        if key[:3] not in placements or order > placements[key[:3]][0]:
+            placements[key[:3]] = (order, key[3])
+    for key, (order, geometry) in placements.items():
+        collector._placements.setdefault(key, (geometry, order[0]))
+    for row in document.get("ice", []):
+        collector.ice.history[tuple(row["key"])] = {"tick": row["tick"],
+            **{field: arrays[name] for field, name in row["variables"].items()}}
+    if hasattr(collector, "ice"):
+        collector.ice.intervals.update(document.get("ice_intervals_hours", []))
+    for row in document.get("ptype", []):
+        collector.ptype.history[tuple(row["key"])] = {"tick": row["tick"],
+            **{field: arrays[name] for field, name in row["variables"].items()}}
     collector.output_ticks = {(tuple(key), tick) for key, tick in document["output_ticks"]}
     collector._resume_output_ticks = set(collector.output_ticks)
     collector._resume_rain_ticks = {key: max((tick for tick in history if isinstance(tick, int)), default=-1)
@@ -114,7 +229,16 @@ def restore(collector):
             events={name: [{"field": c.field, "units": c.units, "threshold": c.threshold,
                 "comparison": c.comparison} for c in conditions] for name, conditions in collector.events.items()},
             member_order=collector.member_order, member_metadata=collector.member_metadata,
-            export_coordinates=row["export_coordinates"], gpu_replay=collector.gpu_replay, resume=True)
+            export_coordinates=row["export_coordinates"], gpu_replay=collector.gpu_replay, resume=True,
+            source_label=getattr(collector, "source_label", None),
+            # A resumed run's maps name their totals' period from the run's start, as before its restart.
+            totals_since=getattr(collector, "start_time", None),
+            percentile_unavailable=getattr(collector, "percentile_unavailable", None),
+            # THE BREAKAGE THIS PREVENTS (restart check, 11 Dec 2026): a spool restored from the
+            # restart roster had no member pool, so a resumed roster run wrote no pool frame after its restart (m15
+            # kept f00-f03 of six hours, m16 none) and the pooled maps could not take its members.
+            **({"member_pool": collector.member_pool / key[0]}
+               if getattr(collector, "member_pool", None) is not None else {}))
         coordinate = row["coordinate_file"]
         if coordinate is not None:
             from gpuwm.ensemble.product_worker import _identity, _owned_path

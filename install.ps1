@@ -19,8 +19,9 @@
 #      (same consent) and used for this install via RUSTUP_TOOLCHAIN;
 #      an older rustc without rustup stops with the version it needs;
 #   3. creates .venv if absent on free-threaded CPython 3.14t (see
-#      "Interpreter" below), installs the checkout's gpuwm-data
-#      companion, then installs -e ".[gpu-cuNN,render]" into it,
+#      "Interpreter" below), installs the checkout's gpuwm-data,
+#      gpuwm-kernels and gpuwm-kernels-startup companions, then
+#      installs -e ".[gpu-cuNN,render]" into it,
 #      where NN is the CUDA major this box's driver reports (CuPy
 #      ships one wheel per major and the wrong one dies at its first
 #      cuBLAS load); -Cuda overrides the detection, and an undetectable
@@ -44,7 +45,7 @@
 # Environment:
 #   GPUWM_REPO_URL     clone source when run outside a checkout
 #                      (default:
-#                      https://github.com/FahrenheitResearch/arwen).
+#                      https://github.com/recastsystems/arwen).
 #   GPUWM_PYTHON       interpreter used to create .venv, same as
 #                      -Python (default: free-threaded CPython 3.14t,
 #                      see "Interpreter" below)
@@ -144,7 +145,7 @@ function Invoke-Step([string]$What, [scriptblock]$Step) {
 
 # ---------------------------------------------------------------- checkout
 $repoUrl = if ($env:GPUWM_REPO_URL) { $env:GPUWM_REPO_URL }
-           else { 'https://github.com/FahrenheitResearch/arwen' }
+           else { 'https://github.com/recastsystems/arwen' }
 if ((Test-Path 'pyproject.toml') -and (Test-Path 'gpuwm') -and
         (Test-Path 'tools\grib1_bridge')) {
     Say "using the existing checkout at $(Get-Location)"
@@ -214,7 +215,10 @@ if ($cargo) {
 # tools\<name>\Cargo.toml, the same field cargo enforces, so this check and
 # cargo cannot disagree.  install.sh reads the same field the same way.
 $rustWorkspaces = @('grib1_bridge', 'rustwx', 'arwen-tui', 'zarr_bridge',
-                    'rw_wps', 'region_global_dealias')
+                    'rw_wps', 'region_global_dealias',
+                    'nextgen_hydrofabric', 'nextgen_forcing', 'nextgen_verify',
+                    'hydro_world', 'hydro_world_params', 'nextgen_reservoir_prepare', 'hydro_world_init',
+                    'ocean_prepare', 'rw-bathy', 'wind-table', 'nextgen_output', 'rw_icechunk', 'cam_tables', 'waves_data', 'dfi-runtime', 'tslist_bridge', 'aerosol_grid', 'storm_merge', 'tc_vitals', 'tc_frames_io', 'tc-verify')
 function ConvertTo-RustVersion([string]$Text) {
     # '1.94', '1.94.0' or rustc's '1.95.0-nightly' as a comparable [version].
     if ($Text -match '^(\d+)\.(\d+)(?:\.(\d+))?') {
@@ -628,9 +632,14 @@ function Install-PythonPackages {
             & $venvPython -m pip uninstall -y @cupyHave
         }
     }
-    Say 'installing the matching gpuwm-data companion from this checkout (editable)'
-    Invoke-Step 'pip install gpuwm-data' {
-        & $venvPython -m pip install @preferBinary -e gpuwm-data
+    # The engine pins its three companions (gpuwm-data, gpuwm-kernels,
+    # gpuwm-kernels-startup) to its own exact version, which PyPI does not
+    # carry before that version is published: all three come from this
+    # checkout, as ci.yml installs them, or an unpublished checkout cannot
+    # install at all (2.9.12 R11: the kernel companions resolved from PyPI).
+    Say 'installing the matching gpuwm-data, gpuwm-kernels and gpuwm-kernels-startup companions from this checkout (editable)'
+    Invoke-Step 'pip install gpuwm-data gpuwm-kernels gpuwm-kernels-startup' {
+        & $venvPython -m pip install @preferBinary -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup
     }
     Say "installing gpuwm with the [$gpuExtra,render] extras (editable)"
     Invoke-Step 'pip install' {
@@ -720,6 +729,16 @@ try {
 } finally {
     Pop-Location
 }
+# The optional Icechunk output store writer; its crates are vendored with rustwx.
+Say 'building the Icechunk store writer in tools\rw_icechunk (offline, locked)'
+Push-Location 'tools\rw_icechunk'
+try {
+    Invoke-Step 'cargo build (rw_icechunk)' {
+        cargo build --release --locked --offline
+    }
+} finally {
+    Pop-Location
+}
 # Every mapped source decodes in gpuwm_mapped_engine and every radar ingest
 # dealiases through region_global_dealias by default; a checkout that skips
 # either build reports both MISSING and cannot run those default routes.
@@ -740,6 +759,21 @@ try {
     }
 } finally {
     Pop-Location
+}
+foreach ($workspace in 'nextgen_hydrofabric', 'nextgen_forcing', 'nextgen_verify', 'hydro_world', 'hydro_world_params', 'nextgen_reservoir_prepare', 'hydro_world_init', 'ocean_prepare', 'rw-bathy', 'wind-table', 'nextgen_output', 'cam_tables', 'waves_data', 'dfi-runtime', 'tslist_bridge', 'aerosol_grid', 'storm_merge', 'tc_vitals', 'tc_frames_io', 'tc-verify') {
+    Say "building NextGen tools\$workspace (offline, locked)"
+    Push-Location "tools\$workspace"
+    try {
+        # Hydro's registry dependencies are not all vendored with rustwx.
+        Invoke-Step "cargo fetch ($workspace)" {
+            cargo fetch --locked
+        }
+        Invoke-Step "cargo build ($workspace)" {
+            cargo build --release --locked --offline
+        }
+    } finally {
+        Pop-Location
+    }
 }
 if ($rustPinned) {
     Say "built with Rust $rustMinText; a later hand-run cargo build in tools\ needs"

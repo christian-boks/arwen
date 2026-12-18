@@ -165,21 +165,25 @@ def _validated_hooks(hooks: NSSL2ProductionHooks):
     fused_gs = _require_callback("fused_gs", hooks.fused_gs)
     finish = _require_callback("moist_physics_finish", hooks.moist_physics_finish)
 
+    return fused_gs, _condensation_hooks(hooks, _require_callback), finish
+
+
+def _condensation_hooks(hooks, require_callback, *, hook_label="hooks"):
     if hooks.nucond_qvexcess is not None:
         if hooks.nucond is not None or hooks.qv_excess is not None:
             raise NSSL2ProductionConfigurationError(
                 "configure either nucond_qvexcess or separate nucond and "
-                "qv_excess hooks, not both"
+                f"qv_excess {hook_label}, not both"
             )
         condensation_hooks = (
-            _require_callback("nucond_qvexcess", hooks.nucond_qvexcess),
+            require_callback("nucond_qvexcess", hooks.nucond_qvexcess),
         )
     else:
         condensation_hooks = (
-            _require_callback("nucond", hooks.nucond),
-            _require_callback("qv_excess", hooks.qv_excess),
+            require_callback("nucond", hooks.nucond),
+            require_callback("qv_excess", hooks.qv_excess),
         )
-    return fused_gs, condensation_hooks, finish
+    return condensation_hooks
 
 
 def _validate_due_configuration(
@@ -259,6 +263,8 @@ def run_nssl2_production_step(
     validate_values: bool = True,
     workspace: NSSL2DriverWorkspace | None = None,
     mode: NSSL2Mode = DEFAULT_MODE,
+    nssl_cccn: float = 0.5e9,
+    shapes=(0.0, 1.0),
 ) -> NSSL2DriverWorkspace:
     """Run one fail-closed NSSL production step in official driver order.
 
@@ -322,6 +328,8 @@ def run_nssl2_production_step(
         "qicuten": qicuten,
         "qccuten": qccuten,
         "predicted_ccn": mode.predicted_ccn,
+        "nssl_cccn": nssl_cccn,
+        "shapes": shapes,
     }
     if workspace is not None:
         # Keep the direct/oracle path backward compatible while making the
@@ -336,7 +344,9 @@ def run_nssl2_production_step(
         **gather_kwargs,
     )
 
-    reduce_nssl2_precipitation(workspace, *precipitation.as_tuple())
+    reduce_nssl2_precipitation(
+        workspace, *precipitation.as_tuple(),
+        air_density=air_density, dt_s=dt_s)
 
     fused_gs(workspace)
     for condensation_hook in condensation_hooks:
@@ -361,6 +371,7 @@ def run_nssl2_production_step(
             refl_10cm,
             output_due=True,
             concentration_space=True,
+            shapes=shapes,
             validate_values=validate_values,
         )
 

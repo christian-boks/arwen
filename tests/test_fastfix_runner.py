@@ -25,6 +25,25 @@ def test_an_empty_junit_cannot_be_a_pass(tmp_path):
         runner().junit_summary(path)
 
 
+def test_a_venv_interpreter_symlink_is_kept_not_followed(tmp_path):
+    # A venv's bin/python is a symlink to the base interpreter. Following it
+    # ran the source probe outside the venv ("No module named gpuwm_data").
+    target = tmp_path / "base" / "python3"
+    target.parent.mkdir()
+    target.write_text("")
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are not available here")
+    got = runner().interpreter(link)
+    assert got == link.absolute()
+    assert got != target.resolve()
+    with pytest.raises(FileNotFoundError, match="interpreter not found"):
+        runner().interpreter(tmp_path / "venv" / "bin" / "missing")
+
+
 def test_failed_and_skipped_tests_are_separate_from_passes(tmp_path):
     path = tmp_path / "counts.xml"
     path.write_text('<testsuite><testcase/><testcase><failure/></testcase>'
@@ -149,7 +168,9 @@ def test_installed_checks_refuse_tracked_or_untracked_development_source(
 
 
 def _source_probe_environment(tmp_path, monkeypatch):
-    for name, directory in [("gpuwm", "gpuwm"), ("gpuwm_data", "gpuwm-data/gpuwm_data")]:
+    for name, directory in [("gpuwm", "gpuwm"), ("gpuwm_data", "gpuwm-data/gpuwm_data"),
+                            ("gpuwm_kernels", "gpuwm-kernels/gpuwm_kernels"),
+                            ("gpuwm_kernels_startup", "gpuwm-kernels-startup/gpuwm_kernels_startup")]:
         module = ModuleType(name)
         module.__file__ = str(tmp_path / directory / "__init__.py")
         monkeypatch.setitem(sys.modules, name, module)
@@ -158,7 +179,7 @@ def _source_probe_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(importlib.metadata, "distributions", lambda: [])
 
 
-@pytest.mark.parametrize("name", ["gpuwm", "gpuwm_data"])
+@pytest.mark.parametrize("name", ["gpuwm", "gpuwm_data", "gpuwm_kernels", "gpuwm_kernels_startup"])
 def test_source_probe_refuses_either_package_from_another_checkout(
         tmp_path, monkeypatch, name):
     _source_probe_environment(tmp_path, monkeypatch)
@@ -167,7 +188,7 @@ def test_source_probe_refuses_either_package_from_another_checkout(
         exec(runner().SOURCE_PROBE, {})
 
 
-@pytest.mark.parametrize("name", ["gpuwm", "gpuwm-data"])
+@pytest.mark.parametrize("name", ["gpuwm", "gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"])
 def test_source_probe_refuses_either_packages_wrong_metadata(tmp_path, monkeypatch, name):
     _source_probe_environment(tmp_path, monkeypatch)
     monkeypatch.setattr(importlib.metadata, "version", lambda key: "0.0.1" if key == name else "2.7.0")
@@ -182,3 +203,4 @@ def test_source_probe_accepts_matching_origins_and_metadata(tmp_path, monkeypatc
     assert result["version"] == "2.7.0"
     assert Path(result["engine"]) == tmp_path / "gpuwm/__init__.py"
     assert Path(result["companion"]) == tmp_path / "gpuwm-data/gpuwm_data/__init__.py"
+    assert Path(result["kernels"]) == tmp_path / "gpuwm-kernels/gpuwm_kernels/__init__.py"

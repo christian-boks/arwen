@@ -176,11 +176,27 @@ def test_classify_assets_partitions_valid_invalid_absent(tmp_path):
 # Integration: the real pins, the real packaged root
 # ---------------------------------------------------------------------------
 
+def _stage_from_checkout(source: Path, destination: Path) -> None:
+    """Copy a table out of the shared checkout; never link it.
+
+    A hard link to the checkout's table moves that file's ctime, and every
+    reader of the same file in another test (read_validated_table_asset's
+    before/after identity, gpuwm.tables._file_state, includes st_ctime_ns)
+    then refuses it as "changed while being read": a 3.0.14 Stage 1 part
+    staging here while tests/test_thompson_real_column_host_parity.py read
+    the packaged qr_acr_qg.dat went red that way.  A copy leaves the source's
+    inode untouched.
+    """
+    import shutil
+    shutil.copyfile(source, destination)
+
+
 def _staged_root_without_externalized(tmp_path, monkeypatch) -> Path:
     """A table root holding the packaged (wheel-shipped) assets only.
 
     This is exactly what a wheel install looks like before
-    ``gpuwm fetch-tables`` runs.  Hardlinks keep the copies free.
+    ``gpuwm fetch-tables`` runs.  The assets are copied, not linked
+    (:func:`_stage_from_checkout`).
     """
 
     packaged = packaged_thompson_table_root()
@@ -194,11 +210,7 @@ def _staged_root_without_externalized(tmp_path, monkeypatch) -> Path:
         source = packaged / asset.filename
         if not source.is_file():
             pytest.skip(f"packaged asset absent: {asset.filename}")
-        try:
-            os.link(source, root / asset.filename)
-        except OSError:
-            import shutil
-            shutil.copyfile(source, root / asset.filename)
+        _stage_from_checkout(source, root / asset.filename)
     monkeypatch.setenv("GPUWM_THOMPSON_TABLE_ROOT", str(root))
     return root
 
@@ -316,11 +328,7 @@ def _wheel_shaped_install(tmp_path, monkeypatch) -> tuple[Path, Path]:
         source = real_packaged / asset.filename
         if not source.is_file():
             pytest.skip(f"packaged asset absent: {asset.filename}")
-        try:
-            os.link(source, packaged / asset.filename)
-        except OSError:
-            import shutil
-            shutil.copyfile(source, packaged / asset.filename)
+        _stage_from_checkout(source, packaged / asset.filename)
 
     home = tmp_path / "home"
     home.mkdir()
@@ -330,6 +338,25 @@ def _wheel_shaped_install(tmp_path, monkeypatch) -> tuple[Path, Path]:
         "gpuwm.physics_compat.packaged_thompson_table_root",
         lambda: packaged)
     return packaged, home / ".gpuwm" / "tables" / "thompson"
+
+
+def test_doctor_does_not_call_tables_the_first_run_stages_a_gap(tmp_path, monkeypatch):
+    """3.0.12 fresh install: `MISSING thompson tables` for the two tables the first run fetches.
+
+    On a wheel install with no named root the first mp_physics=8 or 28 run stages them itself, so
+    doctor says so as information, not as a gap; a named root (the operator's mirror) stays a gap
+    (test_doctor_names_the_fetch_remedy_for_the_externalized_gap).
+    """
+
+    from gpuwm import doctor
+
+    _wheel_shaped_install(tmp_path, monkeypatch)
+    check = doctor._thompson_tables_check()
+    assert check.status == "info", (check.status, check.detail)
+    assert "staged by the first run" in check.brief
+    assert "qr_acr_qg_V4.dat" in check.detail and "freezeH2O.dat" in check.detail
+    assert check not in doctor.blocking_gaps([check])
+    assert "gpuwm fetch-tables" in check.remedy
 
 
 def test_a_wheel_stages_outside_site_packages_and_resolves_there(
@@ -448,6 +475,50 @@ def test_a_missing_table_is_one_sentence_naming_the_file_and_the_command(
     # A FileNotFoundError subclass, so every stage that already turns
     # OSError into a sentence prints it instead of a traceback.
     assert isinstance(raised.value, FileNotFoundError)
+
+
+def test_a_fresh_wheel_runs_mp8_with_no_manual_fetch(tmp_path, monkeypatch,
+                                                     capsys):
+    """`mp_physics=8 (Thompson) needs qr_acr_qg_V4.dat, freezeH2O.dat,
+    which are not staged at .../site-packages/gpuwm_data/...`
+
+    A clean ``pip install gpuwm`` refused every Thompson forecast until
+    someone ran ``gpuwm fetch-tables`` by hand (the image build and the
+    2x MPAS box, 2026-10-16).  The run's own preflight now stages the
+    set on first use, through the fetch-tables leg and its pins, into
+    the user root; the advisory preflight still never downloads.
+    """
+
+    real_packaged = packaged_thompson_table_root()
+    if not all((real_packaged / name).is_file()
+               for name in table_assets.EXTERNALIZED_TABLE_FILENAMES):
+        pytest.skip("externalized asset bytes not present in this checkout")
+    _packaged, user_root = _wheel_shaped_install(tmp_path, monkeypatch)
+    fetched: list[str] = []
+
+    def _pinned_source(root, asset):
+        # Stands in for the network only; the bytes are still verified
+        # against the pins before the atomic install.
+        fetched.append(asset.filename)
+        return table_assets.fetch_asset_from_dir(root, asset, real_packaged)
+
+    monkeypatch.setattr(table_assets, "fetch_asset_from_sources",
+                        _pinned_source)
+
+    with pytest.raises(table_assets.MissingTableAssets):
+        table_assets.require_thompson_tables(stage=False)
+    assert fetched == []
+
+    assert table_assets.require_thompson_tables() == user_root
+    assert sorted(fetched) == sorted(table_assets.EXTERNALIZED_TABLE_FILENAMES)
+    validate_table_assets(user_root)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "first use" in captured.err
+
+    fetched.clear()
+    assert table_assets.require_thompson_tables() == user_root
+    assert fetched == []
 
 
 def test_drift_stays_the_byte_validator_s_sentence_not_the_preflight_s(
@@ -839,7 +910,13 @@ def test_doctor_reads_the_activation_table_the_loader_would_read(
 
 def test_a_server_that_withholds_the_body_is_a_refusal_within_the_timeout(
         tmp_path, monkeypatch):
-    """HTTP 200 and a length, then nothing: this used to wait forever."""
+    """HTTP 200 and a length, then nothing: this used to wait forever.
+
+    Since acb3e817fdf (bounded mesh fetch) a 200's Content-Length proves the
+    object length, so the refusal now comes from the stall guard rather than
+    the length probe. The stall window is shortened here so the bound is
+    checked in seconds; production keeps its 30 s window.
+    """
 
     import http.server
     import threading
@@ -866,6 +943,7 @@ def test_a_server_that_withholds_the_body_is_a_refusal_within_the_timeout(
     root = tmp_path / "root"
     root.mkdir()
     url = f"http://127.0.0.1:{server.server_address[1]}/{asset.filename}"
+    monkeypatch.setenv("RUSTWX_DOWNLOAD_STALL_SECONDS", "1")
     started = clock.monotonic()
     try:
         with pytest.raises(table_assets.TableAssetError) as excinfo:
@@ -874,9 +952,10 @@ def test_a_server_that_withholds_the_body_is_a_refusal_within_the_timeout(
         release.set()
         server.shutdown()
         server.server_close()
-    assert clock.monotonic() - started < 10
+    # 1 s stall window, the client retries with backoff: about 7 s on a shared test host.
+    assert clock.monotonic() - started < 30
     message = str(excinfo.value)
-    assert "object length is unavailable" in message
+    assert "stalled" in message, message
     assert not (root / asset.filename).exists()
     assert list(root.glob(".*fetch-partial*")) == []
 
@@ -897,3 +976,55 @@ def test_a_missing_file_on_the_server_is_not_retried(tmp_path, monkeypatch):
         table_assets.fetch_asset_from_url(
             root, asset, (tmp_path / "nowhere.dat").as_uri())
     assert len(calls) == 1
+
+
+def test_staging_from_the_checkout_leaves_its_readers_alone(tmp_path):
+    """Two readers and a stager on one checkout table: no reader refuses.
+
+    THE BREAKAGE THIS PREVENTS: the staging fixtures hard-linked the
+    checkout's packaged tables, which moves the shared file's ctime; a
+    parallel test reading the same file through read_validated_table_asset
+    saw its identity change mid-read and refused it ("changed while being
+    read").  The source's inode state must not move at all, and readers
+    racing repeated staging must all succeed.
+    """
+    import threading
+
+    from gpuwm.core.thompson_contract import read_validated_table_asset
+
+    packaged = packaged_thompson_table_root()
+    if not packaged.is_dir():
+        pytest.skip("packaged table root absent (wheel-only checkout)")
+    asset = next((a for a in CLASSIC_TABLE_ASSETS
+                  if a.filename not in table_assets.EXTERNALIZED_TABLE_FILENAMES
+                  and (packaged / a.filename).is_file()), None)
+    if asset is None:
+        pytest.skip("no packaged Thompson table in this checkout")
+    source = packaged / asset.filename
+    before = source.stat()
+
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def reader():
+        try:
+            while not stop.is_set():
+                read_validated_table_asset(packaged, asset)
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    readers = [threading.Thread(target=reader) for _ in range(2)]
+    for thread in readers:
+        thread.start()
+    try:
+        for index in range(20):
+            _stage_from_checkout(source, tmp_path / f"{index}-{asset.filename}")
+    finally:
+        stop.set()
+        for thread in readers:
+            thread.join()
+
+    after = source.stat()
+    assert (after.st_ctime_ns, after.st_nlink, after.st_ino) == (
+        before.st_ctime_ns, before.st_nlink, before.st_ino)
+    assert errors == []

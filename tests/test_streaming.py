@@ -1174,33 +1174,6 @@ _DOMAIN_FOLLOW = dict(field="pressure", threshold=30.0, level_hpa=850.0,
                       max_shift_cells=4, cooldown_seconds=0.0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="HANDED BACK: the moving-root set is the ONE union "
-           "gpuwm.static.corridor.moving_grid_ids already answers -- the "
-           "name gpuwm/runplan.py:1041 imports, and the name "
-           "gpuwm/core/streamed_relocation.py mark_reconstruction_nodes "
-           "now reads instead of recomputing the union inline.  The "
-           "refusal that has to read it lives at "
-           "gpuwm/core/streaming.py:4462-4483 refuse_streamed_nests, "
-           "which is outside this lane's boundary.  Three edits are owed "
-           "there.  Drop the exp.relocation-only early returns at "
-           ":4464-4469 and iterate moving_grid_ids(exp) instead of "
-           "the single int(relocation.grid_id) at :4470, so a per-domain "
-           "[[domain]].follow mover is gated too.  Widen the mode test at "
-           ":4477 to include 'auto', but ONLY for a store = 'device' the "
-           "[[domain]] row declares itself: auto never selects a device "
-           "store, so an explicit one under auto is a contradiction, "
-           "while a domain with no tiles table of its own inherits the "
-           "tree-wide table whole (options_for_domain REPLACES rather "
-           "than merges, streaming.py:4268-4272/:4280-4281), and "
-           "inheriting a device store from the tree is not a declaration "
-           "about this domain.  The test is available today as "
-           "getattr(domain_cfg, 'tiles', None) is not None; no new field "
-           "on StreamingOptions is needed.  Replace the message at "
-           ":4479-4483 with one naming the breakage and both remedies.  "
-           "STRICT: when that lands this fails loudly and the marker must "
-           "be deleted.")
 def test_device_store_follower_is_refused_at_config_load():
     """A per-domain follower with a device store dies at the first move.
 
@@ -1220,6 +1193,42 @@ def test_device_store_follower_is_refused_at_config_load():
     assert "d02" in text
     assert "tiles.store = 'host'" in text
     assert "tiles.mode = 'off'" in text
+
+
+def test_auto_follower_with_its_own_device_store_is_refused_at_config_load():
+    """Under auto, a device store the follower's own row declares is refused.
+
+    auto never picks a device store, so one written on the moving domain's
+    own row is a contradiction the first move would end the run on.
+    """
+    raw = _raw_nested_experiment()
+    raw["domain"][1]["follow"] = dict(_DOMAIN_FOLLOW, cadence_seconds=600.0)
+    raw["domain"][1]["tiles"] = {"mode": "auto", "store": "device"}
+    with pytest.raises(StreamingRefused) as refusal:
+        _build(raw)
+    text = str(refusal.value)
+    assert "[[domain]].follow domain d02" in text
+    assert "tiles.store = 'host'" in text and "tiles.mode = 'off'" in text
+
+
+def test_auto_follower_inheriting_the_tree_device_store_loads():
+    """A follower with no tiles row of its own inherits the tree table
+    whole; that is not a declaration about the moving domain, and auto
+    never selects the device store for it."""
+    raw = _raw_nested_experiment()
+    raw["tiles"] = {"mode": "auto", "store": "device"}
+    raw["domain"][1]["follow"] = dict(_DOMAIN_FOLLOW, cadence_seconds=600.0)
+    exp = _build(raw)
+    assert exp.tiles.mode == "auto"
+    assert exp.domains[1].follow is not None
+
+
+def test_a_stationary_nest_with_a_device_store_still_loads():
+    """The negative control: only a domain that moves is refused."""
+    raw = _raw_nested_experiment()
+    raw["domain"][1]["tiles"] = {"mode": "on", "store": "device"}
+    exp = _build(raw)
+    assert streaming.options_for_domain(exp.domains[1], exp.tiles).store == "device"
 
 
 def test_bounds_only_relocation_does_not_refuse_a_stationary_streamed_child():
@@ -2193,6 +2202,30 @@ def test_the_recipe_reproduces_every_constructor_parameter():
         f"the recipe does not reproduce {sorted(declared - recipe.reproduces)}")
 
 
+@pytest.mark.gpu
+def test_the_twin_carries_the_transported_smoke_feedback():
+    """simple_dir_fdb = 1 (c363fd55ff): a buffer's twin reads the same
+    smoke tracer as the domain's adapter, and a smoke-free adapter's twin
+    stays smoke-free.  Breakage this prevents: every tiled legacy-RRTMG
+    run refused at forecast start ("does not reproduce ...
+    ['transported_smoke']"), and a twin left at the default would run a
+    smoky domain's tiles with no smoke in the shortwave."""
+    from datetime import datetime
+
+    import numpy as np
+    from gpuwm.core.rrtmg_legacy import RRTMGLegacyRadiation
+
+    lat = np.zeros((2, 2), np.float32)
+    start = datetime(2026, 10, 2, 21)
+    for smoke in ("chem_smoke", None):
+        scheme = RRTMGLegacyRadiation(start, lat, lat, longwave=False,
+                                      shortwave=True, aer_opt=3,
+                                      transported_smoke=smoke)
+        twin = streaming._twin_rrtmg_legacy(
+            scheme, RRTMGLegacyRadiation, lat[:1], lat[:1])
+        assert twin._transported_smoke == smoke
+
+
 class _RequiresArgs:
     """A stand-in with legacy RRTMG's SHAPE: required args plus policy."""
 
@@ -2394,7 +2427,7 @@ def test_the_run_route_reads_tiles_instead_of_refusing_it():
 
     from gpuwm import runtime
 
-    src = inspect.getsource(runtime.run_experiment)
+    src = inspect.getsource(runtime._run_experiment)
     scheduled = inspect.getsource(runtime._run_built_experiment)
     assert "builders=_streaming.builders_for_tree(model, exp.tiles)" in scheduled
     assert "_run_built_experiment(" in src
@@ -2609,6 +2642,9 @@ class _KFStandIn:
 
     def ensure_trigger_history(self, state):
         self.calls += 1
+        # The primer names the cumulus arrays the callable now holds
+        # (restart.CUMULUS_CALLABLE_ARRAYS), as KainFritsch does.
+        self.w0avg = object()
         return "w0avg"
 
 
@@ -2739,6 +2775,7 @@ def _bare_fold(**kw):
     fold.ntiles = kw.pop("ntiles", 4)
     fold.sweeps_begun = kw.pop("sweeps_begun", 0)
     fold._seen = set(kw.pop("seen", ()))
+    fold._hosts = kw.pop("hosts", False)  # one machine ([devices] hosts, 3.0.15; __init__ sets it from the run)
     fold._report = None
     for key, value in kw.items():
         setattr(fold, key, value)
@@ -2835,11 +2872,13 @@ def test_the_sweep_manifest_subtracts_the_restart_only_slots(monkeypatch):
     monkeypatch.setattr(restart, "state_manifest", lambda s: {"state/thp": 1})
     monkeypatch.setattr(restart, "_scratch_manifest", lambda s: {})
     monkeypatch.setattr(restart, "carried_scratch_manifest", lambda s: {})
-    monkeypatch.setattr(restart, "_driver_manifest", lambda d: {
+    monkeypatch.setattr(restart, "_driver_manifest", lambda d, **_: {
         "cumulus/w0avg": 2, "radiation/o33d_grid": 3})
 
     class _State:
         physics = object()
+        # The streamed driver walk sizes owners from the pressure field.
+        p = type("_P", (), {"shape": (2, 3, 4)})()
 
     manifest = physinv.carrier_manifest(_State())
     assert "radiation/o33d_grid" not in manifest
@@ -3018,7 +3057,7 @@ def test_the_case_data_route_supplies_the_stepper_it_used_to_refuse_for():
         "feedback=None, stepper=None", "")
     # And the decision that chose it is the one the loop runs on: decided
     # once, handed over, never re-derived inside make_stepper.
-    src = inspect.getsource(runtime.run_experiment)
+    src = inspect.getsource(runtime._run_experiment)
     assert "decision=single_decision" in src
 
 

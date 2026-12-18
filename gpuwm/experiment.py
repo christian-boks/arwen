@@ -52,9 +52,11 @@ from gpuwm.io import history_selection as history_selection_module
 from gpuwm import simulated_radar_config as simulated_radar_module
 from gpuwm.config_keys import KeyRow, key_rows
 from gpuwm.config import (DEFAULT_COLUMN_CHUNK, RADAR_HEATING_OFF, RadarHeatingConfig,
+                          KF_FAMILY_CU_SCHEMES,
                           EXPLICIT_HORIZONTAL_DIFFUSION_LIMIT,
                           EPSSM_AUTO,
-                          GRELL_FAMILY_DEFAULTS, GRELL_FREITAS_CU_PHYSICS,
+                          GRELL_FAMILY_CU_PHYSICS, GRELL_FAMILY_DEFAULTS,
+                          SAS_FAMILY_DEFAULTS, SAS_PGCON_SCHEMES,
                           MIX_ISOTROPIC_AUTO, SASE_FAIL_CLOSED_DEFAULTS,
                           SASE_PBL_SCHEME, RunConfig,
                           anisotropic_w_mixing_ratio,
@@ -280,14 +282,50 @@ _SHARED_FORBIDDEN = {
 #: cannot be round-tripped back to a namelist.
 from gpuwm.sfire_config import FIRE_DOMAIN_FIELDS
 
+# Observation FDDA is domain-local, including its native scalar controls.
+# Each child owns a reader, clock, weights and immutable forcing identity.
+from dataclasses import fields as _run_fields
+_FDDAOBS_DOMAIN_KEYS = tuple(f.name for f in _run_fields(RunConfig)
+    if f.name.startswith("obs_") or f.name in ("max_obs", "fdda_start", "fdda_end"))
+
 _DOMAIN_RUN_OVERRIDES = (
+    "madwrf_opt", "madwrf_cldinit", "madwrf_dt_relax", "madwrf_dt_nudge",
+    "ra_call_offset",
+    "tc_flux_curve", "tc_spray", "tc_wave_roughness", "tc_wave_source",
+    "tc_fetch_m", "tc_horizontal_length_m", "tc_spray_partition",
+    "numbins", "thbinsize", "rbinsize", "mindeepfreq", "minshallowfreq", "shallowcu_forced_ra",
+    # The two native level streams and their derived calculation clocks
+    # are max_domains Registry controls. Targets and selectors are global.
+    "auxhist22_interval_s", "auxhist22_begin_s", "auxhist22_end_s",
+    "auxhist22_outname", "frames_per_auxhist22", "z_lev_interval_s",
+    "auxhist23_interval_s", "auxhist23_begin_s", "auxhist23_end_s",
+    "auxhist23_outname", "frames_per_auxhist23", "p_lev_interval_s",
+
+    "moist_adv_dfi_opt",
+
+    *_FDDAOBS_DOMAIN_KEYS,
+    "hailcast_opt", "haildt", "hailcast_version",
+    "lightning_option", "lightning_dt", "lightning_start_seconds",
+    "flashrate_factor", "iccg_method", "iccg_prescribed_num",
+    "iccg_prescribed_den", "cellcount_method", "cldtop_adjustment", "do_radar_ref",
+    "dyn_lightning_option", "coul_pos", "coul_neg", "coul_neu",
+    "j_pos", "j_neg", "j_neu",
     # clos_choice/ishallow ride with cu_physics: per-domain because the
     # scheme they configure is, and inert (validated zero) on any domain
     # that does not select cu_physics = 3.  On a tree that mixes
     # Grell-Freitas with another cumulus choice a [shared] value reaches
     # the Grell-Freitas domains only (see tree_runs_grell below).
-    "cu_physics", "cudt_minutes", "clos_choice", "ishallow",
-    "radt", "radt_minutes", "bldt",
+    # cugd_avedx joins them for Grell 3D (cu_physics = 5) on the same terms.
+    "cu_physics", "shcu_physics", "icloud_bl", "cudt_minutes", "bmj_rad_feedback", "clos_choice", "ishallow", "cugd_avedx",
+    "kf_edrates",
+    "maxiens", "maxens", "maxens2", "maxens3", "ensdim", "cu_diag", "convtrans_avglen_m",
+    # The SAS-family keys, on the Grell keys' terms (tree_runs_sas below):
+    # per-domain because the scheme they configure is.  sas_pgcon is a WRF
+    # max_domains key; nsas_dx_factor is WRF scope 1, and the namelist door
+    # writes the one value onto every New SAS domain, so a per-domain
+    # difference is reachable only by writing the TOML directly.
+    "sas_pgcon", "nsas_dx_factor", "shalconv",
+    "radt", "radt_minutes", "bldt", "grav_settling",
     # Every domain owns its radiation driver. Spectrum composition, CAM
     # parent transport and shared workspace sizing resolve these choices
     # per domain; requiring them to match has no remaining runtime basis.
@@ -302,9 +340,12 @@ _DOMAIN_RUN_OVERRIDES = (
     # registry physics every earlier preparation was bound to.
     "spp_conv", "spp_pbl",
     "km_opt", "bl_pbl_physics", "sf_sfclay_physics", "c_s", "c_k",
+    "tke_adv_opt", "sfs_opt", "m_opt",
+    "tke_mix2_off", "tke_mix6_off",
     # WRF Registry.EM_COMMON:2889 declares moist_mix6_off max_domains, so it
     # is per domain here for the same reason diff_6th_factor is.
     "moist_mix6_off",
+    "rain_mix6_off",
     # The NOAA WRFV3.9 fork declares diff_6th_factor2 max_domains
     # (Registry.EM_COMMON:2629), beside diff_6th_factor.
     "diff_6th_factor2",
@@ -333,9 +374,12 @@ _DOMAIN_RUN_OVERRIDES = (
     "emdiv", "smdiv",
     "khdif", "kvdif", "diff_opt", "mix_full_fields",
     "h_sca_adv_order", "moist_adv_opt",
+    "tracer_opt", "tracer_adv_opt", "tracer_mix2_off",
+    "tracer_mix6_off", "tracer_pblmix",
+    "dm_has_traj", "trajectory_input",
     # WRF declares the remaining advection orders max_domains too
     # (operational HRRR runs vert_order 5 on d01 and 3 on its nests).
-    "v_sca_adv_order", "v_mom_adv_order", "h_mom_adv_order",
+    "v_sca_adv_order", "v_mom_adv_order", "h_mom_adv_order", "rk_ord", "momentum_adv_opt",
     "tke_budget",
     # Output-only, and per domain because its cost scales with the grid:
     # four extra (nz+1, ny, nx) planes per frame, so the finest domains
@@ -376,12 +420,16 @@ _DOMAIN_RUN_OVERRIDES = (
     "min_time_step", "min_time_step_den",
     # Per domain for the reason the steep-terrain rules set it: one
     # domain's ground needs six substeps and its neighbour's does not.
-    "min_time_step_sound",
+    "min_time_step_sound", "time_step_sound",
     # WRF declares slope_rad and topo_shading max_domains
     # (Registry.EM_COMMON), and a namelist commonly shades only the nests
     # fine enough to resolve the ridges (topo_shading = 0, 1, 1).  shadlen
     # is scope 1 in WRF and stays [shared].
     "slope_rad", "topo_shading",
+    # Both act where the grid resolves the cloud or the front, so a tree can
+    # run them on its storm-scale nests only (gpuwm.core.pbl3d,
+    # gpuwm.core.cloud_shadow3d).
+    "pbl3d_opt", "cloud_shadow_3d",
     # Where Noah mosaic runs the urban canopy (gpuwm/config.py
     # MOSAIC_URBAN_CANOPY_RULES): a gpuwm key with no WRF spelling, per
     # domain so a tree can run the town rule on the nest fine enough to
@@ -391,10 +439,21 @@ _DOMAIN_RUN_OVERRIDES = (
     "mosaic_urban_canopy",
     # WRF Registry scopes CLM lake selection per domain.
     "sf_lake_physics", "use_lakedepth", "lakedepth_default", "lake_min_elev",
+    "lake_state_source", "lake_state_path", "lake_state_accept_licence",
     # WRF declares topo_wind and gwd_opt max_domains too
     # (gpuwm.core.terrain_drag); the GSL suite tapers itself with each
     # domain's grid length, so a column is the natural shape.
     "topo_wind", "gwd_opt",
+    # WRF v4.8.0's gwd_opt = 1 keys are max_domains as well
+    # (Registry.EM_COMMON:2902-2903), and so is the generation they go with.
+    "gwdo_version", "gwd_dx_factor", "gwd_if_nonhyd",
+    "wind_farm_scheme", "wind_farm_table", "wind_farm_max_dx_m", "wind_farms", "windfarm_tke_factor", "windfarm_ij", "windfarm_wake_model", "windfarm_overlap_method", "windfarm_deg", "windfarm_induction", "windfarm_fitch_version",
+    "windturbines_spec", "td_turbgridid", "td_hubheight", "td_diameter", "td_stdthrcoef", "td_cutinspeed", "td_cutoutspeed", "td_power", "td_turbpercell", "td_ewfx", "td_ewfy", "td_pwfx", "td_pwfy",
+    "history_interval2_s", "history_interval_change_s",
+    "prec_acc_dt", "prec_acc_dt1", "gsd_diagnostics", "reset_interval1",
+    "do_avgflx_em", "do_avgflx_cugd",
+    "acc_phy_tend", "auxhist3_interval",
+    'sf_surf_irr_scheme', 'irr_daily_amount', 'irr_start_hour', 'irr_num_hours', 'irr_start_julianday', 'irr_end_julianday', 'irr_freq', 'irr_ph',
 ) + FIRE_DOMAIN_FIELDS
 
 #: Per-domain vertical keys are REJECTED outright (F1 amendment: the
@@ -406,6 +465,8 @@ _DOMAIN_VERTICAL_KEYS = ("nz", "e_vert", "eta_levels", "p_top", "ztop",
 #: Rows for the [[domain]] keys no typed field declares
 #: (:mod:`gpuwm.config_keys`).
 _DOMAIN_KEY_ROWS = key_rows(
+    KeyRow("quicklook", "table", None,
+           "optional additional history cadence and variable selection"),
     KeyRow("static", "table", None, "per-domain terrain smooth_option, smooth_passes and smooth_precision"),
     KeyRow("start_time", "datetime", None,
            "when this nest starts, an offset-free TOML date-time inside "
@@ -445,6 +506,11 @@ _DOMAIN_KEYS = frozenset({
     # trim the 1 km child that writes ten times the bytes" is said
     # explicitly rather than applied to the whole tree.
     "output",
+    # The quick-look stream (`quicklook = { every_s = 300, history_vars =
+    # [...] }`): a domain whose full history is every history_interval_s
+    # also writes a small variable subset every every_s in between, to
+    # quicklook/wrfout_dNN_<time> (see DomainConfig.full_history_interval_s).
+    "quicklook",
     *_DOMAIN_RUN_OVERRIDES,
 })
 _DOMAIN_REQUIRED = ("grid_id", "parent_id", "i_parent_start",
@@ -735,8 +801,8 @@ class PerturbationConfig:
     Absent block = ``ExperimentConfig.perturbation is None`` = zero
     behavior change, byte-identical prepared state (the
     inflow_perturbation OFF discipline).  Present, the block is either
-    honored on the experiment runtime path, deferred by a domain-tree
-    preparation to the tree runner that applies it
+    honored on the experiment runtime path, deferred by a preparation to
+    the prepared forecast runner that applies it, single-domain or tree
     (:func:`deferred_initial_perturbation`), or refused by name on
     routes that do not thread it (:func:`refuse_unrouted_perturbation`);
     it is never dropped.
@@ -852,7 +918,8 @@ def refuse_unrouted_perturbation(exp, route: str) -> None:
         "Initial-state theta bubbles are applied by the experiment "
         "runtime path (gpuwm run / gpuwm ingest, through "
         "gpuwm.ingest.real.initialize_real) and by the prepared "
-        "domain-tree forecast runner (applied to the restored states, "
+        "single-domain and domain-tree forecast runners (applied to the "
+        "restored states, gpuwm.prepared_single_domain_forecast and "
         "gpuwm.prepared_domain_tree_forecast)."))
 
 
@@ -869,36 +936,32 @@ def deferred_initial_perturbation(exp, route: str, *,
     """What a preparation does with the experiment's [perturbation] block.
 
     No preparation writes a bubble into the arrays it prepares.  The
-    prepared domain-tree forecast runner applies the configured bubbles
-    to the restored states at experiment start
-    (:mod:`gpuwm.prepared_domain_tree_forecast`), whatever source
-    prepared the tree, so a tree preparation keeps its initial and
-    boundary arrays unperturbed and returns this receipt for its proof.
-    Every source route calls this one function; none has its own path.
-
-    A single-domain preparation still refuses the block, by the route's
-    name (:func:`refuse_unrouted_perturbation`): the prepared
-    single-domain forecast runner applies no bubble, so the bundle would
-    run the unperturbed state under the bubbles' name.  An absent block
-    returns ``None`` on either shape and says nothing.
+    prepared forecast runners apply the configured bubbles to the
+    restored states at experiment start
+    (:mod:`gpuwm.prepared_domain_tree_forecast` for a tree,
+    :mod:`gpuwm.prepared_single_domain_forecast` for one domain),
+    whatever source prepared the bundle, so a preparation keeps its
+    initial and boundary arrays unperturbed and returns this receipt for
+    its proof.  Every source route calls this one function; none has its
+    own path.  An absent block returns ``None`` and says nothing.
 
     ``announce`` says the deferral once on stderr.  A stage that only
     needs the early refusal passes False, so a preparation that reads
     its configuration in two processes says it once.
     """
 
-    if len(exp.domains) < 2:
-        refuse_unrouted_perturbation(exp, f"single-domain {route}")
     perturbation = getattr(exp, "perturbation", None)
     if perturbation is None:
         return None
+    runner = ("gpuwm.prepared_domain_tree_forecast" if len(exp.domains) > 1
+              else "gpuwm.prepared_single_domain_forecast")
     if announce:
         warn(
-            "initial perturbation is deferred to prepared-tree forecast "
+            "initial perturbation is deferred to prepared forecast "
             "initialization",
             "Prepared initial and boundary arrays remain unperturbed, and "
             "the preparation receipt records the configured bubbles as "
-            "deferred. The domain-tree forecast runner applies them once to "
+            "deferred. The prepared forecast runner applies them once to "
             "the restored states at experiment start, never on restart or "
             "to a nest born later. Companion stock-WRF export cannot "
             "represent this deferred mutation.")
@@ -906,7 +969,7 @@ def deferred_initial_perturbation(exp, route: str, *,
         "schema": DEFERRED_PERTURBATION_SCHEMA,
         "status": "DEFERRED_TO_FORECAST_INITIALIZATION",
         "prepared_arrays": "unperturbed source initial and boundary states",
-        "application_route": "gpuwm.prepared_domain_tree_forecast",
+        "application_route": runner,
         "application_point": "restored states at experiment start time",
         "applied_on_restart": False,
         "applied_to_delayed_domains": False,
@@ -1021,6 +1084,75 @@ class DomainConfig:
     #: that did not.  Checkpoints are separate files written from model
     #: state (:mod:`gpuwm.io.restart`), never from the history frame.
     output: "object | None" = None
+    #: The QUICK-LOOK stream (``quicklook = { every_s, history_vars }`` on
+    #: a [[domain]]).  When set, ``history_interval_s`` above is the
+    #: quick-look cadence -- the alarm every history consumer (the clock,
+    #: the adaptive driver, the divisibility checks) already reads -- and
+    #: this is the cadence of the FULL frames, a whole multiple of it.  A
+    #: frame on the full lattice is an ordinary wrfout; every other frame
+    #: is written with :attr:`quicklook_output` only, to its own folder,
+    #: ``quicklook/wrfout_dNN_<time>`` (the renderer needs the wrfout
+    #: name; the folder marks the subset).  ``None``
+    #: (every domain without the key) writes every frame full, exactly as
+    #: before.  Output-only like ``output``: it leaves the restart identity.
+    full_history_interval_s: float | None = None
+    #: The quick-look frames' variable selection
+    #: (:class:`gpuwm.io.history_selection.HistorySelection`).
+    quicklook_output: "object | None" = None
+
+
+#: The quick-look subset when a ``quicklook`` table names no variables: the
+#: maps a minute-by-minute look needs (composite reflectivity, updraft
+#: helicity, 10 m wind, 2 m temperature and moisture, surface pressure and
+#: accumulated precipitation).  Measured 13 B per cell against 172 for a
+#: full frame (WOOF run-controls feasibility, 2026-10-23).
+QUICKLOOK_DEFAULT_VARS = ("REFL_10CM", "UP_HELI_MAX", "U10", "V10", "T2",
+                          "Q2", "PSFC", "RAINNC", "RAINC")
+
+
+def _quicklook(dom: dict, *, grid_id: int, source: str,
+               history_interval_s: float):
+    """(alarm cadence, full cadence, selection) for one domain's table.
+
+    No ``quicklook`` key: ``(history_interval_s, None, None)``, the
+    domain as it always was.  Refused, by name: a quick-look cadence that
+    is not below the full one, or that does not divide it -- a full frame
+    must land on a quick-look alarm, or the full tape would drift off its
+    own interval.
+    """
+    table = dom.get("quicklook")
+    if table is None:
+        return history_interval_s, None, None
+    where = f"quicklook on [[domain]] grid_id = {grid_id} of {source}"
+    if not isinstance(table, dict):
+        raise ValueError(f"{where} must be an inline TABLE, e.g. quicklook = "
+                         "{ every_s = 300.0 }, got " + repr(table))
+    unknown = sorted(set(table) - {"every_s", "history_vars"})
+    if unknown:
+        raise ValueError(f"unknown key(s) {unknown} in {where}; known keys: "
+                         "['every_s', 'history_vars']")
+    every = table.get("every_s")
+    if (isinstance(every, bool) or not isinstance(every, (int, float))
+            or not math.isfinite(float(every)) or float(every) <= 0):
+        raise ValueError(f"{where}: every_s must be a positive number of "
+                         f"seconds, got {every!r}")
+    every = float(every)
+    full = Fraction(str(history_interval_s))
+    quick = Fraction(str(every))
+    if quick >= full or (full / quick).denominator != 1:
+        raise ValueError(
+            f"{where}: every_s = {every:g} s must be shorter than the "
+            f"domain's history_interval_s = {history_interval_s:g} s and "
+            "divide it exactly, so every full frame lands on a quick-look "
+            "time")
+    names = table.get("history_vars", list(QUICKLOOK_DEFAULT_VARS))
+    checked = history_selection_module.HistorySelection.from_mapping(
+        {"history_vars": list(names)}, source=where)
+    # The quick-look form of the same selection: T and PHB only when named
+    # (history_selection.QUICKLOOK_UNFORCED_FIELDS says why).
+    selection = history_selection_module.QuickLookSelection(
+        history_vars=checked.history_vars, source=checked.source)
+    return every, float(history_interval_s), selection
 
 
 @dataclass(frozen=True)
@@ -1454,6 +1586,8 @@ class ExperimentConfig:
     #: integrating loop refuses an active block
     #: (:func:`refuse_unrouted_spectral_numerics`).
     spectral_numerics: object | None = None
+    #: Opt-in analysis relaxation, selected per domain. Absent means no nudging.
+    nudging: object | None = None
     #: WRF's &domains smooth_cg_topo (Registry.EM_COMMON:2301, scope 1,
     #: default .false.): domain 1's outer rows take the input model's
     #: terrain and ramp back to the high-resolution terrain over
@@ -1542,6 +1676,14 @@ class ExperimentConfig:
             tuple(sorted(follower_slots.items())),
             follower_slots.get(int(self.root.grid_id), ())) if follower_slots else None)
         validate_device_road(self.devices, self.tiles, self.domains)
+        if self.tiles.enabled or any(dc.tiles is not None and dc.tiles.enabled
+                                     for dc in self.domains):
+            from gpuwm.core.resident_admission import TILE_BUDGET_ENV
+            import os
+            limit = os.environ.get(TILE_BUDGET_ENV)
+            if limit is not None:
+                object.__setattr__(self, "tiles", streaming_module.with_vram_budget(
+                    self.tiles, int(limit)))
         if context is not None or self.tiles.follower_context is not None:
             object.__setattr__(self, "tiles", replace(self.tiles, follower_context=context))
         object.__setattr__(self, "domains", tuple(
@@ -1733,8 +1875,7 @@ def is_experiment_toml(path: str | Path) -> bool:
     ``[[domain]]`` present) rather than a legacy RunConfig TOML."""
     from gpuwm.config_authority import read_config_authority
 
-    raw = tomllib.load(io.BytesIO(read_config_authority(path).payload))
-    return "experiment" in raw or "domain" in raw
+    return is_experiment_toml_bytes(read_config_authority(path).payload)
 
 
 def is_experiment_toml_bytes(payload: bytes) -> bool:
@@ -1770,7 +1911,9 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     source = str(authority.source)
     from gpuwm.config import _anchor_config_file_paths
     _anchor_config_file_paths(raw.get("shared", {}), authority.source,
-                              keys=("rrtmg_smoke_manifest",))
+                              keys=("rrtmg_smoke_manifest", "wind_farm_table", "wind_farms", "windturbines_spec"))
+    for domain in raw.get("domain", []):
+        _anchor_config_file_paths(domain, authority.source, keys=("wind_farm_table", "wind_farms", "windturbines_spec"))
     base_dir = Path(authority.source).parent
     experiment = build_experiment_from_config_tables(
         raw, source=source, base_dir=base_dir)
@@ -1779,36 +1922,15 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
 
 
 def review_root_footprint(experiment: "ExperimentConfig", source: str) -> None:
-    """Refuse a configuration whose ROOT footprint encloses the
-    projection pole.
+    """Keep a Lambert root clear of its singular cone tip.
 
-    The companion doors have always measured this and refused it -- the
-    wizard on a drawn or fitted root, the GeoJSON exporter on a
-    perimeter that spans a full turn of longitude -- and until 2.7.3
-    that was the only place it ran.  A hand-authored [projection] plus
-    [[domain]] carrying the same footprint passed plan review, so the
-    file was called good and then refused by the door that prepared it.
-    It is a geometric impossibility rather than a missing piece of
-    evidence: lat-lon source interpolation and static-tile windowing are
-    not pole-capable, on any projection, so no smaller card and no other
-    selector makes this configuration runnable.
-
-    Called from the two doors that read a config FILE
-    (:func:`load_experiment` and
-    :func:`gpuwm.case_data.load_experiment_case_bytes`), which is what a
-    plan is.  Not from :func:`build_experiment` itself, because the
-    wizard's fitting search builds a real experiment per ladder rung in
-    order to price it and shrinks off the poleward rungs with its own
-    bound (:func:`gpuwm.domain_wizard.point_request_bound`); refusing to
-    build them would kill the search instead of steering it.
-
-    Children are not asked: a child lies inside its parent, so a root
-    that clears the pole clears it for the whole tree.  Idealized
-    configurations (no [projection]) carry no footprint to measure.
+    Polar stereographic is regular through its hemisphere's pole. Its
+    source and static windows include periodic donor halos, so a cap is
+    valid through file-backed loading as well as wizard fitting.
     """
 
     projection = experiment.projection
-    if projection is None:
+    if projection is None or projection.map_proj == "polar":
         return
     root = experiment.root.run
     if not footprint_contains_pole(
@@ -1823,9 +1945,9 @@ def review_root_footprint(experiment: "ExperimentConfig", source: str) -> None:
         f"experiment config {source}: the root domain ({root.nx} x "
         f"{root.ny} mass points at {root.dx / 1000:g} km on "
         f"{projection.map_proj!r}) contains or touches the {pole} pole; "
-        "lat-lon source interpolation and static-tile windowing are not "
-        "pole-capable, so no projection holds this footprint. Move "
-        "[projection] ref_lat away from the pole, or shrink the root "
+        "Lambert longitude is singular there. Set [projection] map_proj "
+        "to 'polar' for a pole-enclosing domain, or move ref_lat "
+        "away from the pole or shrink the root "
         "(nx/ny/dx), until the footprint clears it.")
 
 
@@ -1838,7 +1960,14 @@ def build_experiment_from_config_tables(raw: dict, *, source: str,
     """
     import copy
 
+    from gpuwm.vertical_contract import validate_config_source_top
+
+    validate_config_source_top(raw, context=source)
     raw = copy.deepcopy(raw)
+    from gpuwm.config import _anchor_config_file_paths
+    for table in [raw.get("shared", {}), *raw.get("domain", [])]:
+        _anchor_config_file_paths(table, base_dir / "experiment.toml",
+                                  keys=("wind_farm_table", "wind_farms", "windturbines_spec"))
     fetch_table = raw.pop("fetch", None)
     if fetch_table is not None:
         from gpuwm.fetch import validate_fetch_hints
@@ -1903,9 +2032,14 @@ def drop_unreached_grell_selectors(raw: dict, kept_runs) -> None:
     ran the Registry defaults, and left in [shared] the keys would refuse
     it.  With a Grell-Freitas domain kept, they stay and reach it.
     """
-    if any(run.cu_physics == GRELL_FREITAS_CU_PHYSICS for run in kept_runs):
-        return
     shared = raw.get("shared")
+    from gpuwm.config import CUMULUS_PARAMETER_IDENTITY_RULES
+    if isinstance(shared, dict):
+        for key, (_, readers) in CUMULUS_PARAMETER_IDENTITY_RULES.items():
+            if readers and not any(run.cu_physics in readers for run in kept_runs):
+                shared.pop(key, None)
+    if any(run.cu_physics in GRELL_FAMILY_CU_PHYSICS for run in kept_runs):
+        return
     if isinstance(shared, dict):
         for key in GRELL_FAMILY_DEFAULTS:
             shared.pop(key, None)
@@ -2474,39 +2608,18 @@ def _refuse_moving_slope_radiation(domains, relocation, source) -> None:
 
 def _refuse_rebuilt_nest_shortwave_interpolation(domains, relocation,
                                                  source) -> None:
-    """swint_opt = 1 on a nest rebuilt mid-run: refused until the rebuild
-    carries the fit.
+    """RETIRED: swint_opt = 1 on a nest rebuilt mid-run is served.
 
-    A move or a spawn rebuilds the nest's physics driver cold
-    (gpuwm.runtime.rebuild_child_driver_from_land_state) and carries only
-    the land-surface radiation carriers (gpuwm.core.physics_continuation);
-    the shortwave interpolation's fit coefficients and reference call
-    (gpuwm.core.swint STATE_FIELDS, Registry misc state in WRF) are not
-    among them.  The rebuilt nest keeps its model time, so its next
-    radiation call is a whole cadence away, and on every step until then
-    interp_sw_radiation evaluates a zero reference: SWDOWN, GSW and the
-    direct and diffuse parts are zero over the whole nest in daylight.
+    The defect this refused -- a spawned or moved nest's driver rebuilt cold
+    with no shortwave-interpolation fit, so its surface shortwave read zero
+    in daylight until its next radiation call a whole radt away -- is fixed
+    at its cause: gpuwm.runtime.rebuild_child_driver_from_land_state marks
+    the rebuilt driver to call radiation on its first step
+    (``force_radiation_next_step``), exactly as a nest born at t = 0 does,
+    so the fit restarts from a real call.  Kept as a named no-op so the
+    load sequence that called it reads the same.
     """
-    rebuilt = {}
-    if relocation is not None and getattr(relocation, "enabled", False)             and (getattr(relocation, "moves", ())
-                 or getattr(relocation, "follow", None) is not None):
-        rebuilt[int(relocation.grid_id)] = "moves"
-    for dc in domains:
-        if getattr(dc, "follow", None) is not None:
-            rebuilt[int(dc.grid_id)] = "moves"
-        elif getattr(dc, "spawn", None) is not None:
-            rebuilt.setdefault(int(dc.grid_id), "is spawned mid-run")
-    for dc in domains:
-        how = rebuilt.get(int(dc.grid_id))
-        if how is not None and int(getattr(dc.run, "swint_opt", 0) or 0) == 1:
-            raise ValueError(
-                f"[[domain]] grid_id = {int(dc.grid_id)} of {source} {how} "
-                "and sets swint_opt = 1: a move or a spawn rebuilds the "
-                "nest's physics cold and does not carry the shortwave "
-                "interpolation's fit (gpuwm.core.swint), so until the "
-                "nest's next radiation call its surface shortwave would be "
-                "zero in daylight.  Keep this nest still and present from "
-                "the start, or set swint_opt = 0.")
+    del domains, relocation, source
 
 
 def _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source) -> None:
@@ -3037,6 +3150,63 @@ def _check_cadence(label: str, seconds: Fraction, dt: Fraction, grid_id,
             f"dt = {dt} s exactly, {seconds}/({dt}) = {steps}.")
 
 
+def wrf_physics_cadences(run, dt: Fraction) -> dict[str, dict[str, object]]:
+    """The physics cadences of one fixed-step domain that wrf.exe rounds.
+
+    WRF takes ``radt``, ``cudt`` and ``bldt`` in minutes and runs each
+    scheme on whole steps: ``STEPRA/STEPCU/STEPBL = MAX(NINT(minutes*60/DT),
+    1)`` (phys/module_physics_init.F).  gpuwm's clock does the same
+    (:func:`gpuwm.core.clock.resolve_clock`); this names the cadences
+    that are not already a whole number of steps, each with its whole
+    step count and the minutes it actually runs at, for the loader's
+    warning and the run receipt.  Empty when every cadence divides, so a
+    receipt is unchanged for every configuration that already ran.
+
+    Before 2.9.10 the loader refused such a cadence ("300/(45) = 20/3")
+    where wrf.exe runs it: a WRF user's ``cudt = 5`` at a 45 s step
+    (7 steps, 5.25 min) could not be written as it is in WRF.
+    """
+
+    rows: dict[str, dict[str, object]] = {}
+    radt = run.radt if run.radt > 0.0 else run.radt_minutes
+    for label, minutes, read in (
+            ("radt", radt, radiation_enabled(run)),
+            ("cudt_minutes", run.cudt_minutes, run.cu_physics != 0),
+            ("bldt", run.bldt, (run.bl_pbl_physics != 0
+                                or run.sf_sfclay_physics != 0
+                                or run.sf_surface_physics != 0))):
+        if not read or minutes <= 0.0:
+            continue
+        exact = Fraction(str(minutes)) * 60 / dt
+        if exact.denominator == 1:
+            continue
+        # Fortran NINT rounds half away from zero; every value is positive.
+        steps = max(int(exact + Fraction(1, 2)), 1)
+        rows[label] = {
+            "requested_minutes": float(minutes),
+            "step_seconds": float(dt),
+            "steps": steps,
+            "effective_minutes": float(Fraction(steps) * dt / 60),
+        }
+    return rows
+
+
+def _warn_wrf_physics_cadences(run, dt: Fraction, grid_id, source: str) -> None:
+    """Say, once, which cadences run as wrf.exe rounds them."""
+
+    for label, row in wrf_physics_cadences(run, dt).items():
+        warn(f"{label} = {row['requested_minutes']:g} min on domain "
+             f"grid_id={grid_id} of {source} is "
+             f"{Fraction(str(row['requested_minutes'])) * 60 / dt} steps of "
+             f"{dt} s; it runs every {row['steps']} steps "
+             f"({row['effective_minutes']:g} min), as wrf.exe runs it",
+             why="phys/module_physics_init.F: STEPRA/STEPCU/STEPBL = "
+                 "MAX(NINT(minutes*60/DT), 1); the scheme fires on whole "
+                 "steps. The run receipt records the effective minutes "
+                 "(experiment.domains[].physics_cadences).",
+             once=True)
+
+
 def _check_run_length_on_step_grid(run_seconds: Fraction, dt: Fraction,
                                    grid_id, source: str) -> None:
     """Refuse a forecast length that is not a whole number of d01 steps.
@@ -3228,7 +3398,12 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     """Validate a parsed experiment TOML dict and build the config."""
     known_tables = ("experiment", "shared", "projection", "domain",
                     "relocation", "perturbation", "tiles", "devices", "output", "simulated_radar",
-                    "spectral_numerics", "physics_params", "radar_heating")
+                    "spectral_numerics", "nudging", "spectral_nudging", "physics_params", "radar_heating")
+    # Setup lineage is provenance, with no atmosphere or follower controls.
+    if isinstance(raw, dict) and "lineage" in raw:
+        from gpuwm.cyclone_tracks import validate_lineage
+        raw = dict(raw)
+        validate_lineage(raw.pop("lineage"))
     # [ingest] is INGEST POLICY, and it is validated-and-dropped HERE
     # rather than added to the companion list above.  The companion
     # tables declare INPUTS: dropping one loses a setting, so the caller
@@ -3246,12 +3421,19 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         from gpuwm.ingest.soil_downscale import parse_ingest_table
         raw = dict(raw)
         parse_ingest_table(raw.pop("ingest"), source=source)
-    # Random-physics switches (SPPT, SKEBS, SPP and the perturbation
-    # selectors) are refused HERE, in the builder every config door loads
-    # through, so no route can read past them and only fail at the first
-    # physics call, after its download and its preparation on the card.
-    # The reason is the calibration one: their amplitudes have not been
-    # measured against observations.
+    # [hydro] is the forecast's own hydrology request, validated-and-dropped
+    # here on the same terms as [ingest]: nothing this builder makes reads
+    # it, and the hydro door reads it from the same file
+    # (gpuwm.hydro.runtime.read_settings, from the launcher's decision and
+    # from a runner started without one), so `enabled = true` couples
+    # hydro as `--hydro on` does on every door that loads this config.  A
+    # misspelled key or value refuses here.
+    if isinstance(raw, dict) and "hydro" in raw:
+        from gpuwm.hydro.runtime import validate_forecast_table
+        raw = dict(raw)
+        validate_forecast_table(raw.pop("hydro"), source=source)
+    # Missing random-field/parameter consumers refuse before preparation:
+    # otherwise their requested increments would silently stay absent.
     from gpuwm.ensemble_admission import refuse_configured_random
     refuse_configured_random(raw)
     if isinstance(raw, dict) and "ensemble" in raw:
@@ -3307,7 +3489,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             "[run] table names belong to the single-domain legacy config "
             "schema; an experiment config carries [experiment], [shared], "
             "[projection], one [[domain]] per nest, and optionally "
-            "[perturbation] (initial-state theta bubbles)."))
+            "[perturbation] (initial-state theta bubbles), [ingest] and "
+            "[hydro] (the forecast's own hydrology request)."))
     if "experiment" not in raw:
         raise ValueError(
             f"experiment config {source} must carry an [experiment] "
@@ -3533,6 +3716,11 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
 
     # ---- [shared] ------------------------------------------------------
     shared = dict(raw.get("shared", {}))
+    # wrf_reference = "4.8.0" | "4.7.1" pins the scheme generations that
+    # WRF release runs, resolved here into the per-scheme keys (an explicit
+    # per-scheme key wins); absent, nothing changes (gpuwm.wrf_reference).
+    from gpuwm.wrf_reference import resolve_wrf_reference
+    resolve_wrf_reference(shared, where=f"[shared] of {source}")
     # Captured from the RAW table, before anything defaults it: whether
     # the author CHOSE radiation at all.  ra_physics defaults to 0 and
     # ra_lw/sw_physics to -1, so by RunConfig time "wrote ra_physics = 0"
@@ -3721,6 +3909,9 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     auto_epssm_ids: list[int] = []
     by_id: dict[int, DomainConfig] = {}
     dt_by_id: dict[int, Fraction] = {}
+    # Each built domain's adaptive-clock step bounds (exact), so a child whose
+    # bounds come from [shared] takes its parent's over its time-step ratio.
+    adaptive_bounds_by_id: dict[int, dict[str, Fraction]] = {}
     dx_by_id: dict[int, Fraction] = {}
     fp32_by_id: dict[int, np.float32] = {}
     # A tree that mixes SASE with another PBL scheme.  The SASE selectors
@@ -3753,7 +3944,17 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             "cu_physics",
             dom.get("cu_physics",
                     shared.get("cu_physics", RunConfig.cu_physics)))
-        == GRELL_FREITAS_CU_PHYSICS
+        in GRELL_FAMILY_CU_PHYSICS
+        for dom in domain_tables)
+    # And for the SAS-family keys (nsas_dx_factor, sas_pgcon), read only
+    # where cu_physics is a SAS scheme: a [shared] value reaches the SAS
+    # domains and leaves the others on the Registry defaults.
+    tree_runs_sas = any(
+        physics_mode.settings.get(
+            "cu_physics",
+            dom.get("cu_physics",
+                    shared.get("cu_physics", RunConfig.cu_physics)))
+        in SAS_PGCON_SCHEMES
         for dom in domain_tables)
     for index, dom in enumerate(domain_tables):
         _reject_moving_nest_keys("domain", dom, source)
@@ -4212,6 +4413,11 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         history_begin_s, history_end_s = _history_window(
             dom, grid_id=grid_id, source=source,
             run_seconds=run_seconds)
+        # The quick-look stream: the alarm becomes its cadence, and the
+        # full frames keep the declared interval (DomainConfig docs).
+        history_interval_s, full_history_interval_s, quicklook_output = (
+            _quicklook(dom, grid_id=grid_id, source=source,
+                       history_interval_s=history_interval_s))
         kw = dict(shared)
         kw.update(
             nx=nx, ny=ny, nz=nz, dx=float(dx_ex), dy=float(dx_ex),
@@ -4229,6 +4435,24 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         for key in _DOMAIN_RUN_OVERRIDES:
             if key in dom:
                 kw[key] = dom[key]
+        # WRF's adaptive nest steps at its parent's step over
+        # parent_time_step_ratio.  The starting/min/max bounds are per-domain
+        # keys, and a [shared] value reached every child verbatim: under the
+        # HRRR recipe (all three pinned at 20 s) a 1 km nest stepped at the
+        # parent's 20 s and went non-finite within eight steps (box D,
+        # 2026-10-21).  A child that does not set a bound itself takes its
+        # parent's over the ratio, as an exact fraction.
+        if parent_id != 0 and kw.get("use_adaptive_time_step"):
+            parent_bounds = adaptive_bounds_by_id.get(int(parent_id), {})
+            for bound_key in ("starting_time_step", "max_time_step", "min_time_step"):
+                if bound_key in dom or f"{bound_key}_den" in dom:
+                    continue
+                inherited = parent_bounds.get(bound_key)
+                if inherited is None:
+                    continue
+                value = inherited / int(dom["parent_time_step_ratio"])
+                kw[bound_key] = int(value.numerator)
+                kw[f"{bound_key}_den"] = int(value.denominator)
         # The axis writes its resolved vector LAST and onto every domain:
         # it is the author of these keys (the [shared]/[[domain]] refusal
         # above guarantees nobody else wrote them), and one experiment is
@@ -4240,10 +4464,23 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 if key not in dom:
                     kw[key] = default
         if (tree_runs_grell and kw.get("cu_physics", RunConfig.cu_physics)
-                != GRELL_FREITAS_CU_PHYSICS):
+                not in GRELL_FAMILY_CU_PHYSICS):
             for key, default in GRELL_FAMILY_DEFAULTS.items():
                 if key not in dom:
                     kw[key] = default
+        # G3-only shared controls reach only G3 domains. Explicit domain
+        # controls remain validated, so an off-scheme value is not discarded.
+        from gpuwm.config import G3_RUN_DEFAULTS
+        if tree_runs_grell and kw.get("cu_physics", RunConfig.cu_physics) != 5:
+            for key, default in G3_RUN_DEFAULTS.items():
+                if key not in dom:
+                    kw[key] = default
+        from gpuwm.config import CUMULUS_PARAMETER_IDENTITY_RULES
+        if tree_runs_sas:
+            for key, (default, readers) in CUMULUS_PARAMETER_IDENTITY_RULES.items():
+                if readers and kw.get("cu_physics", RunConfig.cu_physics) not in readers:
+                    if key not in dom:
+                        kw[key] = default
         # bl_pbl_physics is per-domain for every scheme, SASE included:
         # each domain's PhysicsDriver runs its own closure on its own
         # state, and SASE's prognostic e_sgs is not a nest-forced field
@@ -4299,6 +4536,14 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         # RunConfig (p5t1 review F1): same checks, same messages as
         # load_config.
         run = validate_run_config(RunConfig(**kw))
+        bounds = {}
+        for bound_key in ("starting_time_step", "max_time_step", "min_time_step"):
+            num = getattr(run, bound_key, None)
+            if num is None or (isinstance(num, (int, float)) and num <= 0):
+                continue
+            den = int(getattr(run, f"{bound_key}_den", 0) or 0) or 1
+            bounds[bound_key] = Fraction(num) / den
+        adaptive_bounds_by_id[int(grid_id)] = bounds
 
         # --- cadence divisibility (integer domain steps) ----------------
         # TOML decimal minutes use the same decimal clock as run_seconds;
@@ -4312,18 +4557,11 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         _check_whole_second_cadence(
             "history_interval_s", Fraction(history_interval_s), grid_id,
             source)
-        if radiation_enabled(run) and not run.use_adaptive_time_step:
-            radt_min = run.radt if run.radt > 0.0 else run.radt_minutes
-            _check_cadence("radt", Fraction(str(radt_min)) * 60, dt_ex,
-                           grid_id, source)
-        if run.cu_physics == 1 and not run.use_adaptive_time_step:
-            _check_cadence("cudt_minutes", Fraction(str(run.cudt_minutes)) * 60,
-                           dt_ex, grid_id, source)
-        if (not run.use_adaptive_time_step and
-                (run.bl_pbl_physics != 0 or run.sf_sfclay_physics != 0
-                 or run.sf_surface_physics != 0)):
-            _check_cadence("bldt", Fraction(str(run.bldt)) * 60, dt_ex,
-                           grid_id, source)
+        # radt / cudt / bldt run on wrf.exe's whole steps (NINT), and the
+        # clock resolves them the same way; one that is not a whole
+        # number of steps is said, not refused.
+        if not run.use_adaptive_time_step:
+            _warn_wrf_physics_cadences(run, dt_ex, grid_id, source)
         if is_root:
             _check_cadence("restart_interval_s",
                            Fraction(restart_interval_s), dt_ex, grid_id,
@@ -4378,7 +4616,9 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             time_step_fract_den=fract_den, start_time=domain_start,
             history_begin_s=history_begin_s, history_end_s=history_end_s,
             spawn=spawn_cfg, retire=retire_cfg, rearm=rearm_cfg,
-            follow=follow_cfg, tiles=domain_tiles, output=domain_output)
+            follow=follow_cfg, tiles=domain_tiles, output=domain_output,
+            full_history_interval_s=full_history_interval_s,
+            quicklook_output=quicklook_output)
         domains.append(dc)
         by_id[grid_id] = dc
         dt_by_id[grid_id] = dt_ex
@@ -4392,6 +4632,11 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         mixed_edge_entry_note, resolve_microphysics_transition,
     )
     for dc in domains[1:]:
+        if dc.run.use_theta_m != by_id[dc.parent_id].run.use_theta_m:
+            raise ValueError(
+                "use_theta_m must match across a nest tree: boundary forcing "
+                "and feedback interpolate the same prognostic thermal variable "
+                "on parent and child")
         contract = resolve_microphysics_transition(
             by_id[dc.parent_id].run, dc.run)
         # A mixed edge that seeds a moment from a ported default rather
@@ -4430,9 +4675,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 why="Registry.EM_COMMON:312 declares tke with no i and no "
                     "f flag; gpuwm/core/nest_fields.py carries no tke "
                     "row. The measured nested km_opt=2 tree had a "
-                    "km_opt=4 parent "
-                    "(docs/superpowers/receipts/les/"
-                    "nested-les-km2-2026-08-02.md).")
+                    "km_opt=4 parent (measured 2026-08-02).")
 
     # SASE on a domain tree, uniform or per domain.  Each SASE domain runs
     # its own closure on its own state: the prognostic subgrid energy
@@ -4478,6 +4721,9 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 "which is not implemented. Declare the spawn on the leaf, "
                 "or make the parent an ordinary domain.")
 
+    if any(getattr(dc.run, "umove", 0.0) or getattr(dc.run, "vmove", 0.0) for dc in domains):
+        if len(domains) != 1 or raw.get("relocation", {}).get("enabled", False):
+            raise ValueError("umove/vmove with nests or moving nests needs nested ground geometry translated each step")
     relocation = _build_relocation(raw, source, domains, run_seconds)
     from gpuwm.core.nest_lifecycle import validate_follow_tracks
     domains = validate_follow_tracks(domains, relocation, source)
@@ -4505,6 +4751,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         tiles=tiles, devices=devices, output=output, simulated_radar=simulated_radar,
         radar_heating=radar_heating,
         spectral_numerics=spectral_numerics,
+        nudging=_nudging_from_tables(raw, domains),
         auto_epssm=tuple(sorted(auto_epssm_ids)),
         physics_params=physics_params)
     from gpuwm.static.terrain_smoothing import refuse_moving_reach
@@ -4666,8 +4913,9 @@ def _bind_physics_params(experiment, source: str):
     names a different set refuses.
     """
     from dataclasses import replace as _replace
+    from gpuwm import physics_params as _physics_params
     from gpuwm.physics_params import (
-        PhysicsParamsError, check_schemes, declare, environment_set)
+        PhysicsParamsError, declare, environment_set)
     pset = getattr(experiment, "physics_params", None)
     try:
         from_env = environment_set()
@@ -4681,8 +4929,11 @@ def _bind_physics_params(experiment, source: str):
                     f"but GPUWM_PHYSICS_PARAMS names {from_env.name!r}; two "
                     "sources for one run's constants cannot both be honoured")
         if pset is not None:
-            check_schemes(pset, [dc.run for dc in experiment.domains],
-                          source=source)
+            # Loading a family set from the worker environment installs its
+            # consumer checks. Resolve the checker after that bootstrap so
+            # generation and mixing-length requirements cannot be bypassed.
+            _physics_params.check_schemes(
+                pset, [dc.run for dc in experiment.domains], source=source)
         declare(pset, source=source)
     except PhysicsParamsError as err:
         raise ValueError(str(err)) from None
@@ -4832,7 +5083,11 @@ def ucm_first_level_refusal(experiment: ExperimentConfig, *,
         base_temp = float(run.base_temp)
         za_base = 0.5 * _first_layer_depth(float(eta[1]), vertical, base_temp)
         za_warm = za_base * UCM_PLAN_WARMEST_LAYER_K / base_temp
-        heights = ucm_canopy_heights(lcz)
+        table_options = {
+            "generation": getattr(run, "urban_ucm_generation", "wrf_471"),
+            "tbl_dir": getattr(run, "urban_table_dir", "") or None,
+        }
+        heights = ucm_canopy_heights(lcz, **table_options)
         over = {k: h for k, h in heights.items() if h >= za_warm}
         if not over:
             continue
@@ -4851,7 +5106,7 @@ def ucm_first_level_refusal(experiment: ExperimentConfig, *,
                 lo = mid
             else:
                 hi = mid
-        tallest_urbparm = max(ucm_canopy_heights(0).values())
+        tallest_urbparm = max(ucm_canopy_heights(0, **table_options).values())
         remedies = [
             (f"land cover whose urban classes stay below the level: NLCD "
              f"with use_wudapt_lcz = 0 (the three URBPARM classes, the "
@@ -5083,9 +5338,8 @@ def _refuse_inflow_seeding_under_a_pbl_off_parent(
             "eddies already ARE this child's inflow turbulence -- "
             "seeding here would double-count them.  The seeding belongs "
             "on the FIRST domain whose parent parameterizes turbulence "
-            "(bl_pbl_physics != 0), which is where G4 rules it ON "
-            "(docs/superpowers/specs/"
-            "P6-LES-DECISIONS-RATIFIED-2026-08-05.md).  Refused at the "
+            "(bl_pbl_physics != 0), which is where decision G4 of the "
+            "2026-08-05 LES decisions turns it ON.  Refused at the "
             "config load rather than at the first nest bind because the "
             "same pairing used to be admitted, prepared and placed on "
             "the card, and then killed the run twelve seconds in at "
@@ -5282,7 +5536,12 @@ def active_experiment(exp: ExperimentConfig,
             continue
         else:
             domains.append(dc)
-    return _dc_replace(exp, domains=tuple(domains))
+    devices = exp.devices
+    if devices.enabled and devices.domains is not None:
+        active_ids = {int(dc.grid_id) for dc in domains}
+        selected = tuple(gid for gid in devices.domains if gid in active_ids)
+        devices = _dc_replace(devices, domains=selected) if selected else DEVICES_OFF
+    return _dc_replace(exp, domains=tuple(domains), devices=devices)
 
 
 def pre_spawn_experiment(exp: ExperimentConfig) -> ExperimentConfig:
@@ -5383,32 +5642,256 @@ def _public_config_value(value):
                     for item in fields(value)
                     if item.name not in inert_chem
                     and not (isinstance(value, FollowConfig)
-                            and value.field != "attribute" and item.name in ATTRIBUTE_KEYS)}
+                            and ((value.field != "attribute" and item.name in ATTRIBUTE_KEYS)
+                                 or (value.field != "pressure" and item.name in {
+                                     "pressure_center", "fallback_level_hpa", "fallback_deficit_m"})))}
+        from gpuwm.io.history_selection import HistorySelection
+        if isinstance(value, HistorySelection):
+            if value.formats == ("netcdf",):
+                document.pop("formats", None)
+            if value.icechunk_store is None:
+                document.pop("icechunk_store", None)
+        if (isinstance(value, HistorySelection)
+                and not document.get("full_history_interval_s")):
+            # The between-hours subset (S4, HRRR-shaped sub-hourly history)
+            # stays absent while no full cadence is set: every frame is
+            # written with the selection, as before, and a default document
+            # keeps its pre-feature bytes.
+            for name in ("full_history_interval_s", "between_preset",
+                         "between_history_add"):
+                document.pop(name, None)
+        if isinstance(value, DomainConfig):
+            # A diagnostic filename is not an output control. Publishing
+            # the same quick-look selection beside a prepared bundle must
+            # preserve its identity when the authority moves there.
+            if document.get("quicklook_output") is not None:
+                document["quicklook_output"].pop("source", None)
+            # The quick-look stream (run controls, 2.9.7) stays absent while a
+            # domain has none, so a default document keeps its pre-feature
+            # bytes (and every experiment fingerprint read from it).
+            for name in ("full_history_interval_s", "quicklook_output"):
+                if document.get(name) is None:
+                    document.pop(name, None)
         run_document = (document if isinstance(value, RunConfig) else
                         document.get("run") if isinstance(value, DomainConfig) else None)
         if isinstance(run_document, dict):
+            # The legacy-order marker binds only an explicitly written order 2,
+            # as in restart_identity_payload; the legacy default (True) and
+            # every other order keep the document's pre-marker bytes.
+            if (run_document.get("h_sca_adv_order") != 2
+                    or run_document.get("_legacy_h_sca") is not False):
+                run_document.pop("_legacy_h_sca", None)
+            # The sea-ice options, ua_phys and the irrigation block at their
+            # defaults leave the public document by the checkpoint echo's rule.
+            from gpuwm.checkpoint_identity import (
+                drop_default_sms_selectors, drop_default_surface_port_keys)
+            drop_default_surface_port_keys(run_document)
+            drop_default_sms_selectors(run_document)
+            for name, default in (("rk_ord", 3), ("momentum_adv_opt", 1)):
+                if run_document.get(name, default) == default:
+                    run_document.pop(name, None)
+            if not run_document.get("use_theta_m", 0):
+                run_document.pop("use_theta_m", None)
+            from gpuwm.config import radiation_scheme_ids_from_settings
+            if 3 not in radiation_scheme_ids_from_settings(run_document):
+                run_document.pop("cam_abs_freq_s", None)
+            from gpuwm.config import drop_inert_g3_fields
+            drop_inert_g3_fields(run_document)
+            from gpuwm.tc.config import drop_inert_tc
+            drop_inert_tc(run_document)
+            from gpuwm.checkpoint_identity import drop_default_cumulus_selectors
+            drop_default_cumulus_selectors(run_document)
+            from gpuwm.core.passive_tracer_contract import drop_inactive_tracer_controls
+            drop_inactive_tracer_controls(run_document)
+            from gpuwm.core.trajectory_contract import drop_inactive as drop_inactive_trajectory
+            drop_inactive_trajectory(run_document)
+            # Match the checkpoint's scheme scope for new port controls.
+            # They cannot change a regional, non-NSSL, non-slab run, and
+            # must not change its public document or prepared identity.
+            if not run_document.get("polar", False):
+                run_document.pop("polar", None)
+                run_document.pop("fft_filter_lat", None)
+            for name, default in (("nssl_cccn", 0.5e9), ("nssl_alphah", 0.0),
+                                  ("nssl_alphahl", 1.0), ("nssl_icdx", 6),
+                                  ("nssl_icdxhl", 6)):
+                if (run_document.get("mp_physics") != 18
+                        or run_document.get(name, default) == default):
+                    run_document.pop(name, None)
+            if run_document.get("sf_surface_physics", 0) != 1:
+                run_document.pop("ifsnow", None)
             # The generic forms existed before these selectors. Keep
             # their public bytes; an explicitly moved form remains bound.
             for name, default in (("ruc_irrigation", "wrf_461"),
                                   ("ruc_qvg_cold_start", "wrf"),
                                   ("ruc_2m_diagnostic", "flux"),
                                   ("ruc_snow", "wrf_461"),
-                                  ("swint_opt", 0), ("aer_opt", 0),
+                                  ("ra_call_offset", 0), ("swint_opt", 0), ("aer_opt", 0), ("couple_farms", False), ("cu_rad_feedback",False), ("rrtmg_aer3_source","operational_fork"),
                                   ("alb_sol", 0),
                                   ("thompson_version", "wrf_461"),
                                   ("thompson_table_dir", None),
+                                  ("force_read_thompson", False),
+                                  ("write_thompson_tables", True),
+                                  ("write_thompson_mp38table", False),
                                   ("thompson_fork_snow_fall", "blend"),
                                   ("rrtmg_cloud_optics_form", "wrf_461"),
                                   ("rrtmg_aer3_type_source", "rural"),
                                   ("rrtmg_smoke_manifest", ""),
                                   ("surface_energy_diag", False),
-                                  ("cycling", False),
+                                  ("aercu_opt", 0), ("aercu_fct", 1.0),
+                                  ("cycling", False), ("sst_skin", 0),
+                                  ("sst_update", 0), ("surface_analysis", ""),
+                                  ("tmn_update", 0), ("lagday", 150),
                                   ("bl_mynn_mixaerosols", 0),
                                   ("bl_mynn_mixnumcon", 0),
                                   ("tempo_ml_for_bl_nc", False),
-                                  ("tempo_surface_emission_before", False)):
+                                  ("tempo_surface_emission_before", False),
+                                  # 2.9.0 (golden/wrf-fixes).  WRF's one
+                                  # scalar advection operator and the WRF
+                                  # 4.7.1 urban canopy at their defaults.
+                                  ("scalar_adv_opt", 1),
+                                  ("urban_ucm_generation", "wrf_471"),
+                                  ("urban_treeoption", -1),
+                                  ("urban_ttscheme", -1),
+                                  ("urban_fvg", -1.0),
+                                  ("urban_table_dir", ""),
+                                  # The four WRF 4.7/4.8 fix selectors: a
+                                  # document written before them ran the
+                                  # PREVIOUS generation, so that value is
+                                  # the absent one (as in a checkpoint
+                                  # header, restart.ECHO_ABSENT_RUN_VALUES)
+                                  # and the corrected default is written.
+                                  ("solar_generation", "wrf_461"),
+                                  ("ysu_version", "wrf_461"),
+                                  ("shinhong_version", "wrf_461"),
+                                  ("shinhong_nonlocal_flux", True),
+                                  ("shinhong_scu_mixing", False),
+                                  ("shinhong_ke_dissipation", False),
+                                  ("cu_gf_version", "wrf_461"),
+                                  ("noahmp_snow_age", "wrf_461"),
+                                  ("urban_water_balance", "wrf_471")):
                 if run_document.get(name, default) == default:
                     run_document.pop(name, None)
+            # ... and the scheme-scoped ones reach nothing while their
+            # scheme is off, so they leave such a document whatever they say.
+            if run_document.get("bl_pbl_physics", 0) != 1:
+                run_document.pop("ysu_version", None)
+            if run_document.get("bl_pbl_physics", 0) != 11:
+                for _key in ("shinhong_version", "shinhong_nonlocal_flux",
+                             "shinhong_scu_mixing", "shinhong_ke_dissipation"):
+                    run_document.pop(_key, None)
+            if run_document.get("cu_physics", 0) != 3:
+                run_document.pop("cu_gf_version", None)
+            # The TEMPO generation: a document written before it ran v3.0.3,
+            # and the keys reach nothing while TEMPO is off.
+            if (run_document.get("mp_physics", 0) != 900
+                    or run_document.get("tempo_version", "v3.0.3") == "v3.0.3"):
+                run_document.pop("tempo_version", None)
+                run_document.pop("tempo_hailhyperaware", None)
+            if run_document.get("tempo_hailhyperaware", True) is True:
+                run_document.pop("tempo_hailhyperaware", None)
+            if run_document.get("tempo_rain_snow_limiter", "auto") == "auto":
+                run_document.pop("tempo_rain_snow_limiter", None)
+            for _key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
+                if run_document.get(_key, "double") == "double":
+                    run_document.pop(_key, None)
+            for _key in ("oz_phys_2015", "h2o_phys"):
+                if run_document.get(_key, False) is False:
+                    run_document.pop(_key, None)
+            if run_document.get("satmedmf_options", "hr4") == "hr4":
+                run_document.pop("satmedmf_options", None)
+            if run_document.get("tempo_precision", "auto") == "auto":
+                run_document.pop("tempo_precision", None)
+            if run_document.get("physics_order", "wrf") == "wrf":
+                run_document.pop("physics_order", None)
+            if not run_document.get("tempo_inner_seconds", 0.0):
+                run_document.pop("tempo_inner_seconds", None)
+            if run_document.get("tempo_sedi_semi", -1) == -1:
+                run_document.pop("tempo_sedi_semi", None)
+            if not run_document.get("tempo_decfl", 0):
+                run_document.pop("tempo_decfl", None)
+            if not run_document.get("tempo_profile", ""):
+                run_document.pop("tempo_profile", None)
+            if run_document.get("sf_surface_physics", 0) != 4:
+                run_document.pop("noahmp_snow_age", None)
+            # WRF 4.8.0 assembly and the MYNN v6.1 option, by the checkpoint
+            # echo's rules (gpuwm.io.restart): dynamic lightning off, the
+            # gwd_opt = 1 generation and its two keys under gwd_opt != 1 or at
+            # wrf_471, the MYNN-SFC roughness keys at their Registry defaults
+            # and the v6.1 fixes off leave the document.  Named breakage: every
+            # default public document moved its bytes (3.0.0 pass 1,
+            # tests/test_chem_emitted_config_bytes.py).
+            from gpuwm.core.dyn_lightning import drop_default_dyn_lightning
+            drop_default_dyn_lightning(run_document)
+            if (int(run_document.get("gwd_opt", 0) or 0) != 1
+                    or run_document.get("gwdo_version", "wrf_471") == "wrf_471"):
+                for _key in ("gwdo_version", "gwd_dx_factor", "gwd_if_nonhyd"):
+                    run_document.pop(_key, None)
+            for _key, _default in (("sf_mynn_sfcflux_land", 0),
+                                   ("sf_mynn_sfcflux_water", 1),
+                                   ("shalwater_z0", 0),
+                                   ("mynn_fixes_v61", False)):
+                if run_document.get(_key, _default) == _default:
+                    run_document.pop(_key, None)
+            if int(run_document.get("sf_urban_physics", 0) or 0) != 1:
+                run_document.pop("urban_water_balance", None)
+            # The ocean mixed layer (2.9.1): off, its selector and settings
+            # leave the document, which keeps the bytes it had before them.
+            if int(run_document.get("sf_ocean_physics", 0) or 0) == 0:
+                from gpuwm.surface_ocean import ocean_namelist_defaults
+                for name, default in (("sf_ocean_physics", 0),
+                                      *ocean_namelist_defaults().items()):
+                    if run_document.get(name, default) == default:
+                        run_document.pop(name, None)
+            # The correct-mode keys (gpuwm/correct_mode.py), by the
+            # checkpoint echo's rule: written only where on AND read by a
+            # selected scheme, so a default document without WSM6 or New
+            # Tiedtke keeps its bytes under the 2.9.0 correct-mode default,
+            # and an exact-mode document keeps the bytes it had before them.
+            from gpuwm.correct_mode import (CORRECTION_KEYS,
+                                            OUTPUT_ONLY_KEYS, key_in_scope)
+            for name in CORRECTION_KEYS:
+                if (name in OUTPUT_ONLY_KEYS
+                        or not run_document.get(name, False)
+                        or not key_in_scope(name, run_document)):
+                    run_document.pop(name, None)
+            # Lightning and aer_opt = 2 controls (golden/ports-rad): absent
+            # while unread, so default public documents keep their bytes.
+            from gpuwm.config import drop_inactive_radiation_port_keys
+            drop_inactive_radiation_port_keys(run_document)
+            # The 2.9.4 capabilities campaign, by the checkpoint echo's rule
+            # (gpuwm.checkpoint_identity.drop_capability_campaign_keys), plus
+            # development branch's default-on shadow (absent reads 1) and
+            # development branch's PWP controls at their defaults while the
+            # ocean is off.
+            from gpuwm.checkpoint_identity import drop_capability_campaign_keys
+            drop_capability_campaign_keys(run_document)
+            from gpuwm.checkpoint_identity import drop_default_output_controls
+            drop_default_output_controls(run_document)
+            # Fitch wind farms (labs/windfarm, 2.9.11): farm physics off leaves
+            # the document as it was before the keys, by the checkpoint
+            # echo's rule (gpuwm.wind_table.drop_inert_config).
+            from gpuwm.wind_table import drop_inert_config as drop_inert_wind_farms
+            drop_inert_wind_farms(run_document)
+            if run_document.get("ra_sw_eclipse", 1) == 1:
+                run_document.pop("ra_sw_eclipse", None)
+            # tc/nest's fixed-frame archive (2.9.7) is read only on a nested
+            # domain, and off is the historical counter every earlier
+            # document ran: absent there, by the checkpoint echo's rule
+            # (gpuwm.io.restart._drop_inert_nest_archive).
+            if (not run_document.get("nested")
+                    or not run_document.get("nest_accumulation_archive", False)):
+                run_document.pop("nest_accumulation_archive", None)
+            if int(run_document.get("sf_ocean_physics", 0) or 0) == 0:
+                for name, default in (("ocean_levels", 30),
+                                      ("ocean_analysis", ""),
+                                      ("ocean_analysis_source", "rtofs"),
+                                      ("ocean_mld_climatology", "woa18"),
+                                      ("omdt", 1.0)):
+                    if run_document.get(name, default) == default:
+                        run_document.pop(name, None)
+                for name in ("ocean_z", "ocean_t", "ocean_s"):
+                    if not run_document.get(name, ()):
+                        run_document.pop(name, None)
         return document
     if isinstance(value, tuple) and hasattr(value, "_fields"):
         return type(value)(*(_public_config_value(item) for item in value))
@@ -5425,9 +5908,30 @@ def domain_config_document(domain: DomainConfig) -> dict[str, object]:
     return _public_config_value(domain)
 
 
+def _nudging_from_tables(raw, domains):
+    if "nudging" in raw and "spectral_nudging" in raw:
+        raise ValueError("choose one [nudging] table; [spectral_nudging] is its legacy alias")
+    row = raw.get("nudging", raw.get("spectral_nudging"))
+    if row is None:
+        return None
+    from gpuwm.spectral_nudging.config import from_mapping
+    options = from_mapping(row, tuple(dc.grid_id for dc in domains))
+    if options is not None:
+        # NUDGING_STEP_STRENGTH: every door (TOML, --nudging, WRF &fdda import,
+        # stock wrfinput) loads here, so a coefficient the explicit update
+        # overshoots is refused before any preparation or card time.
+        for dc in domains:
+            controls = options.for_domain(dc.grid_id)
+            if controls is not None:
+                controls.check_step(float(dc.run.dt), where=f"d{dc.grid_id:02d}")
+    return options
+
+
 def experiment_config_document(exp: ExperimentConfig) -> dict[str, object]:
     """Resolved experiment fields, preserving the domain document contract."""
     document = _public_config_value(exp)
+    if getattr(exp, 'nudging', None) is None:
+        document.pop("nudging", None)
     # A newly introduced execution control stays absent when off, so default
     # public snapshots and plans retain their pre-feature bytes.
     if exp.physics_params is None:

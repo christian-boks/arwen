@@ -37,6 +37,13 @@ from gpuwm.runplan import generate_intent_config
 from test_runplan_hrrr_tree import _plan
 
 
+#: A fetched-source receipt in the real fetch's shape.  Since abf04433ed8
+#: (parallel cache reuse) the chain snapshots it (launch_supplements.
+#: hrrr_source_manifest) right after the fetch, so a placeholder byte is a
+#: malformed manifest that stops the chain before the preparation stage.
+_FETCHED_SUMS = "0" * 64 + "  hrrr.t12z.wrfprsf00.grib2\n"
+
+
 def _nested_config(tmp_path: Path) -> Path:
     """A two-domain native HRRR config exactly as `gpuwm domain` writes it."""
 
@@ -87,7 +94,7 @@ def _captured_stages(monkeypatch) -> list[tuple[str, list[str]]]:
     def fetch(arguments, run_dir, **_kwargs):
         out = Path(arguments[arguments.index("--out") + 1])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "SHA256SUMS").write_text("x", encoding="utf-8")
+        (out / "SHA256SUMS").write_text(_FETCHED_SUMS, encoding="utf-8")
         staged.append(("fetch", [str(a) for a in arguments]))
         return {}
 
@@ -182,6 +189,46 @@ def test_prepare_only_claims_a_stamped_run_folder_under_outdir(
     assert rc == 0
     prepared = Path(json.loads(said.strip().splitlines()[-1])["prepared_root"])
     assert prepared.parents[1] == flat.resolve()
+
+
+def test_two_prepare_only_launches_in_one_second_get_two_run_folders(
+        tmp_path, monkeypatch, capsys):
+    """Release review 17 (2.9.7): the folder was only predicted before the
+    admission and then made with exist_ok=True, so a second launch of the
+    same second that predicted while the first was being admitted ran in
+    the first one's folder. Launch B runs whole inside launch A's admission."""
+
+    import datetime
+
+    from gpuwm import run_stamp
+    from gpuwm import runplan as runplan_module
+
+    config = _nested_config(tmp_path)
+    _forecast_tripwires(monkeypatch)
+    _captured_stages(monkeypatch)
+    frozen = datetime.datetime(2026, 10, 24, 8, 0, 0, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(run_stamp, "utcnow", lambda: frozen)
+    out = tmp_path / "out"
+
+    admit = runplan_module.disk_admission_refusal
+    inner = []
+
+    def admission(*args, **kwargs):
+        if not inner:
+            inner.append(None)
+            rc = main(["go", str(config), "--prepare-only", "--outdir", str(out)])
+            assert rc == 0
+            inner[0] = Path(json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+                            ["prepared_root"]).parents[1]
+        return admit(*args, **kwargs)
+
+    monkeypatch.setattr(runplan_module, "disk_admission_refusal", admission)
+    rc, said = _go([str(config), "--prepare-only", "--outdir", str(out)], capsys)
+    outer = Path(json.loads(said.strip().splitlines()[-1])["prepared_root"]).parents[1]
+    assert inner[0] is not None
+    assert outer != inner[0], "two launches shared one run folder"
+    assert {outer.parent, inner[0].parent} == {out.resolve()}
+    assert run_stamp.latest(out).resolve() == outer.resolve()
 
 
 def test_prepare_only_dry_run_spends_nothing(tmp_path, monkeypatch, capsys):

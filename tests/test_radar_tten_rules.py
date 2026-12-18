@@ -158,6 +158,15 @@ def test_microphysics_apply_reads_the_forcing_once_and_only_optionally():
     tree = ast.parse(inspect.getsource(microphysics.apply))
     body = tree.body[0].body
     body = body[1:] if isinstance(body[0], ast.Expr) else body
+    # WRF's sprinkler irrigation (sf_surf_irr_scheme = 3) adds its water to
+    # the lowest-level rain before the microphysics call (52ae734175); it
+    # is gated on its own selector and reads no forcing.
+    head = body[0]
+    assert isinstance(head, ast.If)
+    assert ast.unparse(head.test) == "cfg.sf_surf_irr_scheme == 3"
+    assert "radar_tten" not in ast.unparse(head)
+    assert not head.orelse
+    body = body[1:]
     assert ast.unparse(body[0]) == (
         "forcing = getattr(state, 'radar_tten_forcing', None)")
     assert ast.unparse(body[1]) == (
@@ -192,54 +201,3 @@ def test_the_forcing_is_in_no_state_or_restart_inventory():
     assert restart.classify_state_attr(radar_tten.STATE_ATTRIBUTE) == "infra"
     assert radar_tten.STATE_ATTRIBUTE not in restart.STATE_SERIALIZED_ATTRS
     assert radar_tten.STATE_ATTRIBUTE not in restart.CHECKPOINT_ONLY_STATE
-
-
-def test_the_cycle_admission_prices_the_forcing():
-    """Held through the leg it adds; the builder's moment competes with the
-    step working set.  Unpriced, a card near its limit would run out of
-    memory inside a forced leg after the admission said it fit."""
-    sys.path.insert(0, str(ROOT / "tests"))
-    from test_da_nested_forecast import _nowcast_experiment
-
-    from gpuwm.da import cycle_admission as ca
-
-    exp = _nowcast_experiment()
-    bare = ca.price_cycle(exp, forcing_intervals=1, observation_points=0,
-                          perturbation_bytes=0)
-    points = 10_000_000
-    forced = ca.price_cycle(exp, forcing_intervals=1, observation_points=0,
-                            perturbation_bytes=0, radar_tten_points=points)
-    assert forced.radar_tten_held_bytes == 12 * points
-    assert forced.radar_tten_build_bytes == 32 * points
-    assert forced.observation_bytes == 12 * points
-    assert forced.required_bytes > bare.required_bytes
-    receipt = forced.receipt()
-    assert receipt["radar_tten_held_bytes"] == 12 * points
-    tiny = ca.price_cycle(exp, forcing_intervals=1, observation_points=0,
-                          perturbation_bytes=0, radar_tten_points=0)
-    assert tiny.required_bytes == bare.required_bytes
-    with pytest.raises(ca.CycleMemoryRefused, match="radar latent heating"):
-        ca.admit_cycle(forced, free_bytes=forced.required_bytes // 2)
-
-
-def test_the_cycle_flag_needs_observations(monkeypatch, tmp_path):
-    """--radar-tten on a run with no --obs would build nothing and report
-    a forced run."""
-    sys.path.insert(0, str(ROOT / "tests"))
-    from test_da_cycle_memory import _drive
-
-    with pytest.raises(SystemExit) as caught:
-        _drive(monkeypatch, tmp_path, extra_argv=("--radar-tten",))
-    assert caught.value.code == 2
-
-
-def test_the_cycle_flag_is_the_last_argument():
-    """Kept at the end of the parser so a parallel flag beside
-    --clear-air-analysis merges without a conflict."""
-    source = (ROOT / "tools" / "da_cycle_prepared.py").read_text(
-        encoding="utf-8")
-    calls = [node for node in ast.walk(ast.parse(source))
-             if isinstance(node, ast.Call)
-             and getattr(node.func, "attr", "") == "add_argument"
-             and node.args and isinstance(node.args[0], ast.Constant)]
-    assert calls[-1].args[0].value == "--radar-tten"

@@ -16,10 +16,13 @@
 #      at least the newest `rust-version` tools/*/Cargo.toml declares:
 #      an older rustc under rustup gets that toolchain added beside it
 #      (same consent) and used for this install via RUSTUP_TOOLCHAIN;
-#      an older rustc without rustup stops with the version it needs;
+#      an older rustc without rustup (a distribution's Rust) gets rustup
+#      installed in ~/.cargo with that version as its default (same
+#      consent; system Rust and PATH unchanged), or stops naming it;
 #   3. creates .venv if absent on free-threaded CPython 3.14t (see
-#      "Interpreter" below), installs the checkout's gpuwm-data
-#      companion, then installs -e '.[gpu-cuNN,render]' into it,
+#      "Interpreter" below), installs the checkout's gpuwm-data,
+#      gpuwm-kernels and gpuwm-kernels-startup companions, then
+#      installs -e '.[gpu-cuNN,render]' into it,
 #      where NN is the CUDA major this box's driver reports (CuPy
 #      ships one wheel per major and the wrong one dies at its first
 #      cuBLAS load); --cuda overrides the detection, and an
@@ -44,7 +47,7 @@
 # Environment:
 #   GPUWM_REPO_URL     clone source when run outside a checkout
 #                      (default:
-#                      https://github.com/FahrenheitResearch/arwen).
+#                      https://github.com/recastsystems/arwen).
 #   GPUWM_PYTHON       interpreter used to create .venv, same as
 #                      --python (default: free-threaded CPython 3.14t,
 #                      see "Interpreter" below)
@@ -114,7 +117,7 @@ say()  { printf 'install: %s\n' "$*"; }
 fail() { printf 'install: ERROR: %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- checkout
-REPO_URL="${GPUWM_REPO_URL:-https://github.com/FahrenheitResearch/arwen}"
+REPO_URL="${GPUWM_REPO_URL:-https://github.com/recastsystems/arwen}"
 if [ -f pyproject.toml ] && [ -d gpuwm ] && [ -d tools/grib1_bridge ]; then
     say "using the existing checkout at $(pwd)"
 elif [ -f gpuwm/pyproject.toml ] && [ -d gpuwm/gpuwm ]; then
@@ -173,7 +176,7 @@ fi
 # The minimum is not a constant here: it is the newest `rust-version`
 # the workspaces below declare in their tools/<name>/Cargo.toml, the
 # same field cargo enforces, so this check and cargo cannot disagree.
-RUST_WORKSPACES='grib1_bridge rustwx arwen-tui zarr_bridge rw_wps region_global_dealias'
+RUST_WORKSPACES='grib1_bridge rustwx arwen-tui zarr_bridge rw_wps region_global_dealias nextgen_hydrofabric nextgen_forcing nextgen_verify hydro_world hydro_world_params nextgen_reservoir_prepare hydro_world_init ocean_prepare rw-bathy wind-table nextgen_output rw_icechunk cam_tables waves_data dfi-runtime tslist_bridge aerosol_grid storm_merge tc_vitals tc_frames_io tc-verify'
 rust_minimum() {
     for ws in $RUST_WORKSPACES; do
         [ -f "tools/$ws/Cargo.toml" ] || continue
@@ -226,10 +229,60 @@ the workspaces need and consent to install it was not given; re-run with \
 '${RUSTC_HAVE:-nothing}' under RUSTUP_TOOLCHAIN=$RUST_MIN"
         say "building with rustc $RUSTC_HAVE (RUSTUP_TOOLCHAIN=$RUST_MIN, this install only)"
     else
-        fail "rustc ${RUSTC_HAVE:-(none)} is older than Rust $RUST_MIN, the \
-minimum the workspaces in tools/ declare, and there is no rustup to add it; \
-install Rust $RUST_MIN or newer (https://rustup.rs, or a newer distribution \
-package) and re-run"
+        # THE BREAKAGE THIS PREVENTS: a distribution's Rust older than the
+        # minimum, with no rustup beside it (Ubuntu's apt rustc, or a
+        # source-built 1.93.1), stopped the published 2.9.4 install.sh dead
+        # after the clone, even with --yes, while the same script installs
+        # rustup with that consent when cargo is missing altogether
+        # (seen 2026-10-22).  With the same consent, rustup goes into
+        # ~/.cargo with the minimum as its default; the system Rust and the
+        # shell profile are left as they are.
+        say "rustc ${RUSTC_HAVE:-(none)} ($(command -v rustc 2>/dev/null || echo 'not on PATH')) is older"
+        say "than Rust $RUST_MIN, the newest rust-version in tools/*/Cargo.toml, and"
+        say "no rustup manages it; rustup can install $RUST_MIN in ~/.cargo beside it."
+        RUSTUP_YES="$YES"
+        if [ "$RUSTUP_YES" != 1 ]; then
+            if [ -r /dev/tty ]; then
+                printf 'install: install rustup with Rust %s in ~/.cargo now (system Rust and PATH unchanged)? [y/N] ' "$RUST_MIN"
+                read -r answer < /dev/tty || answer=""
+                case "$answer" in
+                    y|Y|yes|YES) RUSTUP_YES=1 ;;
+                esac
+            fi
+        fi
+        if [ "$RUSTUP_YES" != 1 ]; then
+            fail "rustc ${RUSTC_HAVE:-(none)} is older than Rust $RUST_MIN, the \
+minimum the workspaces in tools/ declare, and consent to install rustup was \
+not given; re-run with --yes (or GPUWM_INSTALL_YES=1), or install Rust \
+$RUST_MIN or newer (https://rustup.rs, or a newer distribution package) and \
+re-run"
+        fi
+        command -v curl >/dev/null 2>&1 || fail "curl is required to fetch rustup"
+        # Fetched to a file first: piped straight into sh, a failed download
+        # runs an empty script that exits 0.
+        RUSTUP_SCRIPT=$(mktemp "${TMPDIR:-/tmp}/gpuwm-rustup-init.XXXXXX") \
+            || fail "no temporary file for the rustup installer could be made"
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$RUSTUP_SCRIPT" \
+            || { rm -f "$RUSTUP_SCRIPT"; fail "the rustup installer could not be downloaded from https://sh.rustup.rs"; }
+        say "installing rustup with Rust $RUST_MIN (minimal profile, PATH left unmodified)"
+        # RUSTUP_INIT_SKIP_PATH_CHECK: rustup-init otherwise stops to ask
+        # about the Rust already on PATH, the very one being worked around.
+        env RUSTUP_INIT_SKIP_PATH_CHECK=yes sh "$RUSTUP_SCRIPT" -y --no-modify-path \
+            --profile minimal --default-toolchain "$RUST_MIN" \
+            || { rm -f "$RUSTUP_SCRIPT"; fail "the rustup installer failed (see its output above)"; }
+        rm -f "$RUSTUP_SCRIPT"
+        PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+        command -v rustup >/dev/null 2>&1 \
+            || fail "rustup finished but is not in ${CARGO_HOME:-$HOME/.cargo}/bin"
+        RUSTUP_TOOLCHAIN="$RUST_MIN"
+        export RUSTUP_TOOLCHAIN
+        RUST_PINNED=1
+        RUSTC_HAVE="$(rustc_version || true)"
+        version_ok "${RUSTC_HAVE:-0}" "$RUST_MIN" \
+            || fail "rustup installed Rust $RUST_MIN but rustc reports \
+'${RUSTC_HAVE:-nothing}' under RUSTUP_TOOLCHAIN=$RUST_MIN"
+        say "building with rustc $RUSTC_HAVE from ${CARGO_HOME:-$HOME/.cargo}/bin (this install only;"
+        say "add it to PATH for hand-run cargo builds: export PATH=\"${CARGO_HOME:-\$HOME/.cargo}/bin:\$PATH\")"
     fi
 fi
 
@@ -504,9 +557,14 @@ install_python_packages() {
         # shellcheck disable=SC2086
         "$VENV_PY" -m pip uninstall -y $CUPY_HAVE || return 1
     fi
-    say "installing the matching gpuwm-data companion from this checkout (editable)"
+    # The engine pins its three companions (gpuwm-data, gpuwm-kernels,
+    # gpuwm-kernels-startup) to its own exact version, which PyPI does not
+    # carry before that version is published: all three come from this
+    # checkout, as ci.yml installs them, or an unpublished checkout cannot
+    # install at all (2.9.12 R11: the kernel companions resolved from PyPI).
+    say "installing the matching gpuwm-data, gpuwm-kernels and gpuwm-kernels-startup companions from this checkout (editable)"
     # shellcheck disable=SC2086
-    "$VENV_PY" -m pip install $PREFER_BINARY -e gpuwm-data || return 1
+    "$VENV_PY" -m pip install $PREFER_BINARY -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup || return 1
     say "installing gpuwm with the [$GPU_EXTRA,render] extras (editable)"
     # shellcheck disable=SC2086
     "$VENV_PY" -m pip install $PREFER_BINARY -e ".[$GPU_EXTRA,render]" || return 1
@@ -544,6 +602,11 @@ else
     say "staging the externalized Thompson tables (downloads only what"
     say "is absent -- ~243 MiB from a checkout; SHA-256 verified)"
     .venv/bin/gpuwm fetch-tables
+    # The default mixed-layer ocean's 12 WOA18 MLD months (~85 MB), staged
+    # now so no forecast reads NCEI at start.  Not fatal here: a forecast
+    # still fetches its month on a miss, and doctor names the gap.
+    say "staging the WOA18 ocean mixed-layer climatology (~85 MB)"
+    .venv/bin/gpuwm fetch-tables --ocean --ocean-only || say "WOA18 ocean climatology not staged yet; re-run: gpuwm fetch-tables --ocean"
 fi
 
 # ------------------------------------------------------- offline Rust build
@@ -556,11 +619,21 @@ else
     say "building the vendored render engine in tools/rustwx (offline,"
     say "locked; the long pole of install -- skip with --no-render)"
     ( cd tools/rustwx && cargo build --release --locked --offline )
+    # The sounding renderer draws on the GPU through the system Vulkan loader
+    # (libvulkan1) and falls back to its CPU rasteriser without it; headless
+    # server images often leave the loader out, so name it here.
+    if [ "$(uname -s)" = Linux ] && ! { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q "libvulkan.so.1"; then
+        say "no Vulkan loader (libvulkan.so.1): gpuwm soundings will draw on the CPU;"
+        say "for GPU rendering: sudo apt-get install -y libvulkan1 (dnf: vulkan-loader)"
+    fi
 fi
 say "building the terminal workspace in tools/arwen-tui (offline, locked)"
 ( cd tools/arwen-tui && cargo build --release --locked --offline )
 say "building the regular-grid Zarr reader (offline, locked)"
 ( cd tools/zarr_bridge && cargo build --release --locked --offline )
+# The optional Icechunk output store writer; its crates are vendored with rustwx.
+say "building the Icechunk store writer in tools/rw_icechunk (offline, locked)"
+( cd tools/rw_icechunk && cargo build --release --locked --offline )
 # Every mapped source decodes in gpuwm_mapped_engine and every radar ingest
 # dealiases through region_global_dealias by default; a checkout that skips
 # either build reports both MISSING and cannot run those default routes.
@@ -568,6 +641,16 @@ say "building the mapped-source decode engine in tools/rw_wps (offline, locked)"
 ( cd tools/rw_wps && cargo build --release --locked --offline )
 say "building the velocity dealiasing library (offline, locked)"
 ( cd tools/region_global_dealias && cargo build --release --locked --offline )
+# nextgen_output (librw_nextgen_output) writes a default-on hydro forecast's history, restart and
+# products; its crates.io dependencies resolve to the vendored rustwx sources.
+for workspace in nextgen_hydrofabric nextgen_forcing nextgen_verify hydro_world hydro_world_params nextgen_reservoir_prepare hydro_world_init ocean_prepare rw-bathy wind-table nextgen_output cam_tables waves_data dfi-runtime tslist_bridge aerosol_grid storm_merge tc_vitals tc_frames_io tc-verify; do
+    # These workspaces include locked registry dependencies not all vendored
+    # with rustwx. Populate Cargo's cache before the offline build.
+    say "fetching locked NextGen dependencies in tools/$workspace"
+    ( cd "tools/$workspace" && cargo fetch --locked )
+    say "building NextGen tools/$workspace (offline, locked)"
+    ( cd "tools/$workspace" && cargo build --release --locked --offline )
+done
 if [ "$RUST_PINNED" = 1 ]; then
     say "built with Rust $RUST_MIN; a later hand-run cargo build in tools/ needs"
     say "it too: RUSTUP_TOOLCHAIN=$RUST_MIN cargo build, or rustup default $RUST_MIN"
@@ -578,11 +661,31 @@ fi
 # activated: without .venv/bin on PATH its console-script check reports a
 # gap this script created and the install exits nonzero for it.
 say "running gpuwm doctor"
-if PATH="$(pwd)/.venv/bin:$PATH" .venv/bin/gpuwm doctor; then
-    say "done -- doctor is clean.  Activate with: . .venv/bin/activate"
+# Doctor's lines are kept so the closing line can say what it found: a
+# doctor that exits 0 can still name a MISSING dataset (the geography a
+# forecast is refused without is an opt-in download, not a broken install),
+# and "doctor is clean" over that line sent a reader straight into the
+# refusal at their first `gpuwm go` (2.9.2 box door test).  The exit status
+# is doctor's own, unchanged.
+doctor_log="$(mktemp)"
+doctor_status="$(mktemp)"
+{ status=0; PATH="$(pwd)/.venv/bin:$PATH" .venv/bin/gpuwm doctor || status=$?; echo "$status" > "$doctor_status"; } 2>&1 | tee "$doctor_log"
+status="$(cat "$doctor_status")"
+rm -f "$doctor_status"
+if [ "$status" -eq 0 ]; then
+    if grep -q '^  MISSING' "$doctor_log"; then
+        say "done -- doctor passes, with these gaps still to stage:"
+        grep '^  MISSING' "$doctor_log" | sed 's/^  MISSING /install:   missing /' | cut -c1-160
+        say "each gap's line above prints its remedy (geography: gpuwm fetch-geog);"
+        say "a forecast is refused at its start until the geography is staged."
+    else
+        say "done -- doctor is clean."
+    fi
+    say "Activate with: . .venv/bin/activate"
+    rm -f "$doctor_log"
 else
-    status=$?
+    rm -f "$doctor_log"
     say "install steps completed; doctor reports gaps above (each line"
     say "prints its own remedy).  Re-run ./install.sh any time."
-    exit $status
+    exit "$status"
 fi

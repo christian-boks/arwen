@@ -15,6 +15,7 @@ import inspect
 from pathlib import Path
 import re
 import time
+from datetime import timedelta
 
 from gpuwm.ensemble.execution import (
     MemberRunControl, execute_member_packing, failed_member_rows, member_run_scope,
@@ -103,6 +104,24 @@ def _component_route_receipt(route):
     return json.loads(json.dumps(route, default=scalar))
 
 
+def _member_card_free_bytes(card):
+    """The free bytes a member's legacy RRTMG call can widen into: the card's.
+
+    Each live member is charged its whole one-member envelope
+    (``pack_members``), and a member's legacy RRTMG call takes two or four
+    waves where the card has the room (``rrtmg_legacy.legacy_wide_chunk_width``)
+    and its pool keeps the blocks.  Priced at one wave, the HRRR suite at
+    316 x 306 x 49 read 15.85 GiB a member on a 96 GB card where one member
+    alone held 19.2-22.4 GiB (gpuwm 2.9.13, RTX PRO 6000, 26 Nov 2026), so five
+    were packed where four fit.  Priced at the card's free bytes, a member is
+    charged the width it can take; ``None`` (no reading) keeps one wave.
+    """
+    free = getattr(card, "available_bytes", None)
+    if isinstance(free, bool) or not isinstance(free, int) or free <= 0:
+        return None
+    return int(free)
+
+
 def _prepared_component_route_plan(member_inputs, *, card, collector, array_module,
                                    device_profile=None, stochastic_provider=None):
     """Price a genuine parent/nest component wave before any runner starts."""
@@ -112,6 +131,9 @@ def _prepared_component_route_plan(member_inputs, *, card, collector, array_modu
     from gpuwm.ensemble.admission import ordinary_memory_model_from_estimate
     from gpuwm.ensemble.prepared_component_reservation import plan_prepared_component_reservation
     from gpuwm.ensemble.production_memory import ordinary_ensemble_memory_model
+    from gpuwm.ensemble.optional_routing import enabled_for
+    if any(enabled_for(value) for value in member_inputs.values()):
+        return None, "NextGen requires the original resident hydro driver for each member"
     if stochastic_provider is not None and any(stochastic_provider.enabled_for_experiment(value.experiment)
                                                for value in member_inputs.values()):
         return None, "active stochastic rates require their original per-member driver callbacks; packed production has no stochastic leaf handoff"
@@ -125,7 +147,8 @@ def _prepared_component_route_plan(member_inputs, *, card, collector, array_modu
             for member, prepared in member_inputs.items():
                 estimate = estimate_experiment(prepared.experiment,
                     forcing_interval_seconds=prepared.boundary_interval_seconds,
-                    profile=device_profile, vram_gib=int(total) / (1024 ** 3))
+                    profile=device_profile, vram_gib=int(total) / (1024 ** 3),
+                    card_free_bytes=_member_card_free_bytes(card))
                 estimates.append((estimate, prepared.experiment))
                 forecast_bytes[member] = ordinary_memory_model_from_estimate(estimate,
                     inventory_id="original-forecast-before-component-runners").required_bytes(1)
@@ -155,6 +178,79 @@ def _prepared_component_route_plan(member_inputs, *, card, collector, array_modu
     return (decision, None) if decision.eligible else (None, decision.ordinary_reason)
 
 
+def products_experimental(render_products=None):
+    """True when the products carry the ``experimental`` keyword (``--products all,experimental``).
+
+    The one switch for 3.0.15's experimental maps: the renderer's experimental rows (rustwx-products
+    plot_design::EXPERIMENTAL_ROWS) and the ensemble's winter types (batch_products.EXPERIMENTAL_THRESHOLDS).
+    """
+    from gpuwm.rustwx import EXPERIMENTAL_KEYWORD, product_spec_terms
+    if isinstance(render_products, (list, tuple)):
+        render_products = ",".join(str(value) for value in render_products)
+    return any(term.strip().casefold() == EXPERIMENTAL_KEYWORD
+               for term in product_spec_terms(str(render_products or "")))
+
+
+#: The host switch for the ensemble percentile maps, beside the `percentile` products keyword: on, 1 or true (any
+#: case) turns them on at every level of batch_products.PERCENTILE_LEVELS; a comma list of some of those levels (for
+#: example 10,50,90) turns them on at those levels only; anything else, or unset, leaves them off. A host that sets it
+#: never touches a single-run product list, so no renderer build that lacks the keyword can be handed it.
+PERCENTILES_ENV = "GPUWM_ENSEMBLE_PERCENTILES"
+
+
+def percentile_levels():
+    """The percentile levels the host switch asks for (:data:`PERCENTILES_ENV`): every level of
+    batch_products.PERCENTILE_LEVELS for on, 1 or true; the listed ones, in the table's order, for a comma list of
+    table levels (``10,50,90``); None when it is unset, off, or names a level the table does not have (no partial
+    reading of a mistyped list)."""
+    import os
+    from gpuwm.ensemble.batch_products import PERCENTILE_LEVELS
+    value = os.environ.get(PERCENTILES_ENV, "").strip().casefold()
+    if value in ("on", "1", "true"):
+        return tuple(PERCENTILE_LEVELS)
+    try:
+        asked = {float(term) for term in value.split(",") if term.strip()}
+    except ValueError:
+        return None
+    if not asked or not asked <= set(PERCENTILE_LEVELS):
+        return None
+    return tuple(level for level in PERCENTILE_LEVELS if level in asked)
+
+
+def products_percentile(render_products=None):
+    """True when the ensemble percentile maps are asked for: the products carry the ``percentile`` keyword
+    (``--products all,percentile``) or GPUWM_ENSEMBLE_PERCENTILES is on; False when no ensemble map is drawn
+    (:func:`ensemble_maps_off`).
+
+    Experimental, opt-in: the ensemble percentile maps (batch_products.PERCENTILE_LEVELS: the 10th, 25th, 50th, 75th
+    and 90th percentiles across members of the rain windows, the rain total, 10 m wind and gust). The single run draws
+    nothing for it (rustwx.single_run_products takes it out of the single-run renderer's list).
+    """
+    import os
+    from gpuwm.rustwx import PERCENTILE_KEYWORD, product_spec_terms
+    if isinstance(render_products, (list, tuple)):
+        render_products = ",".join(str(value) for value in render_products)
+    if ensemble_maps_off(render_products):
+        return False
+    if percentile_levels() is not None:
+        return True
+    return any(term.strip().casefold() == PERCENTILE_KEYWORD
+               for term in product_spec_terms(str(render_products or "")))
+
+
+def ensemble_maps_off(render_products=None):
+    """True when this process draws none of its own ensemble maps.
+
+    Two switches say it, and both reach the collector as no map kinds (render_products empty): the door's
+    `--products none` (door.production_run_scope) and GPUWM_ENSEMBLE_MAPS=none (a roster's processes).  With a
+    member pool the collector then settles each hour without a product worker
+    (HeadlineDiagnosticCollector._schedule_product); without one it still writes the aggregate frame.
+    """
+    import os
+    return any(str(value or "").strip().lower() == "none"
+               for value in (render_products, os.environ.get("GPUWM_ENSEMBLE_MAPS")))
+
+
 class PreparedEnsembleSession:
     """The worker and source-provider interface, independent of a CLI route.
 
@@ -176,8 +272,10 @@ class PreparedEnsembleSession:
                  cards=None, device_scope=None, renderer=None, member_roster=None,
                  stochastic_provider=None, array_module=None,
                  card_bootstrap_factory=None, source_execution=None,
-                 identical_members=None, restart_roster=None):
+                 identical_members=None, restart_roster=None, render_products=None):
         self.request = EnsembleRequest.from_mapping(request)
+        #: The door's --products (`none` draws no ensemble map either: ensemble_maps_off).
+        self.render_products = render_products
         if identical_members is not None and (
                 not isinstance(identical_members, str) or not identical_members.strip()):
             raise ValueError("identical_members states, in words, why this engine gate "
@@ -207,6 +305,7 @@ class PreparedEnsembleSession:
         self._stochastic_authorities = {}
         self._stochastic_input_bindings = {}
         self._surface_receipts = {}
+        self._initial_receipts = {}
         self._member_land_layouts = {}
         if self.stochastic_provider is None and self.request.stochastic is not None:
             from gpuwm.ensemble.stochastic_model import StochasticModelProvider
@@ -219,12 +318,24 @@ class PreparedEnsembleSession:
         if len(self.member_order) != self.request.members:
             raise ValueError("requested member count differs from the verified source roster")
         if (self.request.member_variants
+                and self.request.recipe != "wofs"
                 and input_provider is None and member_roster is None and source_execution is None):
             raise ValueError("member_variants selects each member's own land and surface state, "
                              "and this session has no bound member inputs: every member would "
                              "run one prepared land column under its variant's name. "
                              "Next: gpuwm ensemble CONFIG --recipe member-roster")
-        if ((self.request.sources or self.request.perturbation is not None)
+        from gpuwm.ensemble.initial_perturbation import is_initial_perturbation
+        # The WoFS ladder is exempt, as for member_variants above: on the
+        # config-driven route (ERA5 and every [case_data] source) its member
+        # provider is bound by run_experiment (wofs_recipe.runtime_member_provider),
+        # after this session opens, and _require_member_inputs still refuses
+        # a ladder that reaches a member with no provider.  Breakage the
+        # exemption fixes: every WoFS ensemble from ERA5 (WOOF, 2026-11-06,
+        # 21 members from era5 2007-05-04T12Z) was refused here in 14 s as
+        # "this door binds none of them", although the door binds them.
+        if ((self.request.sources or (self.request.perturbation is not None
+                                    and not is_initial_perturbation(self.request.perturbation)))
+                and self.request.recipe != "wofs"
                 and input_provider is None and member_roster is None and source_execution is None):
             # Breakage it prevents: the request names a source (or a
             # perturbation) per member, and this session would run every
@@ -234,6 +345,9 @@ class PreparedEnsembleSession:
 
     def _random_members(self, experiment):
         """Does stochastic physics make this session's members differ?"""
+        from gpuwm.ensemble.initial_perturbation import is_initial_perturbation
+        if is_initial_perturbation(self.request.perturbation):
+            return True
         selected = any(getattr(domain.run, f"spp_{name}", 0)
                        for domain in getattr(experiment, "domains", ()) or ()
                        for name in ("conv", "pbl", "lsm"))
@@ -274,10 +388,21 @@ class PreparedEnsembleSession:
             "would run the same prepared inputs."))
 
     def run_prepared(self, runner, inputs, *, output_directory=None, **runner_options):
-        self._require_member_inputs(getattr(inputs, "experiment", None))
+        from gpuwm.ensemble.initial_perturbation import is_initial_perturbation
+        experiment = getattr(inputs, "experiment", None)
+        if self.stochastic_provider is not None:
+            experiment = self.stochastic_provider.configure_experiment(experiment)
+        self._require_member_inputs(experiment)
         started = time.perf_counter()
+        started_monotonic = time.monotonic()
         out = Path(output_directory or self.output_directory)
         out.mkdir(parents=True, exist_ok=True)
+        if self.request.recipe == "wofs":
+            from gpuwm.ensemble.checkpoint_fill import CheckpointFill
+            self._checkpoint_fill = CheckpointFill(out / "parents")
+        if self.request.sounding_points:
+            from gpuwm.soundings import binary
+            binary()
         if (out / "ensemble-run.json").exists() and self.restart_roster is None:
             raise FileExistsError("ensemble output already exists; use a new run directory")
         exp = inputs.experiment
@@ -300,6 +425,10 @@ class PreparedEnsembleSession:
                 if self.member_roster is not None else inputs if self.input_provider is None else
                 self.input_provider(shared_inputs=inputs, member_id=member, request=self.request))
             member_inputs_by_id[member] = self._configured_member_inputs(prepared)
+        if self.restart_roster is None:
+            from gpuwm.prepared_single_domain_forecast import refuse_start_without_ring_numbers
+            for prepared in member_inputs_by_id.values():
+                refuse_start_without_ring_numbers(prepared)
         # Native selectors belong to each original member configuration. An
         # automatic owner preserves off variants while owning active variants.
         if self.stochastic_provider is None and any(
@@ -313,7 +442,24 @@ class PreparedEnsembleSession:
             exp = inputs.experiment
             member_inputs_by_id = {member: self._configured_member_inputs(prepared)
                                   for member, prepared in member_inputs_by_id.items()}
+        from gpuwm.ensemble.lineage import bind_runtime_stochastic
+        self.request = bind_runtime_stochastic(self.request, {
+            member: self._stochastic_authorities[id(prepared)]
+            for member, prepared in member_inputs_by_id.items()
+            if id(prepared) in self._stochastic_authorities})
         self._remember_member_land_layouts(member_inputs_by_id)
+        from gpuwm.ensemble.calibration_admission import random_warnings
+        warnings = random_warnings(perturbation=self.request.perturbation,
+                                   stochastic=self.request.stochastic)
+        if (not warnings and self.stochastic_provider is not None and any(
+                self.stochastic_provider.enabled_for_experiment(prepared.experiment)
+                for prepared in member_inputs_by_id.values())):
+            from gpuwm.ensemble_admission import UNCALIBRATED_SPREAD_WARNING
+            warnings = [UNCALIBRATED_SPREAD_WARNING]
+        if warnings:
+            import sys
+            for warning in warnings:
+                print("WARNING ensemble: " + warning, file=sys.stderr, flush=True)
         checkpoint_members = self.restart_roster is not None or any(
             float(getattr(prepared.experiment, "restart_interval_s", 0) or 0) > 0
             for prepared in member_inputs_by_id.values())
@@ -327,18 +473,21 @@ class PreparedEnsembleSession:
             if self.restart_roster is not None:
                 resumed = restart_roster.verify_roster(self.restart_roster, identities, root=out)
                 resume_rows = {row["member_id"]: row for row in resumed["members"]}
+                # The run kept writing after this roster sealed (the next
+                # frame, the history ledger, checkpoint retirement); put the
+                # sealed files back before the collector reads them.
+                restored = restart_roster.restore_roster(resumed, root=out)
+                if restored["restored"] or restored["removed_after_seal"]:
+                    import sys
+                    print(f"ensemble: resume restored {len(restored['restored'])} of "
+                          f"{len(resumed['files'])} sealed file(s) the run changed after the roster "
+                          f"seal and removed {len(restored['removed_after_seal'])} checkpoint or "
+                          f"diagnostic file(s) written after it", file=sys.stderr, flush=True)
             restart_roster.atomic_json(out / restart_roster.IDENTITIES, identities)
             restart_roster.atomic_json(out / restart_roster.INPUTS, {"schema": restart_roster.CONTRACT,
                 "members": [{"member_id": member, **{name: str(getattr(prepared, name, "") or "")
                     for name in ("prepared_root", "experiment_config", "wps_namelist")}}
                     for member, prepared in member_inputs_by_id.items()]})
-        variants = []
-        seen_variants = set()
-        for prepared in member_inputs_by_id.values():
-            key = (id(prepared.experiment), getattr(prepared, "boundary_interval_seconds", None))
-            if key not in seen_variants:
-                seen_variants.add(key)
-                variants.append(prepared)
         if self.collector is None:
             from gpuwm import rustwx
             from gpuwm.ensemble.batch_product_output import HeadlineDiagnosticCollector
@@ -359,20 +508,82 @@ class PreparedEnsembleSession:
                     for member, prepared in member_inputs_by_id.items())
             else:
                 metadata = ()
+            if self.request.provenance:
+                previous = {row.get("member_id", row.get("member")): row for row in metadata}
+                metadata = tuple({**previous.get(member, {}), **self.request.provenance[member],
+                                  "member_id": member} for member in self.member_order)
+            if self.request.trajectories and any("weight" in row for row in self.request.trajectories):
+                previous = {row["member_id"]: row for row in metadata}
+                metadata = tuple({**previous.get(member, {}), "member_id": member,
+                    "weight": self.request.trajectories[position]["weight"],
+                    "stratum": self.request.trajectories[position].get("stratum")}
+                    for position, member in enumerate(self.member_order))
             self.collector = HeadlineDiagnosticCollector(out, members=self.request.members,
                 renderer=renderer, start_time=exp.start_time,
-                thresholds=self.request.thresholds,
+                thresholds=self.request.thresholds, comparison=self.request.comparison,
                 keep_member_files=self.request.keep_member_files,
                 member_order=self.member_order,
                 member_metadata=metadata,
                 retain_member_diagnostics=self.request.retain_member_diagnostics,
+                **({"member_pool": Path(out) / "member-pool"} if getattr(self.request, "member_pool", False) else {}),
+                # GPUWM_ENSEMBLE_MAPS=none: the run's member pool and columns are kept (without a pool, its reductions
+                # and products too), its own
+                # ensemble maps are not drawn. THE BREAKAGE THIS PREVENTS (the eight-card cycle, 11 Dec 2026): each
+                # two-member process of a storm-scale roster drew its own 389 ensemble map families every hour
+                # (142,102 pictures nobody reads; the pooled collector draws the ensemble's maps from every member),
+                # holding the box's CPUs at a load of 130 to 150 while the members stepped.
+                # The door's --products none says the same (ensemble_maps_off); with a member pool each hour is then
+                # settled without a product worker (HeadlineDiagnosticCollector._schedule_product). THE BREAKAGE THIS
+                # PREVENTS (12 Dec 2026): `gpuwm run --member-pool --products none` drew 500 or more maps of its one
+                # member every hour.
+                **({"render_products": ()} if ensemble_maps_off(getattr(self, "render_products", None)) else {}),
+                **({"experimental": True} if products_experimental(getattr(self, "render_products", None)) else {}),
+                **({"percentile": True} if products_percentile(getattr(self, "render_products", None)) else {}),
+                columns_end_time=exp.start_time + timedelta(seconds=float(exp.run_seconds)),
                 **({"resume": True} if resumed is not None else {}))
+        if self.request.cyclone_products and 'common_grid' in self.request.cyclone_products:
+            from gpuwm.tc_accumulator import validate_swath_request
+            validate_swath_request(self.request.cyclone_products)
+            if resumed is not None:
+                raise ValueError('every-step ensemble swaths require an uninterrupted run; their diagnostic archive is not in the restart roster')
+            grid_id = self.request.cyclone_products.get('grid_id', 2)
+            if not any(domain.grid_id == grid_id for domain in exp.domains):
+                raise ValueError(f'cyclone swath grid_id {grid_id} is absent from the member domains')
+            self.collector.cyclone_request = self.request.cyclone_products
+        from gpuwm.ensemble.optional_routing import member_settings, member_settings_scope, activation_receipt
+        # Snapshot metadata before admission threads: ContextVars need not be
+        # inherited by the worker on every supported Python runtime.
+        hydro_settings = {member: member_settings(prepared)
+                          for member, prepared in member_inputs_by_id.items()}
+        # One atmosphere Experiment can serve distinct prepared hydro tables.
+        # Keep those variants for admission, while sharing identical metadata.
+        variant_members, seen_variants = [], {}
+        for member, prepared in member_inputs_by_id.items():
+            key = (id(prepared.experiment), getattr(prepared, "boundary_interval_seconds", None))
+            settings = hydro_settings[member]
+            seen = seen_variants.setdefault(key, [])
+            if settings not in seen:
+                seen.append(settings)
+                variant_members.append((member, prepared))
+        variants = tuple(prepared for _, prepared in variant_members)
+        nextgen = [settings is not None and settings.get("enabled") is True
+                   for settings in hydro_settings.values()]
+        if any(nextgen) or self.request.hydro is not None:
+            if not all(nextgen):
+                raise ValueError("NextGen ensemble products require hydro enabled for every member")
+            from gpuwm.ensemble.nextgen_capture import NextGenCollector
+            if not isinstance(self.collector, NextGenCollector):
+                self.collector = NextGenCollector(self.collector, self.member_order,
+                    options=self.request.hydro, array_module=self.array_module)
         if resumed is not None:
             restore = getattr(self.collector, "restore_resume", None)
             if not callable(restore):
                 raise ValueError("ensemble continuation needs its durable diagnostic collector, including completed members")
             restore()
         member_archive = getattr(self.collector, "member_archive", None)
+        if self.request.recipe == "wofs":
+            from gpuwm.ensemble.wofs_recipe import prewarm_member_kernels
+            prewarm_member_kernels(prepared.experiment for prepared in member_inputs_by_id.values())
         if member_archive is not None:
             for member, prepared in member_inputs_by_id.items():
                 member_archive.expect_member_forecast(member, prepared.experiment)
@@ -424,15 +635,19 @@ class PreparedEnsembleSession:
                                                                         if prepared.experiment is not exp))
                         from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory
                         with mynn_pricing_memory(total_bytes=card.total_bytes, free_bytes=card.available_bytes):
-                            estimates = tuple((estimate_experiment(prepared.experiment,
-                                forcing_interval_seconds=prepared.boundary_interval_seconds,
-                                profile=profile, vram_gib=card.total_bytes / (1024 ** 3)), prepared.experiment)
-                                for prepared in variants)
+                            estimates = []
+                            for member, prepared in variant_members:
+                                with member_settings_scope(prepared, inherited_settings=hydro_settings[member]):
+                                    estimates.append((estimate_experiment(prepared.experiment,
+                                        forcing_interval_seconds=prepared.boundary_interval_seconds,
+                                        profile=profile, vram_gib=card.total_bytes / (1024 ** 3),
+                                        card_free_bytes=_member_card_free_bytes(card)), prepared.experiment))
                         estimate, forecast_exp = estimates[0]
                         priced, external, margin = ordinary_ensemble_memory_model(estimate, forecast_exp, self.collector,
                             inventory_id=f"ordinary-ensemble-device-{card.device_id}",
                             stochastic_provider=self.stochastic_provider,
-                            fft_workspace_bytes=fft_workspaces.get(card.device_id, 0), other_variants=estimates[1:])
+                            fft_workspace_bytes=fft_workspaces.get(card.device_id, 0), other_variants=estimates[1:],
+                            initial_wind=is_initial_perturbation(self.request.perturbation))
                         model[card.device_id] = priced
                         ordinary_admissions[card.device_id] = (external, margin)
         cards = tuple(cards)
@@ -482,13 +697,18 @@ class PreparedEnsembleSession:
                     checkpoint=(resolve_file(out, row["checkpoint"]) if row["status"] == "checkpoint" else None))
         has_radar = any(radar_enabled(prepared) for prepared in member_inputs_by_id.values())
         native = (self.native_executor is not None and self.source_execution is None
-                  and not has_radar and not checkpoint_members)
-        original_reasons = {}
+                  and not has_radar and not checkpoint_members and not any(nextgen))
+        original_reasons = ({member: ["NextGen retains its original per-member resident driver"]
+                             for member in member_inputs_by_id} if any(nextgen) else {})
         # These selections already require the original model. Diagnose them
         # before starting a first-member native probe so all ordinary members
         # can enter the admitted concurrent wave together.
         from gpuwm.ensemble.ordinary_execution import OrdinaryRecipeExecution
         original_source = self.source_execution is None or isinstance(self.source_execution, OrdinaryRecipeExecution)
+        if getattr(self.collector, 'cyclone_request', None) is not None:
+            native = False
+            original_reasons = {member: ['every-step cyclone swaths retain each original member callback']
+                                for member in member_inputs_by_id}
         if self.request.members > 1 and self.native_executor is None and original_source:
             from gpuwm.ensemble.suite_capabilities import plan_suite
             for member, prepared in member_inputs_by_id.items():
@@ -500,7 +720,7 @@ class PreparedEnsembleSession:
                 if len(domains) > 1:
                     reasons.append("nested members retain the original parent FORCE, child clocks and feedback")
                 if reasons:
-                    original_reasons[member] = list(dict.fromkeys(reasons))
+                    original_reasons[member] = list(dict.fromkeys(original_reasons.get(member, []) + reasons))
         ordinary_cuda_available = cp is not None and callable(getattr(getattr(cp, "cuda", None), "Stream", None))
         from gpuwm.ensemble.ordinary_concurrency import plan_ordinary_concurrency
         concurrency_plans = {member: plan_ordinary_concurrency(prepared.experiment)
@@ -508,7 +728,10 @@ class PreparedEnsembleSession:
         for member, concurrency in concurrency_plans.items():
             if not concurrency.eligible and member in original_reasons:
                 original_reasons[member].extend(concurrency.reasons)
-        concurrent_ordinary = bool(not checkpoint_members and original_reasons and ordinary_cuda_available
+        checkpoint_concurrent = (not checkpoint_members or
+            callable(getattr(self.collector, "checkpoint_hold", None)))
+        concurrent_ordinary = bool(checkpoint_concurrent and
+            (original_reasons or checkpoint_members or self.request.recipe == "wofs") and ordinary_cuda_available
             and not has_radar and original_source and all(
                 int(getattr(getattr(prepared.experiment, "devices", None), "count", 1)) <= 1
                 for prepared in member_inputs_by_id.values())
@@ -566,7 +789,10 @@ class PreparedEnsembleSession:
                     "member_ids": list(ids), "eligible": decision is not None,
                     "ordinary_reason": reason, "complete_native_rk_graph": False,
                     **({} if decision is None else {"memory": decision.reservation.receipt()})})
-        manifest = {"schema": "gpuwm-ensemble-run.v1", "status": "running",
+        from gpuwm.ensemble.lineage import lineage_summary
+        manifest = {"lineage": lineage_summary(self.request.provenance), "schema": "gpuwm-ensemble-run.v1", "status": "running",
+                    "hydro_activation": [dict(member_id=member, **activation_receipt(hydro_settings[member]))
+                                         for member in self.member_order],
                     "request": self.request.receipt(), "packing": packing.receipt(),
                     "ordinary_member_cap_policy": cap_policy,
                     **({} if not self.request.member_variants else {"member_variants": [
@@ -605,6 +831,20 @@ class PreparedEnsembleSession:
             manifest["prepared_component_waves"] = []
             if component_plans:
                 manifest["time_step_policy"] = "original per-member adaptive clocks; native components join only ready compatible groups"
+        if warnings:
+            manifest["warnings"] = warnings
+        if self._initial_receipts or self.request.perturbation is not None and is_initial_perturbation(self.request.perturbation):
+            manifest["initial_perturbations"] = []
+        provenance_directories = set()
+        for row in self.request.provenance:
+            member_directory = out / "members" / f"member-{row['member']:04d}"
+            # Claim once before execution. Only a verified restart may reuse an
+            # existing directory; ordinary runners below use this same claim.
+            member_directory.mkdir(parents=True, exist_ok=self.restart_roster is not None)
+            provenance_directories.add(member_directory)
+            _atomic_json(member_directory / "member-provenance.json", row)
+            if row.get("parent_family"):
+                print(f"ensemble lineage: m{row['member']:04d} {row['parent_family']} {row['model_key']} family_weight={row['family_weight']:g}")
         _atomic_json(out / "ensemble-run.json", manifest)
         if original_reasons:
             import sys
@@ -617,35 +857,36 @@ class PreparedEnsembleSession:
         manifest_lock = threading.Lock()
         bootstrap_owners, bootstrap_receipts = [], []
 
-        def ordinary_inputs(member_inputs, batch):
-            """Admission changes only the original execution-only tile door."""
-            from gpuwm.ensemble.prepared_execution import ordinary_member_execution_inputs
-            external_margin = ordinary_admissions.get(batch.device_id)
-            if external_margin is None:
-                if batch.execution_mode != "ordinary_streamed_member":
-                    return member_inputs, None
-                supplied = model[batch.device_id] if isinstance(model, Mapping) else model
-                external = tuple(component for component in supplied.components
-                                 if component.category in ("products", "health", "stochastic"))
-                if external:
-                    external_margin = (external, supplied.allocator_margin)
-            if external_margin is None:
-                from gpuwm.ensemble.production_memory import ordinary_output_memory_components
-                from gpuwm.ensemble.admission import AllocatorMargin
-                from gpuwm.core.preflight import FORECAST_POOL_HEADROOM
-                external_margin = (ordinary_output_memory_components(member_inputs.experiment, self.collector),
-                    AllocatorMargin.from_fraction(str(FORECAST_POOL_HEADROOM - 1),
-                        evidence="original pool headroom for additional ensemble output reservations"))
-            if (batch.execution_mode == "ordinary_streamed_member" and self.stochastic_provider is not None
-                    and self.stochastic_provider.enabled_for_experiment(member_inputs.experiment)):
-                from gpuwm.ensemble.production_memory import ordinary_stochastic_streamed_inputs
-                return ordinary_stochastic_streamed_inputs(member_inputs, batch=batch,
-                    external_components=external_margin[0], allocator_margin=external_margin[1],
-                    stochastic_provider=self.stochastic_provider,
-                    fft_workspace_bytes=fft_workspaces.get(batch.device_id, 0),
-                    device_profile=profiles.get(batch.device_id))
-            return ordinary_member_execution_inputs(member_inputs, batch=batch,
-                external_components=external_margin[0], allocator_margin=external_margin[1])
+        def ordinary_inputs(member_inputs, batch, *, member):
+            """Price the tile door in the same hydro scope as its forecast."""
+            with member_settings_scope(member_inputs, inherited_settings=hydro_settings[member]):
+                from gpuwm.ensemble.prepared_execution import ordinary_member_execution_inputs
+                external_margin = ordinary_admissions.get(batch.device_id)
+                if external_margin is None:
+                    if batch.execution_mode != "ordinary_streamed_member":
+                        return member_inputs, None
+                    supplied = model[batch.device_id] if isinstance(model, Mapping) else model
+                    external = tuple(component for component in supplied.components
+                                     if component.category in ("products", "health", "stochastic"))
+                    if external:
+                        external_margin = (external, supplied.allocator_margin)
+                if external_margin is None:
+                    from gpuwm.ensemble.production_memory import ordinary_output_memory_components
+                    from gpuwm.ensemble.admission import AllocatorMargin
+                    from gpuwm.core.preflight import FORECAST_POOL_HEADROOM
+                    external_margin = (ordinary_output_memory_components(member_inputs.experiment, self.collector),
+                        AllocatorMargin.from_fraction(str(FORECAST_POOL_HEADROOM - 1),
+                            evidence="original pool headroom for additional ensemble output reservations"))
+                if (batch.execution_mode == "ordinary_streamed_member" and self.stochastic_provider is not None
+                        and self.stochastic_provider.enabled_for_experiment(member_inputs.experiment)):
+                    from gpuwm.ensemble.production_memory import ordinary_stochastic_streamed_inputs
+                    return ordinary_stochastic_streamed_inputs(member_inputs, batch=batch,
+                        external_components=external_margin[0], allocator_margin=external_margin[1],
+                        stochastic_provider=self.stochastic_provider,
+                        fft_workspace_bytes=fft_workspaces.get(batch.device_id, 0),
+                        device_profile=profiles.get(batch.device_id))
+                return ordinary_member_execution_inputs(member_inputs, batch=batch,
+                    external_components=external_margin[0], allocator_margin=external_margin[1])
 
         # The automatic factory's first original initializer also needs the
         # cold zero-fit overlay. This wrapper is reused for its ordinary tails.
@@ -668,7 +909,7 @@ class PreparedEnsembleSession:
                 batch = MemberBatch(0, device, (0,), mode,
                     need if mode == "ordinary_member" else None, card.available_bytes,
                     "cold admission for an unused original per-card bootstrap")
-            member_inputs, overlay = ordinary_inputs(member_inputs, batch)
+            member_inputs, overlay = ordinary_inputs(member_inputs, batch, member=member)
             options[progress_key] = (None if capture is None else progress_adapter.callback_for_member(member))
             result = runner(member_inputs, output_directory=output_directory, **options)
             if overlay is not None and overlay.get("changed"):
@@ -706,7 +947,7 @@ class PreparedEnsembleSession:
             return InitializedCardBootstrap(holder["inputs"], holder["node"], holder["evidence"])
 
         automatic = None
-        if (not checkpoint_members and not has_radar and self.source_execution is None and self.native_executor is None and hasattr(inputs, "execution_plan")
+        if (not any(nextgen) and not checkpoint_members and not has_radar and self.source_execution is None and self.native_executor is None and hasattr(inputs, "execution_plan")
                 and self.cards is None and self.memory_model is None
                 and not component_plans
                 and not (original_reasons and ordinary_cuda_available)):
@@ -827,6 +1068,13 @@ class PreparedEnsembleSession:
                     record = dict(record, member_variant=self._variant_receipt(member))
             if batch.execution_mode != "member_batched" and member in self._surface_receipts:
                 record = dict(record, surface_perturbation=self._surface_receipts[member])
+            if batch.execution_mode != "member_batched" and member in self._initial_receipts:
+                record = dict(record, initial_perturbation=self._initial_receipts[member])
+            branch = getattr(self, "_checkpoint_fill", None)
+            if branch is not None and member in branch.receipts:
+                record = dict(record, checkpoint_branches=list(branch.receipts[member].values()))
+                if branch.reconstructions.get(member):
+                    record = dict(record, checkpoint_reconstructions=list(branch.reconstructions[member]))
             if batch.execution_mode != "member_batched" and overlay is not None and overlay.get("changed"):
                 record = dict(record, ensemble_execution_overlay=overlay)
             if batch.execution_mode != "member_batched" and capture.counter_calendars:
@@ -852,13 +1100,39 @@ class PreparedEnsembleSession:
                     manifest["completed_member_results"].append({"member_id": member, "result": record})
                 manifest["surface_perturbations"] = [self._surface_receipts[member]
                     for member in self.member_order if member in self._surface_receipts]
+                if self._initial_receipts:
+                    manifest["initial_perturbations"] = [self._initial_receipts[member]
+                        for member in self.member_order if member in self._initial_receipts]
                 if self.source_execution is not None:
                     manifest["posted_source_execution"] = self.source_execution.receipt()
                 _atomic_json(out / "ensemble-run.json", manifest)
                 if checkpoint_members:
                     from gpuwm.ensemble.restart_roster import seal
                     save = getattr(self.collector, "save_resume", None)
-                    seal(out, collector=self.collector if callable(save) else None)
+                    try:
+                        seal(out, collector=self.collector if callable(save) else None)
+                    except TimeoutError:
+                        # The product drain is still busy past its bounded
+                        # hold. As in CheckpointProgress, the snapshot is
+                        # deferred and the previous roster stays the durable
+                        # one: the end-of-run path drains with no bound
+                        # (require_complete) and then seals the completed
+                        # tree. An unbounded wait here would hold the
+                        # collector lock and stop every other member's frame
+                        # submissions for the whole backlog. A finished
+                        # member must not fail the run on this
+                        # (the recorded run, 6 h HRRR WoFS with a 1 km
+                        # nest, 2026-10-28).
+                        reason = "product drain exceeded bounded checkpoint hold"
+                        manifest.setdefault("ensemble_checkpoint_deferrals", []).append(
+                            {"member_ids": list(batch.member_indices), "at": "member_completion",
+                             "reason": reason})
+                        if isinstance(record, dict):
+                            record = dict(record, ensemble_checkpoint_deferred=reason)
+                            if batch.execution_mode != "member_batched":
+                                # Appended above under this same lock.
+                                manifest["completed_member_results"][-1]["result"] = record
+                        _atomic_json(out / "ensemble-run.json", manifest)
             return record
 
         def execute_admitted(batch):
@@ -879,8 +1153,14 @@ class PreparedEnsembleSession:
                     if resume.get("status") == "completed":
                         return resume["result"]
                     member_inputs = member_inputs_by_id[member]
-                    member_inputs, overlay = ordinary_inputs(member_inputs, batch)
+                    member_inputs, overlay = ordinary_inputs(member_inputs, batch, member=member)
                     initialize = self._initialization_callback(member)
+                    if any(nextgen):
+                        previous_initialize = initialize
+                        def initialize(**kwargs):
+                            self.collector.bind_member(member_id=member, **kwargs)
+                            if previous_initialize is not None:
+                                previous_initialize(**kwargs)
                     retained_models = []
                     if concurrent_ordinary:
                         previous = initialize
@@ -893,7 +1173,10 @@ class PreparedEnsembleSession:
                                 previous(**kwargs)
                     capture = MemberOutputCapture(self.collector.submit, member,
                         member_history_required(member_inputs, self.request.keep_member_files),
-                        initialize_callback=initialize)
+                        initialize_callback=initialize,
+                        resuming=self.restart_roster is not None,
+                        restart_pending=resume.get("status") == "pending",
+                        provenance=(self.request.provenance[member] if self.request.provenance else None))
                     options = dict(runner_options)
                     options["first_products"] = None
                     member_progress = progress_adapter.callback_for_member(member)
@@ -909,20 +1192,22 @@ class PreparedEnsembleSession:
                     if first_result is not None and member == first_result.first_member_id:
                         result = first_result.report
                     else:
-                        member_out.mkdir(parents=True, exist_ok=self.restart_roster is not None)
+                        if member_out not in provenance_directories:
+                            member_out.mkdir(parents=True, exist_ok=self.restart_roster is not None)
                         # Every original member retains its own model until
                         # its queue completes, including concurrent waves.
                         from gpuwm.ensemble.timeline import member_timeline
                         with finished_member_release(cp), member_output_scope(capture), member_timeline(
                                 member_out, member=member, card=batch.device_id):
                             if self.source_execution is None:
-                                result = runner(member_inputs, output_directory=member_out, **options)
+                                with member_settings_scope(member_inputs, inherited_settings=hydro_settings[member]):
+                                    result = runner(member_inputs, output_directory=member_out, **options)
                             else:
                                 def forecast(actual_inputs):
                                     nonlocal overlay
                                     actual_inputs = self._configured_member_inputs(actual_inputs)
                                     authority = self._stochastic_authorities.get(id(actual_inputs))
-                                    actual_inputs, overlay = ordinary_inputs(actual_inputs, batch)
+                                    actual_inputs, overlay = ordinary_inputs(actual_inputs, batch, member=member)
                                     with manifest_lock:
                                         if authority is not None:
                                             rows = {row["member_id"]: row for row in
@@ -932,7 +1217,8 @@ class PreparedEnsembleSession:
                                                 rows[index] for index in self.member_order if index in rows]
                                         manifest["posted_source_execution"] = self.source_execution.receipt()
                                         _atomic_json(out / "ensemble-run.json", manifest)
-                                    return runner(actual_inputs, output_directory=member_out, **options)
+                                    with member_settings_scope(actual_inputs, inherited_settings=hydro_settings[member]):
+                                        return runner(actual_inputs, output_directory=member_out, **options)
                                 result = self.source_execution.run_member(member, forecast=forecast,
                                     observer=options.get(progress_key))
                     if self.request.keep_member_files:
@@ -946,6 +1232,14 @@ class PreparedEnsembleSession:
                                 grid_id=int(match.group(1)), episode=episode)
                 return finalize_member_result(batch, result, member_inputs=member_inputs,
                     capture=capture, member_out=member_out, overlay=overlay)
+
+        def publish_member_provenance():
+            # Refresh the directories claimed above after execution stops,
+            # including pending members when a forecast fails or is interrupted.
+            # Never recreate or silently accept another directory here.
+            for row in self.request.provenance:
+                directory = out / "members" / f"member-{row['member']:04d}"
+                _atomic_json(directory / "member-provenance.json", row)
 
         def surface_inventory():
             from gpuwm.ensemble.surface_recipe import surface_realization_inventory
@@ -982,6 +1276,8 @@ class PreparedEnsembleSession:
                 results = execute_member_packing(packing, execute, control=run_control)
                 completed_records = [{"packing": batch.receipt(), "result": result}
                                      for batch, result in results]
+            publish_member_provenance()
+            products_started = time.monotonic()
             products = self.collector.finish_run()
             self.collector.require_complete()
             if self.source_execution is not None:
@@ -1002,6 +1298,22 @@ class PreparedEnsembleSession:
             manifest["surface_perturbations"] = [self._surface_receipts[member]
                 for member in self.member_order if member in self._surface_receipts]
             manifest["surface_realization_inventory"] = surface_inventory()
+            if any(nextgen):
+                manifest["nextgen"] = self.collector.nextgen_points.receipt()
+                manifest["nextgen"]["resident_inventory"] = self.collector.resident_inventory.receipt()
+            if self._initial_receipts:
+                manifest["initial_perturbations"] = [self._initial_receipts[member]
+                    for member in self.member_order if member in self._initial_receipts]
+            if self.request.sounding_points:
+                from gpuwm.soundings import render_run
+                manifest["products"]["soundings"] = str(render_run(
+                    out, points=self.request.sounding_points, out=out / "render"))
+            if self.request.cyclone_products is not None:
+                from gpuwm.ensemble.cyclone_products import render_roster
+                products["cyclone"] = render_roster(out, self.request.trajectories,
+                    self.request.cyclone_products, member_order=self.member_order,
+                    history_ledger=self.collector.history_ledger)
+            manifest["timing_seconds"] = self._timing_seconds(started_monotonic, products_started)
             _atomic_json(out / "ensemble-run.json", manifest)
             self.last_manifest = manifest
             self.last_output_directory = out
@@ -1011,8 +1323,19 @@ class PreparedEnsembleSession:
                 "requested_run_seconds": float(exp.run_seconds),
                 "members_completed": list(manifest["members_completed"]),
                 "ensemble_manifest": "ensemble-run.json"})
+            if checkpoint_members:
+                # The completed tree is the durable one. The roster last
+                # sealed at the final member's completion named files that
+                # finish_run then retired (the worker-only coordinates.nc)
+                # and the ensemble-run.json this PASS manifest replaced, so a
+                # completed rc-0 run failed its own restart validator
+                # (2.9.0 ensemble showcase, restart_roster.verify_roster).
+                from gpuwm.ensemble.restart_roster import seal
+                save = getattr(self.collector, "save_resume", None)
+                seal(out, collector=self.collector if callable(save) else None)
             return manifest
         except BaseException as error:
+            publish_member_provenance()
             cancel = getattr(self.collector, "cancel_products", None)
             if cancel is not None:
                 cancel()
@@ -1031,14 +1354,48 @@ class PreparedEnsembleSession:
                                                    if member not in completed])
             manifest["surface_perturbations"] = [self._surface_receipts[member]
                 for member in self.member_order if member in self._surface_receipts]
+            if self._initial_receipts:
+                manifest["initial_perturbations"] = [self._initial_receipts[member]
+                    for member in self.member_order if member in self._initial_receipts]
             manifest["surface_realization_inventory"] = surface_inventory()
             _atomic_json(out / "ensemble-run.json", manifest)
             if checkpoint_members:
                 from gpuwm.ensemble.restart_roster import seal
                 save = getattr(self.collector, "save_resume", None)
                 if callable(save):
-                    seal(out, collector=self.collector)
+                    # The roster seal waits for the product worker this
+                    # handler just cancelled, so it can raise that
+                    # cancellation ("product process exited -15").  It must
+                    # not replace the error that stopped the run: a user saw
+                    # only the -15 while the member's own error sat unread
+                    # in ensemble-run.json (fresh-install QA, 2026-10-12).
+                    try:
+                        seal(out, collector=self.collector)
+                    except Exception as seal_error:
+                        note = (f"the restart roster could not be sealed after "
+                                f"this failure: {type(seal_error).__name__}: "
+                                f"{seal_error}")
+                        manifest["restart_roster_seal_error"] = note
+                        _atomic_json(out / "ensemble-run.json", manifest)
+                        error.add_note(note)
             raise
+
+    def _timing_seconds(self, started, products_started):
+        """Where this run's wall went, as stage_timing.timing_coverage reads it.
+
+        A door that fetched and prepared the members hands its own clocks
+        (``door_stage_clock``), so ``total`` is the door's whole wall and the
+        forecast is timed from the door's forecast stage; without one, the
+        session's own forecast and products.
+        """
+        now = time.monotonic()
+        clock = getattr(self, "door_stage_clock", None)
+        if clock is None:
+            return {"forecast": products_started - started,
+                    "products": now - products_started, "total": now - started}
+        return {"plan": clock["plan"], "fetch": clock["fetch"], "prepare": clock["prepare"],
+                "forecast": products_started - clock["forecast_started"],
+                "products": now - products_started, "total": now - clock["started"]}
 
     def completed_products(self):
         """Verify durable aggregate manifests before a door closes rendering."""
@@ -1067,9 +1424,16 @@ class PreparedEnsembleSession:
 
     def _initialization_callback(self, member_id, *, seed=None, prepared_member=None):
         from gpuwm.ensemble.surface_recipe import is_surface_recipe
+        from gpuwm.ensemble.initial_perturbation import is_initial_perturbation, initial_perturbation_callback
         from gpuwm.ensemble.member_variants import member_surface_options
         surface_options = member_surface_options(self.request, member_id)
-        if self.stochastic_provider is None and not is_surface_recipe(surface_options):
+        wind = (self.request.member_variants[member_id].get("wind", 0.)
+                if self.request.member_variants else 0.)
+        initial_options = ({"kind": "uniform-wind", "amplitude": wind} if wind else self.request.perturbation)
+        checkpoint_fill = (self.request.recipe == "wofs" and self.request.provenance
+                           and self.request.provenance[member_id]["rung"] == "perturbation")
+        if (self.stochastic_provider is None and not is_surface_recipe(surface_options)
+                and not is_initial_perturbation(initial_options) and not checkpoint_fill):
             return None
         prepared = (prepared_member if prepared_member is not None else None
                     if self.member_roster is None else self.member_roster.select((member_id,))[0])
@@ -1079,6 +1443,8 @@ class PreparedEnsembleSession:
         def initialize(*, model=None, prepared_case=None, state=None, cfg=None, grid=None, clock=None):
             binding = (self.source_execution.stochastic_member_binding(member_id)
                        if self.source_execution is not None else prepared)
+            if self.stochastic_provider is None:
+                return
             if model is not None:
                 self.stochastic_provider.bind_model(model=model, member_id=member_id,
                     seed=seed, prepared_member=binding)
@@ -1093,10 +1459,23 @@ class PreparedEnsembleSession:
                 receipt = dict(receipt, member_variant=self._variant_receipt(member_id,
                     seed=seed, prepared_member=prepared))
             self._surface_receipts[member_id] = receipt
-        return surface_initialization_callback(selected, member_id=member_id, seed=seed,
+        callback = surface_initialization_callback(selected, member_id=member_id, seed=seed,
             previous=(None if self.stochastic_provider is None else initialize),
             record=record,
             array_module=self.array_module)
+        if is_initial_perturbation(initial_options):
+            def record_initial(receipt):
+                self._initial_receipts[member_id] = receipt
+                if self.last_manifest is not None:
+                    self.last_manifest["initial_perturbations"] = [self._initial_receipts[member]
+                        for member in self.member_order if member in self._initial_receipts]
+            callback = initial_perturbation_callback(initial_options,
+                member_id=member_id, seed=seed, previous=callback,
+                record=record_initial, array_module=self.array_module)
+        if checkpoint_fill:
+            callback = self._checkpoint_fill.callback(self.request.provenance[member_id],
+                member_id=member_id, previous=callback)
+        return callback
 
     def _member_seed(self, member_id, *, seed=None, prepared_member=None):
         """Keep a supplied/source seed authoritative through member callbacks."""
@@ -1119,8 +1498,11 @@ class PreparedEnsembleSession:
                     seed=seed, prepared_member=prepared_member),
                 "name": variant["name"], "physics": dict(variant["physics"]),
                 "surface": dict(variant["surface"]),
+                **({"wind": variant["wind"]} if variant.get("wind") else {}),
                 **({} if member_id not in self._member_land_layouts else {
-                    "resolved_land": [dict(row) for row in self._member_land_layouts[member_id]]})}
+                    "resolved_land": [dict(row) for row in self._member_land_layouts[member_id]]}),
+                **({} if member_id not in getattr(self, "_member_physics_selections", {}) else {
+                    "resolved_physics": self._member_physics_selections[member_id]})}
 
     def _remember_member_land_layouts(self, member_inputs):
         """Record each member's loaded domain selectors before initialization."""
@@ -1133,15 +1515,27 @@ class PreparedEnsembleSession:
              "num_soil_layers": soil_layer_count(domain.run)}
             for domain in inputs.experiment.domains]
             for member, inputs in member_inputs.items()}
+        self._member_physics_selections = {}
+        from gpuwm.ensemble.member_variants import LAND_KEYS
+        from gpuwm.microphysics_schemes import resolve_mp_physics
         for member, rows in self._member_land_layouts.items():
             requested = self.request.member_variants[member]["physics"]
-            for row in rows:
+            selected_rows = []
+            for row, domain in zip(rows, member_inputs[member].experiment.domains):
+                selected = {"grid_id": row["grid_id"]}
                 for key, value in requested.items():
-                    if row[key] != value:
+                    actual = row[key] if key in LAND_KEYS else getattr(domain.run, key)
+                    expected = resolve_mp_physics(value) if key == "mp_physics" else value
+                    if actual != expected:
                         raise ValueError(
                             f"member {member} domain {row['grid_id']} requests {key}={value}, "
-                            f"but its input provider bound {key}={row[key]}; "
-                            "the wrong land column would run this member's forecast")
+                            f"but its input provider bound {key}={actual}; " +
+                            ("the wrong land column would run this member's forecast" if key in LAND_KEYS
+                             else "the wrong physics selection would run this member's forecast"))
+                    selected[key] = actual
+                selected_rows.append(selected)
+            if set(requested) - LAND_KEYS:
+                self._member_physics_selections[member] = selected_rows
 
     def _configured_member_inputs(self, inputs):
         if self.stochastic_provider is None:
@@ -1160,11 +1554,11 @@ class PreparedEnsembleSession:
             self._stochastic_authorities[id(bound)] = authority
         return bound
 
-    def _provide_configured_input(self, **kwargs):
-        return self._configured_member_inputs(self.input_provider(**kwargs))
-
     def run_experiment(self, runner, experiment, case_data, output_directory, **runner_options):
         """Reuse native source preparation around the original runtime door."""
+        if self.request.recipe == "wofs" and self.input_provider is None:
+            from gpuwm.ensemble.wofs_recipe import runtime_member_provider
+            self.input_provider = runtime_member_provider(self.request)
         self._require_member_inputs(experiment)
         from gpuwm.ensemble.runtime_preparation import RuntimeMemberInputs, RuntimePreparationSource
         from gpuwm.runtime import ExperimentRunSummary

@@ -332,16 +332,99 @@ def canonical_sha256(value: object) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
+#: The registry object this module loaded, serialised once in document order
+#: with its canonical hash.  The registry is JSON-origin data
+#: (:func:`_load_registry`), so re-parsing that text gives the same
+#: independent dicts, lists and scalars, in the same order, as a ``deepcopy``
+#: -- at a fraction of the cost.  Measured on one cell of
+#: tests/test_physics_combination_matrix.py (1,429 tuples): the 2,104
+#: deepcopies of the document were the bulk of the cell, which is what left
+#: one xdist worker on one core after the other seven had finished.  The
+#: fast path applies only while ``_REGISTRY`` is still this loaded object:
+#: a test or tool that installs an edited document in its place, and may go
+#: on editing it, gets the original deepcopy and per-call hash.
+_BUILTIN_REGISTRY = _REGISTRY
+_BUILTIN_REGISTRY_TEXT = json.dumps(_REGISTRY, ensure_ascii=False, allow_nan=False)
+_BUILTIN_REGISTRY_SHA256: str | None = None
+
+
 def physics_registry() -> dict[str, object]:
     """Return an independent copy of the immutable built-in registry."""
 
+    if _REGISTRY is _BUILTIN_REGISTRY:
+        return json.loads(_BUILTIN_REGISTRY_TEXT, parse_constant=_reject_json_constant)
     return deepcopy(_REGISTRY)
+
+
+#: :func:`physics_registry` as defined here.  A test that replaces the
+#: module's ``physics_registry`` with one returning an edited document
+#: (tests/test_physics_compat.py does) must see that document from every
+#: reader, so the shared parse below serves only while this is the one in
+#: place.
+_PHYSICS_REGISTRY_AS_DEFINED = physics_registry
+
+
+#: One parse of ``_BUILTIN_REGISTRY_TEXT`` that is never handed to a caller
+#: that may mutate it, and the canonical hash of that text's parse.  Every
+#: fast-path :func:`physics_registry` call parses the same immutable text,
+#: so this document equals each copy it returns and the hash is each
+#: copy's hash.  Two callers needed only that: plan review hashed its
+#: fresh copy on every plan (about 12 ms), and the selector resolver every
+#: RunConfig passes through parsed a fresh copy per call (about 9 ms) only
+#: to read it.  On tests/test_physics_combination_matrix.py those were
+#: about half of every tuple.
+_BUILTIN_REGISTRY_READ_ONLY: dict[str, object] | None = None
+_BUILTIN_REGISTRY_COPY_SHA256: str | None = None
+
+
+def _physics_registry_for_reading() -> Mapping[str, object]:
+    """What :func:`physics_registry` returns, for a caller that only reads.
+
+    Equal to a fresh :func:`physics_registry` copy in every case: the one
+    shared parse of the built-in text on the fast path, a fresh copy
+    otherwise.  The caller must not mutate it, nor hand out any part of
+    it without copying that part.
+    """
+
+    global _BUILTIN_REGISTRY_READ_ONLY
+    if not _builtin_registry_in_place():
+        return physics_registry()
+    if _BUILTIN_REGISTRY_READ_ONLY is None:
+        _BUILTIN_REGISTRY_READ_ONLY = json.loads(
+            _BUILTIN_REGISTRY_TEXT, parse_constant=_reject_json_constant)
+    return _BUILTIN_REGISTRY_READ_ONLY
+
+
+def _builtin_registry_in_place() -> bool:
+    """Does :func:`physics_registry` return a parse of the built-in text?"""
+
+    return (_REGISTRY is _BUILTIN_REGISTRY
+            and physics_registry is _PHYSICS_REGISTRY_AS_DEFINED)
+
+
+def _builtin_registry_copy_sha256() -> str:
+    """``registry_sha256(physics_registry())`` on the fast path, hashed once."""
+
+    global _BUILTIN_REGISTRY_COPY_SHA256
+    if _BUILTIN_REGISTRY_COPY_SHA256 is None:
+        _BUILTIN_REGISTRY_COPY_SHA256 = canonical_sha256(
+            json.loads(_BUILTIN_REGISTRY_TEXT,
+                       parse_constant=_reject_json_constant))
+    return _BUILTIN_REGISTRY_COPY_SHA256
 
 
 def registry_sha256(registry: Mapping[str, object] | None = None) -> str:
     """Return the semantic hash of the selected registry document."""
 
-    return canonical_sha256(physics_registry() if registry is None else registry)
+    global _BUILTIN_REGISTRY_SHA256
+    if registry is not None:
+        return canonical_sha256(registry)
+    if _REGISTRY is not _BUILTIN_REGISTRY:
+        return canonical_sha256(_REGISTRY)
+    if _BUILTIN_REGISTRY_SHA256 is None:
+        # The built-in document never changes in-process; hash it once.
+        _BUILTIN_REGISTRY_SHA256 = canonical_sha256(_BUILTIN_REGISTRY)
+    return _BUILTIN_REGISTRY_SHA256
 
 
 # ------------------------------------------------ physics identity (A153)
@@ -418,10 +501,15 @@ def registry_sha256(registry: Mapping[str, object] | None = None) -> str:
 #: configuration resolves it to its off value (:func:`setting_off_value`,
 #: :func:`component_off_option`), and is refused, named, when it does not.
 #: What is outside the parts, by top-level block and why:
-REGISTRY_PHYSICS_IDENTITY_SCHEMA = "gpuwm-physics-registry-parts-v3"
+# v4 excludes WRF citation and refusal prose added to the v3 inventory.
+# Older receipt parts resolve through their retained registry document.
+REGISTRY_PHYSICS_IDENTITY_SCHEMA = "gpuwm-physics-registry-parts-v4"
 
 #: Top-level blocks no selection's physics identity binds.
 REGISTRY_BLOCKS_OUTSIDE_PHYSICS_IDENTITY: Mapping[str, str] = {
+    "analysis_nudging": "FDDA capability documentation; selected run controls, native input authority and compiled kernels bind execution",
+    "diagnostic_packages": "passive package descriptions; selected parameters and compiled kernels bind the diagnostic identity",
+    "diagnostic_state": "WRF diagnostic field metadata; checkpoint inventory binds the actual fields",
     "template_aliases": "historical profile spellings, not executable settings",
     "authority": (
         "the registry's declarations of its own contracts and the WRF "
@@ -447,6 +535,12 @@ REGISTRY_BLOCKS_OUTSIDE_PHYSICS_IDENTITY: Mapping[str, str] = {
     "warning_policy": (
         "which maturity tiers print a warning; it decides what is said "
         "about a run, never what runs (maturity_never_blocks)"),
+    "system_suites": (
+        "rows describing another forecast system's suites in this engine's "
+        "terms (gpuwm/system_suites.py): no template, route or default "
+        "resolves to one, so they decide nothing a selection runs; a "
+        "profile that imitates a suite carries the settings itself and is "
+        "bound through them"),
     "templates": (
         "bound per part: only the profile a receipt names "
         "(templates.<profile>)"),
@@ -473,6 +567,9 @@ REGISTRY_EVIDENCE_RECORDS: Mapping[str, str] = {
 #: string, a list of strings, or null).  A field of the same name that
 #: holds an object is walked, not dropped.
 REGISTRY_DOCUMENTATION_FIELDS: Mapping[str, str] = {
+    "wrf_reference": "a WRF source citation",
+    "rte_rrtmgp_refusal": "the words explaining the bound cloud-optics coupling refusal",
+    "implementation_origin": "implementation provenance for display; no numerical consumer reads it",
     # User-facing caveats.  They cite file:line and are re-pinned when the
     # cited code moves; both A153 cases were edits here.
     "warnings": "user-facing caveats with file:line citations",
@@ -518,6 +615,7 @@ REGISTRY_DOCUMENTATION_FIELDS: Mapping[str, str] = {
     "measured": "a measured result in words",
     "execution_model": "where a scheme runs, in words",
     "fixed_mode": "a mode described in words",
+    "droplet_activation": "prose citing the native activation and sedimentation routines",
     "default_lane": "a mode described in words",
     "activation": "the selectors that activate an extension, in words",
     "activation_bin_edge_policy": "a policy described in words",
@@ -561,6 +659,7 @@ REGISTRY_ADMISSION_CONSTRAINTS: Mapping[str, str] = {
     "requires_components": (
         "which options of another component this one runs beside"),
     "requires_components_reasons": "the words of requires_components",
+    "forbidden_setting_values_reasons": "the words of forbidden_setting_values",
     "required_settings": (
         "the single value a setting must hold; the option's own values are "
         "repeated in its parameters block, and the rest (moist, km_opt, "
@@ -576,6 +675,7 @@ REGISTRY_ADMISSION_CONSTRAINTS: Mapping[str, str] = {
 #: preflight's recomputation does not re-check it, so the identity is the
 #: only place a change to it reaches a prepared receipt.
 REGISTRY_CONSTRAINTS_KEPT_IN_PHYSICS_IDENTITY: Mapping[str, str] = {
+    "admitted_setting_ranges": "validate_physics_capabilities does not recheck these range bounds",
     "forbidden_setting_values": (
         "read by plan review (validate_physics_plan) only; "
         "validate_physics_capabilities does not evaluate it"),
@@ -609,7 +709,7 @@ def _admission_conditional_refusal(rule: object) -> bool:
 
     Bound per kind, a rule of this kind refused every 2.8.0 and 2.8.1
     preparation of the 1.5-order TKE closure on the 2.8.2 integration
-    line, once lane/282-namelist-tolerance moved the closure's PBL-off
+    line, once development branch moved the closure's PBL-off
     requirement out of ``required_settings`` into a ``diff_opt = 2``
     rule: the closure computes what it did, and the preflight still
     refuses every configuration the rule refuses.
@@ -704,6 +804,9 @@ def _run_config_defaults() -> Mapping[str, object]:
 def same_setting_value(left: object, right: object) -> bool:
     """Equal as setting values: a boolean never equals a number."""
 
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            same_setting_value(a, b) for a, b in zip(left, right))
     if isinstance(left, bool) != isinstance(right, bool):
         return False
     try:
@@ -804,7 +907,8 @@ def registry_knob_is_read(knob: str, settings: Mapping[str, object] | object,
 
     A knob's declaration may name the settings it is read under,
     ``read_when: {setting: value, ...}``, every one of which must hold (a
-    tile count read only with tiles on).  A setting the configuration
+    tile count read only with tiles on). ``read_when_any`` is an OR
+    of these condition rows, in addition to ``read_when``. A setting the configuration
     omits holds its :func:`setting_off_value`.  ``True`` when the
     declaration names no condition, when every condition holds, or when an
     omitted setting has no single off value (then it cannot be shown
@@ -816,22 +920,27 @@ def registry_knob_is_read(knob: str, settings: Mapping[str, object] | object,
     parameters = selected.get("parameters")
     spec = (parameters.get(knob) if isinstance(parameters, Mapping)
             else None)
-    condition = spec.get("read_when") if isinstance(spec, Mapping) else None
-    if not isinstance(condition, Mapping) or not condition:
+    if not isinstance(spec, Mapping):
         return True
     absent = object()
-    for name, wanted in condition.items():
-        if isinstance(settings, Mapping):
-            value = settings.get(name, absent)
-        else:
-            value = getattr(settings, name, absent)
-        if value is absent:
-            value = setting_off_value(str(name), selected)
-            if value is NO_OFF_VALUE:
-                return True
-        if not same_setting_value(value, wanted):
-            return False
-    return True
+
+    def holds(condition):
+        if not isinstance(condition, Mapping) or not condition:
+            return True
+        for name, wanted in condition.items():
+            value = (settings.get(name, absent) if isinstance(settings, Mapping)
+                     else getattr(settings, name, absent))
+            if value is absent:
+                value = setting_off_value(str(name), selected)
+                if value is NO_OFF_VALUE:
+                    continue  # Unknown cannot prove this reader inactive.
+            if not same_setting_value(value, wanted):
+                return False
+        return True
+
+    alternatives = spec.get("read_when_any")
+    return (holds(spec.get("read_when")) and
+            (not alternatives or any(holds(row) for row in alternatives)))
 
 
 def registry_off_template(template: object,
@@ -874,6 +983,62 @@ def _selected_option_ids(options: Mapping[str, object] | None,
     return (wanted,) if isinstance(wanted, str) else tuple(wanted or ())
 
 
+def _unselected_identity_extensions(components, chosen):
+    """Additive option facts bind when that option enters the selection.
+
+    Established transition rows remain bound globally as in the prior schema;
+    adding an unused option must not invalidate an existing prepared proof.
+    """
+    excluded = {}
+    for component_id, component in components.items():
+        if not isinstance(component, Mapping):
+            continue
+        selected = set(chosen.get(component_id, ()))
+        excluded[component_id] = {
+            name: option for name, option in component.get("options", {}).items()
+            if name not in selected and isinstance(option, Mapping)
+            and option.get("physics_identity_extension", {}).get("transitions") is True}
+    return excluded
+
+
+def _transition_identity_scope(transitions, excluded):
+    if not isinstance(transitions, Mapping):
+        return transitions
+    return {name: {**policy, "cross_options": [
+        row for row in policy.get("cross_options", ())
+        if row.get("parent_option_id") not in excluded.get(policy.get("component_id"), {})
+        and row.get("child_option_id") not in excluded.get(policy.get("component_id"), {})]}
+        if isinstance(policy, Mapping) and "cross_options" in policy else policy
+        for name, policy in transitions.items()}
+
+
+def _option_identity_scope(option, excluded):
+    # MYNN's registry row carries a scheme-indexed F_QS table. Removing
+    # only unused additive IDs preserves the prior table and binds every
+    # established ID, including deliberate true/false changes to old IDs.
+    if not isinstance(option, Mapping):
+        return option
+    extension = option.get("extensions", {}).get("supplied_moisture_species")
+    if not isinstance(extension, Mapping):
+        return option
+    # An extension's selector is scoped out of the table only when the
+    # option's row says its entry arrived with it. A scheme whose entry was
+    # already in the table (WSM5 and WSM6R: in 3.0.9's table before their
+    # rows became extensions in 3.0.10) declares
+    # "supplied_moisture_species": false, and its entry keeps binding every
+    # preparation; dropping it would move the MYNN part of every earlier one.
+    ids = {value for row in excluded.get("microphysics", {}).values()
+           if row.get("physics_identity_extension", {}).get(
+               "supplied_moisture_species", True) is not False
+           for key, value in row.get("selectors", {}).items() if key == "mp_physics"}
+    if not ids:
+        return option
+    fields = {key: [value for value in values if value not in ids]
+              if key in {"flag_qs_true_microphysics_selectors", "flag_qs_false_microphysics_selectors"} else values
+              for key, values in extension.items()}
+    return {**option, "extensions": {**option["extensions"], "supplied_moisture_species": fields}}
+
+
 def registry_physics_part_sources(
         registry: Mapping[str, object] | None = None,
         *,
@@ -899,12 +1064,13 @@ def registry_physics_part_sources(
         f"{component_id}.{option_id}"
         for component_id, chosen in chosen_by_component.items()
         for option_id in chosen}
+    excluded = {} if every else _unselected_identity_extensions(components, chosen_by_component)
     parts: dict[str, object] = {
         "document": {
             "schema": selected.get("schema"),
             "registry_version": selected.get("registry_version"),
         },
-        "transitions": selected.get("transitions"),
+        "transitions": _transition_identity_scope(selected.get("transitions"), excluded),
     }
     parameters = selected.get("parameters")
     if isinstance(parameters, Mapping):
@@ -931,7 +1097,7 @@ def registry_physics_part_sources(
             # An option the registry does not carry is a part of its own
             # (null), so a receipt that names one differs by name.
             parts[f"components.{component_id}.options.{option_id}"] = (
-                available.get(option_id))
+                _option_identity_scope(available.get(option_id), excluded))
     templates = selected.get("templates")
     templates = templates if isinstance(templates, Mapping) else {}
     for template_id in (tuple(templates) if every
@@ -1208,6 +1374,10 @@ CONSUMER_ROW_CONTRACT: dict[str, dict[str, str]] = {
             "here"),
     },
     "pbl": {
+        "scalar_diffusion_exchange": (
+            "scalar_pblmix admission, the post-PBL diff4d coupling and VRAM "
+            "admission read the EXCH_H producer, its levels and the no-op "
+            "reason here"),
         "restart_algorithm_identity": (
             "the checkpoint writer names the PBL scheme at the first restart "
             "interval"),
@@ -1290,6 +1460,19 @@ def component_options(component_id: str, *,
         and (not implemented_only or option.get("implemented") is True)
     }
 
+
+
+def column_microphysics_binding(selector: int):
+    """Optional declarative bindings for the shared column-kernel launcher.
+
+    Older production routes keep their existing dispatch. New column ports
+    declare allocations, argument groups and history names in their option
+    row, rather than adding another scheme-specific adapter file.
+    """
+    for option in component_options('microphysics').values():
+        if int(option.get('selectors', {}).get('mp_physics', -1)) == int(selector):
+            return option.get('extensions', {}).get('column_kernel')
+    return None
 
 def component_selector_key(component_id: str) -> str:
     """The ONE selector key of a single-selector component.
@@ -1936,6 +2119,77 @@ def _issue(code: str, path: str, message: str) -> dict[str, str]:
     return {"code": code, "path": path, "message": message}
 
 
+class _RunDoorSettings:
+    """A plan's resolved settings, read the way the run door reads them.
+
+    A run-door law asks ``cfg.<field>``.  Here a field the plan resolved is
+    its value, and a field it leaves unset is ``RunConfig``'s default, which
+    is what the run's own ``RunConfig`` will hold.  A named microphysics
+    scheme is resolved to its number and the MYNN generation to the one the
+    run will hold, as ``RunConfig`` does.  A name that is
+    not a ``RunConfig`` field is an AttributeError, so a law that reads one
+    fails loudly rather than seeing an invented value.
+    """
+
+    def __init__(self, settings) -> None:
+        self._settings = settings
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        from dataclasses import MISSING
+        from gpuwm.config import RunConfig
+        if name in self._settings:
+            value = self._settings[name]
+        else:
+            field = RunConfig.__dataclass_fields__.get(name)
+            if field is None:
+                raise AttributeError(name)
+            if field.default is not MISSING:
+                value = field.default
+            elif field.default_factory is not MISSING:
+                value = field.default_factory()
+            else:
+                raise AttributeError(name)
+        if name == "mp_physics" and not isinstance(value, int):
+            try:
+                from gpuwm.microphysics_schemes import resolve_mp_physics
+                value = resolve_mp_physics(value)
+            except (ValueError, KeyError, TypeError):
+                pass
+        if name == "bl_mynn_version":
+            # RunConfig promotes wrf_461 to wrf_471 when a 4.7.1-only
+            # control is named; the run judges the generation it holds.
+            from gpuwm.config import resolve_mynn_version
+            value = resolve_mynn_version(self, value)
+        return value
+
+
+def _run_door_laws():
+    """(issue code, law) for each run-door law plan review asks as is.
+
+    Each law is the function ``validate_run_config`` calls; plan review asks
+    it of the settings a plan resolves (:class:`_RunDoorSettings`).  The
+    prepared-tree route offers every one of these settings as a free
+    per-domain parameter, and plan review carried none of the laws, so the
+    reachable-plan walk of tests/test_authority_agreement.py found 728
+    plans (1,456 domains) called launchable that the run refused
+    (2026-11-12).
+    """
+    from gpuwm.config import (validate_bmj_rad_feedback_config,
+                              validate_mynn_option_identity,
+                              validate_shalconv_config,
+                              validate_tke_budget_config)
+    from gpuwm.fddaobs.config import validate_settings as observation_nudging
+    return (
+        ("bmj-feedback-dependency", validate_bmj_rad_feedback_config),
+        ("observation-nudging-settings", observation_nudging),
+        ("shalconv-consumer", validate_shalconv_config),
+        ("mynn-option-identity", validate_mynn_option_identity),
+        ("tke-budget-closure", validate_tke_budget_config),
+    )
+
+
 def _is_json_scalar(value: object) -> bool:
     if value is None or isinstance(value, (str, bool, int)):
         return True
@@ -2168,7 +2422,8 @@ def _conditional_refusal_fires(
 
 
 def _empty_validation(
-    registry: Mapping[str, object], plan: object
+    registry: Mapping[str, object], plan: object,
+    registry_hash: str | None = None,
 ) -> dict[str, object]:
     try:
         plan_hash = canonical_sha256(plan)
@@ -2182,7 +2437,8 @@ def _empty_validation(
         # Machine questions, reported beside the plan's own verdict.
         # Every entry's code is in INSTALL_STATE_CODES.
         "install_state": [],
-        "registry_sha256": registry_sha256(registry),
+        "registry_sha256": (registry_sha256(registry) if registry_hash is None
+                            else registry_hash),
         "plan_sha256": plan_hash,
         "plan_id": None,
         "context": None,
@@ -2220,8 +2476,15 @@ def validate_physics_plan(
     ``launchable: true``, and its ``install_state`` is not empty.
     """
 
-    selected_registry = physics_registry() if registry is None else deepcopy(registry)
-    result = _empty_validation(selected_registry, plan)
+    if registry is None and _builtin_registry_in_place():
+        # A fresh parse of the built-in text, whose hash was taken once.
+        selected_registry = physics_registry()
+        result = _empty_validation(
+            selected_registry, plan, _builtin_registry_copy_sha256())
+    else:
+        selected_registry = (
+            physics_registry() if registry is None else deepcopy(registry))
+        result = _empty_validation(selected_registry, plan)
     errors: list[dict[str, str]] = result["errors"]  # type: ignore[assignment]
     warnings: list[dict[str, str]] = result["warnings"]  # type: ignore[assignment]
     install_state: list[dict[str, str]] = result[  # type: ignore[assignment]
@@ -3253,6 +3516,27 @@ def validate_physics_plan(
         # still win over both.
         settings.update({name: value for name, value in template_layer.items()
                          if name not in overridden})
+        # A template knob the overrides leave unread returns to its default
+        # (U-E4): the GSD MYNN 4.1 suite's thompson_version='wrf_39_noaa'
+        # under any microphysics but mp_physics=28, or its gsd_41 MYNN
+        # generation under another PBL, named a scheme the plan no longer
+        # runs and the run door refused it.  Only when a component is
+        # overridden, so a template as written resolves exactly as before.
+        if any(template_components.get(component_id) != option_id
+               for component_id, option_id in resolved_components.items()):
+            for _ in range(len(template_layer)):
+                reverted = False
+                for name in template_layer:
+                    spec = parameter_specs.get(name)
+                    if (name in overridden or not isinstance(spec, dict)
+                            or "default" not in spec
+                            or settings.get(name) == spec["default"]
+                            or registry_knob_is_read(name, settings, selected_registry)):
+                        continue
+                    settings[name] = spec["default"]
+                    reverted = True
+                if not reverted:
+                    break
 
         for name, value in domain_parameters.items():
             spec = parameter_specs.get(name)
@@ -3310,8 +3594,58 @@ def validate_physics_plan(
             if name in selector_owners and _is_json_scalar(value):
                 settings[name] = value
 
+        # Some scheme-only controls must stay at their declared default
+        # when their consumer is inactive, or the run would discard them.
+        for name, spec in parameter_specs.items():
+            if not isinstance(spec, dict) or spec.get("inactive_value_policy") != "require-default":
+                continue
+            if registry_knob_is_read(name, settings, selected_registry):
+                continue
+            value = _effective_setting(name, settings, parameter_specs)
+            if value != spec.get("default"):
+                errors.append(_issue(
+                    "parameter-value", f"{base_path}.parameters.{name}",
+                    f"{name}={value!r} needs {spec.get('read_when')}; "
+                    "the inactive consumer would discard its nondefault value"))
+        # A new parameter can declare the consumers that read a moved value.
+        # Defaults remain inert outside them, preserving existing identities.
+        for name, spec in parameter_specs.items():
+            if not isinstance(spec, dict):
+                continue
+            required = spec.get("nondefault_requires_components")
+            if not isinstance(required, dict):
+                continue
+            value = _effective_setting(name, settings, parameter_specs)
+            if _same_value(value, spec.get("default")):
+                continue
+            for component, allowed in required.items():
+                if resolved_components.get(component) not in allowed:
+                    errors.append(_issue(
+                        "parameter-consumer", f"{base_path}.parameters.{name}",
+                        f"{name}={value!r} would be ignored: it requires "
+                        f"{component} in {allowed!r}; leave it at its default "
+                        "or select a consuming option"))
+
         # Use the run door's coupling law after parameter values resolve.
         from types import SimpleNamespace
+        from gpuwm.config import validate_fog_kfeta_config
+        try:
+            validate_fog_kfeta_config(SimpleNamespace(
+                grav_settling=settings.get("grav_settling", 0),
+                kfeta_trigger=settings.get("kfeta_trigger", 1),
+                mp_physics=settings.get("mp_physics", 0),
+                cu_physics=settings.get("cu_physics", 0)))
+        except ValueError as exc:
+            errors.append(_issue("fog-kfeta-pairing", base_path, str(exc)))
+        from gpuwm.core.madwrf_contract import MAD_DEFAULTS, validate_madwrf
+        try:
+            validate_madwrf(SimpleNamespace(
+                **{name: settings.get(name, default)
+                   for name, default in MAD_DEFAULTS.items()},
+                mp_physics=settings.get("mp_physics", 0),
+                use_mp_re=_effective_setting("use_mp_re", settings, parameter_specs)))
+        except ValueError as exc:
+            errors.append(_issue("madwrf-dependency", base_path, str(exc)))
         from gpuwm.config import validate_noah_mosaic_config
         try:
             validate_noah_mosaic_config(SimpleNamespace(
@@ -3323,6 +3657,18 @@ def validate_physics_plan(
                                                  "dominant")))
         except ValueError as exc:
             errors.append(_issue("noah-mosaic-pairing", base_path, str(exc)))
+        from gpuwm.config import validate_irrigation_config
+        irrigation_defaults = dict(sf_surf_irr_scheme=0, irr_daily_amount=0.0,
+            irr_start_hour=0, irr_num_hours=0, irr_start_julianday=0,
+            irr_end_julianday=0, irr_freq=1, irr_ph=0,
+            sf_surface_physics=0, sf_surface_mosaic=0, sf_urban_physics=0,
+            moist=False, mp_physics=0)
+        try:
+            validate_irrigation_config(SimpleNamespace(**{
+                key: settings.get(key, default)
+                for key, default in irrigation_defaults.items()}))
+        except ValueError as exc:
+            errors.append(_issue("irrigation-pairing", base_path, str(exc)))
         # The stochastic-pattern consumers, by the same law: spp_conv=1 and
         # spp_pbl=1 are offered on routes whose templates select no Grell-
         # Freitas or MYNN, and the run door refuses a pattern no scheme reads
@@ -3335,6 +3681,13 @@ def validate_physics_plan(
                 spp_pbl=settings.get("spp_pbl", 0),
                 spp_lsm=settings.get("spp_lsm", 0),
                 cu_physics=settings.get("cu_physics", 0),
+                # The Grell-Freitas generation validate_spp_config reads
+                # once cu_physics is 3 (spp_conv is consumed by GFDRV,
+                # wrf_461, only).  It was missing here, so the one pairing
+                # that has a consumer -- spp_conv=1 with Grell-Freitas --
+                # ended plan review in an AttributeError instead of a
+                # verdict.  Resolved as RunConfig resolves it.
+                cu_gf_version=_resolved_cu_gf_version(settings),
                 bl_pbl_physics=settings.get("bl_pbl_physics", 0),
                 sf_sfclay_physics=settings.get("sf_sfclay_physics", 0),
                 sf_surface_physics=settings.get("sf_surface_physics", 0)))
@@ -3360,6 +3713,60 @@ def validate_physics_plan(
                 law(coupled)
             except (ValueError, NotImplementedError) as exc:
                 errors.append(_issue("pbl-coupling", base_path, str(exc)))
+        # The lightning package's producers, by the same law: the nested
+        # route offers lightning_option as a free per-domain knob, and the
+        # run door refuses options 1 and 2 without do_radar_ref=1, 11 without
+        # a cumulus cloud top and 3 without a graupel scheme
+        # (gpuwm.lightning_contract.validate_lightning).  Plan review called
+        # 602 such plans launchable on the 2.9.0 round-2 tree
+        # (tests/test_authority_agreement.py), so it asks the run door's own
+        # function rather than a copy of its producer tables.
+        from gpuwm.lightning_contract import (LIGHTNING_DEFAULTS,
+                                              validate_lightning)
+        try:
+            validate_lightning(SimpleNamespace(
+                **{name: settings.get(name, default)
+                   for name, default in LIGHTNING_DEFAULTS.items()},
+                moist=settings.get("moist", True),
+                mp_physics=settings.get("mp_physics", 0),
+                cu_physics=settings.get("cu_physics", 0)))
+        except ValueError as exc:
+            errors.append(_issue("lightning-dependency", base_path, str(exc)))
+        # The shallow-cumulus pairings, by the same law: every prepared
+        # route offers shcu_physics as a free per-domain setting, and the
+        # run door refuses UW without an ice-carrying microphysics, Deng
+        # without MYJ or MYNN, any shallow scheme under MYNN's EDMF, and
+        # NSCV beside NSAS.  Plan review carried none of it and called
+        # 3,936 of 84,932 reachable plans launchable
+        # (tests/test_authority_agreement.py), so it asks the run door's
+        # own function, with RunConfig's defaults for what a plan leaves
+        # unset and its resolution of a named microphysics scheme.
+        from gpuwm.config import (SHALLOW_CUMULUS_FIELDS, RunConfig,
+                                  validate_shallow_cumulus_config)
+        shallow = {name: settings.get(
+                       name, RunConfig.__dataclass_fields__[name].default)
+                   for name in SHALLOW_CUMULUS_FIELDS}
+        if not isinstance(shallow["mp_physics"], int):
+            try:
+                from gpuwm.microphysics_schemes import resolve_mp_physics
+                shallow["mp_physics"] = resolve_mp_physics(
+                    shallow["mp_physics"])
+            except (ValueError, KeyError, TypeError):
+                pass
+        try:
+            validate_shallow_cumulus_config(SimpleNamespace(**shallow))
+        except ValueError as exc:
+            errors.append(_issue("shallow-cumulus-pairing", base_path, str(exc)))
+        # The rest of the run door's per-domain laws on settings the route
+        # offers freely: BMJ radiative feedback, observation nudging,
+        # shalconv, MYNN's option identity and the TKE budget.  Same
+        # construction, one function per law (_run_door_laws).
+        run_door_view = _RunDoorSettings(settings)
+        for code, law in _run_door_laws():
+            try:
+                law(run_door_view)
+            except (ValueError, NotImplementedError, TypeError) as exc:
+                errors.append(_issue(code, base_path, str(exc)))
 
         # AUDIT R-005, and it runs HERE -- after every source of a setting
         # and before the constraint battery below -- because the value it
@@ -3589,6 +3996,15 @@ def validate_physics_plan(
         # selected options during the run must have its row, and the
         # question is asked here -- the same function validate_run_config
         # asks it through -- so the two authorities cannot disagree about it.
+        for name, spec in parameter_specs.items():
+            if not isinstance(spec, Mapping) or not spec.get("requires_reader"):
+                continue
+            value = settings.get(name, spec.get("default"))
+            if (not same_setting_value(value, spec.get("default"))
+                    and not registry_knob_is_read(name, settings, registry)):
+                errors.append(_issue("parameter-reader", f"{base_path}.parameters.{name}",
+                                     str(spec.get("description", "the selected component has no reader for this setting"))))
+
         for component_id, option_id in sorted(resolved_components.items()):
             component = components.get(component_id)
             options = component.get("options", {}) if isinstance(component, dict) else {}
@@ -4026,6 +4442,25 @@ def resolve_lateral_forcing_dataset(
     }
 
 
+def _resolved_cu_gf_version(settings: Mapping[str, object]) -> object:
+    """``cu_gf_version`` as ``RunConfig`` would hold it for these settings.
+
+    The field's own default, and the one switch ``RunConfig.__post_init__``
+    makes: Grell-Freitas on the default generation with PR92 lightning from
+    the cumulus cloud top (lightning_option 11) runs the wrf_461 GFDRV.
+    """
+
+    from gpuwm.config import GRELL_FREITAS_CU_PHYSICS, RunConfig
+
+    default = RunConfig.__dataclass_fields__["cu_gf_version"].default
+    version = settings.get("cu_gf_version", default)
+    if (settings.get("cu_physics", 0) == GRELL_FREITAS_CU_PHYSICS
+            and version == default
+            and settings.get("lightning_option", 0) == 11):
+        return "wrf_461"
+    return version
+
+
 def resolve_asset_requirement(
         requirement: Mapping[str, object]) -> dict[str, object]:
     """Walk one asset requirement's declared ladder and say what answered.
@@ -4107,7 +4542,11 @@ def resolve_asset_requirement(
         candidates.append(("$" + path_env, chosen.parent))
     root_env = ladder.get("root_environment_override")
     if isinstance(root_env, str) and os.environ.get(root_env):
-        candidates.append(("$" + root_env, Path(os.environ[root_env])))
+        chosen_root = Path(os.environ[root_env])
+        subdirectory = ladder.get("root_environment_subdirectory")
+        if subdirectory:
+            chosen_root = chosen_root / str(subdirectory)
+        candidates.append(("$" + root_env, chosen_root))
     relative = ladder.get("data_relative")
     if isinstance(relative, str) and relative:
         try:
@@ -4127,6 +4566,11 @@ def resolve_asset_requirement(
                 ("staged", Path(staged).expanduser()))
         except (RuntimeError, OSError):       # pragma: no cover - no home
             pass
+
+    if (isinstance(root_env, str) and os.environ.get(root_env)
+            and ladder.get("exclusive_root_environment_override")):
+        candidates = [(origin, root) for origin, root in candidates
+                      if origin == "$" + root_env]
 
     # WHICH ROOT'S MISSING LIST IS REPORTED.  The CLOSEST one -- the root
     # that holds the most of the set -- not the last one walked.  Reporting
@@ -4203,3 +4647,31 @@ __all__ = [
     "strip_registry_documentation",
     "validate_physics_plan",
 ]
+
+
+def column_surface_contract(selector):
+    """Resolve the record driver from the selected land-surface row."""
+    for option in registry_view()["components"]["land_surface"]["options"].values():
+        if option.get("selectors", {}).get("sf_surface_physics") == int(selector):
+            return option.get("column_contract")
+    return None
+
+
+def validate_column_surface_settings(settings):
+    """Check table-declared record couplings at both config and driver doors."""
+    selector = _selection(settings, "sf_surface_physics") or 0
+    contract = column_surface_contract(selector)
+    if contract is None:
+        return
+    from gpuwm.config import radiation_scheme_ids
+    radiation = radiation_scheme_ids(settings)
+    for name, row in contract["admission"].items():
+        value = (radiation[0] if name == "ra_lw_physics" else
+                 radiation[1] if name == "ra_sw_physics" else _selection(settings, name))
+        if value not in row["values"]:
+            raise ValueError(f"{name}={value}: {row['reason']}")
+    if radiation[1] == 4 and _selection(settings, "ra_rrtmg_variant") != "rrtmg_legacy":
+        raise ValueError("the selected column surface consumes visible and near-infrared "
+                         "direct/diffuse radiation and returns four band albedos; "
+                         "the RTE+RRTMGP adapter lacks these spectral carriers and cannot supply them. "
+                         "Select ra_rrtmg_variant='rrtmg_legacy' or ra_sw_physics=1.")

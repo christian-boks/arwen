@@ -182,13 +182,13 @@ def refuse_without_geography(runner: Runner, root: str | Path | None = None) -> 
     missing = runner.missing_geography(root)
     if missing is None:
         return
-    from gpuwm.geog_assets import GEOG_CONSUMER_WRF, WRF_FETCH_COMMAND, datasets_required_by, size_phrase
+    from gpuwm.geog_assets import GEOG_CONSUMER_WRF, WRF_FETCH_COMMAND, datasets_staged_for, size_phrase
 
     needs = "Every forecast builds its terrain, land use and soil from it"
     what = (f"This computer has no geography data yet. {needs}." if missing["absent"] else
             f"The geography data on this computer is incomplete ({'; '.join(missing['gaps'])}). {needs}.")
     raise ApiError(409, what, f"Set it up once in a terminal with {WRF_FETCH_COMMAND} (it downloads "
-                              f"{size_phrase(datasets_required_by(GEOG_CONSUMER_WRF))}), then start the "
+                              f"{size_phrase(datasets_staged_for(GEOG_CONSUMER_WRF))}), then start the "
                               "forecast again.")
 
 
@@ -1091,7 +1091,7 @@ class CreateMixin:
             # Schemes no set of this source matches (composed_physics): `gpuwm domain --physics-choices` writes them
             # into the experiment, and the fit prices them.
             intent["physics_choices"] = dict(draft["physics_choices"])
-        for key in ("chain", "buffer_km", "era5_provider"):
+        for key in ("chain", "buffer_km", "era5_provider", "source_parameters"):
             if draft.get(key):
                 intent[key] = draft[key]
         for key, value in (draft.get("event_keys") or {}).items():

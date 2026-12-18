@@ -243,6 +243,32 @@ def _as_host(arr) -> np.ndarray:
     return cp.asnumpy(arr) if isinstance(arr, cp.ndarray) else np.asarray(arr)
 
 
+def _hold_domain_carrier(dst: np.ndarray, src, name: str, index: int) -> None:
+    """Keep a domain-owned carrier whole: every slab must build the same words.
+
+    A carrier ``tilestream.global_inventory.global_keys`` names (fixed shape,
+    passed whole to every tile, e.g. the 3D PWP ocean status word
+    ``fields/_pwp_status``, shape (1,)) has no rows to scatter.  Scattering
+    it raised "IndexError: tuple index out of range" at the start of every
+    store-direct forecast with sf_ocean_physics = 2, which 48 h runs then
+    selected by default (full CONUS HRRR, --devices 2, 2026-10-21).  Slab 0's
+    words are kept; a later slab that built different words is refused,
+    because the domain would otherwise start from one slab's arbitrary view.
+    """
+    host = np.asarray(_as_host(src))
+    if host.shape != dst.shape:
+        raise PreparedStoreError(
+            f"slab {index} built domain carrier {name!r} at shape "
+            f"{host.shape}, not its fixed shape {dst.shape}")
+    if index == 0:
+        dst[...] = host
+    elif not np.array_equal(dst.reshape(-1).view(np.uint8), np.ascontiguousarray(host).reshape(-1).view(np.uint8)):
+        raise PreparedStoreError(
+            f"slab {index} built domain carrier {name!r} with words that "
+            "differ from slab 0's; a domain-owned carrier must be "
+            "slab-invariant")
+
+
 def _scatter_rows(dst: np.ndarray, src, j0: int) -> None:
     """Write ``src``'s rows into ``dst`` at ``j0``, inferring the staggering.
 
@@ -347,7 +373,8 @@ def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
     state.set_map_coriolis(
         static_slab["MAPFAC_M"], static_slab["MAPFAC_U"],
         static_slab["MAPFAC_V"], static_slab["F"], static_slab["E"],
-        sina=static_slab["SINALPHA"], cosa=static_slab["COSALPHA"])
+        sina=static_slab["SINALPHA"], cosa=static_slab["COSALPHA"],
+        msfv_inv=static_slab.get("MF_VX_INV"))
     for name in state_names:
         target = getattr(state, name, None)
         if target is None:
@@ -367,6 +394,10 @@ def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
         # Made explicit so the cost is visible and the behaviour is not a
         # property of which CuPy is installed.
         target[...] = cp.asarray(np.ascontiguousarray(rows))
+    # Match the resident cache door before any physics or inventory reads.
+    # The original base remains in the immutable cache/bundle for identity.
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+    adopt_wrf_theta_carrier(state)
     return state
 
 
@@ -520,6 +551,10 @@ class _CachePayload:
         """An explicit immutable view, leaving the public reader mutable."""
         return _ReadOnlyCacheReader(self)
 
+    def copying_reader(self):
+        """Writable independent arrays from the retained verified mappings."""
+        return _CopyingCacheReader(self)
+
     def require_binding(self, path, expected_identity, *, reader=None):
         """Validate the current sealed header before reusing verified maps.
 
@@ -571,6 +606,16 @@ class _ReadOnlyCacheReader:
             "content_sha256": self.content_sha256,
             "array_count": len(self.arrays), "payload_bytes": self.payload_bytes,
         }
+
+
+class _CopyingCacheReader(_ReadOnlyCacheReader):
+    """Preserve normal prepared-reader copy semantics without a second hash."""
+
+    def read_array(self, key):
+        mapped = self._payload.verified_array(key)
+        result = np.array(mapped, copy=True, order="K")
+        self._payload._check_unchanged(key)
+        return result
 
 
 def hoststore_gib() -> int:
@@ -666,13 +711,40 @@ def _store_boundaries(reader, metadata, boundary_source=None):
     return boundary_source
 
 
-def store_from_prepared_cache(path, *, expected_identity, cfg, static,
+def _domain_lake_receipt(receipts):
+    """Describe all rows loaded into the store, including an empty last slab."""
+    from gpuwm.ingest.lake_state import publish_receipt
+
+    active = [r for r in receipts if r.get("status") != "no_lake_cells"]
+    if not active:
+        return receipts[0]
+    if len(active) == 1:
+        return active[0]
+    if all(r.get("status") == "outside_source_coverage" for r in active):
+        # The loader partitions the domain without overlap. Outside source
+        # coverage the per-source counts are all zero, even for the union.
+        row = dict(active[0], target_cells=sum(r["target_cells"] for r in active))
+        row.pop("receipt_path", None)
+        return publish_receipt(row)
+    if all("target_cells" not in r and r == active[0] for r in active):
+        return active[0]
+    # Analysis days, source choices and fallback reasons can differ by
+    # slab. Preserve those records instead of assigning one to every lake.
+    result = {"schema": "gpuwm.lake-init.v1", "status": "by_slab",
+              "requested": active[0].get("requested"), "slabs": receipts}
+    if all("target_cells" in r for r in active):
+        result["target_cells"] = sum(r["target_cells"] for r in active)
+    return result
+
+
+def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                               landuse_attrs, grid, valid_time,
                               rows_per_slab: int | None = None,
                               budget_bytes: int | None = None,
                               verify_payload: bool = True,
                               center_lat=None, constant_glw_wm2=None,
                               inventory_fn=None, physics_initializer=None,
+                              state_initializer=None,
                               reader=None, boundary_source=None,
                               cache_payload=None,
                               retain_template_rows: int | None = None,
@@ -689,6 +761,14 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
     physics contract on each row window. It receives the same inputs as
     ``initialize_prepared_physics`` plus ``row_start`` and ``domain_rows``
     for windowing caller-owned setup fields. The default is unchanged.
+
+    ``state_initializer`` optionally builds each slab's atmosphere in place
+    of the cache's own rows: a nest born mid-run from its live parent
+    (``gpuwm run --met-em`` with ``fine_input_stream = 2``) takes only its
+    ground and its land surface from the cache.  It receives the slab's
+    ``cfg``, the shared ``coord``, the slab's windowed ``base`` and
+    ``static``, and ``row_start``, and returns a slab-height state on that
+    ground.  The default reads the cache, unchanged.
 
     ``reader`` may be the checked start-state reader of a chained head.
     Its ``boundary_source`` is retained lazily on the host, so each tile
@@ -818,6 +898,7 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
     allocated = False
     manifest = None
     template = None
+    lake_receipts = []
 
     for index, (j0, rows) in enumerate(slabs):
         t0 = time.perf_counter()
@@ -838,10 +919,13 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
         # the physics must agree about which rows the base describes.
         base_slab = _slab_base(base, j0, rows, ny)
 
-        state = _slab_state(
-            cfg_slab, coord, base_slab, static_slab,
-            lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
-            state_names)
+        if state_initializer is None:
+            state = _slab_state(
+                cfg_slab, coord, base_slab, static_slab,
+                lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
+                state_names)
+        else:
+            state = state_initializer(cfg_slab, coord, base_slab, static_slab, row_start=j0)
         result = CachedInitialResult(
             state=state, coord=coord, base=base_slab,
             surface_pressure=_row_window(
@@ -864,6 +948,9 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
             physics_initializer(
                 *physics_args, **physics_kwargs,
                 row_start=j0, domain_rows=ny)
+        lake = getattr(getattr(state, "physics", None), "lake_initialization_receipt", None)
+        if lake is not None:
+            lake_receipts.append(lake)
         _complete_slab_topo_wind(state, cfg, static, base, j0, rows, ny)
         # Do not retain result/state through this call tuple into the next slab.
         del physics_args
@@ -885,10 +972,23 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
         # right for whichever rule a caller passes.
         inv = inventory_fn(state, None)
         ginv = tdriver.geography_inventory(state)
+        # Sea ice is switched on by the DOMAIN's ocean ice (gpuwm.ocean.seaice
+        # .initialize), but each slab initializes only its own rows: a slab
+        # whose activation differs from slab 0's restarts the build with the
+        # domain's answer (store_from_prepared_cache), so every slab carries
+        # the carriers and values a whole-domain build gives every column.
+        from gpuwm.ocean.seaice import DOMAIN_OCEAN_ICE
+        slab_ice = "fields/ice_volume" in inv
+        if index == 0:
+            first_slab_ice = slab_ice
+        elif slab_ice != first_slab_ice and not DOMAIN_OCEAN_ICE.get():
+            raise _SlabIceDisagreement(
+                f"slab {index} {'holds' if slab_ice else 'lacks'} ocean ice that slab 0 "
+                f"{'lacks' if slab_ice else 'holds'}")
         if not allocated:
             allocated = True
             manifest = hoststore.manifest_from_arrays(
-                inv, nz, int(rows), nx)
+                inv, nz, int(rows), nx, square_slab=True)
             geo_shapes = {
                 name: (tuple(arr.shape[:-2])
                        + (ny + (int(arr.shape[-2]) - int(rows)),
@@ -906,6 +1006,8 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
             for spec in manifest:
                 store[spec.name] = hoststore.alloc_pinned_array(
                     spec.shape(nz, ny, nx), spec.dtype)
+            domain_carriers = {spec.name for spec in manifest
+                               if spec.fixed_shape is not None}
             for name, shape in geo_shapes.items():
                 geo_store[name] = hoststore.alloc_pinned_array(
                     shape, np.dtype(ginv[name].dtype))
@@ -917,6 +1019,10 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
                     f"slab {index} produced carrier {name!r} that slab 0 did "
                     "not; the manifest is not slab-invariant")
             host = _as_host(arr)
+            if name in domain_carriers:
+                _hold_domain_carrier(store[name], host, name, index)
+                seen.add(name)
+                continue
             disagreed = _seam_disagreement(store[name], host, j0, rows)
             if disagreed:
                 seams[name] = seams.get(name, 0) + disagreed
@@ -943,6 +1049,8 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
         log(f"    slab {index + 1}/{len(slabs)} rows {j0}..{j0 + rows} "
             f"in {time.perf_counter() - t0:.1f}s")
 
+    if lake_receipts:
+        template.physics.lake_initialization_receipt = _domain_lake_receipt(lake_receipts)
     cached.close()
     if seams:
         # Not a warning.  A carrier whose shared face disagrees between the
@@ -988,3 +1096,72 @@ def store_from_prepared_cache(path, *, expected_identity, cfg, static,
         # silently one slab tall.
         coord=coord, base=base, boundaries=boundaries, missing=missing,
         receipt=receipt)
+
+
+class _SlabIceDisagreement(PreparedStoreError):
+    """Row slabs disagree on whether the sea ice model is on (see the loop)."""
+
+
+def _domain_ocean_ice_likely(path, kwargs) -> bool:
+    """Whether the cache's sea ice lies on any non-lake column of the domain.
+
+    Read before slab 0 from the cache's ``met/XICE`` and the land use's lake
+    category (``LU_INDEX == ISLAKE``).  It only chooses which build runs
+    first; :func:`store_from_prepared_cache` checks it against the slabs'
+    own answer, so a wrong guess costs a second build and changes no word.
+    Any read it cannot make answers False: the plain path then decides.
+    """
+    try:
+        import numpy as np
+        reader = kwargs.get("reader")
+        if reader is None:
+            from gpuwm.ingest.prepared_cache import PreparedCacheReader
+            reader = PreparedCacheReader(path, expected_identity=kwargs["expected_identity"])
+        cfg = kwargs.get("cfg")
+        if cfg is None or not getattr(cfg, "seaice_prognostic", False)                 or not getattr(cfg, "sf_surface_physics", 0):
+            return False
+        xice = np.asarray(reader.read_array("met/XICE"))
+        ice = xice > 0
+        static, attrs = kwargs.get("static"), kwargs.get("landuse_attrs")
+        if static is not None and attrs is not None and "ISLAKE" in attrs:
+            ice &= np.asarray(static["LU_INDEX"]) != int(attrs["ISLAKE"])
+        return bool(ice.any())
+    except Exception:  # the plain path below is always correct
+        return False
+
+
+def store_from_prepared_cache(path, *args, **kwargs):
+    """:func:`_store_from_prepared_cache_once`, with sea ice decided for the DOMAIN.
+
+    A domain whose ocean ice lies only in some row slabs is built a second
+    time with ``gpuwm.ocean.seaice.DOMAIN_OCEAN_ICE`` set, so the ice model is
+    on in every slab exactly as it is on every column of a whole-domain build
+    (column-local kernels; ice-free columns keep the cold seed).
+    """
+    from gpuwm.ocean.seaice import DOMAIN_OCEAN_ICE, OCEAN_ICE_SEEN
+
+    if not DOMAIN_OCEAN_ICE.get() and _domain_ocean_ice_likely(path, kwargs):
+        # The pre-scan says the domain holds ocean ice, so a slab-by-slab build
+        # would find slabs that disagree and start again with the domain's
+        # answer: take that answer now and build once.  If no slab then finds
+        # ocean ice in its own columns the pre-scan was wrong, and the build
+        # is repeated without it, which is the store the plain path makes.
+        seen: list = []
+        token = DOMAIN_OCEAN_ICE.set(True)
+        seen_token = OCEAN_ICE_SEEN.set(seen)
+        try:
+            store = _store_from_prepared_cache_once(path, *args, **kwargs)
+        finally:
+            OCEAN_ICE_SEEN.reset(seen_token)
+            DOMAIN_OCEAN_ICE.reset(token)
+        if seen:
+            return store
+        del store
+    try:
+        return _store_from_prepared_cache_once(path, *args, **kwargs)
+    except _SlabIceDisagreement:
+        token = DOMAIN_OCEAN_ICE.set(True)
+        try:
+            return _store_from_prepared_cache_once(path, *args, **kwargs)
+        finally:
+            DOMAIN_OCEAN_ICE.reset(token)

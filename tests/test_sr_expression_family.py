@@ -46,7 +46,7 @@ def _cpu_diagnostics_driver(monkeypatch, mp_physics, *, dt=60.0,
      driver._wsm6_minor_loops) = (
         physics._sr_roundoff_envelope(mp_physics, dt)
         if envelope is None else envelope)
-    hail = mp_physics in (9, 18)
+    hail = mp_physics in (9, 18, 24, 26)
     driver.microphysics = MicrophysicsDiagnostics(
         rainnc=zeros(), rainncv=zeros(), sr=zeros(),
         snownc=zeros(), snowncv=zeros(),
@@ -76,21 +76,23 @@ def test_family_membership_is_the_kernel_audit():
     from gpuwm.core.physics import (_SR_EXPRESSION_FAMILY_STEP_SCALINGS,
                                     _sr_roundoff_envelope)
 
-    # wsm6.cu:406 and wdm6.cu:672: identical expression, identical
-    # floor(dt/120+0.5) minor-loop split; WDM6 carries four extra
-    # post-sum unit scalings per step (wdm6.cu:655-667).
-    assert _SR_EXPRESSION_FAMILY_STEP_SCALINGS == {6: 0, 16: 4}
+    # wsm6.cu:519 and wdm6.cu:754: identical expression, identical
+    # floor(dt/120+0.5) minor-loop split, and both scale every
+    # accumulation step as WRF does, fallsum*delz/denr*dtcld*1000
+    # (four roundings per side: wsm6.cu:501-515, wdm6.cu:737-751).
+    assert _SR_EXPRESSION_FAMILY_STEP_SCALINGS == {6: 4, 16: 4}
     # milbrandt2.cu:2340: the same positive-sum quotient once per call.
     assert _sr_roundoff_envelope(9, 60.0)[1] > 0
-    # morrison.cu:1041-1049 is order-dominated (denominator partials
-    # dominate the numerator's under round-to-nearest monotonicity), so
-    # Morrison keeps the tight range; NSSL sits outside the range check.
+    # Morrison (the WRF v4.6.1 transcription) sums signed fallout
+    # components in the raw oracle. Forecast sedimentation is nonnegative; morrison.bound_snow_ratio
+    # holds the forecast SR to [0, 1] before this check, and Morrison
+    # keeps the tight range.  NSSL sits outside the range check.
     for outsider in (0, 1, 8, 10, 18, 28, 50):
         assert _sr_roundoff_envelope(outsider, 60.0) == (
             np.float32(1.0), 0, 0)
 
 
-@pytest.mark.parametrize("mp_physics", [16, 9])
+@pytest.mark.parametrize("mp_physics", [16, 9, 24, 26])
 def test_one_ulp_above_one_red_at_zero_ulp_green_at_family_envelope(
         monkeypatch, mp_physics):
     """The pinned defect case, in both directions.
@@ -142,6 +144,8 @@ def test_wdm6_envelope_is_the_wsm6_bound_with_step_scalings():
         upper16, ulps16, loops16 = _sr_roundoff_envelope(16, dt)
         assert loops16 == loops6
         assert ulps16 > ulps6
+        # WSM6 forms the same scaled accumulation (2.9.0 WRF rewrite).
+        assert _sr_roundoff_envelope(6, dt) == (upper16, ulps16, loops16)
         adds = loops6 - 1
         analytic = Fraction(
             (scale + 1) ** 7 * (scale - 3),
@@ -150,9 +154,32 @@ def test_wdm6_envelope_is_the_wsm6_bound_with_step_scalings():
         encoded = Fraction(scale + 2 * ulps16, scale)
         next_encoded = Fraction(scale + 2 * (ulps16 + 1), scale)
         assert encoded <= analytic < next_encoded
-    # The mp=6 grant is bit-identical to what 1.9.0 shipped: the family
-    # refactor added a parameter, not a change to WSM6's envelope.
-    assert _sr_roundoff_envelope(6, 60.0) == _wsm6_sr_roundoff_limit(60.0)
+    # The zero-scaling bound (a kernel accumulating pre-scaled returns,
+    # WSM6 before 2.9.0) stays available and is strictly tighter.
+    assert _wsm6_sr_roundoff_limit(60.0)[1] == 3
+    assert _sr_roundoff_envelope(6, 60.0)[1] == 7
+
+
+def test_wsm6_default_forecast_sr_four_ulps_over_one_is_accepted(
+        monkeypatch):
+    """The 2.9.0 field case: a default hex forecast (WSM6, dt=90 s, one
+    minor loop) produced SR=1.00000048, 4 ULPs over 1, and the 3-ULP
+    zero-scaling grant killed it at 4590 s.  The scaled-accumulation
+    bound admits it unmutated and still refuses one ULP past itself.
+    """
+    field_value = np.float32(1.00000048)
+    assert np.asarray(field_value).view(np.uint32).item() - 0x3F800000 == 4
+    physics, driver, diagnostics, shape = _cpu_diagnostics_driver(
+        monkeypatch, 6, dt=90.0)
+    assert driver._sr_roundoff_max_ulps == 7
+    _accept(driver, diagnostics, shape, field_value)
+    assert driver.microphysics.sr.view(np.uint32)[0, 0] == np.asarray(
+        field_value).view(np.uint32).item()
+    upper_bits = np.asarray(
+        driver._sr_roundoff_upper, np.float32).view(np.uint32).item()
+    beyond = np.asarray(upper_bits + 1, np.uint32).view(np.float32)
+    with pytest.raises(ValueError, match="roundoff_ulps=7"):
+        _accept(driver, diagnostics, shape, beyond)
 
 
 def test_my2_envelope_matches_its_analytic_bound():
@@ -167,3 +194,39 @@ def test_my2_envelope_matches_its_analytic_bound():
     encoded = Fraction(scale + 2 * ulps, scale)
     next_encoded = Fraction(scale + 2 * (ulps + 1), scale)
     assert encoded <= analytic < next_encoded
+
+
+def test_wdm7_hail_envelope_matches_its_expression_bound():
+    """Price the extra hail term, including its final numerator addition."""
+    from gpuwm.core.physics import (_SR_HAIL_EXPRESSION_FAMILY,
+                                    _sr_roundoff_envelope)
+
+    assert _SR_HAIL_EXPRESSION_FAMILY == frozenset((24, 26))
+    u = Fraction(1, 1 << 24)
+    ulp = 2 * u
+    for dt, loops in ((60.0, 1), (240.0, 2), (600.0, 5)):
+        gamma_total = 4 * u / (1 - 4 * u)  # Five nonnegative fallout terms.
+        gamma_acc = (loops - 1) * u / (1 - (loops - 1) * u)
+        # Snow pair, two final frozen-sum additions, final division;
+        # four scalings per accumulated term on each side; L-1 adds.
+        bound = ((1 + u) ** 4 * ((1 + u) / (1 - u)) ** 4
+                 * (1 + gamma_acc) / ((1 - gamma_total) * (1 - gamma_acc)))
+        upper, ulps, actual_loops = _sr_roundoff_envelope(26, dt)
+        assert actual_loops == loops
+        assert 1 + ulps * ulp <= bound < 1 + (ulps + 1) * ulp
+        assert np.asarray(upper).view(np.uint32).item() == 0x3f800000 + ulps
+        assert _sr_roundoff_envelope(24, dt) == (upper, ulps, actual_loops)
+    assert _sr_roundoff_envelope(26, 60.0)[1] == 8
+    assert _sr_roundoff_envelope(16, 60.0)[1] == 7
+
+
+def test_wdm7_hail_envelope_endpoints_are_not_clipped(monkeypatch):
+    """Accept the exact bound unchanged and reject the next FP32 word."""
+    physics, driver, diagnostics, shape = _cpu_diagnostics_driver(
+        monkeypatch, 26)
+    upper = driver._sr_roundoff_upper
+    _accept(driver, diagnostics, shape, upper)
+    assert np.all(driver.microphysics.sr.view(np.uint32) == 0x3f800008)
+    beyond = np.nextafter(upper, np.float32(np.inf), dtype=np.float32)
+    with pytest.raises(ValueError, match="validated range"):
+        _accept(driver, diagnostics, shape, beyond)

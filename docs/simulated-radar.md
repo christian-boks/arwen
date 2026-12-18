@@ -1,5 +1,75 @@
 # Simulated radar
 
+Python callers can use [`gpuwm.simulated_radar.simulate`](simulated-radar-python.md)
+with saved history or a georeferenced in-memory state.
+
+## Radar bands
+
+The same simulator now supports S, C and X bands. S keeps the existing bulk
+operator and output bytes. C and X use finite-particle T-matrix tables for rain,
+snow, ice, graupel and hail, with weighted melting. Rust integrates horizontal
+and vertical specific attenuation along each beam and applies the two-way loss
+to reflectivity and ZDR. Kdp and accumulated differential phase use the same
+sampled atmosphere. These products do not feed back into the forecast.
+
+An omitted band uses the site metadata: WSR-88D sites are S-band and TDWR sites
+are C-band. An existing request with radar disabled is unchanged. Existing
+TDWR requests now select C-band; use `band = "S"` to reproduce the earlier
+S-band approximation. `gpuwm simulated-radar --list-sites` lists the executable
+catalog and the world reference catalog. Unknown reference bands stay unknown;
+reference sites are not automatically executable site IDs. Copy their verified
+coordinates and band into a custom site.
+
+```sh
+gpuwm simulated-radar forecast/wrfout --outdir radar-c --sites TOKC --band C --formats cfradial1
+```
+
+Use `band = "C"` or `band = "X"` in `[simulated_radar]` to override all sites,
+or give each custom site its own band:
+
+```toml
+[simulated_radar]
+enabled = true
+sites = [{ id = "SIM1", lat = 35.0, lon = -97.0, height_m = 350.0, band = "X" }]
+formats = ["cfradial1"]
+scan_strategy = "custom"
+elevations_deg = [0.5]
+fields = ["reflectivity", "zdr", "kdp", "rhohv", "phidp"]
+```
+
+```python
+from gpuwm.simulated_radar import RadarSite, simulate
+
+site = RadarSite("SIM1", 35.0, -97.0, 350.0, band="X")
+result = simulate("wrfout.nc", site=site, outdir="radar-x",
+                  formats=["cfradial1"], fields=["reflectivity", "zdr", "kdp"])
+```
+
+The global Python `band=` option and CLI `--band` have the same meaning.
+`wavelength_mm=` / `--wavelength-mm` selects the exact supported wavelength:
+107.068735 mm for legacy S at 2.8 GHz, 53.5 mm for C, or 33.3 mm for X.
+Other wavelengths and contradictory band/wavelength pairs are refused because
+silently substituting a table would change the requested science. The C/X
+tables represent a band, not the measured frequency of every individual radar.
+The generated 111 mm research S table is not substituted for the legacy operator.
+
+For gridded volumes of the same fields instead of a radar's scans (CF NetCDF
+and GRIB2, for AWIPS II), see [the radar-display export](awips-export.md).
+
+P3 (50, 51) has one ice. Its unrimed share scatters as crystals and its rimed
+share as graupel, or hail from 5 mm up. At C and X band its flakes lighter than
+the tables' 25 kg m-3 are scaled by their density.
+
+C/X require microphysics 8, 9, 18, 50 or 51 and their scheme-specific mass,
+number and density inputs. Unsupported physics is a named refusal, with no
+S-band fallback. The tables use equal-volume spheroids, a 0 C dielectric,
+spherical Gaussian canting and dual Maxwell-Garnett mixing. These are research
+forward-operator assumptions, not a calibration to a particular instrument.
+CfRadial preserves floating-point moments; Level II is an encoded radar product
+with its format's quantization and range limits. Existing manifest and folder
+contracts remain in force. See the [whole-run demonstration](simulated-radar-bands-demo.md)
+for measurements, sources, limitations and reproducible commands.
+
 A forecast can produce virtual radar scans from its saved atmospheric columns;
 WOOF drives the same forecast routes. The same native Rust path serves
 forecasts and replay of history files. Python
@@ -22,11 +92,8 @@ azimuth_step_deg = 1.0
 volume_duration_s = 300.0
 ```
 
-The radar engine is fetched on first use: run `gpuwm fetch-bridges` once
-after installing, because the platform wheel does not carry it (with it the
-wheel was over the package index's 100 MB per-file limit). Until then a
-forecast asking for radar and `gpuwm simulated-radar` stop with a message
-naming that command.
+Platform wheels carry the native radar engine. Fallback installs can obtain
+it with `gpuwm fetch-bridges --partial --artifact rw_simradar`.
 
 An absent table disables this optional product. A present table enables it
 unless `enabled = false`. The table changes output products only; it does not

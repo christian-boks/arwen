@@ -18,6 +18,11 @@
 //! ```
 
 use std::path::PathBuf;
+
+/// The source-revision stamp every bundled and battery binary carries, so a
+/// battery or release check can tell a build of this tree from a stale one.
+pub static SOURCE_REV_STAMP: &str =
+    concat!("GPUWM_BRIDGE_SOURCE_REV=", env!("GPUWM_BRIDGE_SOURCE_REV"));
 use std::process::ExitCode;
 
 use rustwx_render::{LegendControls, LegendMode, LevelDensity, RenderDensity};
@@ -72,8 +77,7 @@ fn parse_args() -> Result<Invocation, String> {
     let mut radar: Option<usize> = None;
     let mut rings_km: Vec<f64> = Vec::new();
     let mut sites = false;
-    let mut width = 1_200u32;
-    let mut height = 900u32;
+    let (mut width, mut height) = (None, None);
     let mut source_label = "NEXRAD Level-II (gridded)".to_string();
     let mut overlays_path: Option<PathBuf> = None;
     let mut annotate_path: Option<PathBuf> = None;
@@ -109,14 +113,14 @@ fn parse_args() -> Result<Invocation, String> {
             }
             "--sites" => sites = true,
             "--width" => {
-                width = value()?
+                width = Some(value()?
                     .parse()
-                    .map_err(|err| format!("invalid --width: {err}"))?
+                    .map_err(|err| format!("invalid --width: {err}"))?)
             }
             "--height" => {
-                height = value()?
+                height = Some(value()?
                     .parse()
-                    .map_err(|err| format!("invalid --height: {err}"))?
+                    .map_err(|err| format!("invalid --height: {err}"))?)
             }
             "--source-label" => source_label = value()?,
             "--overlays" => overlays_path = Some(PathBuf::from(value()?)),
@@ -143,6 +147,8 @@ fn parse_args() -> Result<Invocation, String> {
             ));
         }
     }
+    // No size: the canvas is planned from the observation grid.
+    let (width, height) = rw_wrfbatch::panel::canvas_size(width, height, (1_200, 900));
     // Rings without sites is a legitimate request (planning circles with
     // no clutter) but sites without rings is the common one, so neither
     // implies the other and both are stated.
@@ -168,6 +174,7 @@ fn parse_args() -> Result<Invocation, String> {
 }
 
 fn main() -> ExitCode {
+    std::hint::black_box(SOURCE_REV_STAMP);
     match parse_args() {
         Ok(Invocation::Abi) => {
             println!("{ABI_MARKER}");
@@ -223,11 +230,13 @@ fn run(args: Args) -> Result<(), String> {
                 radius_px: 7,
                 width_px: 2,
                 shape: "circle".to_string(),
+                ..Default::default()
             });
             overlays.labels.push(LabelSpec {
                 lat: site.lat_deg,
                 lon: site.lon_deg,
                 text: site.id.clone(),
+                ..Default::default()
             });
         }
     }

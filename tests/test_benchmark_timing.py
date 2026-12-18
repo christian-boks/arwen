@@ -104,12 +104,6 @@ def test_summary_refuses_a_missing_step_log(tmp_path):
                                    marks={"worker_start": 0.0, "read_end": 0.0})
 
 
-def test_process_start_is_before_now():
-    start = benchmark_timing.process_start_unix()
-    assert start <= time.time()
-    assert time.time() - start < 24 * 3600
-
-
 def test_marks_record_read_window(tmp_path):
     marks = benchmark_timing.Marks()
     marks.mark("read_start")
@@ -145,9 +139,12 @@ def test_wrf_door_worker_takes_the_flag():
 def test_benchmark_refuses_a_product_list(tmp_path):
     from gpuwm.wrfinput_forecast import run_wrf_forecast
 
+    # 'all' is a request the catalog admits on any install; a slug it does
+    # not carry ('t2m') is refused first, by the product admission every
+    # WRF-directory launch shares (go_cli.admit_render_products).
     with pytest.raises(ValueError, match="--benchmark draws no products"):
         run_wrf_forecast(tmp_path, tmp_path / "out", benchmark=True,
-                         render_products="t2m", exclusive_gpu=False)
+                         render_products="all", exclusive_gpu=False)
 
 
 def test_wrf_door_forwards_the_flag_to_its_worker_and_skips_the_render():

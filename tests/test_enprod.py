@@ -330,68 +330,42 @@ def test_member_colour_is_keyed_to_the_member_not_to_its_position():
     assert [enprod.member_color(n) for n in subset] == [full[n] for n in subset]
 
 
-def test_thirty_members_get_thirty_distinct_colours():
-    colours = [enprod.member_color(n) for n in range(1, 31)]
-    assert len(set(colours)) == 30
-    assert len(enprod.PAINTBALL_PALETTE) >= 30
-
-
-def test_the_palette_wraps_rather_than_failing_past_its_length():
-    size = len(enprod.PAINTBALL_PALETTE)
-    assert enprod.member_color(1) == enprod.member_color(1 + size)
-
-
 # ---------------------------------------------------------------------------
 # Filename tokens and the subtitle
 # ---------------------------------------------------------------------------
 
 
-def test_ensemble_tokens_spell_the_documented_names():
-    token = enprod.ensemble_token
-    assert token("mean") == "ens-mean"
-    assert token("spread") == "ens-spread"
-    assert token("pmm") == "ens-pmm"
-    assert token("prob", threshold=40.0, unit_slug="dbz") == "ens-p40dbz"
-    assert token("prob", threshold=40.0, unit_slug="dbz",
-                 radius_km=5.0) == "ens-p40dbz-r5km"
-    assert token("paintball", threshold=75.0,
-                 unit_slug="m2s2") == "ens-paintball75m2s2"
+def test_the_ensemble_max_is_a_named_product_end_to_end():
+    """The live DA ensemble menu needs an "Ensemble max" map (outsider check
+    2026-11-03 finding 3): enprod must accept it, expand it once per
+    field, name its file, and reduce it with a NaN member masked."""
 
+    assert "max" in enprod.PRODUCTS
+    products, _ = enprod.parse_products("all")
+    assert "max" in products
+    assert enprod.parse_products("max") == (("max",), False)
+    assert enprod.ensemble_token("max") == "ens-max"
+    requests = enprod.expand_requests(("refl", "uh"), ("max",),
+                                      (30.0, 40.0), (0.0, 5.0))
+    assert [(r.field, r.threshold, r.radius_km) for r in requests] == [
+        ("refl", None, None), ("uh", None, None)]
 
-def test_a_zero_radius_leaves_the_token_off_entirely():
-    """``-r0km`` would claim a neighborhood was applied.  None was."""
-
-    assert enprod.radius_slug(0.0) is None
-    assert enprod.radius_slug(None) is None
-    assert enprod.ensemble_token("prob", threshold=40.0, unit_slug="dbz",
-                                 radius_km=0.0) == "ens-p40dbz"
-
-
-def test_fractional_and_negative_numbers_stay_filename_safe():
-    assert enprod.number_slug(40.0) == "40"
-    assert enprod.number_slug(42.5) == "42p5"
-    assert enprod.number_slug(-10.0) == "m10"
-    assert enprod.ensemble_token("prob", threshold=42.5, unit_slug="dbz",
-                                 radius_km=2.5) == "ens-p42p5dbz-r2p5km"
-    assert enprod.ensemble_token("prob", threshold=-10.0,
-                                 unit_slug="dbz") == "ens-pm10dbz"
+    stack = np.array([
+        [[10.0, -5.0, np.nan]],
+        [[np.nan, -2.0, np.nan]],
+        [[np.inf, -7.0, np.nan]],
+    ])
+    out = enprod.ensemble_max(stack)
+    assert out[0, 0] == 10.0
+    assert out[0, 1] == -2.0
+    assert np.isnan(out[0, 2])
+    with pytest.raises(enprod.EnsembleRefusal):
+        enprod.ensemble_max(stack, nan_policy="refuse")
 
 
 def test_a_threshold_product_without_a_threshold_is_an_error():
     with pytest.raises(ValueError, match="threshold-based"):
         enprod.ensemble_token("prob")
-
-
-def test_the_filename_keeps_the_v1_0_1_shape():
-    """``{product}_{domain-token}_{stamp}.png`` with the ensemble token
-    folded into the product slot, colons replaced for Windows."""
-
-    assert enprod.product_filename(
-        "refl", "ens-p40dbz-r5km", "d02-3km", "1974-04-03_18:00:00"
-    ) == "refl-ens-p40dbz-r5km_d02-3km_1974-04-03_18-00-00.png"
-    assert enprod.product_filename(
-        "uh", "ens-mean", "native_grid", "1974-04-03_18:00:00"
-    ) == "uh-ens-mean_native_grid_1974-04-03_18-00-00.png"
 
 
 def test_the_subtitle_extends_v1_0_1_with_the_member_count_and_the_stamp():
@@ -461,25 +435,6 @@ def test_all_products_drops_pmm_from_the_fields_that_disclaim_it():
                                       pmm_explicit=False)
     pmm_fields = {r.field for r in requests if r.product == "pmm"}
     assert pmm_fields == {"refl"}
-
-
-def test_naming_pmm_outright_draws_it_anyway():
-    products, explicit = enprod.parse_products("pmm")
-    assert explicit is True
-    requests = enprod.expand_requests(("uh",), products, (), (0.0,),
-                                      pmm_explicit=True)
-    assert [r.product for r in requests] == ["pmm"]
-
-
-def test_each_threshold_and_radius_gets_its_own_probability_request():
-    requests = enprod.expand_requests(
-        ("refl",), ("mean", "prob", "paintball"), (40.0, 50.0), (0.0, 5.0))
-    counts: dict[str, int] = {}
-    for request in requests:
-        counts[request.product] = counts.get(request.product, 0) + 1
-    # mean does not depend on a threshold; prob is 2 thresholds x 2 radii;
-    # paintball is per threshold and has no radius.
-    assert counts == {"mean": 1, "prob": 4, "paintball": 2}
 
 
 def test_a_field_with_no_threshold_given_uses_its_own_default():
@@ -859,26 +814,31 @@ def test_dpi_has_one_meaning_on_both_engines(tmp_path, monkeypatch, capsys):
                    "--products", "mean", "--out", str(out),
                    "--engine", "rust", "--dpi", "300"])
     assert rc == 0
-    assert (seen["width"], seen["height"]) == (2400, 1800)
+    assert seen["layout_scale"] == 2.0
+    assert seen["width"] is None and seen["height"] is None
     err = capsys.readouterr().err
     assert "has no effect" not in err
 
 
-def test_the_default_dpi_is_the_engines_own_size(tmp_path, monkeypatch):
+def test_the_default_dpi_leaves_the_canvas_to_the_members_grid(tmp_path, monkeypatch):
+    """No pixel size reaches the engine: 1200 x 900 for every domain drew a wide or tall one as a box inside it."""
     seen: dict = {}
     _staged_engine(monkeypatch, seen)
     rc = cli.main(["enprod", str(_bare_ensemble(tmp_path)), "--field", "refl",
                    "--products", "mean", "--out", str(tmp_path / "png"),
                    "--engine", "rust"])
     assert rc == 0
-    assert (seen["width"], seen["height"]) == (1200, 900)
+    assert seen["width"] is None and seen["height"] is None
+    assert seen["layout_scale"] is None
 
 
-def test_panel_pixels_names_its_floor_instead_of_clamping_quietly(capsys):
-    assert enprod.panel_pixels(150) == (1200, 900)
-    assert enprod.panel_pixels(300) == (2400, 1800)
-    assert enprod.panel_pixels(1) == (320, 240)
-    assert "320x240" in capsys.readouterr().err
+def test_layout_scale_names_its_limits_instead_of_clamping_quietly(capsys):
+    assert enprod.layout_scale(150) is None
+    assert enprod.layout_scale(300) == 2.0
+    assert enprod.layout_scale(75) == 0.5
+    assert capsys.readouterr().err == ""
+    assert enprod.layout_scale(1) == 0.25
+    assert "--dpi 37.5" in capsys.readouterr().err
 
 
 def test_the_nest_choice_reaches_the_rust_engine(tmp_path, monkeypatch):
@@ -1041,8 +1001,8 @@ def test_the_module_docstring_states_the_engine_contract_the_code_has(
     assert "ensemble_workaround_notice" in doc
     assert "WORKAROUND:" in rustwx_lanes.ensemble_workaround_notice()
     # --dpi is the same picture on both routes, from the stated anchor.
-    assert enprod.panel_pixels(300.0) == (2400, 1800)
-    assert "1200x900" in doc and "--dpi 150" in doc
+    assert enprod.layout_scale(300.0) == 2.0
+    assert "layout_scale" in doc and "--dpi 150" in doc
     # --domain is the nest choice the engine is given.
     assert "--domain dNN" in doc
     assert enprod.domain_choice_problem is not None

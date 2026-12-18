@@ -15,13 +15,13 @@ two-moment through its persistent production binding, and 28 is
 aerosol-aware Thompson (``gpuwm.core.microphysics_aerosol`` and the eight
 ``kernels/thompson_aerosol_*.cu`` translation units; WRF
 Registry/Registry.EM_COMMON:3036).  mp=28 is a SIBLING of the mp=8 path,
-never a branch inside it: ``kernels/thompson.cu`` and
-``gpuwm.core.thompson`` are byte-frozen and gain nothing from this port,
-which is what makes the mp=8 non-regression a statement about bytes.
+never a branch inside its scheme kernel. Both adapters select the same
+dry-physics / moist-prognostic conversion when ``use_theta_m = 1``.
 
 The scheme inputs follow WRF ``moist_physics_prep_em``
-(dyn_em/module_big_step_utilities_em.F) with ``use_theta_m = 0`` (gpuwm's
-dry-theta prognostic): full potential temperature ``thb + thp``, DRY
+(dyn_em/module_big_step_utilities_em.F): full dry potential temperature
+``thb + thp`` at ``use_theta_m = 0``, or that sum divided by
+``1 + Rv/Rd * qv`` at ``use_theta_m = 1``; DRY
 density ``rho = 1/alt``, full-pressure Exner ``pii = (p/p0)^(Rd/cp)``, and
 half-level heights / layer depths from the full geopotential -- so
 ``apply`` must run with up-to-date EOS diagnostics (``dycore.step`` calls
@@ -30,7 +30,7 @@ theta (latent heating) and the active water mass/number moments in place;
 surface precipitation accumulates in persistent ``mp_*`` scratch slots
 (mm, matching WRF's RAINNC/SNOWNC/GRAUPELNC and per-call ``*NCV`` fields).
 
-h_diabatic (audit finding R7): each scheme adapter brackets its column
+h_diabatic: each scheme adapter brackets its column
 kernel with WRF's prep/finish pair.  :func:`save_pre_mp_theta` parks the
 pre-microphysics full theta in ``state.h_diabatic`` (moist_physics_prep_em,
 module_big_step_utilities_em.F:5503/:5523-5526) and
@@ -80,6 +80,8 @@ bitwise unchanged.
 """
 
 from __future__ import annotations
+from gpuwm.core.ad_seams import seam as _ad_seam
+from gpuwm.core.launch_observer import observed as _observed
 
 from dataclasses import dataclass
 import weakref
@@ -88,11 +90,13 @@ import cupy as cp
 import numpy as np
 
 from gpuwm.microphysics_schemes import scheme as _named_scheme
-from gpuwm.config import RunConfig
+from gpuwm.config import P3_MP_PHYSICS, RunConfig, is_p3
 from gpuwm.core import constants as c
 from gpuwm.core.kernels import get_kernel
+from gpuwm.core.mp_column_schemes import (SIX_MASS_TABLE_SCHEMES,
+                                         TABLE_SCHEMES)
 from gpuwm.core.state import DTYPE, DomainState
-from gpuwm.core.wdm6_constants import WDM6_NUMBER_SPECIES
+from gpuwm.core.wdm6_constants import WDM6_NUMBER_SPECIES, WDM_SCHEMES
 from gpuwm.physics_compat import thompson_table_root as _thompson_table_root
 
 _TPB = 64          # threads per block (one thread per column)
@@ -348,6 +352,15 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
             continue
         for slc in slices:
             put(arr, slc, None)
+    # P3 writes these diagnostics afresh on each call. WRF clips the
+    # microphysics tile (solve_em.F:3618-3639), so their specified strip
+    # stays at its allocated zero. No previous value needs a snapshot.
+    for slot in ("p3_vmi", "p3_di", "p3_rhopo",
+                 "p3_vmi2", "p3_di2", "p3_rhopo2"):
+        arr = state.existing_scratch(slot)
+        if arr is not None:
+            for slc in slices:
+                put(arr, slc, None)
     if state.h_diabatic is not None:
         for slc in slices:
             put(state.h_diabatic, slc, None)
@@ -404,21 +417,138 @@ def validate_surface_diagnostics(
         status, site="microphysics", describe=describe)
 
 
+def prepare_microphysics_exner(pressure, out):
+    """Rounded moist_physics_prep_em Exner, shared with the physics caller.
+
+    The array power moved the step's PII by one ULP on identical pressure
+    words. That error enters latent heating even when the column scheme
+    itself agrees exactly with its Fortran oracle.
+    """
+    from gpuwm.core.physics import _physics_exner
+    return _physics_exner(pressure, out=out)
+
+
+#: WRF v4.6.1 ``mp_gt_driver``'s negative-vapour fill
+#: (phys/module_mp_thompson.F:1436-1445), run once per column after the
+#: scheme, in the driver's own k loop (:1350), which writes qv(k) = qv1d(k)
+#: and then, where qv1d(k) < 0,
+#:     qv(k) = MAX(1.E-7, 0.5*(qv(k-1) + qv(k+1)))   for kts+1 < k < kte-2
+#:     qv(k) = 1.E-7                                 otherwise.
+#: qv(k-1) is the level the same loop just wrote (filled if it was
+#: negative); qv(k+1) is not written yet, so it is the driver's INPUT vapour.
+#: mp_thompson floors every level of a column it works on at 1.E-10 (:3974),
+#: so a negative qv1d is only ever found in a column it left at the
+#: no-microphysics exit (:2020), where qv1d is the input vapour unchanged:
+#: the post-scheme array therefore holds exactly the words the WRF loop reads
+#: and the fill needs no copy of the input.  A NaN is not < 0 and -0.0 is not
+#: < 0, so neither is filled.  The breakage this prevents: without it, a
+#: dry level the advection took a few 1e-13 below zero stayed negative in
+#: ArWen while wrf.exe set it to ~1e-3 (the mean of its neighbours), and the
+#: strict nested 9 km pair parted at step 2 (9 words, then every field by 1 h).
+_THOMPSON_VAPOUR_FILL_SOURCE = r"""
+extern "C" __global__ void thompson_negative_vapour_fill(
+    float* __restrict__ qv, const int nz, const long long ncol)
+{
+    const long long col = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= ncol) return;
+    for (int k = 0; k < nz; ++k) {
+        const unsigned int u = __float_as_uint(qv[(long long)k * ncol + col]);
+        // qv1d(k) .lt. 0.0: negative, not -0.0, not NaN (a bit test, so a
+        // flushing compiler cannot hide a subnormal negative).
+        if (u > 0x80000000u && u <= 0xff800000u) {
+            // 1-based k+1: kts+1 < k+1 < kte-2  <=>  1 < k < nz-3.
+            if (k > 1 && k < nz - 3) {
+                const float mean = __fmul_rn(0.5f, __fadd_rn(
+                    qv[(long long)(k - 1) * ncol + col],
+                    qv[(long long)(k + 1) * ncol + col]));
+                qv[(long long)k * ncol + col] = fmaxf(1.0e-7f, mean);
+            } else {
+                qv[(long long)k * ncol + col] = 1.0e-7f;
+            }
+        }
+    }
+}
+"""
+_thompson_vapour_fill_kernel = None
+
+
+def thompson_negative_vapour_fill(qv) -> None:
+    """WRF ``mp_gt_driver``'s negative-vapour fill on ``qv`` ``(nz, ny, nx)``,
+    in place (see ``_THOMPSON_VAPOUR_FILL_SOURCE``).  Call it after the
+    scheme's reflectivity and effective radii, which WRF computes from the
+    unfilled qv1d (:1456, :1466), and before moist_physics_finish, which
+    reads the filled vapour (use_theta_m = 1)."""
+    global _thompson_vapour_fill_kernel
+    import cupy
+    if not isinstance(qv, cupy.ndarray):
+        _thompson_negative_vapour_fill_host(qv)
+        return
+    if _thompson_vapour_fill_kernel is None:
+        # No compiler options: every operation is an explicit round-to-
+        # nearest intrinsic (nothing to contract), the negative test reads
+        # the bits, and the result is MAX(1.E-7, mean), so whether the
+        # compiler flushes subnormals cannot change a word: a subnormal mean
+        # loses to 1.E-7 either way, and beside a neighbour large enough to
+        # lift the mean above 1.E-7 a subnormal addend is far below its ULP.
+        from gpuwm.certify.kernel_manifest import record_module
+        from gpuwm.core.kernels import _compile_observed
+        module = cp.RawModule(code=_THOMPSON_VAPOUR_FILL_SOURCE, options=())
+        key = "gpuwm.core.microphysics:thompson_negative_vapour_fill"
+        _compile_observed(module, key)
+        record_module(key, source=_THOMPSON_VAPOUR_FILL_SOURCE, options=(), module=module)
+        _thompson_vapour_fill_kernel = module.get_function("thompson_negative_vapour_fill")
+    if qv.dtype != np.float32 or not qv.flags.c_contiguous or qv.ndim != 3:
+        raise ValueError("the vapour fill takes a C-contiguous float32 "
+                         "(nz, ny, nx) qv")
+    nz = int(qv.shape[0])
+    ncol = int(qv.shape[1]) * int(qv.shape[2])
+    threads = 128
+    _observed(_thompson_vapour_fill_kernel, "gpuwm.core.microphysics",
+              "thompson_negative_vapour_fill")(
+        ((ncol + threads - 1) // threads,), (threads,),
+        (qv, np.int32(nz), np.int64(ncol)))
+
+
+def _thompson_negative_vapour_fill_host(qv) -> None:
+    """The same loop on a host array (the launcher-recording gates run the
+    adapters on NumPy states): level by level, every column at once."""
+    if qv.dtype != np.float32 or qv.ndim != 3:
+        raise ValueError("the vapour fill takes a float32 (nz, ny, nx) qv")
+    nz = qv.shape[0]
+    q = qv.reshape(nz, -1)
+    for k in range(nz):
+        bits = q[k].view(np.uint32)
+        negative = (bits > np.uint32(0x80000000)) & (bits <= np.uint32(0xFF800000))
+        if not negative.any():
+            continue
+        if 1 < k < nz - 3:
+            mean = np.float32(0.5) * (q[k - 1][negative] + q[k + 1][negative])
+            q[k][negative] = np.maximum(np.float32(1.0e-7), mean)
+        else:
+            q[k][negative] = np.float32(1.0e-7)
+
+
 def save_pre_mp_theta(state: DomainState) -> None:
     """WRF ``moist_physics_prep_em``: park the pre-microphysics FULL theta
     in the h_diabatic array (module_big_step_utilities_em.F:5503 "use
     h_diabatic to temporarily save pre-microphysics full theta",
-    :5523-5526; ``use_theta_m = 0`` conversion ``th_phy = t_new + t0`` at
-    :5513-5521).  :func:`moist_physics_finish` consumes and overwrites it.
+    :5523-5526). The moist branch first divides the prognostic theta_m
+    by its vapour factor and saves pre-call qv.
+    :func:`moist_physics_finish` consumes and overwrites the saved theta.
     """
     thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
-    cp.add(thb, state.thp, out=state.h_diabatic)
+    if getattr(state, "use_theta_m", 0):
+        from gpuwm.core.theta_m_physics import save_vapour
+        state.h_diabatic[...] = state.total_theta()
+        save_vapour(state)
+    else:
+        cp.add(thb, state.thp, out=state.h_diabatic)
 
 
 def moist_physics_finish(state: DomainState, cfg: RunConfig, th_phy,
                          dt: float) -> None:
     """WRF ``moist_physics_finish_em`` (module_big_step_utilities_em.F:
-    5593-5784), ``use_theta_m = 0`` branch; float64 mirror
+    5593-5784), with either prognostic thermal variable; float64 mirror
     ``gpuwm.verify.npref.np_moist_physics_finish``.
 
     ``th_phy`` is the scheme's post-microphysics full theta;
@@ -431,8 +561,16 @@ def moist_physics_finish(state: DomainState, cfg: RunConfig, th_phy,
     ``h_diabatic = mpten/dt`` (:5745) that the NEXT step's RK loop feeds
     to the theta tendency.  With ``no_mp_heating = 1`` theta is left
     untouched (:5775) and ``h_diabatic = 0`` (:5776) -- the scheme's
-    moisture updates stand either way.
+    moisture updates stand either way. At ``use_theta_m = 1`` the native
+    vapour increment and moist heat factor also enter theta_m and its
+    heating rate; the implementation is in ``theta_m_physics``.
     """
+    from gpuwm.core.afwa_diagnostics import capture_microphysics_theta
+    capture_microphysics_theta(state,cfg,th_phy)
+    if getattr(state, "use_theta_m", 0):
+        from gpuwm.core.theta_m_physics import finish_microphysics
+        finish_microphysics(state, cfg, th_phy, dt)
+        return
     if cfg.no_mp_heating == 0:
         # WRF multiplies the REAL mp_tend_lim by the REAL dt (:5706-5707),
         # one float32 rounding of two float32 operands, as classic
@@ -451,6 +589,7 @@ def moist_physics_finish(state: DomainState, cfg: RunConfig, th_phy,
         state.h_diabatic[...] = 0.0                  # :5775-5776
 
 
+@_ad_seam('microphysics.launch_kessler')
 def launch_kessler(t, qv, qc, qr, rho, pii, z, dz8w, rainnc, rainncv,
                    dt: float) -> None:
     """Run the ``kessler_column`` kernel on device arrays (in place).
@@ -472,6 +611,7 @@ def launch_kessler(t, qv, qc, qr, rho, pii, z, dz8w, rainnc, rainncv,
           DTYPE(dt), np.int32(nz), np.int32(ny), np.int32(nx)))
 
 
+@_ad_seam('microphysics._apply_kessler')
 def _apply_kessler(state: DomainState, cfg: RunConfig, dt: float, *,
                     refl_10cm_due: bool = False) -> MicrophysicsDiagnostics:
     """Build the WRF prep fields from the state and run the column kernel."""
@@ -486,9 +626,10 @@ def _apply_kessler(state: DomainState, cfg: RunConfig, dt: float, *,
     dz8w = state.scratch((nz, ny, nx), "mp_dz8w")
     z8w = state.scratch((nz + 1, ny, nx), "mp_z8w")
 
-    th[...] = thb + state.thp
+    th[...] = (state.total_theta() if getattr(state, "use_theta_m", 0)
+               else thb + state.thp)
     rho[...] = 1.0 / state.alt                   # dry density 1/(al+alb)
-    pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
+    prepare_microphysics_exner(state.p, pii)
     z8w[...] = (phb + state.php) / DTYPE(c.G)
     zh[...] = 0.5 * (z8w[:nz] + z8w[1:])
     dz8w[...] = z8w[1:] - z8w[:nz]
@@ -511,7 +652,21 @@ def _apply_kessler(state: DomainState, cfg: RunConfig, dt: float, *,
     return MicrophysicsDiagnostics(rainnc=rainnc, rainncv=rainncv, sr=sr)
 
 
-def _apply_thompson(
+def _apply_thompson(state: DomainState, cfg: RunConfig, dt: float, *,
+                    refl_10cm_due: bool = False) -> MicrophysicsDiagnostics:
+    """Keep the qualified default adapter; use the scalar port in strict mode."""
+    from gpuwm.wrf_exact import ENABLED
+    adapter = _apply_thompson_strict if ENABLED else _apply_thompson_default
+    from gpuwm.core import thompson_f32, thompson_fast_pow
+    if thompson_f32.enabled() or thompson_fast_pow.enabled():
+        # GPUWM_THOMPSON_F32=1 / GPUWM_THOMPSON_FAST_POW=1 (experimental,
+        # opt-in): the default adapter's launches take the binary32 and/or
+        # algebraic-power unit; thompson.py itself is unchanged.
+        thompson_f32.install_launch_router()
+    return adapter(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+
+
+def _apply_thompson_default(
         state: DomainState, cfg: RunConfig, dt: float, *,
         refl_10cm_due: bool = False) -> MicrophysicsDiagnostics:
     """Forecast adapter for the WRF-ordered classic Thompson path.
@@ -528,6 +683,9 @@ def _apply_thompson(
     from gpuwm.thompson_generations import CLASSIC_GENERATIONS
     generation = CLASSIC_GENERATIONS[getattr(cfg,"thompson_version","wrf_461")]
     if generation.backend == "column":
+        from gpuwm.core.thompson_smooth_entry import refuse_in_strict_mode
+        refuse_in_strict_mode("the WRF 4.4 generation runs the generated "
+                              "column kernels (thompson_column)")
         from gpuwm.core.thompson_column import apply_generated
         return apply_generated(state,cfg,dt,refl_10cm_due=refl_10cm_due)
     table_root = _thompson_table_root()
@@ -636,12 +794,17 @@ def _apply_thompson(
     # read before its mass or number is written, and the zero is a +0.0,
     # as WRF writes.
     micro_columns = state.scratch(surface_shape, "mp_thompson_micro_columns")
+    moist_theta = bool(getattr(state, "use_theta_m", 0))
+    if moist_theta:
+        from gpuwm.core.theta_m_physics import save_vapour
+        save_vapour(state)
     launch_adapter_prepare(
         state.thb, state.thp, state.phb, state.php,
         th, pii, temperature, dz, state.h_diabatic,
         state.qc, state.qi, state.ni, state.qr, state.nr, state.qs,
         state.qg, frozen_reference_temperature, graupel_melt_marker,
-        graupelncv, micro_columns)
+        graupelncv, micro_columns,
+        **({"qv": state.qv} if moist_theta else {}))
     # On the rewritten entry state (launch_adapter_entry): the private
     # graupel number, and WRF's column exit (:1646, :1827-1990, :2020): a
     # column whose entry condensate is all at or below R1 and which is
@@ -710,10 +873,24 @@ def _apply_thompson(
     # through microphysics_driver; Thompson copies w(i,k,j) directly into
     # w1d(k).  gpuwm's matching kts:kte view is the lower full-level slice,
     # not a mass-level average (the upper extra interface is outside kte).
+    # Correct mode, finding WB1 (RunConfig.thompson_cloud_surface_booking,
+    # gpuwm/core/thompson_cloud_booking.py): the cloud water this fallout
+    # takes out of the column is booked in CLOUDNC instead of vanishing.
+    # Exact mode (the key off) issues exactly the launcher sequence above
+    # and below, nothing more.
+    book_cloud = getattr(cfg, "thompson_cloud_surface_booking", False) is True
+    if book_cloud:
+        from gpuwm.core.thompson_cloud_booking import (book_settled_cloud,
+                                                       cloud_column_water)
+        cloud_before = cloud_column_water(
+            state.qc, temperature, state.p, state.qv, dz)
     launch_cloud_sedimentation(
         state.qc, temperature, state.p, state.qv, state.w[:-1], dz, dt,
         reference_density=frozen_reference_density,
         rain_active_columns=rainncv, cloud_active_columns=snowncv)
+    if book_cloud:
+        book_settled_cloud(state, cfg, cloud_before, state.qc, temperature,
+                           state.p, state.qv, dz)
     launch_ice_sedimentation(
         state.qi, state.ni, temperature, state.p, state.qv, dz,
         rainnc, rainncv, snownc, snowncv, dt,
@@ -763,10 +940,65 @@ def _apply_thompson(
         temperature, state.p, state.qv, state.qc,
         state.qi, state.ni, state.qs,
         state.effc, state.effi, state.effs)
+    # mp_gt_driver's negative-vapour fill (:1436-1445), after the
+    # reflectivity and effective radii, which read the unfilled qv1d.
+    thompson_negative_vapour_fill(state.qv)
     # Theta from temperature, moist_physics_finish and SR in one launch.
     launch_adapter_finish(
         temperature, pii, th, state.thp, state.h_diabatic,
-        rainncv, snowncv, graupelncv, sr, cfg, dt)
+        rainncv, snowncv, graupelncv, sr, cfg, dt,
+        **({"state": state} if moist_theta else {}))
+    from gpuwm.core.afwa_diagnostics import capture_microphysics_theta
+    capture_microphysics_theta(state,cfg,th)
+    return MicrophysicsDiagnostics(
+        rainnc=rainnc, rainncv=rainncv, sr=sr,
+        snownc=snownc, snowncv=snowncv,
+        graupelnc=graupelnc, graupelncv=graupelncv)
+
+
+
+def _apply_thompson_strict(
+        state: DomainState, cfg: RunConfig, dt: float, *,
+        refl_10cm_due: bool = False) -> MicrophysicsDiagnostics:
+    """Forecast adapter for classic Thompson (mp_physics=8).
+
+    Runs ``gpuwm.core.thompson_classic``, the literal transcription of WRF
+    v4.6.1 ``mp_gt_driver``/``mp_thompson`` for the classic scheme: WRF's
+    tendency structure (sources, condensation, evaporation and
+    sedimentation accumulate float tendencies; the terminal apply writes
+    the state once), every expression in gfortran's order and precision,
+    glibc's libm, no fused multiply-add, and the constants WRF's own
+    thompson_init computes.  Word for word against WRF's Fortran on the
+    committed real-column fixture (tools/thompson_real_column_parity/
+    mp8_wrf_ulp.py, tests/test_thompson_classic_wrf461.py).
+
+    The table root resolves to the packaged directory unless
+    GPUWM_THOMPSON_TABLE_ROOT overrides it, and
+    ``load_classic_device_tables`` byte-validates every asset before GPU
+    setup -- a wrong or missing root fails closed.
+    """
+    from gpuwm.core.thompson_smooth_entry import refuse_in_strict_mode
+    refuse_in_strict_mode()
+    from gpuwm.thompson_generations import CLASSIC_GENERATIONS
+    generation = CLASSIC_GENERATIONS[getattr(cfg,"thompson_version","wrf_461")]
+    if generation.backend == "column":
+        from gpuwm.core.thompson_column import apply_generated
+        return apply_generated(state,cfg,dt,refl_10cm_due=refl_10cm_due)
+    table_root = _thompson_table_root()
+    required = ("qc", "qi", "ni", "qs", "qg", "qr", "nr")
+    missing = [name for name in required
+               if getattr(state, name, None) is None]
+    if missing:
+        raise ValueError(
+            "Thompson mp=8 state lacks " + ", ".join(missing))
+
+    from gpuwm.core.thompson_classic import apply_classic
+    from gpuwm.core.thompson_runtime import load_classic_device_tables
+
+    table_owner = load_classic_device_tables(table_root)
+    (rainnc, rainncv, snownc, snowncv, graupelnc, graupelncv,
+     sr) = apply_classic(state, cfg, dt, table_owner,
+                         refl_10cm_due=refl_10cm_due)
     return MicrophysicsDiagnostics(
         rainnc=rainnc, rainncv=rainncv, sr=sr,
         snownc=snownc, snowncv=snowncv,
@@ -843,13 +1075,315 @@ def normalize_spec_zone_ring_after_restore(state: DomainState,
             state.h_diabatic[slc] = 0
 
 
+# ---------------------------------------------------------------------------
+# Single-moment column schemes admitted by table row
+# ---------------------------------------------------------------------------
+
+from gpuwm.core.column_schemes import COLUMN_SCHEMES, ColumnSchemeRow
+
+_COLUMN_WORDS: dict = {}
+
+
+def _column_words(row: ColumnSchemeRow, which: str):
+    """A row's init or radar words, uploaded once per device."""
+    key = (row.mp_physics, which, cp.cuda.runtime.getDevice())
+    words = _COLUMN_WORDS.get(key)
+    if words is None:
+        if which == "init":
+            words = cp.asarray(row.init_words())
+        else:
+            f32, f64 = row.radar_words()
+            words = (cp.asarray(f32), cp.asarray(f64))
+        _COLUMN_WORDS[key] = words
+    return words
+
+
+def column_scheme_kernel(row: ColumnSchemeRow, func: str, nz: int,
+                         conservative_surface: bool = False):
+    """``func`` from the row's unit, compiled at its level tier for ``nz``.
+
+    ``conservative_surface`` is correct-mode finding WB5 (the row's
+    ``conservative_surface_key``): the unit compiled with the row's
+    ``conservative_surface_define``.  False compiles exactly the unit this
+    function compiled before the key existed (the matched WRF arithmetic).
+    """
+    from gpuwm.core.kernels import get_kernel_unflushed
+    tier = row.level_tier(nz)
+    defines = () if tier == row.shallow_tier else ((row.tier_define, tier),)
+    if conservative_surface:
+        if not row.conservative_surface_define:
+            raise ValueError(f"{row.label} has no conservative surface arm")
+        defines = defines + ((row.conservative_surface_define, 1),)
+    return get_kernel_unflushed(row.unit, func, defines)
+
+
+def _check_column_fields(label, fields: dict, shape) -> None:
+    for name, value in fields.items():
+        if value.shape != shape:
+            raise ValueError(f"{label} {name} must have shape {shape}, "
+                             f"got {value.shape}")
+        if value.dtype != DTYPE:
+            raise TypeError(f"{label} {name} must be float32, got {value.dtype}")
+        if not value.flags.c_contiguous:
+            raise ValueError(f"{label} {name} must be C-contiguous")
+
+
+def launch_column_scheme(row: ColumnSchemeRow, theta, species, den, p, pii,
+                         dz, surface, effc, effi, effs, dt: float, *,
+                         conservative_surface: bool = False) -> None:
+    """One call of a table-row scheme over contiguous FP32 ``(nz,ny,nx)``.
+
+    ``species`` and ``surface`` are sequences in the row's order.
+    ``conservative_surface``: correct-mode finding WB5 (see
+    :func:`column_scheme_kernel`).
+    """
+    if not isinstance(conservative_surface, bool):
+        raise TypeError("conservative_surface must be a bool, got "
+                        f"{conservative_surface!r}")
+    shape = theta.shape
+    if len(shape) != 3:
+        raise ValueError(f"{row.label} fields must be 3-D, got {shape}")
+    nz, ny, nx = shape
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"dt must be finite and positive, got {dt}")
+    if len(species) != len(row.species) or len(surface) != len(row.surface):
+        raise ValueError(f"{row.label} takes species {row.species} and "
+                         f"surface {row.surface}")
+    _check_column_fields(row.label, {
+        "theta": theta, **dict(zip(row.species, species)), "den": den,
+        "p": p, "pii": pii, "dz": dz, "effc": effc, "effi": effi,
+        "effs": effs}, shape)
+    _check_column_fields(row.label, dict(zip(row.surface, surface)), (ny, nx))
+    ncol = ny * nx
+    kernel = column_scheme_kernel(row, row.column_entry, nz,
+                                  conservative_surface)
+    kernel(((ncol + _TPB - 1) // _TPB,), (_TPB,),
+           (theta, *species, den, p, pii, dz, *surface, effc, effi, effs,
+            _column_words(row, "init"), DTYPE(dt),
+            np.int32(nz), np.int32(ny), np.int32(nx)))
+
+
+def launch_column_refl(row: ColumnSchemeRow, refl_species, t, p, refl) -> None:
+    """The row's own REFL_10CM (dBZ, floored at -35 as WRF's wrapper does)."""
+    shape = t.shape
+    nz, ny, nx = shape
+    _check_column_fields(row.label, {
+        **dict(zip(row.refl_species, refl_species)), "t": t, "p": p,
+        "refl": refl}, shape)
+    f32, f64 = _column_words(row, "radar")
+    ncol = ny * nx
+    kernel = column_scheme_kernel(row, row.refl_entry, nz)
+    kernel(((ncol + _TPB - 1) // _TPB,), (_TPB,),
+           (*refl_species, t, p, f32, f64, refl,
+            np.int32(nz), np.int32(ny), np.int32(nx)))
+
+
+def _apply_column_scheme(state: DomainState, cfg: RunConfig, dt: float,
+                         row: ColumnSchemeRow, *, refl_10cm_due: bool
+                         ) -> MicrophysicsDiagnostics:
+    """Prepare WRF's driver fields, run the row's scheme, finish heating."""
+    nz, ny, nx = state.p.shape
+    required = tuple(row.species) + ("effc", "effi", "effs")
+    missing = [n for n in required if getattr(state, n, None) is None]
+    if missing:
+        raise ValueError(f"mp_physics={row.mp_physics} state lacks "
+                         f"{row.label} fields: " + ", ".join(missing))
+    thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
+    phb = state.phb if state.phb.ndim == 3 else state.phb[:, None, None]
+    theta = state.scratch((nz, ny, nx), "mpcol_theta")
+    rho = state.scratch((nz, ny, nx), "mpcol_rho")
+    pii = state.scratch((nz, ny, nx), "mpcol_pii")
+    dz = state.scratch((nz, ny, nx), "mpcol_dz")
+    z8w = state.scratch((nz + 1, ny, nx), "mpcol_z8w")
+    theta[...] = (state.total_theta() if getattr(state, "use_theta_m", 0)
+               else thb + state.thp)
+    rho[...] = 1.0 / state.alt
+    pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
+    z8w[...] = (phb + state.php) / DTYPE(c.G)
+    dz[...] = z8w[1:] - z8w[:-1]
+    surface = [state.scratch((ny, nx), name) for name in row.surface]
+    save_pre_mp_theta(state)
+    launch_column_scheme(
+        row, theta, [getattr(state, n) for n in row.species], rho, state.p,
+        pii, dz, surface, state.effc, state.effi, state.effs, dt,
+        conservative_surface=bool(row.conservative_surface_key) and bool(
+            getattr(cfg, row.conservative_surface_key, False)))
+    if refl_10cm_due:
+        from gpuwm.core.refl import stash_refl_10cm
+        refl_t = state.scratch((nz, ny, nx), "refl_t")
+        refl_t[...] = theta * pii
+        refl = state.scratch((nz, ny, nx), "refl_10cm")
+        launch_column_refl(row, [getattr(state, n) for n in row.refl_species],
+                           refl_t, state.p, refl)
+        stash_refl_10cm(state, refl)
+    moist_physics_finish(state, cfg, theta, dt)
+    rainnc, rainncv, snownc, snowncv, sr = surface
+    return MicrophysicsDiagnostics(rainnc=rainnc, rainncv=rainncv, sr=sr,
+                                   snownc=snownc, snowncv=snowncv)
+def _wsm_family_selectors() -> frozenset[int]:
+    from gpuwm.core.wsm_family import family_selectors
+    return family_selectors()
+def _column_kernel_selectors() -> tuple[int, ...]:
+    """Selectors the registry admits through the column-kernel door."""
+    from gpuwm.core.column_microphysics import column_kernel_selectors
+    return column_kernel_selectors()
+
+
+def _apply_registered_column(state, cfg, dt: float, contract, *, refl_10cm_due,
+                             prepare=None):
+    """Run a native column using registry roles and the WRF preparation bracket."""
+    import importlib
+    from gpuwm.core import constants as c
+    shape = state.p.shape
+    nz, ny, nx = shape
+    th = state.scratch(shape, "mp_th")
+    dz = state.scratch(shape, "mp_dz8w")
+    z = state.scratch((nz+1, ny, nx), "mp_z8w")
+    if prepare is None:
+        thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
+        phb = state.phb if state.phb.ndim == 3 else state.phb[:, None, None]
+        th[...] = (state.total_theta() if getattr(state, "use_theta_m", 0)
+                   else thb + state.thp)
+        z[...] = (phb + state.php) / DTYPE(c.G)
+        dz[...] = z[1:] - z[:-1]
+    else:
+        prepare(th, z, dz)
+    fields = {role:getattr(state, name) for role,name in contract["fields"].items()}
+    fields.update(p=state.p, dz=dz, th=th)
+    diag = {role:state.scratch(shape, slot) for role,slot in contract["diagnostics"].items()}
+    scratch = {role:state.scratch(shape, slot) for role,slot in contract["scratch"].items()}
+    surf = {role:state.scratch((ny,nx), slot) for role,slot in contract["surfaces"].items()}
+    surf["sr"][...] = 0.0  # Driver placeholder; WRF ISHMAEL does not compute SR.
+    if prepare is None:
+        save_pre_mp_theta(state)
+    else:
+        cp.copyto(state.h_diabatic, th)
+        if getattr(state, "use_theta_m", 0):
+            from gpuwm.core.theta_m_physics import save_vapour
+            save_vapour(state)
+    getattr(importlib.import_module(contract["module"]), contract["function"])(fields, diag, surf, scratch, dt=dt)
+    scale = DTYPE(1e6 if contract["radius_units"] == "metres" else 1)
+    state.effc[...] = diag["effc"] * scale
+    state.effi[...] = diag["effi"] * scale
+    if refl_10cm_due:
+        from gpuwm.core.refl import stash_refl_10cm
+        stash_refl_10cm(state, diag["dbz"])
+    moist_physics_finish(state, cfg, th, dt)
+    return MicrophysicsDiagnostics(rainnc=surf["rainnc"],rainncv=surf["rainncv"],sr=surf["sr"],
+                                   snownc=surf["snownc"],snowncv=surf["snowncv"])
+
+
+def _apply_column_kernel(state, cfg, dt, binding, *, refl_10cm_due):
+    """WRF prep/finish around a registry-bound device column kernel."""
+    import importlib
+    module = importlib.import_module(binding['module'])
+    nz, ny, nx = state.p.shape
+    shape = (nz, ny, nx)
+    from gpuwm.physics_vertical_contract import outside_vertical_bounds
+    bounds = tuple(binding['vertical_bounds'])
+    if outside_vertical_bounds(nz, bounds):
+        raise ValueError(f"mp_physics={cfg.mp_physics} needs nz within {bounds}; "
+                         "the column geometry and sedimentation need these levels")
+    if state.physics is None or 'xland' not in state.physics.fields:
+        raise ValueError(f"mp_physics={cfg.mp_physics} needs the surface XLAND "
+                         "mask to choose its cloud-droplet effective radius")
+    xland = state.physics.fields['xland']
+    thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
+    phb = state.phb if state.phb.ndim == 3 else state.phb[:, None, None]
+    theta = state.scratch(shape, 'mp_column_theta')
+    rho = state.scratch(shape, 'mp_column_rho')
+    pii = state.scratch(shape, 'mp_column_pii')
+    z8w = state.scratch((nz + 1, ny, nx), 'mp_column_z8w')
+    z = state.scratch(shape, 'mp_column_z')
+    dz = state.scratch(shape, 'mp_column_dz')
+    # Every intermediate has a priced scratch slot. Keep operation order
+    # while writing directly into it, including the broadcast base fields.
+    # Native column physics consumes dry theta. The prognostic sum is
+    # moist theta when selected; passing it through would apply the moist
+    # factor again in moist_physics_finish on every step.
+    if getattr(state, "use_theta_m", 0):
+        theta[...] = state.total_theta()
+    else:
+        cp.add(thb, state.thp, out=theta)
+    cp.divide(DTYPE(1.0), state.alt, out=rho)
+    cp.divide(state.p, DTYPE(c.P0), out=pii)
+    cp.power(pii, DTYPE(c.RCP), out=pii)
+    cp.add(phb, state.php, out=z8w)
+    cp.divide(z8w, DTYPE(c.G), out=z8w)
+    cp.add(z8w[:-1], z8w[1:], out=z)
+    cp.multiply(DTYPE(0.5), z, out=z)
+    cp.subtract(z8w[1:], z8w[:-1], out=dz)
+    surface = {name: state.scratch((ny, nx), slot)
+               for name, slot in binding['surface_slots'].items()}
+    arguments = {name: getattr(state, attr)
+                 for name, attr in binding['species'].items()}
+    arguments.update({name: [getattr(state, attr) for attr in attrs]
+                      for name, attrs in binding['groups'].items()})
+    arguments.update(surface)
+    arguments.update(th=theta, rho=rho, pii=pii, p=state.p, z=z,
+                     dz8w=dz, w=state.w, ht=state.ht, xland=xland,
+                     refl_10cm=state.scratch(shape, 'refl_10cm'),
+                     vt=state.scratch(shape, 'mp_column_vt'),
+                     err=state.scratch((1,), 'mp_column_error'),
+                     dt=dt, dx=cfg.dx,
+                     itimestep=int(state.physics.microphysics_updates) + 1,
+                     refl_due=refl_10cm_due)
+    save_pre_mp_theta(state)
+    getattr(module, binding['launcher'])(**arguments)
+    if refl_10cm_due:
+        from gpuwm.core.refl import stash_refl_10cm
+        stash_refl_10cm(state, arguments['refl_10cm'])
+    for target, source in binding.get('radiation_radii', {}).items():
+        getattr(state, target)[...] = getattr(state, source)
+    for target, sources in binding.get('sum_outputs', {}).items():
+        value = getattr(state, target)
+        cp.copyto(value, getattr(state, sources[0]))
+        for source in sources[1:]:
+            cp.add(value, getattr(state, source), out=value)
+    moist_physics_finish(state, cfg, theta, dt)
+    return MicrophysicsDiagnostics(**surface)
+
 def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
                      refl_10cm_due: bool) -> MicrophysicsDiagnostics:
     """Scheme dispatch exactly as before the ring guard existed."""
+    from gpuwm.physics_registry import column_microphysics_binding
+    binding = column_microphysics_binding(cfg.mp_physics)
+    if binding is not None:
+        return _apply_column_kernel(state, cfg, dt, binding,
+                                    refl_10cm_due=refl_10cm_due)
+    if cfg.mp_physics == 40:
+        from gpuwm.core.morrison_aero import apply
+        return apply(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    row = COLUMN_SCHEMES.get(int(cfg.mp_physics))
+    if row is not None:
+        return _apply_column_scheme(state, cfg, dt, row,
+                                    refl_10cm_due=refl_10cm_due)
+    from gpuwm.physics_registry import consumer_row_for_selector
+    contract = consumer_row_for_selector("microphysics", "native_column", cfg.mp_physics)
+    if contract:
+        return _apply_registered_column(state, cfg, dt, contract, refl_10cm_due=refl_10cm_due)
     if cfg.mp_physics == 1:
         return _apply_kessler(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
-    elif cfg.mp_physics == 6:
+    elif cfg.mp_physics == 2:
+        from gpuwm.core import lin
+        return lin.apply(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics in (5, 15):
+        # Ferrier-Aligo.  Lazy import for the Morrison reason: mp=5 compiles
+        # its own CUDA translation unit and reads its own lookup table,
+        # which no other scheme's run may pay for.
+        from gpuwm.core.fer_hires import apply as apply_fer_hires
+        return apply_fer_hires(
+            state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics == 3:
+        # WSM3.  Lazy import for the Morrison reason: mp=3 compiles its own
+        # CUDA translation unit, which no other scheme's run may build.
+        from gpuwm.core.wsm3 import apply as apply_wsm3
+        return apply_wsm3(
+            state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics in (6, 106):
+        # The WSM6 family module: 106 (WSM6R) is its second row
+        # (gpuwm.core.wsm6.WSM6_FAMILY), with its own kernels/wsm6r.cu.
         from gpuwm.core.wsm6 import apply as apply_wsm6
         return apply_wsm6(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
@@ -863,9 +1397,8 @@ def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
         from gpuwm.core.milbrandt2 import apply as apply_milbrandt2
         return apply_milbrandt2(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
-    elif cfg.mp_physics == 16:
-        # Lazy import for the Morrison reason: mp=16 compiles its own CUDA
-        # translation unit, which a WSM6 or Kessler run must never build.
+    elif cfg.mp_physics in WDM_SCHEMES:
+        # Lazy import: only the selected WDM translation unit is compiled.
         from gpuwm.core.wdm6 import apply as apply_wdm6
         return apply_wdm6(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
@@ -874,7 +1407,13 @@ def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
         from gpuwm.core.morrison import apply as apply_morrison
         return apply_morrison(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
-    elif cfg.mp_physics == 28:
+    elif cfg.mp_physics == 27:
+        from gpuwm.core.udm import apply as apply_udm
+        return apply_udm(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics == 29:
+        from gpuwm.core.rcon import apply as apply_rcon
+        return apply_rcon(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics in THOMPSON_AEROSOL_FAMILY:
         # Thompson aerosol-aware.  A SIBLING adapter, not a branch inside
         # _apply_thompson: port-era isolation is recorded in
         # tests/test_mp8_frozen.py. Those historical receipts are not a
@@ -885,9 +1424,26 @@ def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
         from gpuwm.core.microphysics_aerosol import _apply_thompson_aerosol
         return _apply_thompson_aerosol(
             state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics == 56:
+        # NTU multi-moment.  Lazy import: only an mp=56 run compiles
+        # kernels/ntu.cu.
+        from gpuwm.core.ntu import apply as apply_ntu
+        return apply_ntu(state, cfg, dt, refl_10cm_due=refl_10cm_due)
     elif cfg.mp_physics == 30:
         from gpuwm.core.fast_sbm_runtime import apply as apply_fast_sbm
         return apply_fast_sbm(state,cfg,dt,refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics in _column_kernel_selectors():
+        # A table-admitted column scheme: its registry ``column_kernel``
+        # row names the kernel, species, state fields and surface slots,
+        # and one launcher serves every such row (no adapter module).
+        from gpuwm.core.column_microphysics import apply as apply_column
+        return apply_column(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics == 95:
+        # Eta Ferrier.  Lazy import for the Morrison reason: mp=95 compiles
+        # its own translation unit (kernels/etanew.cu) and reads the
+        # ETAMPNEW table, which no other scheme's run should pay for.
+        from gpuwm.core.etanew import apply as apply_etanew
+        return apply_etanew(state, cfg, dt, refl_10cm_due=refl_10cm_due)
     elif _named_scheme(cfg.mp_physics) is not None:
         # A NAMED scheme (gpuwm.microphysics_schemes): its adapter module is
         # gpuwm.core.<name>, imported lazily so no other run compiles it.
@@ -895,16 +1451,32 @@ def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
         adapter = importlib.import_module(
             "gpuwm.core." + _named_scheme(cfg.mp_physics).name)
         return adapter.apply(state, cfg, dt, refl_10cm_due=refl_10cm_due)
-    elif cfg.mp_physics == 50:
-        # P3 one-category.  Lazy import for the reason the Morrison and
+    elif cfg.mp_physics in _wsm_family_selectors():
+        # A WSM-family row (gpuwm/data/wsm_family/schemes.json), run by
+        # the one table-driven runner; lazy for the Morrison reason.
+        from gpuwm.core.wsm_family import apply as apply_wsm_family
+        return apply_wsm_family(
+            state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif is_p3(cfg.mp_physics):
+        # P3 one-category, specified (50) or predicted (51) Nc.  Lazy import for the reason the Morrison and
         # aerosol arms use one, plus a P3-specific one: importing this
         # module does not read the 1.6 MiB lookup table, but the adapter's
         # first call does, and a Kessler or WSM6 run must never pay that.
         from gpuwm.core.p3 import apply as apply_p3
         return apply_p3(state, cfg, dt, refl_10cm_due=refl_10cm_due)
+    elif cfg.mp_physics in TABLE_SCHEMES:
+        # Table-admitted column schemes (mp=97 Goddard GCE, ...): one arm
+        # for every row of gpuwm.core.mp_column_schemes.MP_COLUMN_SCHEMES,
+        # which carries the unit, species, switches and tables per scheme.
+        from gpuwm.core.mp_column_schemes import apply as apply_table
+        return apply_table(state, cfg, dt, refl_10cm_due=refl_10cm_due)
     else:
         # Branch-local imports avoid the microphysics -> nssl2_runtime ->
         # microphysics partial-initialization cycle.
+        from gpuwm.core.nssl2_contract import resolve_nssl2_mode_for_config
+        if not resolve_nssl2_mode_for_config(cfg).two_moment:
+            from gpuwm.core.nssl1 import apply as apply_nssl1
+            return apply_nssl1(state,cfg,dt,refl_10cm_due=refl_10cm_due)
         from gpuwm.core.nssl2_default_hooks import NSSL2ProductionBinding
         from gpuwm.core.nssl2_production_coordinator import (
             NSSL2ProductionConfigurationError,
@@ -937,6 +1509,70 @@ def _dispatch_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
             validate_values=False,
             binding=binding,
         )
+
+
+#: WRF's start-of-domain CCN fill, one row per scheme that carries WRF's
+#: ``scalar:qnn`` (Registry.EM_COMMON:3031 WDM6, :3054 nssl_ccn_opt):
+#: (state field, rule).  The fill value is :func:`_ccn_start_value`.
+#:
+#: * ``"if_unset"`` is ``dyn_em/start_em.F:1750-1772`` (v4.6.1).  Every start
+#:   of a domain whose scalars carry QNN takes ``grid%ccn_conc`` everywhere
+#:   when the field's interior maximum is below 1.0 ("initialization of ccn
+#:   not already done").  For NSSL, ``ccn_conc = nssl_cccn/1.225`` with the
+#:   Registry defaults ``nssl_cccn = 0.5e9`` and ``nssl_ccn_is_ccna = 0``
+#:   (Registry.EM_COMMON:2408, :2422): the FP32 word is
+#:   ``NSSL2_BACKGROUND_CCN_PER_KG``.
+#: * ``"always"`` is ``phys/module_mp_wdm6.F:219-227``: WDM6 overwrites its
+#:   whole CCN window with ``ccn0`` (the namelist ``ccn_conc``) at
+#:   ``itimestep == 1``, whatever the start held. WDM5 (:216-224) and
+#:   WDM7 (:253-261) perform the same fill in their native modules.
+#:
+#: Allocation already seeds both values (``gpuwm/core/state.py``), but the
+#: native WRF-file door then loads the file's QNCCN over them, and real.exe
+#: writes that field as zeros.  Before this row existed an NSSL forecast
+#: started from a real.exe file ran with no CCN at all: no droplet
+#: activation, no cloud water where WRF condenses (the coverage-suite
+#: matched run of 2026-10-07: QNCCN 0 against WRF's 4.08e8 on every word at
+#: step 0, and 0.95 K of missing latent heating after one 60 s step).
+_CCN_START_FILL = {
+    14: ("nn", "always"),
+    16: ("nn", "always"),
+    26: ("nn", "always"),
+    27: ("nn", "always"),
+    18: ("qnn", "if_unset"),
+}
+
+
+def _ccn_start_value(cfg: RunConfig) -> float:
+    if int(cfg.mp_physics) in WDM_SCHEMES or int(cfg.mp_physics) == 27:
+        return float(cfg.wdm6_ccn_conc)
+    from gpuwm.core.microphysics_transition import NSSL2_BACKGROUND_CCN_PER_KG
+    return float(NSSL2_BACKGROUND_CCN_PER_KG)
+
+
+def ccn_start_fill(state: DomainState, cfg: RunConfig) -> dict[str, object]:
+    """WRF's start-of-domain CCN fill (see ``_CCN_START_FILL``).
+
+    Returns ``{}`` when the scheme carries no CCN scalar or when the fill
+    changes no word; otherwise a receipt naming the field, the rule, the
+    FP32 value written and the maximum the field held before.
+    """
+    row = _CCN_START_FILL.get(int(cfg.mp_physics))
+    if row is None:
+        return {}
+    name, rule = row
+    field = getattr(state, name, None)
+    if field is None:
+        return {}
+    value = DTYPE(_ccn_start_value(cfg))
+    prior_max = float(cp.max(field))
+    if rule == "if_unset" and prior_max >= 1.0:
+        return {}
+    if rule == "always" and bool(cp.all(field == value)):
+        return {}
+    field[...] = value
+    return {"field": name, "rule": rule, "value": float(value),
+            "prior_max": prior_max}
 
 
 def microphysics_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
@@ -979,15 +1615,38 @@ def microphysics_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
     overwrite an advected, activated and scavenged aerosol field with the
     synthetic profile every step while leaving every bound intact.
     """
+    ccn = ccn_start_fill(state, cfg)
+    receipt = {"ccn_start_fill": ccn} if ccn else {}
+    from gpuwm.core.madwrf_runtime import initialize as initialize_madwrf
+    return {**receipt, **initialize_madwrf(state, cfg), **_scheme_init(state, cfg)}
+
+
+def _scheme_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
+    """The scheme-specific half of :func:`microphysics_init`."""
+    if cfg.mp_physics == 56:
+        # NTU_INIT (module_mp_ntu.F:255-314): AERO_CONST, then the
+        # scheme's own aerosol climatology.  WRF skips INIT_AEROSOL on a
+        # restart; gpuwm's resume order is initialize_physics ->
+        # restore_restart, so the checkpointed aerosol overwrites this
+        # fill, and a nest is refilled exactly as WRF's phy_init does.
+        from gpuwm.core.ntu import init_state
+        return init_state(state, cfg, restart=False)
+    if cfg.mp_physics == 95:
+        # WRF mp_init's CASE (ETAMPNEW) calls ETANEWinit
+        # (module_physics_init.F:4490-4498): the saturation tables, the
+        # growth-rate table and the restart vector, filled here once unless
+        # a restored checkpoint already carries them.
+        from gpuwm.core.etanew import initialize_state
+        return initialize_state(state, cfg)
     named = _named_scheme(cfg.mp_physics)
-    if named is not None and named.aerosol_aware:
+    if named is not None and named.aerosol_species:
         # A named aerosol-aware scheme takes the same once-per-domain
         # synthetic CCN/IN profile mp=28 takes when the analysis carries no
         # aerosol (the named first-call init is inert when the host passes
         # aerosol arrays, so the host must seed them).
         from gpuwm.core.microphysics_aerosol import aerosol_profile_fill
-        return {"aerosol_profile": aerosol_profile_fill(state)}
-    if cfg.mp_physics != 28:
+        return {"aerosol_profile": aerosol_profile_fill(state, cfg)}
+    if cfg.mp_physics not in THOMPSON_AEROSOL_FAMILY:
         # Kessler/WSM6/Thompson/Morrison/NSSL have no domain-construction
         # step in gpuwm: their tables are loaded lazily at first launch and
         # their state is initialized by gpuwm/core/state.py.  Returning an
@@ -995,15 +1654,24 @@ def microphysics_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
         # unconditional line in the init path.
         return {}
     from gpuwm.core.microphysics_aerosol import thompson_aerosol_init_fill
-    return {"thompson_aerosol_profile": thompson_aerosol_init_fill(state, cfg)}
+    from gpuwm.core.thompson_aerosol_launch import hail_aware_scope
+    hail = THOMPSON_AEROSOL_FAMILY[cfg.mp_physics].hail_aware
+    with hail_aware_scope(hail):
+        receipt = {"thompson_aerosol_profile": thompson_aerosol_init_fill(state, cfg)}
+        if hail:
+            from gpuwm.core.thompson_aerosol_state import stash_hail_size
+            stash_hail_size(state)
+    return receipt
 
 
+@_ad_seam('microphysics.apply')
 def apply(state: DomainState, cfg: RunConfig, dt: float, *,
           refl_10cm_due: bool = False) -> MicrophysicsDiagnostics | None:
     """Apply the configured microphysics to ``state`` over ``dt`` seconds.
 
     ``cfg.mp_physics = 0`` returns immediately (bitwise no-op); ``1`` runs
-    Kessler, ``6`` runs WSM6, ``8`` runs classic Thompson, ``10`` runs
+    Kessler, ``2`` runs Purdue Lin, ``3`` runs WSM3, ``4`` runs WSM5 (column row),
+    ``5`` runs Ferrier-Aligo, ``6`` runs WSM6, ``8`` runs classic Thompson, ``10`` runs
     Morrison two-moment, ``18`` runs NSSL two-moment, and ``28`` runs
     aerosol-aware Thompson (all require moisture); anything else raises.
     ``refl_10cm_due`` is gpuwm's history-step
@@ -1040,6 +1708,18 @@ def apply(state: DomainState, cfg: RunConfig, dt: float, *,
     parm/conus/hrrr_wrfpre.nl:108-109), which WRF applies to the
     microphysics increment before the radar select (:5968-5969).
     """
+    if cfg.sf_surf_irr_scheme == 3:
+        if state.physics is None:
+            raise ValueError('sprinkler irrigation requires its static-field physics driver')
+        dz = state.scratch(state.thp.shape, 'irrigation_dz')
+        z8w = state.scratch(state.php.shape, 'irrigation_z8w')
+        phb = state.phb if state.phb.ndim == 3 else state.phb[:, None, None]
+        z8w[...] = (phb + state.php) / DTYPE(c.G)
+        dz[...] = z8w[1:] - z8w[:-1]
+        rho = state.scratch(state.thp.shape, 'irrigation_rho')
+        cp.divide(DTYPE(1.0), state.alt, out=rho)
+        state.physics.apply_irrigation(cfg, dt, rho=rho[0], dz=dz[0],
+                                       qr=state.qr[0], ring=_ring_guard_width(cfg))
     forcing = getattr(state, "radar_tten_forcing", None)
     if forcing is None:
         return _apply_scheme(state, cfg, dt, refl_10cm_due=refl_10cm_due)
@@ -1061,23 +1741,209 @@ def _ring_guard_width(cfg: RunConfig) -> int:
     return max(int(cfg.spec_zone), 0)
 
 
+#: Two-moment rain schemes whose rain number a cumulus scheme's feedback
+#: does not supply: Milbrandt-Yau (9), UDM (27) and every Thompson lineage
+#: (classic 8, aerosol-aware 28, RCON 29, hail-aware 38, TEMPO 900).  Fed
+#: 5e-8 kg/kg/s for 30 minutes with no number, 9, 27, 38 and 900 drew 41,
+#: 45, 28 and 28 dBZ from under 0.03 g/kg of rain, and under 0 dBZ with it.
+#: Morrison (10) seeds its own inside the scheme (gpuwm.core.morrison's
+#: kernel, WRF module_mp_morr_two_moment.F:1332-1343), so it is not listed;
+#: P3 and ISHMAEL take theirs from gpuwm.core.fed_numbers.
+CUMULUS_RAIN_NUMBER_SCHEMES = frozenset({8, 9, 27, 28, 29, 38, 900})
+
+#: Cells per slab of :func:`seed_cumulus_rain_number`: its few float32
+#: temporaries stay near 8 MB each on any grid.
+_SEED_SLAB_CELLS = 2_000_000
+
+
+def seed_cumulus_rain_number(state: DomainState, cfg: RunConfig,
+                             dt: float) -> bool:
+    """Give the rain a cumulus scheme feeds two-moment Thompson its number.
+
+    THE DEFECT.  Kain-Fritsch feeds precipitation back to the grid as rain
+    MASS, ``RQRCUTEN`` (all of a shallow cloud's: ``fbfrc = 1``,
+    module_cu_kfeta.F), and nothing for the rain number.  Classic and
+    aerosol-aware Thompson carry a prognostic rain number, and given a mass
+    with no number ``mp_thompson`` clamps the mean volume diameter at
+    2.5 mm, so a few mg/kg of shallow-cumulus drizzle became 2.5 mm drops
+    and 20-30 dBZ of composite reflectivity.  WOOF Mexico City, 29 Oct 12Z
+    (GFS; 6.75 km parent with Kain-Fritsch, 2.25 km nest without):
+    13 percent of the parent read >= 20 dBZ from layers 0-1.2 km deep
+    holding 4-10 mg/kg of rain and no ice; the relaxation zone's shallow
+    convection drew straight 20-30 dBZ strips along the parent's edges; and
+    the nest took the parent's drizzle at its boundary every parent step,
+    a frame of 20-25 dBZ strips and trace rain around an interior that had
+    none.  WRF v4.6.1 does the same with Thompson.  Its Morrison does not,
+    because it seeds a number for the cumulus rain it is handed.
+
+    THE RULE.  Before the scheme runs, the step's fed rain ``RQRCUTEN*dt``
+    gets the number Thompson's own cold start gives rain that has a mass
+    and no number, ``make_RainNumber`` (dyn_em/module_initialize_real.F
+    :9144-9175, :func:`gpuwm.core.thompson_entry.make_rain_number`: an
+    exponential at the Marshall-Palmer intercept, 8e6 m-4, rising to 8e8
+    between 0 and -2 C), per step as Morrison seeds per step, wherever the
+    rate is at least 1e-10 kg/kg/s (Morrison's threshold).  Its closed
+    form is ``N0**0.75 * (q / (pi rho_w rho**3))**0.25`` per kg, Morrison's
+    own expression with Thompson's intercept.  Mass, heat and every other
+    field are untouched.  Off under GPUWM_WRF_EXACT, so proof runs keep
+    WRF's own behaviour.
+    """
+    if (int(getattr(cfg, "mp_physics", 0)) not in CUMULUS_RAIN_NUMBER_SCHEMES
+            or not getattr(cfg, "cu_physics", 0)):
+        return False
+    from gpuwm.wrf_exact import ENABLED
+    if ENABLED:
+        return False
+    rates = getattr(getattr(state, "physics", None), "cu_rates", None)
+    rqr = None if rates is None else rates.get("rqrcuten")
+    nr = getattr(state, "nr", None)
+    if rqr is None or nr is None:
+        return False
+    if rqr.shape != nr.shape:
+        raise ValueError(
+            f"the cumulus rain rate {rqr.shape} does not cover the rain "
+            f"number {nr.shape}; seeding it would number the wrong cells")
+    nz, ny, nx = nr.shape
+    slab = max(1, _SEED_SLAB_CELLS // max(1, ny * nx))
+    # (rqr dt / (pi rho_w))**0.25 * 8**0.75 * 10**(0.75 clip(279.15-T, 6, 8))
+    # * rho**-0.75, with rho = p / (R_d T): make_RainNumber(q rho, T) / rho.
+    mass_scale = DTYPE(float(dt) / (np.pi * 1000.0))
+    log_ten = DTYPE(0.75 * np.log(10.0))
+    eight = DTYPE(8.0 ** 0.75)
+    for k0 in range(0, nz, slab):
+        k = slice(k0, min(nz, k0 + slab))
+        thb = (state.thb[k] if state.thb.ndim == 3
+               else state.thb[k, None, None])
+        p = state.p[k]
+        temp = cp.power(p * DTYPE(1.0 / c.P0), DTYPE(c.RCP))
+        thermal = state.thp[k] + thb
+        if getattr(state, "use_theta_m", 0):
+            thermal /= DTYPE(1.0) + DTYPE(c.RVOVRD) * state.qv[k]
+        temp *= thermal
+        number = DTYPE(279.15) - temp
+        cp.clip(number, DTYPE(6.0), DTYPE(8.0), out=number)
+        number *= log_ten
+        cp.exp(number, out=number)
+        rho = p / temp
+        rho *= DTYPE(1.0 / c.RD)
+        cp.power(rho, DTYPE(-0.75), out=rho)
+        number *= rho
+        fed = rqr[k] * mass_scale
+        cp.maximum(fed, DTYPE(0.0), out=fed)
+        cp.power(fed, DTYPE(0.25), out=fed)
+        number *= fed
+        number *= eight
+        number *= rqr[k] >= DTYPE(1.0e-10)
+        nr[k] += number
+    return True
+
+
+#: Schemes that keep the 5 um number they give cloud ice that arrives with none: TEMPO (900).  Thompson
+#: (8, 28) sizes such ice at 5 um for the call's own process rates too, and the same two 3 km cases ran
+#: with and without :func:`renumber_transported_ice` to the same cloud ice (within 2 percent), so it
+#: keeps WRF's entry.
+TRANSPORTED_ICE_NUMBER_SCHEMES = frozenset({900})
+
+
+def _transported_ice_number_kernel():
+    """make_IceNumber where ``qi > R1`` and ``ni * rho <= R2``, every other ``ni`` untouched (built on first
+    use, for the reason :func:`_mp_zero_out_kernel` gives)."""
+    kernel = _MP_ZERO_OUT_KERNELS.get("transported_ice_number")
+    if kernel is None:
+        kernel = cp.ElementwiseKernel(
+            "float32 qi, float32 ni0, float32 p, float32 thp, float32 thb, float32 qv, raw float32 retab, "
+            "bool theta_m, float32 rvovrd, float32 p0, float32 rcp, float32 rd",
+            "float32 ni", """
+            ni = ni0;
+            if (qi > 1.0e-12f) {
+              float theta = thp + thb;
+              if (theta_m) theta /= 1.0f + rvovrd * qv;
+              const float temp = theta * powf(p / p0, rcp);
+              const float rho = 0.622f * p / (rd * temp * (fmaxf(qv, 1.0e-10f) + 0.622f));
+              if (ni0 * rho <= 1.0e-6f) {
+                // make_IceNumber (module_initialize_real.F:9044-9114): retab is the ice effective radius in um
+                int row = (int)(temp - 179.0f);
+                row = row < 1 ? 1 : (row > 94 ? 94 : row);
+                const float corr = temp - truncf(temp);
+                const float reice = retab[row - 1] * (1.0f - corr) + retab[row] * corr;
+                const double lambda = (double)(3.0f / (2.0f * reice * 1.0e-6f));
+                ni = (float)((double)qi * lambda * lambda * lambda / (3.1415926536 * 890.0));
+              }
+            }""", "gpuwm_transported_ice_number")
+        _MP_ZERO_OUT_KERNELS["transported_ice_number"] = kernel
+    return kernel
+
+
+def renumber_transported_ice(state: DomainState, cfg: RunConfig) -> bool:
+    """Give cloud ice whose number the transport cut to zero the number of its mass and temperature.
+
+    THE DEFECT.  The positive-definite transport (WRF's ``moist_adv_opt = 1``) holds the ice number at
+    exactly zero where the fifth-order fluxes undershoot beside a strong gradient, and leaves the ice mass
+    of the same cell.  TEMPO sizes ice that arrives with no number at 5 um (``lami = cie(2)/5.E-6``, at most
+    4999e3 per m3) and hands that number back: a cell that held 2.5e3 crystals per kg left the next call
+    with 6.5e6.  Such a spike makes the next step undershoot in its
+    neighbours, they take 5 um ice in turn, and the cloud fills with it.  Measured on the 3.0.16 release
+    (E1 1294b517d3, fast numerics, RTX 5090, 3 km 192 x 160 x 49, HRRR start 2025-12-10 14Z, Ohio Valley,
+    TEMPO): the domain's cloud-ice path went from 0.0024 to 0.220 kg m-2 and its crystal count from 5.5e7
+    to 5.5e9 per m2 in 30 minutes, and the winter stratus lost 79 percent of its liquid (0.111 to
+    0.023 kg m-2); the same columns run without transport keep both through the same 120 calls, in this
+    port and in TEMPO v3.2.5's own Fortran, bit for bit alike.
+
+    THE RULE.  Before TEMPO runs, a cell with more ice mass than the scheme's floor (R1 = 1e-12 kg/kg)
+    and a number at or below its number floor (R2 = 1e-6 per m3) takes ``make_IceNumber``
+    (dyn_em/module_initialize_real.F, :func:`gpuwm.core.thompson_entry.make_ice_number`), the number WRF's
+    own cold start gives ice that has a mass and no number: the crystal size then comes from the
+    temperature (about 70 um at -50 C, 325 um at -10 C).  Mass, heat and every cell that kept a number are
+    untouched.  It is the in-run half of correct-mode finding HN1 and follows its key
+    (``hydrometeor_handover_numbers``): off with ``physics.mode = "exact"``.  It holds in fast numerics at
+    ArWen's own doors (:func:`gpuwm.core.thompson_closed.default_fix_holds`): off under strict numerics,
+    GPUWM_WRF_EXACT and the regional adjoint's tape, and in a program that imports the engine's physics
+    directly (gpuwm-hex, whose transport is monotonic).
+    """
+    if int(getattr(cfg, "mp_physics", 0) or 0) not in TRANSPORTED_ICE_NUMBER_SCHEMES:
+        return False
+    ni = getattr(state, "ni", None)
+    if ni is None or getattr(state, "qi", None) is None:
+        return False
+    from gpuwm.core.thompson_closed import default_fix_holds
+    from gpuwm.ingest.handover_numbers import closure_active
+    if not default_fix_holds() or not closure_active(cfg):
+        return False
+    table = _MP_ZERO_OUT_KERNELS.get("ice_retab")
+    if table is None:
+        from gpuwm.core.thompson_entry import ICE_RETAB
+        table = _MP_ZERO_OUT_KERNELS["ice_retab"] = cp.asarray(ICE_RETAB, dtype=cp.float32)
+    thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
+    _transported_ice_number_kernel()(state.qi, ni, state.p, state.thp, thb, state.qv, table,
+                                     bool(getattr(state, "use_theta_m", 0)), DTYPE(c.RVOVRD), DTYPE(c.P0),
+                                     DTYPE(c.RCP), DTYPE(c.RD), ni)
+    return True
+
+
 def _apply_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
                   refl_10cm_due: bool = False
                   ) -> MicrophysicsDiagnostics | None:
     """:func:`apply` without the optional radar forcing: the validation,
     the specified-zone ring guard and the scheme dispatch."""
+    if cfg.mp_physics == 96:
+        if cfg.mp_zero_out:
+            microphysics_zero_out(state, cfg)
+        return None
     if cfg.mp_physics == 0:
         if refl_10cm_due:
             raise ValueError("REFL_10CM is due without active microphysics")
         return None
-    if (cfg.mp_physics not in (1, 6, 8, 9, 10, 16, 18, 28, 30, 50)
-            and _named_scheme(cfg.mp_physics) is None):
+    if (cfg.mp_physics not in (1, 2, 3, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 55, 56, 95, 97, 106)
+            and not is_p3(cfg.mp_physics)
+            and _named_scheme(cfg.mp_physics) is None
+            and int(cfg.mp_physics) not in COLUMN_SCHEMES):
         raise ValueError(f"unknown mp_physics={cfg.mp_physics} "
-                         "(0 = none, 1 = Kessler, 6 = WSM6, "
+                         "(0 = none, 1 = Kessler, 2 = Purdue Lin, 3 = WSM3, 4 = WSM5, "
+                         "5 = Ferrier-Aligo, 6 = WSM6, "
                          "8 = Thompson, 9 = Milbrandt-Yau, "
                          "10 = Morrison, 16 = WDM6, "
-                         "18 = NSSL, 28 = Thompson aerosol-aware, "
-                         "50 = P3 one-category)")
+                         "14 = WDM5, 26 = WDM7, 18 = NSSL, 24 = WSM7, 28 = Thompson aerosol-aware, "
+                         "50 = P3 one-category, 51 = P3 predicted Nc, 52 = P3 two-category, 53 = P3 three-moment ice, 97 = Goddard GCE, 95 = Eta Ferrier, 106 = WSM6R)")
     if state.qv is None:
         raise ValueError(f"mp_physics={cfg.mp_physics} requires "
                          "cfg.moist=True: the state "
@@ -1095,7 +1961,13 @@ def _apply_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
         from gpuwm.core.nssl2_runtime import pin_absent_nssl2_fields
         pin_absent_nssl2_fields(state, resolve_nssl2_mode_for_config(cfg))
     slices = _ring_guard_slices(state, cfg)
+    # Mass alone from a convection scheme, a start or a boundary gets its
+    # number before P3 or ISHMAEL sizes it at the largest particle they hold.
+    from gpuwm.core.fed_numbers import number_unnumbered_mass
     if slices is None:
+        seed_cumulus_rain_number(state, cfg, dt)
+        number_unnumbered_mass(state, cfg, dt)
+        renumber_transported_ice(state, cfg)
         result = _dispatch_scheme(state, cfg, dt, refl_10cm_due=refl_10cm_due)
     else:
         saved, captured_slots = _capture_spec_zone_ring(state, slices)
@@ -1104,11 +1976,23 @@ def _apply_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
             # raise (e.g. the reflectivity handoff refusing a missing
             # driver or an unconsumed stash, refl.py stash_refl_10cm) would
             # otherwise leave ring columns mutated that WRF never
-            # dispatches at all.
+            # dispatches at all.  The seeded rain number is inside the
+            # guard, so the ring keeps the number WRF's clipped tiles keep.
+            seed_cumulus_rain_number(state, cfg, dt)
+            number_unnumbered_mass(state, cfg, dt)
+            renumber_transported_ice(state, cfg)
             result = _dispatch_scheme(state, cfg, dt,
                                       refl_10cm_due=refl_10cm_due)
         finally:
             _restore_spec_zone_ring(state, slices, saved, captured_slots)
+            from gpuwm.core.afwa_diagnostics import restore_theta_ring
+            restore_theta_ring(state,cfg,slices)
+    if getattr(cfg, "dyn_lightning_option", 0):
+        # module_microphysics_driver.F (v4.8.0): calc_lpi_new, calc_dyn_pe and
+        # calcstroke run inside the driver after the scheme, so before
+        # solve_em's microphysics_zero_out.
+        from gpuwm.core.dyn_lightning import update_dyn_lightning
+        update_dyn_lightning(state, cfg, dt)
     if getattr(cfg, "mp_zero_out", 0):
         microphysics_zero_out(state, cfg)
     return result
@@ -1124,10 +2008,25 @@ def _apply_scheme(state: DomainState, cfg: RunConfig, dt: float, *,
 #: entry.
 WRF_FIRST_SCALAR_SPECIES: dict[int, str] = {
     30: "ff1i01",
-    8: "ni", 10: "ni", 28: "ni", 50: "ni",   # qni
+    8: "ni", 10: "ni", 28: "ni", 29: "ni", 38: "ni", 50: "ni", 52: "ni",
+    51: "nc", 53: "nc",
+    55: "nr",  # WRF first scalar for ISHMAEL.
+    15: "qrimef",                            # Registry.EM_COMMON:3020
     9: "nc",                                 # qnc (milbrandt2mom)
+    14: "nn",                                # qnn (wdm5scheme)
     16: "nn",                                # qnn (wdm6scheme)
+    26: "nn",                                # qnn (wdm7scheme)
+    27: "nn",                                # qnn (UDM, WRF 4.7.1 :3040)
     18: "qndrop",                            # qndrop (v4.6.1 nssl2mconc)
+    95: "qt",                                # qt (etampnew, :3045)
+    # gpuwm's TEMPO id (WRF v4.7+ selector 88).  WRF 4.8.0's tempo,
+    # tempo_aerosol and tempo_hail packages (Registry.EM_COMMON:3094,
+    # :3117-3118) register qni, qnr, qnc, qnwfa, qnifa, qng and qvolg; the
+    # scalar array follows DECLARATION order, where qni (:526) precedes
+    # qnr (:536), qng (:538) and qnc (:544), and qndrop (:524) is not
+    # registered by TEMPO.  Named breakage: without the row mp_zero_out_all
+    # = 1 (the HRRR/RAP namelists' setting) refused every TEMPO run.
+    900: "ni",
 }
 
 _MP_ZERO_OUT_KERNELS: dict[str, object] = {}
@@ -1145,6 +2044,17 @@ def _mp_zero_out_kernel(name: str):
             kernel = cp.ElementwiseKernel(
                 "", "float32 x", "if (x < 0.0f) x = 0.0f;",
                 "gpuwm_mp_floor_zero")
+        elif name == "floor_zero_wrf":
+            # WRF's MAX(moist, 0.) as gfortran 13.3 -O2 compiles it in
+            # module_microphysics_zero_out.F (both _outb ring loops and the
+            # _outa vapour floor): maxss with the field word as destination,
+            # so the result is x > 0 ? x : 0, and -0.0 (or NaN) leaves as
+            # +0.0.  The comparison form above keeps -0.0: on the 21 May 2024
+            # 500x400x49 case the north ring row then carries -0.0 where WRF
+            # writes +0.0 from step 2 on (QICE, QSNOW, QRAIN, QNRAIN, ...).
+            kernel = cp.ElementwiseKernel(
+                "", "float32 x", "x = (x > 0.0f) ? x : 0.0f;",
+                "gpuwm_mp_floor_zero_wrf")
         else:
             kernel = cp.ElementwiseKernel(
                 "float32 t", "float32 x", "if (x < t) x = 0.0f;",
@@ -1173,22 +2083,37 @@ def microphysics_zero_out(state: DomainState, cfg: RunConfig) -> None:
     (v4.6.1's 1). Active chemical rows declare their chem or tracer group
     in the species table. Each group starts at Registry index 2 after
     dummy index 1, and compares that index with P_QV = 2. Applied after the
-    fused moist_physics_finish, which reads theta only, so the order
-    against it does not change a prognostic value.
+    dry-theta fused moist_physics_finish, whose result is independent
+    of this ordering. The moist-theta finish also runs this operation
+    before forming its vapour increment; this final pass is idempotent.
     """
     mode = int(cfg.mp_zero_out)
-    if mode == 0 or state.qv is None:
+    if mode == 0 or (state.qv is None and getattr(state, "qke_adv", None) is None):
         return
     from gpuwm.core.moist import WRF_MOIST_ARRAY_SPECIES, moist_species
     from gpuwm.core.dycore import _boundary_forced
     names = moist_species(state)
     moist = [name for name in names if name in WRF_MOIST_ARRAY_SPECIES]
-    arrays = [(moist, "qv")]
+    arrays = [(moist, "qv")] if moist else []
     if int(cfg.mp_zero_out_all):
         scalars = [name for name in names
                    if name not in WRF_MOIST_ARRAY_SPECIES]
-        if scalars:
+        from gpuwm.core.moist import pbl_scalar_species
+        pbl_scalars = set(pbl_scalar_species(state))
+        if scalars and not set(scalars) - pbl_scalars:
+            # Only PBL-registered scalars (EEPS's PEK_ADV/PEP_ADV): WRF's
+            # Registry declares them after every microphysics scalar
+            # (Registry.EM_COMMON:1053 against :521-541), so with a scheme
+            # that registers none the first of them opens the scalar array
+            # and takes vapour's rule; WRF zeroes the whole scalar array
+            # (solve_em.F:4017-4023, :4058-4064).
+            arrays.append((scalars, scalars[0]))
+        elif scalars:
             first = WRF_FIRST_SCALAR_SPECIES.get(int(cfg.mp_physics))
+            if scalars == ["qke_adv"]:
+                # MYNN may provide the only Registry scalar member when
+                # the microphysics package has no number tracers.
+                first = "qke_adv"
             if first not in scalars:
                 raise ValueError(
                     f"mp_zero_out_all = 1 under mp_physics = "
@@ -1209,6 +2134,10 @@ def microphysics_zero_out(state: DomainState, cfg: RunConfig) -> None:
                     arrays.append((members, members[0]))
     thresh = np.float32(cfg.mp_zero_out_thresh)
     sz = int(cfg.spec_zone) if _boundary_forced(cfg) else 0
+    # Strict: WRF's MAX(x, 0.) words, signed zero included.  The default
+    # keeps its comparison form, byte for byte as before.
+    from gpuwm.wrf_exact import ENABLED as exact
+    floor = "floor_zero_wrf" if exact else "floor_zero"
     for species, first in arrays:
         for name in species:
             field = getattr(state, name, None)
@@ -1218,11 +2147,13 @@ def microphysics_zero_out(state: DomainState, cfg: RunConfig) -> None:
             # microphysics_zero_outb: the outermost ring.
             for ring in (field[:, 0, :], field[:, ny - 1, :],
                          field[:, :, 0], field[:, :, nx - 1]):
-                _mp_zero_out_kernel("floor_zero")(ring)
+                _mp_zero_out_kernel(floor)(ring)
             # microphysics_zero_outa: the interior inside spec_zone.
             inner = field[:, sz:ny - sz, sz:nx - sz]
             if name == first:
                 if mode == 2:
-                    _mp_zero_out_kernel("floor_zero")(inner)
+                    _mp_zero_out_kernel(floor)(inner)
             else:
                 _mp_zero_out_kernel("zero_below")(thresh, inner)
+
+from gpuwm.config import THOMPSON_AEROSOL_FAMILY

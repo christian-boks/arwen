@@ -95,21 +95,21 @@ fn weather_product_mapping_covers_ecape_and_severe_aliases() {
     );
 }
 
-#[test]
-fn render_png_emits_valid_nonempty_image() {
-    let request = MapRenderRequest {
-        field: sample_field("sbecape"),
+fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRenderRequest {
+    MapRenderRequest {
+        field: sample_field(product),
         rgba_grid: None,
         product_metadata: None,
         width: 320,
         height: 240,
         scale: ColorScale::Weather(crate::weather::WeatherPreset::Cape),
         background: Color::WHITE,
-        colorbar: true,
-        title: Some("SBECAPE".into()),
-        subtitle_left: Some("HRRR 2026-04-14 20Z F00".into()),
-        subtitle_center: Some("rustwx-render".into()),
-        subtitle_right: Some("rustwx-render".into()),
+        colorbar,
+        title: Some(title.into()),
+        subtitle_left: None,
+        subtitle_center: None,
+        subtitle_right: None,
+        legend_crop_step: None,
         cbar_tick_step: Some(500.0),
         render_density: RenderDensity::default(),
         legend: LegendControls::default(),
@@ -129,12 +129,24 @@ fn render_png_emits_valid_nonempty_image() {
         projected_place_labels: Vec::new(),
         projected_points: Vec::new(),
         projected_lines: Vec::new(),
+        contour_fills: Vec::new(),
         contours: Vec::new(),
         wind_barbs: Vec::new(),
         wind_streamlines: Vec::new(),
         semantics: None,
-    };
+        empty_note: None,
+        line_key: Vec::new(),
+        member_plan: None,
+        fill_title: None,
+    }
+}
 
+#[test]
+fn render_png_emits_valid_nonempty_image() {
+    let mut request = sample_canvas_request("sbecape", "SBECAPE", true);
+    request.subtitle_left = Some("HRRR 2026-04-14 20Z F00".into());
+    request.subtitle_center = Some("rustwx-render".into());
+    request.subtitle_right = Some("rustwx-render".into());
     let png = render_png(&request).unwrap();
     assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
 
@@ -142,7 +154,8 @@ fn render_png_emits_valid_nonempty_image() {
         .unwrap()
         .to_rgba8();
     assert_eq!(image.width(), 320);
-    assert_eq!(image.height(), 240);
+    // A source label the 320 px header would cut is laid out whole on rows of its own, and the canvas grows by them.
+    assert!(image.height() >= 240);
 
     let non_white = image
         .pixels()
@@ -166,44 +179,7 @@ fn save_png_writes_file() {
 
 #[test]
 fn render_image_emits_rgba_canvas_without_png_decode_in_callers() {
-    let request = MapRenderRequest {
-        field: sample_field("mucape"),
-        rgba_grid: None,
-        product_metadata: None,
-        width: 320,
-        height: 240,
-        scale: ColorScale::Weather(crate::weather::WeatherPreset::Cape),
-        background: Color::WHITE,
-        colorbar: false,
-        title: Some("MUCAPE".into()),
-        subtitle_left: None,
-        subtitle_center: None,
-        subtitle_right: None,
-        cbar_tick_step: Some(500.0),
-        render_density: RenderDensity::default(),
-        legend: LegendControls::default(),
-        chrome_scale: ChromeScale::default(),
-        supersample_factor: 1,
-        supersample_sharpen: true,
-        visual_mode: ProductVisualMode::FilledMeteorology,
-        raster_sample_mode: RasterSampleMode::default(),
-        domain_frame: None,
-        projected_domain: None,
-        projected_polygons: Vec::new(),
-        projected_data_polygons: Vec::new(),
-        mesh_cells: None,
-        inverse_raster_projection: None,
-        resolved_projection: None,
-        geographic_bounds: None,
-        projected_place_labels: Vec::new(),
-        projected_points: Vec::new(),
-        projected_lines: Vec::new(),
-        contours: Vec::new(),
-        wind_barbs: Vec::new(),
-        wind_streamlines: Vec::new(),
-        semantics: None,
-    };
-
+    let request = sample_canvas_request("mucape", "MUCAPE", false);
     let image = render_image(&request).unwrap();
     assert_eq!(image.width(), 320);
     assert_eq!(image.height(), 240);
@@ -213,6 +189,47 @@ fn render_image_emits_rgba_canvas_without_png_decode_in_callers() {
         .filter(|px| px.0 != [255, 255, 255, 255])
         .count();
     assert!(non_white > 1000, "image should contain rendered content");
+}
+
+#[test]
+fn a_contour_fill_shades_only_where_its_field_reaches_the_first_band() {
+    let base = sample_canvas_request("mucape", "MUCAPE", false);
+    let plain = render_image(&base).unwrap();
+    let fill = |values: Vec<f32>| ContourFillLayer {
+        data: values,
+        levels: vec![75.0, 150.0],
+        colors: vec![Color::rgba(0, 0, 0, 89), Color::rgba(0, 0, 0, 128)],
+    };
+    let cells = base.field.values.len();
+
+    // Nothing at or above the first band: the picture is byte-identical.
+    let mut below = base.clone();
+    below.contour_fills = vec![fill(vec![10.0; cells])];
+    assert_eq!(render_image(&below).unwrap().as_raw(), plain.as_raw());
+
+    // Everywhere above it: map pixels darken, none brighten, chrome is untouched.
+    let mut above = base.clone();
+    above.contour_fills = vec![fill(vec![200.0; cells])];
+    let shaded = render_image(&above).unwrap();
+    let mut darker = 0usize;
+    for (a, b) in plain.pixels().zip(shaded.pixels()) {
+        let (sum_a, sum_b) = (a.0[..3].iter().map(|&v| v as u32).sum::<u32>(),
+                              b.0[..3].iter().map(|&v| v as u32).sum::<u32>());
+        assert!(sum_b <= sum_a, "a black fill never brightens a pixel");
+        darker += usize::from(sum_b < sum_a);
+    }
+    assert!(darker > 1000, "the fill should shade the map ({darker} pixels darker)");
+
+    // A malformed layer (colour count differs from the thresholds) draws nothing.
+    let mut malformed = base.clone();
+    malformed.contour_fills = vec![ContourFillLayer { colors: vec![Color::rgba(0, 0, 0, 89)],
+                                                      ..fill(vec![200.0; cells]) }];
+    assert_eq!(render_image(&malformed).unwrap().as_raw(), plain.as_raw());
+
+    // A fill whose data does not match the grid is refused like a contour.
+    let mut wrong = base.clone();
+    wrong.contour_fills = vec![fill(vec![200.0; cells + 1])];
+    assert!(render_image(&wrong).is_err());
 }
 
 #[test]
@@ -422,6 +439,40 @@ fn marker_centroid(image: &RgbaImage, color: Color) -> Option<(f64, f64)> {
     (count > 0).then(|| (sum_x / count as f64, sum_y / count as f64))
 }
 
+fn regional_lambert_request(
+    bounds: (f64, f64, f64, f64),
+) -> (MapRenderRequest, Vec<f32>, Vec<f32>, ProjectedMapBuildOptions) {
+    let mut lat = Vec::new();
+    let mut lon = Vec::new();
+    for row in 0..16 {
+        for col in 0..26 {
+            lat.push(30.0 + row as f32);
+            lon.push(-110.0 + col as f32);
+        }
+    }
+    let mut options = ProjectedMapBuildOptions::from_bounds(bounds, 1.6)
+        .with_projection(ProjectionSpec::LambertConformal {
+            standard_parallel_1_deg: 33.0,
+            standard_parallel_2_deg: 45.0,
+            central_meridian_deg: -96.0,
+        })
+        .without_basemap();
+    options.domain.reference_latitude_deg = Some(39.0);
+    let projected = build_projected_map_with_options(&lat, &lon, &options).unwrap();
+    let resolved = resolved_projection_for_options(&lat, &lon, &options.domain).unwrap();
+    let shape = GridShape::new(26, 16).unwrap();
+    let values: Vec<f32> = (0..shape.len()).map(|value| value as f32).collect();
+    let grid = LatLonGrid::new(shape, lat.clone(), lon.clone()).unwrap();
+    let field = Field2D::new(ProductKey::named("georef_pixel_probe"), "K", grid, values).unwrap();
+    let mut request = MapRenderRequest::contour_only(field);
+    request.width = 800;
+    request.height = 600;
+    request.projected_domain = Some(projected.domain());
+    request.resolved_projection = Some(resolved);
+    request.geographic_bounds = Some(bounds);
+    (request, lat, lon, options)
+}
+
 /// The regional pixel gate, both directions.  A regional Lambert panel
 /// takes the map-viewport crop -- the biggest of the three post-render
 /// passes -- and its plot rectangle must FOLLOW the map through it:
@@ -438,40 +489,14 @@ fn marker_centroid(image: &RgbaImage, color: Color) -> Option<(f64, f64)> {
 /// is the gate that keeps the adjustment accurate.
 #[test]
 fn published_georeference_survives_the_crop_on_a_regional_lambert_panel() {
-    let mut lat = Vec::new();
-    let mut lon = Vec::new();
-    for row in 0..16 {
-        for col in 0..26 {
-            lat.push(30.0 + row as f32);
-            lon.push(-110.0 + col as f32);
-        }
-    }
-    let bounds = (-110.0, -85.0, 30.0, 45.0);
-    let mut options = ProjectedMapBuildOptions::from_bounds(bounds, 1.6)
-        .with_projection(ProjectionSpec::LambertConformal {
-            standard_parallel_1_deg: 33.0,
-            standard_parallel_2_deg: 45.0,
-            central_meridian_deg: -96.0,
-        })
-        .without_basemap();
-    options.domain.reference_latitude_deg = Some(39.0);
-    let projected = build_projected_map_with_options(&lat, &lon, &options).unwrap();
-    let resolved = resolved_projection_for_options(&lat, &lon, &options.domain).unwrap();
+    let (mut request, lat, lon, options) =
+        regional_lambert_request((-110.0, -85.0, 30.0, 45.0));
+    let resolved = request.resolved_projection.unwrap();
     assert!(
         matches!(resolved, ResolvedProjection::LambertConformal { .. }),
         "the regional gate must run on a Lambert panel, got {resolved:?}"
     );
 
-    let shape = GridShape::new(26, 16).unwrap();
-    let values: Vec<f32> = (0..shape.len()).map(|value| value as f32).collect();
-    let grid = LatLonGrid::new(shape, lat.clone(), lon.clone()).unwrap();
-    let field = Field2D::new(ProductKey::named("georef_pixel_probe"), "K", grid, values).unwrap();
-    let mut request = MapRenderRequest::contour_only(field);
-    request.width = 800;
-    request.height = 600;
-    request.projected_domain = Some(projected.domain());
-    request.resolved_projection = Some(resolved);
-    request.geographic_bounds = Some(bounds);
     request.domain_frame = Some(DomainFrame::map_viewport_default());
 
     // Known points spread across the frame, each marked in a color
@@ -492,7 +517,7 @@ fn published_georeference_survives_the_crop_on_a_regional_lambert_panel() {
             color,
             radius_px: 4,
             width_px: 3,
-            shape: ProjectedMarkerShape::Plus,
+            shape: ProjectedMarkerShape::Plus, fill: None,
         });
     }
 
@@ -648,36 +673,9 @@ fn a_clipped_georeference_places_a_point_where_the_unclipped_one_did() {
 /// markers.
 #[test]
 fn a_recentred_grid_that_overhangs_the_image_still_publishes_a_clipped_georeference() {
-    let mut lat = Vec::new();
-    let mut lon = Vec::new();
-    for row in 0..16 {
-        for col in 0..26 {
-            lat.push(30.0 + row as f32);
-            lon.push(-110.0 + col as f32);
-        }
-    }
     // The frame reaches 25 degrees east of the data.
-    let bounds = (-110.0, -60.0, 30.0, 45.0);
-    let mut options = ProjectedMapBuildOptions::from_bounds(bounds, 1.6)
-        .with_projection(ProjectionSpec::LambertConformal {
-            standard_parallel_1_deg: 33.0,
-            standard_parallel_2_deg: 45.0,
-            central_meridian_deg: -96.0,
-        })
-        .without_basemap();
-    options.domain.reference_latitude_deg = Some(39.0);
-    let projected = build_projected_map_with_options(&lat, &lon, &options).unwrap();
-    let resolved = resolved_projection_for_options(&lat, &lon, &options.domain).unwrap();
-    let shape = GridShape::new(26, 16).unwrap();
-    let values: Vec<f32> = (0..shape.len()).map(|value| value as f32).collect();
-    let grid = LatLonGrid::new(shape, lat.clone(), lon.clone()).unwrap();
-    let field = Field2D::new(ProductKey::named("georef_pixel_probe"), "K", grid, values).unwrap();
-    let mut request = MapRenderRequest::contour_only(field);
-    request.width = 800;
-    request.height = 600;
-    request.projected_domain = Some(projected.domain());
-    request.resolved_projection = Some(resolved);
-    request.geographic_bounds = Some(bounds);
+    let (mut request, lat, lon, options) =
+        regional_lambert_request((-110.0, -60.0, 30.0, 45.0));
     request.domain_frame = Some(DomainFrame::model_data_default());
     // Three points inside the frame the grid draws.
     let points = [(33.0, -105.0), (36.5, -97.0), (34.0, -92.5)];
@@ -695,7 +693,7 @@ fn a_recentred_grid_that_overhangs_the_image_still_publishes_a_clipped_georefere
             color,
             radius_px: 4,
             width_px: 3,
-            shape: ProjectedMarkerShape::Plus,
+            shape: ProjectedMarkerShape::Plus, fill: None,
         });
     }
     let path = std::env::temp_dir().join(format!(
@@ -836,6 +834,35 @@ fn three_code_scale() -> ColorScale {
     })
 }
 
+#[test]
+fn geographic_viewport_keeps_context_outside_sparse_weather() {
+    let (mut request, lat, lon, options) =
+        regional_lambert_request((-110.0, -85.0, 30.0, 45.0));
+    request.inverse_raster_projection = Some(InverseRasterProjection {
+        projection: ProjectionSpec::LambertConformal {
+            standard_parallel_1_deg: 33., standard_parallel_2_deg: 45.,
+            central_meridian_deg: -96.,
+        },
+        reference_latitude_deg: Some(39.), reference_longitude_deg: None,
+        clip_bounds: None,
+    });
+    request.scale = three_code_scale();
+    request.field.values.fill(f32::NAN);
+    for row in 0..5 {
+        for col in 0..5 { request.field.values[row * 26 + col] = 1.; }
+    }
+    let position = project_geographic_points_with_options(
+        &lat, &lon, &options, &[(40., -90.)]).unwrap()[0];
+    request.projected_points.push(ProjectedPointOverlay {
+        x: position.0, y: position.1, color: Color::rgba(255, 0, 255, 255),
+        radius_px: 5, width_px: 3, shape: ProjectedMarkerShape::Plus, fill: None,
+    });
+    request.domain_frame = Some(DomainFrame::map_viewport_default());
+    let image = render_image(&request).unwrap();
+    let marker_pixels = image.pixels().filter(|p| p[0] > 200 && p[1] < 50 && p[2] > 200).count();
+    assert!(marker_pixels > 10, "geographic context was clipped to the finite weather swath");
+}
+
 fn category_legend() -> LegendControls {
     LegendControls {
         density: LevelDensity::default(),
@@ -942,4 +969,62 @@ fn a_dark_theme_turns_a_near_black_label_to_its_ink_and_a_light_theme_keeps_it()
     let inked = themed_label_ink(dark, label);
     assert!(inked.r.min(inked.g).min(inked.b) > 150, "{inked:?}");
     assert_eq!(themed_label_ink(PresentationTheme::default(), label), label);
+}
+
+#[test]
+fn render_scratch_survives_nested_rayon_render_and_unwind() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    pool.install(|| {
+        let request = MapRenderRequest::for_weather_product(
+            sample_field("sbecape"), WeatherProduct::Sbecape);
+        let expected = RustRenderer.render_png(&request).unwrap();
+        let actual = with_render_state(&request, |data, ny, nx, opts| {
+            // A worker waiting for raster rows may execute another complete
+            // product before resuming this callback. Force that schedule.
+            let (nested, ()) = rayon::join(
+                || RustRenderer.render_png(&request).unwrap(), || ());
+            assert_eq!(nested, expected);
+            Ok(render_to_png(data, ny, nx, opts))
+        }).unwrap();
+        assert_eq!(actual, expected);
+        let panic = std::panic::catch_unwind(|| {
+            with_render_scratch(|_| panic!("interrupted render"));
+        });
+        assert!(panic.is_err());
+        with_render_scratch(|scratch| {
+            assert_eq!(scratch.fill_f64_constant(3, 7.0), vec![7.0; 3]);
+        });
+    });
+}
+
+#[test]
+fn cropped_legend_preserves_the_standard_map() {
+    let request = MapRenderRequest::for_weather_product(sample_field("sbcape"), WeatherProduct::Sbecape);
+    let style = StaticPlotStyle::OperationalBudget30s;
+    let cm = |values: [f32; 2], crop: bool| {
+        colormap_for(&request, style, values, crop)
+    };
+    fn colormap_for(base: &MapRenderRequest, style: StaticPlotStyle, pair: [f32; 2], crop: bool) -> LeveledColormap {
+        let mut data = serde_json::to_value(base).unwrap();
+        if crop { data["legend_crop_step"] = serde_json::json!(5.0); }
+        let mut request: MapRenderRequest = serde_json::from_value(data).unwrap();
+        for (i, value) in request.field.values.iter_mut().enumerate() { *value = pair[i % 2]; }
+        with_render_state_with_style(&request, style, |_, _, _, opts| Ok(opts.cmap.clone())).unwrap()
+    }
+    let fixed = cm([44.1, 65.9], false);
+    let a = cm([44.1, 65.9], true);
+    let b = cm([24.6, 88.2], true);
+    assert_eq!(a.map(55.), b.map(55.));
+    for cm in [&a, &b] {
+        for rel in [0., 0.25, 0.5, 0.75, 1.] {
+            let value = cm.legend_value_at(rel).unwrap();
+            assert_eq!(crate::colorbar::legend_color_at_rel(cm, LegendMode::Cropped, rel), fixed.map(value));
+        }
+    }
+    assert_eq!(a.colors, fixed.colors);
+    assert_eq!(b.colors, fixed.colors);
+    assert_eq!(a.levels, fixed.levels);
+    assert_eq!(b.levels, fixed.levels);
+    assert_eq!((a.legend_levels[0], *a.legend_levels.last().unwrap()), (40., 70.));
+    assert_eq!((b.legend_levels[0], *b.legend_levels.last().unwrap()), (20., 90.));
 }

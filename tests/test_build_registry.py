@@ -39,6 +39,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = REPO_ROOT / "gpuwm" / "physics_registry_v2.json"
 BUILDER_PATH = REPO_ROOT / "tools" / "build_registry.py"
+EXPORT_PATH = REPO_ROOT / "gpuwm" / "physics_consumer_export_v1.json"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -85,8 +86,23 @@ def test_importing_the_builder_writes_nothing() -> None:
         "write belongs to main(), not to module scope")
 
 
+@pytest.fixture(scope="session")
+def tracked_build(tmp_path_factory):
+    """One builder run from the tracked registry, shared by the tests that only read what it generates.
+
+    The registry and the consumer export come out of the same invocation, and each test rebuilt
+    it (two 65 s builds for one answer on the R5 Stage 1 leg, 2026-10-21).  Never over the tracked
+    files: the digests taken here are compared after the build by each test.
+    """
+
+    out = tmp_path_factory.mktemp("registry-build")
+    before = {path: _digest(path) for path in (REGISTRY_PATH, EXPORT_PATH)}
+    _run(str(BUILDER_PATH), "--out", str(out / "physics_registry_v2.json"))
+    return out, before
+
+
 def test_the_builder_reproduces_the_tracked_registry_byte_for_byte(
-    tmp_path: Path,
+    tracked_build,
 ) -> None:
     """The generator and the generated file must not be able to disagree.
 
@@ -94,11 +110,10 @@ def test_the_builder_reproduces_the_tracked_registry_byte_for_byte(
     disagreement is reported instead of applied.
     """
 
-    before = _digest(REGISTRY_PATH)
-    generated = tmp_path / "physics_registry_v2.json"
-    _run(str(BUILDER_PATH), "--out", str(generated))
+    out, before = tracked_build
+    generated = out / "physics_registry_v2.json"
 
-    assert _digest(REGISTRY_PATH) == before, (
+    assert _digest(REGISTRY_PATH) == before[REGISTRY_PATH], (
         "the builder wrote the tracked registry even though --out named "
         "another path")
     expected = REGISTRY_PATH.read_bytes()
@@ -135,19 +150,16 @@ def test_the_builder_retires_the_old_moisture_cq_disabled_rows(tmp_path):
 
 
 def test_the_builder_reproduces_the_consumer_export_byte_for_byte(
-    tmp_path: Path,
+    tracked_build,
 ) -> None:
     """The JSON the Rust crates read is generated beside the registry."""
 
-    export_path = REPO_ROOT / "gpuwm" / "physics_consumer_export_v1.json"
-    before = _digest(export_path)
-    generated = tmp_path / "physics_registry_v2.json"
-    _run(str(BUILDER_PATH), "--out", str(generated))
-    assert _digest(export_path) == before, (
+    out, before = tracked_build
+    assert _digest(EXPORT_PATH) == before[EXPORT_PATH], (
         "the builder wrote the tracked consumer export even though --out "
         "named another directory")
-    produced = tmp_path / "physics_consumer_export_v1.json"
-    assert produced.read_bytes() == export_path.read_bytes(), (
+    produced = out / "physics_consumer_export_v1.json"
+    assert produced.read_bytes() == EXPORT_PATH.read_bytes(), (
         "tools/build_registry.py no longer reproduces "
         "gpuwm/physics_consumer_export_v1.json; land the builder change and "
         "the export together")
@@ -156,6 +168,17 @@ def test_the_builder_reproduces_the_consumer_export_byte_for_byte(
 def test_generated_map_projection_enum_matches_the_runtime_contract() -> None:
     """Registry consumers may select every projection the runtime accepts."""
     assert physics_registry()["parameters"]["map_proj"]["enum"] == [0, 1, 2, 3]
+
+
+def test_moist_theta_is_visible_to_registry_consumers() -> None:
+    """Plan review must see the thermal prognostic admitted by stock import."""
+    registry = physics_registry()
+    assert "use_theta_m" in registry_setting_names(registry)
+    row = registry["parameters"]["use_theta_m"]
+    assert row["consuming_read"] == "gpuwm/core/state.py"
+    assert row["per_domain"] is False
+    assert row["enum"] == [0, 1]
+    assert row["default"] == 0
 
 
 #: A declaration whose whole spec the builder's own table pins, so its default
@@ -167,8 +190,24 @@ _DEFAULT_KEY = b'"default":'
 def _perturb_one_owned_byte(tracked: bytes) -> bytes:
     """Change the declared default of an owned row, one byte, nothing else."""
 
-    row = tracked.index(_OWNED_ROW)
-    index = tracked.index(_DEFAULT_KEY, row) + len(_DEFAULT_KEY)
+    # The key can also occur in a component's nested contract. Locate its
+    # complete root parameter row, then mutate one byte of the original tape.
+    import json
+    name = _OWNED_ROW.decode().split('"')[1]
+    doc = json.loads(tracked)
+    import re
+    text = tracked.decode()
+    candidates = []
+    for match in re.finditer(r'"' + re.escape(name) + r'"\s*:\s*\{', text):
+        value, end = json.JSONDecoder().raw_decode(text, match.end() - 1)
+        if value == doc["parameters"][name]:
+            candidates.append((match.start(), end))
+    assert len(candidates) == 1
+    start, end = candidates[0]
+    row = text[start:end].encode()
+    default = re.search(rb'"default"\s*:\s*', row)
+    assert default is not None
+    index = len(text[:start].encode()) + default.end()
     digit = tracked[index:index + 1]
     assert digit.isdigit(), (
         f"expected a single-digit default at byte {index}, found {digit!r}")
@@ -392,8 +431,15 @@ def test_a_remedy_label_names_exactly_the_edit_its_remedy_settings_makes(
     # admission adds one topo_wind and one gwd_opt remedy on each of the
     # five closures; their labels name only the selector their edit sets
     # to zero.  FAST_SBM (mp30) refuses RRTMGP with the legacy-RRTMG
-    # remedy.  1 + 3 + 5 + 5 + 1.
-    assert checked == 15
+    # remedy, and Purdue Lin (mp2) does the same.  1 + 3 + 5 + 5 + 1 + 1.
+    # SMS adds the cumulus refusal and the three shared diffusion/terrain remedies.
+    # SBU-YLin adds its RRTMGP cloud-optics remedy. Measured across all rows.
+    # The union also includes SSiB and NTU legacy cloud-optics remedies.
+    # Eta MP95 adds its native legacy cloud-optics remedy to the union.
+    # UDM (mp27) and MAD-WRF (mp96) add theirs in 3.0.2: the builder wrote
+    # their rules before the passes that rewrite both options whole, so
+    # they had none and plan review called them launchable on RTE+RRTMGP.
+    assert checked == 26
 
 
 def test_the_builder_refuses_a_remedy_label_that_promises_a_second_edit(
@@ -415,3 +461,30 @@ def test_the_builder_refuses_a_remedy_label_that_promises_a_second_edit(
         _check_remedy_label_describes_its_edit(silent, registry, "a-scheme")
     accurate = dict(rule, remedy_label="Set ra_rrtmg_variant='rrtmg_legacy'.")
     _check_remedy_label_describes_its_edit(accurate, registry, "a-scheme")
+
+
+def test_mskf_handoffs_retire_their_ledger_refusals():
+    import json
+    from pathlib import Path
+    from tools import build_registry
+    root = Path(__file__).resolve().parents[1]
+    registry = build_registry.build(json.loads((root / "gpuwm/physics_registry_v2.json").read_text()))
+    for name in ("aercu_opt", "aercu_fct", "cu_rad_feedback"):
+        assert registry["parameters"][name]["implemented"] is True
+        assert "unimplemented_reason" not in registry["parameters"][name]
+        assert registry["parameters"][name]["readers"]
+
+
+def test_citation_workers_honor_affinity_before_python_313(monkeypatch):
+    from tools import build_registry
+    monkeypatch.delattr(build_registry.os, "process_cpu_count", raising=False)
+    monkeypatch.setattr(build_registry.os, "sched_getaffinity", lambda pid: {96, 97}, raising=False)
+    monkeypatch.setattr(build_registry.os, "cpu_count", lambda: 256)
+    assert build_registry.available_cpus() == 2
+
+
+def test_citation_workers_use_process_count_when_available(monkeypatch):
+    from tools import build_registry
+    monkeypatch.setattr(build_registry.os, "process_cpu_count", lambda: 3, raising=False)
+    monkeypatch.setattr(build_registry.os, "cpu_count", lambda: 256)
+    assert build_registry.available_cpus() == 3

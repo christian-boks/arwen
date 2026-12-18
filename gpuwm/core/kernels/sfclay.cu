@@ -13,8 +13,21 @@
 // diagnosed u* with old UST and old USTM.  Outputs remain FP32 model state;
 // gpuwm.verify.npref.np_sfclay is the float64 transcription mirror.
 //
+// WRF v4.8.0 (physics_mmm 550b5b4) changes two things in option 1:
+//   * kim_tofd (default .false.) adds the KIM turbulent orographic form drag
+//     to CD/CDA and UST.  It lives under GPUWM_SFCLAY_TOFD, compiled only into
+//     the sfclay_tofd unit (sfclay_tofd.cuh); graded by
+//     tools/sfclayrev_wrf480_oracle against the native 4.8.0 strict referee's
+//     own sf_sfclayrev.o (tests/test_sfclayrev_wrf480_tofd_parity.py);
+//   * the per-column zol(i)=0. reset before the stability branches is gone.
+//     That changes no word for any finite br: br > 0 and br < 0 both assign
+//     ZOL, and br = 0 (class 3) sets ZOL = 0 after the gotos, so the reset
+//     below is kept in every unit (same words, unchanged sfclay cubins).
+//
 // Bitwise WRF for option 1 (tools/sfclayrev_wrf461_oracle, graded by
-// tests/test_sfclayrev_wrf461_parity.py against the gfortran -O0 reference).
+// tests/test_sfclayrev_wrf461_parity.py against the pinned strict recipe's
+// build: gfortran 13.3 -O2 -fno-fast-math -ffp-contract=off
+// -fno-tree-vectorize, the wrf.exe every strict proof runs against).
 // What that takes, each one measured on the oracle:
 //   * the unit compiles without multiply-add contraction (kernels/__init__.py
 //     _NO_FMAD_MODULES), as gfortran on baseline x86-64 never contracts;
@@ -23,7 +36,12 @@
 //     reference's libm returns; CUDA's logf/expf/powf/atanf are different
 //     functions;
 //   * every REAL power is the powf call gfortran emits, including x**0.5
-//     (not sqrtf) and x**2. (not x*x); integer powers stay products;
+//     (not sqrtf); integer powers stay products; and x**2. is the product
+//     x*x, because at -O2 gfortran folds powf(x, 2.0) into a multiply (the
+//     strict wrf.exe's psim/psih_unstable_full call powf twice, not four
+//     times).  Keeping those four as powf calls, the -O0 spelling, put
+//     1-ULP surface fluxes in 3 of 12,000 nested-domain 9 km columns after one
+//     physics-on step against the strict wrf.exe 4.6.1 (2026-10-29);
 //   * every expression keeps WRF's own association, read from gfortran's
 //     -fdump-tree-original of the pinned source: the Exner factor's
 //     (p1000mb*0.001)/(p/1000.) base, rhox's (psfc/1000.)*1000., the land
@@ -32,9 +50,17 @@
 
 // WOOF's own float32 libm words (glibc_flt32.cuh's gfk_*, prepended by the
 // loader for this unit) in place of CUDA's builtins.
-__device__ __forceinline__ real sf_log(real x) { return gfk_log(x); }
-__device__ __forceinline__ real sf_exp(real x) { return gfk_exp(x); }
-__device__ __forceinline__ real sf_pow(real x, real y) { return gfk_pow(x, y); }
+//
+// __noinline__, not __forceinline__: inlining the glibc routines into every
+// call site of this unit made NVRTC take 114.6 s for this one module on a
+// cold kernel cache (RTX PRO 6000, sm_120, NVRTC 13.4), on one core, with
+// the card idle inside the first step of every fresh box's first forecast
+// (2.9.2 box door test).  As calls they compile in 14.7 s.  The unit is
+// built with --fmad=false, so no multiply-add can be contracted across the
+// call boundary: every float operation and its rounding is unchanged.
+__device__ __noinline__ real sf_log(real x) { return gfk_log(x); }
+__device__ __noinline__ real sf_exp(real x) { return gfk_exp(x); }
+__device__ __noinline__ real sf_pow(real x, real y) { return gfk_pow(x, y); }
 
 // WOOF's own float32 atanf: the same routine and the same 19 words as
 // mynn_pbl.cu's mynn_glibc_atanf / MYNN_ATANF_TAB (the gate in
@@ -117,8 +143,29 @@ __device__ real sf_atan(real x)
 #define SF_SQRT_0P71   8.42614948749542236328125e-1f
 #define SF_SQRT_0P60   7.74596691131591796875e-1f
 
-__device__ __forceinline__ double sf_f2d(real x)
+#ifdef GPUWM_SFCLAY_TOFD
+// WRF v4.8.0 KIM turbulent orographic form drag (kim_tofd = .true.;
+// physics_mmm 550b5b4 sf_sfclayrev.F90:15-16, 707-720 and 779-783; Koo et al.
+// 2018, Koo and Hong 2025).  Compiled only into the sfclay_tofd unit, so the
+// sfclay and sfclay_dx2d units (kim_tofd = .false., WRF's default, and the
+// 4.6.1/4.7.1 pin) preprocess to exactly the text they had before.
+//   varf_min  = 5.
+//   ca_square = 0.4 * 0.4, folded by gfortran in default REAL: 0x3E23D70B.
+#define SF_TOFD_VARF_MIN   5.0f
+#define SF_TOFD_CA_SQUARE  1.6000001132488250732421875e-1f
+#endif
+
+#ifndef AD_WIDE
+#define AD_WIDE double
+#define AD_WIDEN(x) ((double)(x))
+#define AD_NARROW(x) ((real)(x))
+#define AD_PASSIVE_VAL(x) (x)
+#endif
+__device__ __forceinline__ AD_WIDE sf_f2d(real x)
 {
+#ifdef GPUWM_AD_MODE
+    return AD_WIDEN_SUBNORMAL(x);
+#else
     // Bit-decoded float->double widening.  The f32->f64 cvt this compile
     // route emits DAZes subnormal inputs (measured on the RTX 5090, same
     // finding as rrtmg_sw.cu's rsw_f2d), so (double)z0 of a subnormal
@@ -129,6 +176,7 @@ __device__ __forceinline__ double sf_f2d(real x)
         return (ix & 0x80000000u) ? -v : v;
     }
     return (double)x;                     // normal / inf / nan
+#endif
 }
 
 __device__ __forceinline__ real sf_log_zratio(real num, real z0)
@@ -159,9 +207,9 @@ __device__ __forceinline__ real sf_log_zratio(real num, real z0)
     // into a defined huge-but-finite contrast (gz1 ~ 90) whose drag and
     // exchange coefficients go to zero smoothly.  Documented divergence:
     // defined behaviour where WRF is undefined.
-    double zd = sf_f2d(z0);
+    AD_WIDE zd = sf_f2d(z0);
     if (!(zd > 0.0)) zd = 1.1754943508222875e-38;   // FLT_MIN
-    return (real)(log((double)num) - log(zd));
+    return AD_NARROW(log(AD_WIDEN(num)) - log(zd));
 }
 
 __device__ __forceinline__ real sf_psim_classic_full(real z)
@@ -205,29 +253,31 @@ __device__ __forceinline__ real sf_psih_stable_full(real z)
 
 __device__ __forceinline__ real sf_psim_unstable_full(real z)
 {
-    // sf_sfclayrev.F90:1008-1014.  ym**2. and zolf**2. are powf calls;
-    // zolf**2 (integer power) is a product.
+    // sf_sfclayrev.F90:1008-1014.  ym**2. and zolf**2. are products: the
+    // strict -O2 build folds powf(x, 2.0) into x*x (header note); zolf**2
+    // (integer power) is a product at any optimisation level.
     real x = sf_pow(1.0f - 16.0f * z, 0.25f);
     real psimk = 2.0f * sf_log(0.5f * (1.0f + x))
                + sf_log(0.5f * (1.0f + x * x)) - 2.0f * sf_atan(x)
                + SF_TWO_ATAN1;
     real ym = sf_pow(1.0f - 10.0f * z, 0.33f); // file literal .33
-    real psimc = 1.5f * sf_log(__fdiv_rn((sf_pow(ym, 2.0f) + ym + 1.0f), 3.0f))
+    real psimc = 1.5f * sf_log(__fdiv_rn((ym * ym + ym + 1.0f), 3.0f))
                 - SF_SQRT3 * sf_atan(__fdiv_rn((2.0f * ym + 1.0f), SF_SQRT3))
                 + SF_FOUR_ATAN1_OVER_SQRT3;
-    return (psimk + z * z * psimc) / (1.0f + sf_pow(z, 2.0f));
+    return (psimk + z * z * psimc) / (1.0f + z * z);
 }
 
 __device__ __forceinline__ real sf_psih_unstable_full(real z)
 {
-    // sf_sfclayrev.F90:1023-1029.  (1.-16.*zolf)**.5 is a powf call.
+    // sf_sfclayrev.F90:1023-1029.  (1.-16.*zolf)**.5 is a powf call; yh**2.
+    // and zolf**2. are products, as in psim above.
     real y = sf_pow(1.0f - 16.0f * z, 0.5f);
     real psihk = 2.0f * sf_log((1.0f + y) / 2.0f);
     real yh = sf_pow(1.0f - 34.0f * z, 0.33f);
-    real psihc = 1.5f * sf_log(__fdiv_rn((sf_pow(yh, 2.0f) + yh + 1.0f), 3.0f))
+    real psihc = 1.5f * sf_log(__fdiv_rn((yh * yh + yh + 1.0f), 3.0f))
                 - SF_SQRT3 * sf_atan(__fdiv_rn((2.0f * yh + 1.0f), SF_SQRT3))
                 + SF_FOUR_ATAN1_OVER_SQRT3;
-    return (psihk + z * z * psihc) / (1.0f + sf_pow(z, 2.0f));
+    return (psihk + z * z * psihc) / (1.0f + z * z);
 }
 
 __device__ __forceinline__ real sf_rev_table(real z, int which)
@@ -343,10 +393,23 @@ void sfclay_column(
     real* __restrict__ cpm_o, real* __restrict__ ck_o,
     real* __restrict__ cka_o, real* __restrict__ cd_o,
     real* __restrict__ cda_o,
-    real dx, int option, int isfflx, int isftcflx, int iz0tlnd, int n)
+#ifdef GPUWM_SFCLAY_DX2D
+    const real* __restrict__ dx2d,
+#else
+    real dx,
+#endif
+#ifdef GPUWM_SFCLAY_TOFD
+    // VAR (geo_em's sub-grid orographic standard deviation, WRF's var2d)
+    // and the tofd_factor namelist value.
+    const real* __restrict__ varf, real tofd_factor,
+#endif
+    int option, int isfflx, int isftcflx, int iz0tlnd, int n)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
+#ifdef GPUWM_SFCLAY_DX2D
+    const real dx = dx2d[idx];
+#endif
     if (option == 91) {
         // Classic MM5 (module_sf_sfclay.F) is its own transcription,
         // sfclay_classic.cuh, graded bitwise against the WRF Fortran.  The
@@ -584,10 +647,35 @@ void sfclay_column(
         }
     }
 
+#ifdef GPUWM_SFCLAY_TOFD
+    // sf_sfclayrev.F90:707-720.  br is the stability number after the
+    // MOL<0 clamp, as WRF's br(i) is by then.  Upstream's first statement in
+    // this block, dx_factor = varf/(dx*dx_factor/32000.+7./8.), reads the
+    // local dx_factor before anything sets it and its value is never used
+    // afterwards; the strict -O2 referee object drops it as dead code
+    // (declared upstream defect, WRF-480 lane L07-sfclayrev), so it is not
+    // computed here.
+    real cf = 0.0f;
+    {
+        const real vf = varf[idx];
+        if (vf > SF_TOFD_VARF_MIN) {
+            real zf = fminf(vf * tofd_factor, za);
+            real fri = fminf(fmaxf(1.0f - br, 0.0f), 1.0f);
+            real ff = sf_log((za + zf) / zf);
+            cf = SF_TOFD_CA_SQUARE / (ff * ff) * fri;
+        }
+    }
+    // :722-725: CD and CDA gain the form-drag coefficient (+0 with no drag).
+    real ck = (karman / psix10) * (karman / psiq10);
+    real cd = (karman / psix10) * (karman / psix10) + cf;
+    real cka = (karman / psix) * (karman / psiq);
+    real cda = (karman / psix) * (karman / psix) + cf;
+#else
     real ck = (karman / psix10) * (karman / psiq10);
     real cd = (karman / psix10) * (karman / psix10);
     real cka = (karman / psix) * (karman / psiq);
     real cda = (karman / psix) * (karman / psix);
+#endif
     bool scalar_exp_overflow = false;
     if (iz0tlnd >= 1 && land) {
         real visc = (1.32f + 0.009f * (temp - 273.15f)) * 1.0e-5f;
@@ -622,7 +710,15 @@ void sfclay_column(
         }
     }
 
+#ifdef GPUWM_SFCLAY_TOFD
+    // :779-783: u* averaged with the old value, plus half the form-drag
+    // velocity sqrt(cf)*wspd where the drag is not negligible.
+    real new_ust = cf > 1.0e-20f
+        ? 0.5f * old_ust + 0.5f * karman * wspd / psix + 0.5f * sqrtf(cf) * wspd
+        : 0.5f * old_ust + 0.5f * karman * wspd / psix;
+#else
     real new_ust = 0.5f * old_ust + 0.5f * karman * wspd / psix;
+#endif
     // TKE coupling (module_sf_sfclay.F:800-804,
     // physics_mmm/sf_sfclayrev.F90:759-763): USTM repeats the UST
     // relaxation on the wind speed WITHOUT the Beljaars/Mahrt-Sun
@@ -657,9 +753,9 @@ void sfclay_column(
     // Flux-off carry defect: WRF skips the CHS/CHS2/CQS2 assignments
     // (sf_sfclayrev.F90:794,893,902,903), retaining the caller's buffers.
     // LH is unassigned in WRF on this path; WOOF defines it as zero.
-    real lh = 0.0f, chs = isfflx ? 0.0f : chs_o[idx];
-    real chs2 = isfflx ? 0.0f : chs2_o[idx];
-    real cqs2 = isfflx ? 0.0f : cqs2_o[idx];
+    real lh = 0.0f, chs = isfflx ? (real)0.0f : (real)chs_o[idx];
+    real chs2 = isfflx ? (real)0.0f : (real)chs2_o[idx];
+    real cqs2 = isfflx ? (real)0.0f : (real)cqs2_o[idx];
     if (isfflx) {
         real flqc_numerator = rho * mavail[idx] * new_ust * karman;
         flqc = scalar_exp_overflow ? copysignf(0.0f, flqc_numerator)
@@ -680,8 +776,13 @@ void sfclay_column(
     zol_o[idx] = zol; regime_o[idx] = regime; psim_o[idx] = psim;
     psih_o[idx] = psih; fm_o[idx] = psix; fh_o[idx] = psit; lh_o[idx] = lh;
     u10_o[idx] = u10; v10_o[idx] = v10; th2_o[idx] = th2; t2_o[idx] = t2;
-    q2_o[idx] = q2; chs_o[idx] = chs; chs2_o[idx] = chs2;
-    cqs2_o[idx] = cqs2; flhc_o[idx] = flhc; flqc_o[idx] = flqc;
+    q2_o[idx] = q2;
+    // SFCLAYREV leaves the incoming exchange coefficients alone when
+    // ISFFLX is zero. Clearing them erased the previous surface call.
+    if (isfflx) {
+        chs_o[idx] = chs; chs2_o[idx] = chs2; cqs2_o[idx] = cqs2;
+    }
+    flhc_o[idx] = flhc; flqc_o[idx] = flqc;
     qgh_o[idx] = qgh; rmol_o[idx] = rmol; wspd_o[idx] = wspd;
     br_o[idx] = br; gz1_o[idx] = gz1; cpm_o[idx] = cpm;
     ck_o[idx] = ck; cka_o[idx] = cka; cd_o[idx] = cd; cda_o[idx] = cda;

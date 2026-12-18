@@ -320,8 +320,7 @@ def test_default_prepared_cache_bytes_ignore_disabled_seal_option(tmp_path):
             (second / other["file"]).read_bytes()
 
 
-def test_prepared_cache_extension_reuses_prefix_and_appends_nonzero_hour(
-        tmp_path):
+def _extension_identities():
     start = datetime(2026, 7, 20)
     prior_identity = _extension_identity(
         source_hours=[0, 1], model_start=start, domain_start=start,
@@ -330,10 +329,16 @@ def test_prepared_cache_extension_reuses_prefix_and_appends_nonzero_hour(
         source_hours=[1, 2], model_start=start + timedelta(hours=1),
         domain_start=start + timedelta(hours=1), bridge="e" * 64,
         source_manifest="f" * 64)
-    composite = "9" * 64
     extended_identity = _extension_identity(
         source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge=composite, source_manifest="f" * 64)
+        bridge="9" * 64, source_manifest="f" * 64)
+    return prior_identity, suffix_identity, extended_identity
+
+
+def test_prepared_cache_extension_reuses_prefix_and_appends_nonzero_hour(
+        tmp_path):
+    prior_identity, suffix_identity, extended_identity = _extension_identities()
+    composite = "9" * 64
     initial, met, boundaries = _fixture()
     suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
     prior = tmp_path / "prior"
@@ -377,101 +382,30 @@ def test_prepared_cache_extension_reuses_prefix_and_appends_nonzero_hour(
 
 def test_prepared_cache_extension_refuses_changed_seam_without_output(
         tmp_path):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64,
-        source_manifest="f" * 64)
-    initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture(
-        seam_delta=1.0)
-    prior, suffix, output = (
-        tmp_path / "prior", tmp_path / "suffix", tmp_path / "extended")
-    write_prepared_cache(
-        prior, identity=prior_identity, initial_result=initial, met=met,
-        boundaries=boundaries, sealed_forcing_extension=True)
-    write_prepared_cache(
-        suffix, identity=suffix_identity, initial_result=suffix_initial,
-        met=suffix_met, boundaries=suffix_boundaries)
+    prior, prior_identity, arguments = _extension_inputs(
+        tmp_path, seam_delta=1.0)
+    output = tmp_path / "extended"
 
     with pytest.raises(PreparedCacheMismatchError, match="shared endpoint"):
-        extend_prepared_cache(
-            output, predecessor=prior, suffix=suffix,
-            identity=extended_identity, metadata={},
-            source_manifest_extension=_manifest_extension(
-                prior_identity, extended_identity),
-            bridge_manifest_extension=_bridge_extension(
-                prior_identity, suffix_identity, extended_identity))
+        extend_prepared_cache(output, **arguments)
     assert not output.exists()
 
 
 def test_prepared_cache_extension_refuses_changed_namelist_invariant(
         tmp_path):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64, source_manifest="f" * 64)
-    extended_identity["namelist_extension_invariant"]["sha256"] = "2" * 64
-    initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
-    prior, suffix, output = (
-        tmp_path / "prior", tmp_path / "suffix", tmp_path / "extended")
-    write_prepared_cache(
-        prior, identity=prior_identity, initial_result=initial, met=met,
-        boundaries=boundaries, sealed_forcing_extension=True)
-    write_prepared_cache(
-        suffix, identity=suffix_identity, initial_result=suffix_initial,
-        met=suffix_met, boundaries=suffix_boundaries)
+    prior, prior_identity, arguments = _extension_inputs(tmp_path)
+    arguments["identity"]["namelist_extension_invariant"]["sha256"] = "2" * 64
+    output = tmp_path / "extended"
 
     with pytest.raises(
             PreparedCacheMismatchError, match="immutable namelist fields"):
-        extend_prepared_cache(
-            output, predecessor=prior, suffix=suffix,
-            identity=extended_identity, metadata={},
-            source_manifest_extension=_manifest_extension(
-                prior_identity, extended_identity),
-            bridge_manifest_extension=_bridge_extension(
-                prior_identity, suffix_identity, extended_identity))
+        extend_prepared_cache(output, **arguments)
     assert not output.exists()
 
 
 def test_prepared_cache_extension_refuses_predecessor_mutation(tmp_path):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64,
-        source_manifest="f" * 64)
-    initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
-    prior, suffix, output = (
-        tmp_path / "prior", tmp_path / "suffix", tmp_path / "extended")
-    write_prepared_cache(
-        prior, identity=prior_identity, initial_result=initial, met=met,
-        boundaries=boundaries, sealed_forcing_extension=True)
-    write_prepared_cache(
-        suffix, identity=suffix_identity, initial_result=suffix_initial,
-        met=suffix_met, boundaries=suffix_boundaries)
+    prior, prior_identity, arguments = _extension_inputs(tmp_path)
+    output = tmp_path / "extended"
     prior_reader = PreparedCacheReader(prior, expected_identity=prior_identity)
     payload = prior / prior_reader.arrays["state/u"]["file"]
     array = np.load(payload, allow_pickle=False)
@@ -480,39 +414,14 @@ def test_prepared_cache_extension_refuses_predecessor_mutation(tmp_path):
         np.save(stream, array, allow_pickle=False)
 
     with pytest.raises(PreparedCacheCorruptError, match="fails its manifest"):
-        extend_prepared_cache(
-            output, predecessor=prior, suffix=suffix,
-            identity=extended_identity, metadata={},
-            source_manifest_extension=_manifest_extension(
-                prior_identity, extended_identity),
-            bridge_manifest_extension=_bridge_extension(
-                prior_identity, suffix_identity, extended_identity))
+        extend_prepared_cache(output, **arguments)
     assert not output.exists()
 
 
 def test_prepared_cache_extension_rechecks_hardlinked_stage_for_toctou(
         tmp_path, monkeypatch):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64, source_manifest="f" * 64)
-    initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
-    prior, suffix, output = (
-        tmp_path / "prior", tmp_path / "suffix", tmp_path / "extended")
-    write_prepared_cache(
-        prior, identity=prior_identity, initial_result=initial, met=met,
-        boundaries=boundaries, sealed_forcing_extension=True)
-    write_prepared_cache(
-        suffix, identity=suffix_identity, initial_result=suffix_initial,
-        met=suffix_met, boundaries=suffix_boundaries)
+    prior, prior_identity, arguments = _extension_inputs(tmp_path)
+    output = tmp_path / "extended"
     original = prepared_cache_module._BundleWriter.link_verified
     injected = False
 
@@ -532,31 +441,16 @@ def test_prepared_cache_extension_rechecks_hardlinked_stage_for_toctou(
         mutate_after_link)
 
     with pytest.raises(PreparedCacheCorruptError, match="fails its manifest"):
-        extend_prepared_cache(
-            output, predecessor=prior, suffix=suffix,
-            identity=extended_identity, metadata={},
-            source_manifest_extension=_manifest_extension(
-                prior_identity, extended_identity),
-            bridge_manifest_extension=_bridge_extension(
-                prior_identity, suffix_identity, extended_identity))
+        extend_prepared_cache(output, **arguments)
     assert injected
     assert not output.exists()
 
 
-def _linkless_extension_inputs(tmp_path):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64, source_manifest="f" * 64)
+def _extension_inputs(tmp_path, *, seam_delta=0.0):
+    prior_identity, suffix_identity, extended_identity = _extension_identities()
     initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
+    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture(
+        seam_delta=seam_delta)
     prior, suffix = tmp_path / "prior", tmp_path / "suffix"
     write_prepared_cache(
         prior, identity=prior_identity, initial_result=initial, met=met,
@@ -602,7 +496,7 @@ def test_prepared_cache_extension_on_a_drive_without_hard_links_copies(
     from gpuwm import explain
 
     monkeypatch.setattr(explain, "_PRINTED_ONCE", set())
-    prior, prior_identity, arguments = _linkless_extension_inputs(tmp_path)
+    prior, prior_identity, arguments = _extension_inputs(tmp_path)
     before = {path.name: path.read_bytes() for path in prior.iterdir()}
     calls = _drive_without_hard_links(monkeypatch)
     output = tmp_path / "extended"
@@ -635,7 +529,7 @@ def test_prepared_cache_extension_refuses_a_copy_the_disk_cannot_hold(
     against the free space, refused by name when it does not fit."""
     from gpuwm import filesystem_paths
 
-    _prior, _identity, arguments = _linkless_extension_inputs(tmp_path)
+    _prior, _identity, arguments = _extension_inputs(tmp_path)
     _drive_without_hard_links(monkeypatch)
     monkeypatch.setattr(filesystem_paths, "_free_bytes", lambda folder: 1024)
     output = tmp_path / "extended"
@@ -650,37 +544,12 @@ def test_prepared_cache_extension_refuses_a_copy_the_disk_cannot_hold(
 
 
 def test_prepared_cache_extension_refuses_a_gap(tmp_path):
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64, source_manifest="f" * 64)
-    extended_identity["forcing_hours"] = [0, 1, 3]
-    initial, met, boundaries = _fixture()
-    suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture()
-    prior, suffix, output = (
-        tmp_path / "prior", tmp_path / "suffix", tmp_path / "extended")
-    write_prepared_cache(
-        prior, identity=prior_identity, initial_result=initial, met=met,
-        boundaries=boundaries, sealed_forcing_extension=True)
-    write_prepared_cache(
-        suffix, identity=suffix_identity, initial_result=suffix_initial,
-        met=suffix_met, boundaries=suffix_boundaries)
+    prior, prior_identity, arguments = _extension_inputs(tmp_path)
+    arguments["identity"]["forcing_hours"] = [0, 1, 3]
+    output = tmp_path / "extended"
 
     with pytest.raises(PreparedCacheMismatchError, match="exactly one"):
-        extend_prepared_cache(
-            output, predecessor=prior, suffix=suffix,
-            identity=extended_identity, metadata={},
-            source_manifest_extension=_manifest_extension(
-                prior_identity, extended_identity),
-            bridge_manifest_extension=_bridge_extension(
-                prior_identity, suffix_identity, extended_identity))
+        extend_prepared_cache(output, **arguments)
     assert not output.exists()
 
 
@@ -702,17 +571,7 @@ def _cleared_out_extension(tmp_path, *, predecessor_built=True,
 
     from gpuwm.ingest.lateral_bc import build_lateral_interval_from_sides
 
-    start = datetime(2026, 7, 20)
-    prior_identity = _extension_identity(
-        source_hours=[0, 1], model_start=start, domain_start=start,
-        bridge="a" * 64, source_manifest="b" * 64)
-    suffix_identity = _extension_identity(
-        source_hours=[1, 2], model_start=start + timedelta(hours=1),
-        domain_start=start + timedelta(hours=1), bridge="e" * 64,
-        source_manifest="f" * 64)
-    extended_identity = _extension_identity(
-        source_hours=[0, 1, 2], model_start=start, domain_start=start,
-        bridge="9" * 64, source_manifest="f" * 64)
+    prior_identity, suffix_identity, extended_identity = _extension_identities()
     rng = np.random.default_rng(5)
 
     def frame(values):
@@ -926,7 +785,7 @@ def test_prepared_cache_refuses_identity_drift_and_payload_corruption(tmp_path):
 
     # The refusal names the release that wrote the cache and the exact
     # fields, rather than asserting that something differs: the old
-    # wording sent a node-7 pilot to their experiment TOML after a
+    # wording sent a test host 7 pilot to their experiment TOML after a
     # package upgrade had changed the identity document.
     with pytest.raises(PreparedCacheMismatchError,
                        match="these identity fields differ: source"):
@@ -1130,7 +989,7 @@ def test_select_prepared_met_fields_keeps_legacy_soil_only_when_required():
 # strict equality, and a v1.0.1 header was serialized before the field
 # existed, so after upgrading the wheel EVERY prepared tree in the field
 # refused with "d01 cache domain config differs from experiment" -- a
-# sentence naming the experiment TOML, which was innocent.  A node-7
+# sentence naming the experiment TOML, which was innocent.  A test host 7
 # validation run diffed the two documents on a real preserved 1.0.1
 # tree: eleven cached top-level keys against twelve live ones, exactly
 # one added key, and zero value differences among the eleven shared keys
@@ -1582,6 +1441,40 @@ def test_a_nested_run_field_absent_from_the_header_but_IN_USE_still_refuses():
     assert differing == ["run.bl_mynn_edmf"]
 
 
+@pytest.mark.parametrize("name,default,selected", [
+    ("afwa_buoy_opt", 0, 1),
+    ("afwa_severe_opt", 0, 1),
+    ("diag_print", 0, 1),
+    ("waves", "off", "spectral"),
+    ("waves_options", "", '{"wind_input": true}'),
+    ("wtddt", 30.0, 15.0),
+    ("snicar_snowshape_opt", 3, 1),
+    ("snicar_snowbc_intmix", True, False),
+    ("snicar_snowdust_intmix", False, True),
+    ("snicar_bc_ppb", 0.0, 1.0),
+    ("snicar_dust_ppm", 0.0, 1.0),
+    ("snicar_ice_density", 900.0, 910.0),
+    ("snicar_bubble_radius_um", 1000.0, 900.0),
+    ("snicar_fresh_grain_opt", 1, 2),
+])
+@pytest.mark.parametrize("at_default", [True, False])
+def test_pre_diagnostic_header_accepts_only_the_inactive_default(
+        name, default, selected, at_default):
+    """Older headers can omit a runtime control only at its prior default.
+
+    A newly selected option still needs an explicit identity rather than being
+    silently treated as the older header's inactive selection.
+    """
+    from gpuwm.ingest.prepared_cache import compare_prepared_domain_config
+
+    value = default if at_default else selected
+    tolerated, differing = compare_prepared_domain_config(
+        {"run": {}}, {"run": {name: value}}, not_in_use=_undelayed())
+    path = f"run.{name}"
+    assert tolerated == ([path] if at_default else [])
+    assert differing == ([] if at_default else [path])
+
+
 def _diagnostic_switch_values(name):
     """The not-in-use value of an output-only switch, and a set one."""
 
@@ -1838,6 +1731,99 @@ def test_a_prepared_root_restores_to_host_arrays_without_cupy(tmp_path):
     assert completed.stdout.startswith("host-restore"), completed.stdout
 
 
+@pytest.mark.parametrize("change", ["none", "map", "independent-inverse"])
+def test_pre_inverse_prepared_cache_binds_old_words_and_derived_inverse(
+        tmp_path, change):
+    """A genuine old digest restores; different setup still refuses."""
+    import subprocess
+    import sys
+
+    script = _HOST_RESTORE_WITHOUT_CUPY.replace(
+        "write_prepared_cache(path, identity=identity, initial_result=initial,",
+        """import gpuwm.state_serialization_contract as contract
+current_arrays = contract.STATE_SETUP_ARRAYS
+contract.STATE_SETUP_ARRAYS = tuple(n for n in current_arrays if n != 'msfv_inv')
+old_digest = contract.setup_fingerprint(state)
+write_prepared_cache(path, identity=identity, initial_result=initial,""").replace(
+        "restored = restore_prepared_cache(",
+        """contract.STATE_SETUP_ARRAYS = current_arrays
+assert contract.setup_fingerprint(state) != old_digest
+if sys.argv[2] == 'map':
+    static['F'] = static['F'] + 1.e-6
+elif sys.argv[2] == 'independent-inverse':
+    static['MF_VX_INV'] = np.nextafter(
+        np.float32(1.) / np.asarray(static['MAPFAC_V'], dtype=np.float32),
+        np.float32(0.))
+restored = restore_prepared_cache(""")
+    if change == "none":
+        script += """
+assert restored.receipt['setup_fingerprint_compatibility'] == 'derived-map-inverse-v1'
+assert restored.receipt['setup_fingerprint'] == contract.setup_fingerprint(back)
+assert restored.receipt['setup_fingerprint'] != old_digest
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), change],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True,
+        text=True, check=False)
+    if change == "none":
+        assert completed.returncode == 0, completed.stderr[-4000:]
+    else:
+        assert completed.returncode != 0
+        assert "different setup fingerprint" in completed.stderr[-4000:]
+
+
+def test_legacy_prepared_digest_refuses_independent_inverse_words():
+    from gpuwm.state_serialization_contract import (
+        legacy_derived_map_setup_fingerprint, setup_fingerprint)
+
+    initial, _, _ = _fixture()
+    state = initial.state
+    state.msfv = np.full((3, 2), np.float32(1.03))
+    state.msfv_inv = np.float32(1.) / state.msfv
+    old = legacy_derived_map_setup_fingerprint(state)
+    current = setup_fingerprint(state)
+    assert old is not None and old != current
+    state.msfv_inv = np.nextafter(state.msfv_inv, np.float32(0.))
+    assert legacy_derived_map_setup_fingerprint(state) is None
+    assert setup_fingerprint(state) != current
+
+
+def test_strict_seal_host_read_preserves_published_theta_words(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    script = _HOST_RESTORE_WITHOUT_CUPY.replace(
+        'sys.meta_path.insert(0, RejectCupy())', '').replace(
+        'assert "cupy" not in sys.modules, "the host restore imported CuPy"', '').replace(
+        'thb=np.full((nz, ny, nx), 300.0)',
+        'thb=np.full((nz, ny, nx), 290.0)').replace(
+        'terrain_opt=1)', 'terrain_opt=1, diff_opt=1)').replace(
+        'array_module=np)\nback =',
+        'array_module=np, adopt_dynamics_carrier=False)\nback =')
+    assert 'adopt_dynamics_carrier=False' in script
+    script += '''
+live = restore_prepared_cache(path, expected_identity=identity, cfg=cfg,
+    static=static, array_module=np).initial_result.state
+assert (live.thb == np.float32(300)).all()
+assert not np.array_equal(live.thp, state.thp)
+reference = live.existing_scratch('diff1_theta_initial')
+assert reference is not None, 'reference must precede initial feedback and FORCE'
+expected = live.thp + live.thb
+expected -= np.float32(300)
+np.testing.assert_array_equal(reference.view(np.uint32), expected.view(np.uint32))
+before = reference.copy()
+live.thp += np.float32(.125)
+from gpuwm.core.streaming import prime_coordinate_reference
+prime_coordinate_reference(live, cfg)
+np.testing.assert_array_equal(reference.view(np.uint32), before.view(np.uint32))
+'''
+    completed = subprocess.run([sys.executable, '-c', script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        env=dict(os.environ, GPUWM_WRF_EXACT='1'))
+    assert completed.returncode == 0, completed.stderr[-4000:]
+
+
 def test_a_restore_array_module_other_than_numpy_or_the_default_is_refused(
         tmp_path):
     """Only the two supported targets exist; anything else is a caller
@@ -1853,3 +1839,56 @@ def test_a_restore_array_module_other_than_numpy_or_the_default_is_refused(
         prepared_cache_module.restore_prepared_cache(
             path, expected_identity=identity, cfg=None, static={},
             array_module=SimpleNamespace())
+
+
+_POLAR_KEYS = ("polar", "fft_filter_lat")
+
+
+@pytest.mark.parametrize("changed,tolerated_keys,differing_keys", [
+    # A regional run: the public document leaves both controls out
+    # (5db8982b65, gpuwm.experiment._public_config_value), so an older
+    # regional header and today's document are the same document.
+    ({}, (), ()),
+    # fft_filter_lat has no reader without the polar filter: the document
+    # leaves it out with polar off, and the tree serves the run.
+    ({"fft_filter_lat": 60.0}, (), ()),
+    # A polar run is never served by a tree prepared without the filter;
+    # the cutoff at its default rides along tolerated.
+    ({"polar": True}, ("fft_filter_lat",), ("polar",)),
+    ({"polar": True, "fft_filter_lat": 60.0}, (), ("fft_filter_lat", "polar")),
+])
+def test_old_regional_header_accepts_only_default_polar_controls(
+        changed, tolerated_keys, differing_keys):
+    from dataclasses import replace
+
+    from gpuwm.ingest.prepared_cache import (
+        compare_prepared_domain_config, prepared_domain_config_identity)
+
+    root = _live_experiment().root
+    cached = prepared_domain_config_identity(root)
+    assert not set(_POLAR_KEYS) & set(cached["run"])
+    live = prepared_domain_config_identity(
+        replace(root, run=replace(root.run, **changed)))
+    tolerated, differing = compare_prepared_domain_config(
+        cached, live, not_in_use=_undelayed())
+    assert sorted(differing) == ["run." + key for key in differing_keys]
+    assert sorted(tolerated) == ["run." + key for key in tolerated_keys]
+
+
+def test_a_header_stating_the_default_polar_controls_binds_a_regional_run():
+    """A header written while the document carried both controls at their
+    defaults (e3c27407c0) describes the regional prepared state today's
+    document omits them for."""
+
+    from gpuwm.ingest.prepared_cache import compare_prepared_domain_config
+
+    live = _live_domain_identity()
+    cached = {**live, "run": {**live["run"], "polar": False,
+                              "fft_filter_lat": 45.0}}
+    tolerated, differing = compare_prepared_domain_config(
+        cached, live, not_in_use=_undelayed())
+    assert differing == []
+    assert sorted(tolerated) == ["run." + key for key in sorted(_POLAR_KEYS)]
+    cached["run"]["polar"] = True
+    assert compare_prepared_domain_config(
+        cached, live, not_in_use=_undelayed())[1] == ["run.polar"]

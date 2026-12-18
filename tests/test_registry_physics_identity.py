@@ -92,9 +92,81 @@ _REAL_CLAMP = (
     "gfix/288-mp-clamp): the shared microphysics finish clamps the heating "
     "at WRF's REAL product mp_tend_lim*dt, as classic Thompson already did")
 PHYSICS_CHANGES_SINCE_280 = {
+    "components.radiation.options.gsfc-shortwave": "Original GSFC shortwave adds its own coefficients, state, and callable.",
+    "parameters.icloud": (
+        "icloud2-binary-cldfra (golden/ports-rad): icloud gains WRF's binary "
+        "cloud fraction (2); every earlier value keeps its meaning"),
+    "components.radiation.options.new-goddard": (
+        "ra5-goddard (golden/ports-rad): a new radiation option, WRF's 2017 "
+        "Goddard pair (ra_lw/ra_sw_physics = 5); no earlier option changes"),
+    **{f"parameters.{key}": (
+        "aer-opt2-aod (golden/ports-rad): a user-aerosol control, read only "
+        "under aer_opt = 2") for key in (
+            "aer_type", "aer_aod550_opt", "aer_angexp_opt", "aer_ssa_opt",
+            "aer_asy_opt", "aer_aod550_val", "aer_angexp_val", "aer_ssa_val",
+            "aer_asy_val", "aer_auxinput15", "aer_auxinput15_interval")},
+    "components.cumulus.options.grell-freitas": (
+        "the intake carries the strict GF normalization and real downdraft origin; "
+        "previous GF restart identities are refused for this declared implementation change"),
     "components.cumulus.options.tiedtke": (
         "a new cumulus option, WRF's original Tiedtke (cu_physics = 6); "
         "no earlier option or receipt changes"),
+    "components.land_surface.options.noah-mp": (
+        "corrected default night snow aging changes TAUSS and the land-surface "
+        "restart identity; explicit wrf_461 preserves daylight-only aging"),
+    "parameters.solar_generation": (
+        "a new numerical generation selector, default wrf_480 (WRF 4.8 "
+        "calc_coszen: julian - 0.5, 0.040849); wrf_461 reproduces 2.8.9"),
+    "parameters.ysu_version": (
+        "a new numerical generation selector, default wrf_480 (WRF 4.8 YSU "
+        "capped top-down entrainment); wrf_461 reproduces 2.8.9's kernel"),
+    "parameters.bl_mynn_tkeadvect": (
+        "WRF's MYNN TKE advection switch is admitted (true advects QKE_ADV "
+        "through the scalar transport); the default false is unchanged"),
+    "parameters.scalar_adv_opt": (
+        "WRF's scalar-array advection selector is published at its only "
+        "implemented value 1, which every earlier run used"),
+    "parameters.noahmp_snow_age": (
+        "a new numerical generation selector, default wrf_470, which ages snow "
+        "at night; old configurations without the key change generation"),
+    **{f"parameters.{name}": "Explicit urban numerical generation and pinned table controls"
+       for name in ("urban_ucm_generation", "urban_treeoption", "urban_ttscheme",
+                    "urban_fvg", "urban_table_dir", "urban_water_balance")},
+    "components.cumulus.options.new-sas": "New SAS with built-in NSCV is a new selectable scheme",
+    "parameters.nsas_dx_factor": "New SAS distance-dependent trigger option",
+    "parameters.sas_pgcon": "SAS convective pressure-gradient factor",
+    "templates.wsm6-ysu-mm5-noah-nsas-rrtmg-legacy-v1": "New named NSAS composition",
+
+    "components.microphysics.options.ferrier-aligo-mp5": (
+        "A newly implemented native microphysics selector and its registry-bound consumers."),
+    "components.microphysics.options.wsm3-mp3": (
+        "new WSM3 column scheme, native selector 3, off in previous suites"),
+    "components.microphysics.options.wsm7-mp24": (
+        "new WSM7 execution option, with its own restart and consumer declarations"),
+    **{f"parameters.{key}": "new passive lightning diagnostic control, off by default" for key in ("cellcount_method", "cldtop_adjustment", "do_radar_ref", "flashrate_factor", "iccg_method", "iccg_prescribed_den", "iccg_prescribed_num", "lightning_dt", "lightning_option", "lightning_start_seconds")},
+    "components.pbl.options.ccpp-tke-edmf": (
+        "the pinned upstream CCPP closure is a new non-WRF selector"),
+    "components.pbl.options.keps": (
+        "KEPS adds its own CUDA closure and transported restart carriers"),
+    "templates.ccpp-tke-edmf-thompson-mm5-noah-gf-rte-v1": (
+        "a new unverified composition makes the CCPP closure reachable by name"),
+    'components.pbl.options.temf': 'The paired TEMF port adds this selector, coupling or carried-state declaration.',
+    'components.surface_layer.options.temf': 'The paired TEMF port adds this selector, coupling or carried-state declaration.',
+    'components.pbl.options.gbm': 'The GBM port adds this selector, coupling or carried-state declaration.',
+    "parameters.tmn_update": (
+        "WRF deep-soil daily and annual state updating is admitted, off by default"),
+    "parameters.lagday": (
+        "the admitted TMN history has the required 150-day length"),
+    "parameters.sst_skin": (
+        "WRF skin SST evolution is admitted, off by default"),
+    "parameters.sst_update": (
+        "prescribed surface-source cycling is admitted, off by default"),
+    "parameters.surface_analysis": (
+        "an active prescribed surface source binds its prepared manifest"),
+
+    'components.cumulus.options.kain-fritsch-cu99': 'cu=99 column port and selector admission',
+    'parameters.kf_edrates': 'cu=99 rate diagnostics and convective timescale',
+
     "templates.thompson-mp8-mynn-mynn-ruc-monthly-rrtmg-legacy-v1": (
         "a new named configuration selects the prescribed monthly surface "
         "fields and fractional sea ice; earlier templates keep their settings"),
@@ -143,6 +215,14 @@ PHYSICS_CHANGES_SINCE_280 = {
     "parameters.moist_cq": (
         "moisture pressure correction now defaults on whenever a vapor "
         "state exists, including passive vapor with microphysics off"),
+    "components.cumulus.options.kain-fritsch": (
+        "the CUDA column became a line-for-line port of WRF 4.6.1 "
+        "KF_eta_PARA, graded at 0 ULP by tools/kf_wrf461_oracle; its restart "
+        "algorithm identity moved to kain-fritsch-wrf461-kfeta-port-v1, so a "
+        "2.8.0 receipt that selected Kain-Fritsch is refused for it"),
+    "components.microphysics.options.thompson-graupel-hail-mp38": (
+        "new prognostic graupel number and volume option, distinct from "
+        "the earlier Thompson aerosol option"),
     "components.microphysics.options.off": (
         "passive vapor retains WRF's moisture pressure correction; dry "
         "states bypass the enabled policy"),
@@ -241,6 +321,12 @@ PHYSICS_CHANGES_SINCE_280 = {
     "components.pbl.options.shinhong": (
         "Shin-Hong's restart algorithm identity v2 (2.8.8): no FMA "
         "contraction and WOOF's float32 pow/exp change its forecasts"),
+    **{f"components.pbl.options.{option}": (
+        "the pbl.scalar_diffusion_exchange consumer row (golden/exact "
+        "83a6116b2f): scalar_pblmix = 1 runs WRF's post-PBL diff4d after "
+        "this scheme, or is WRF's no-op for it, where the scheme was refused "
+        "before; scalar_pblmix = 0 forecasts are unchanged")
+       for option in ("myj", "sase", "off")},
     **{f"components.surface_layer.options.{option}": (
         "the surface layer's restart algorithm identity v2 (2.8.8): the "
         "sfclay, Eta and MYNN surface units compile without FMA contraction "
@@ -301,6 +387,14 @@ PHYSICS_CHANGES_SINCE_280 = {
         "CLM lake default depth, read only with sf_lake_physics = 1"),
     "parameters.lake_min_elev": (
         "CLM lake minimum elevation, read only with sf_lake_physics = 1"),
+    "parameters.sf_ocean_physics": (
+        "WRF's 1-D ocean mixed layer, a knob 2.9.0 did not have, off at 0"),
+    "parameters.oml_hml0": (
+        "OML initial mixed-layer depth, read only with sf_ocean_physics = 1"),
+    "parameters.oml_gamma": (
+        "OML deep-water lapse rate, read only with sf_ocean_physics = 1"),
+    "parameters.oml_relaxation_time": (
+        "OML relaxation time, read only with sf_ocean_physics = 1"),
     "parameters.mix_full_fields": (
         "WRF's full-field mixing logical, a knob 2.8.0 did not have "
         "(679a5f5fe), off at true, the full-field mixing every earlier "
@@ -372,6 +466,19 @@ PHYSICS_CHANGES_SINCE_280 = {
     "parameters.alb_sol": (
         "sun-angle-dependent land albedo, implemented at 1; 0 preserves "
         "the albedo carrier every earlier build used"),
+    "components.cumulus.options.new-tiedtke": (
+        "2.9.1 donor bound (hexeng/hex040-fix-global-ysu): default arithmetic "
+        "scales a column's explicit rates so no layer loses more water than it "
+        "holds over the step; its restart algorithm identity moved to "
+        "new-tiedtke-wrf461-cumastrn-donor-bound-v2 (strict keeps v1), so a "
+        "2.8.0 receipt that selected New Tiedtke is refused for it"),
+    "components.surface_layer.options.eta-similarity": (
+        "the Eta similarity surface layer's restart algorithm identity v2: "
+        "its tables, terrain-height seed, LOG/EXP/** and FMA-free "
+        "arithmetic are now WRF v4.6.1's word for word "
+        "(lane/verify-eta-similarity-sfclay, "
+        "tests/test_myjsfc_wrf461_parity.py), which moves MYJ forecasts in "
+        "their last bits"),
 }
 
 _WDM6_SUITE = "wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1"
@@ -384,6 +491,14 @@ _WDM6_SUITE = "wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1"
 EXPECTED_280_REFUSALS: dict[tuple[str, str], list[str]] = {
     (row["profile"], spelling): sorted([
         "registry physics of parameters.moist_cq (changed)",
+        # golden/ports-rad: icloud gains WRF's binary cloud fraction (2).
+        "registry physics of parameters.icloud (changed)",
+        # port/dyn-options (3.0.0): h_sca_adv_order gains WRF's orders 2, 3,
+        # 4 and 6 beside the default 5, each with a native replay.
+        "registry physics of parameters.h_sca_adv_order (changed)",
+        # port/mynn-subopts ff798ff3 (3.0.0): icloud_bl=0 is a qualified
+        # WRF 4.7.1 MYNN suboption; the default 1 is unchanged.
+        "registry physics of parameters.icloud_bl (changed)",
         *([f"registry physics of components.microphysics.options.{option} "
            "(changed)"] if (option := {
                1: "kessler-mp1", 6: "wsm6-mp6", 8: "thompson-mp8",
@@ -396,10 +511,18 @@ EXPECTED_280_REFUSALS: dict[tuple[str, str], list[str]] = {
         *(["registry physics of components.pbl.options.mynn (changed)",
            "registry physics of parameters.bl_mynn_mixlength (changed)"]
           if row["switches"].get("bl_pbl_physics") == 5 else []),
+        *(["registry physics of components.cumulus.options.kain-fritsch "
+           "(changed)"] if row["switches"].get("cu_physics") == 1 else []),
+        *(["registry physics of components.cumulus.options.new-tiedtke "
+           "(changed)"] if row["switches"].get("cu_physics") == 16 else []),
         *(["registry physics of components.pbl.options.ysu (changed)"]
           if row["switches"].get("bl_pbl_physics") == 1 else []),
         *(["registry physics of components.pbl.options.shinhong (changed)"]
           if row["switches"].get("bl_pbl_physics") == 11 else []),
+        # golden/exact 83a6116b2f: the scalar_diffusion_exchange consumer row.
+        *([f"registry physics of components.pbl.options.{pbl} (changed)"]
+          if (pbl := {0: "off", 2: "myj", 900: "sase"}.get(
+              row["switches"].get("bl_pbl_physics"))) else []),
         *([f"registry physics of components.surface_layer.options.{layer} "
            "(changed)"] if (layer := {
                1: "revised-mm5", 2: "eta-similarity", 5: "mynn",
@@ -408,11 +531,20 @@ EXPECTED_280_REFUSALS: dict[tuple[str, str], list[str]] = {
         *(["registry physics of components.microphysics.options."
            "thompson-aerosol-mp28 (changed)"]
           if row["switches"]["mp_physics"] == 28 else []),
+        *(["registry physics of components.cumulus.options.grell-freitas (changed)"]
+          if row["switches"].get("cu_physics") == 3 else []),
+        *(["registry physics of components.cumulus.options.kain-fritsch "
+           "(changed)"] if row["switches"].get("cu_physics") == 1 else []),
         *(["registry physics of components.land_surface.options.ruc-lsm "
            "(changed)",
            "registry physics of parameters.mosaic_lu (changed)",
            "registry physics of parameters.mosaic_soil (changed)"]
           if row["switches"].get("sf_surface_physics") == 3 else []),
+        *(["registry physics of components.land_surface.options.noah-mp (changed)"]
+          if row["switches"].get("sf_surface_physics") == 4 else []),
+        *(["registry physics of components.surface_layer.options."
+           "eta-similarity (changed)"]
+          if row["switches"].get("sf_sfclay_physics") == 2 else []),
     ])
     for row in json.loads(RECEIPTS_2492999CD.read_text())["receipts"]
     for spelling in ("named", "unnamed")
@@ -518,6 +650,7 @@ def _move_citation(text: str, old: str, new: str) -> str:
     # The two A153 commits, replayed backwards.
     (("components", "pbl", "options", "shinhong", "warnings", 1),
      "kernels/shinhong.cu:1429", "kernels/shinhong.cu:1371"),
+
     (("components", "turbulence", "options", "tke-1.5-order", "warnings", 0),
      "gpuwm/core/dycore.py:1294", "gpuwm/core/dycore.py:1041"),
     (("components", "turbulence", "options", "smagorinsky-3d", "warnings",
@@ -862,7 +995,7 @@ def _tke_refusal_rule(registry):
 
 
 def test_a_conditional_refusal_the_preflight_evaluates_is_admission():
-    """lane/282-namelist-tolerance moved the 1.5-order TKE closure's PBL-off
+    """development branch moved the 1.5-order TKE closure's PBL-off
     requirement out of ``required_settings`` (admission) into a
     ``refused_when`` rule on ``diff_opt = 2``.  Bound by its kind, that
     rule refused every 2.8.0 and 2.8.1 preparation of the closure as
@@ -935,10 +1068,14 @@ def test_preflight_rechecks_terrain_wind_without_source_identity(
         settings.update(km_opt=0, khdif=0.0, kvdif=0.0, moist=True)
     config = _loaded_config(settings)
     assert validate_physics_capabilities(dataclasses.replace(config, topo_wind=0))
-    if pbl == 1:
-        assert validate_physics_capabilities(config)["pbl"] == "ysu"
+    # WRF v4.6.1 hands CTOPO/CTOPO2 to YSU and to Shin-Hong, and both read
+    # them (bl_ysu.F90:1308-1314; module_bl_shinhong.F:1387, :1472-1473).
+    if pbl in (1, 11):
+        assert validate_physics_capabilities(config)["pbl"] == {
+            1: "ysu", 11: "shinhong"}[pbl]
     else:
-        with pytest.raises(PhysicsCapabilityError, match="topo_wind.*YSU"):
+        with pytest.raises(PhysicsCapabilityError,
+                           match="topo_wind.*YSU.*Shin-Hong"):
             validate_physics_capabilities(config)
 
 
@@ -977,9 +1114,15 @@ def _receipts_2492999cd():
 
 
 def test_the_history_resolves_the_280_document_and_its_successors():
-    """2.8.0's document, the two citation-only documents after it, and
-    every later document, whose physics differs from 2.8.0's only in the
-    parts :data:`PHYSICS_CHANGES_SINCE_280` names."""
+    """Check the history against its committed registry documents.
+
+    The declared registry and recorded history are the option inventory.
+    Comparing both to their Git documents detects a changed part without
+    requiring every new scheme to edit a second handwritten option list.
+    The old receipt refusal tests below retain their independent expectations.
+    """
+    from tools.registry_physics_history import check
+
     history = registry_physics_history()
     rows = history["documents"]
     assert DOCUMENT_280 in rows
@@ -987,12 +1130,21 @@ def test_the_history_resolves_the_280_document_and_its_successors():
     for document in DOCUMENTS_CITATION_ONLY_SINCE_280:
         assert rows[document]["physics_sha256"] == physics_280
     assert registry_sha256() in rows
-    parts_280 = history["physics"][physics_280]
-    assert _changed(parts_280, history["physics"][
-        rows[registry_sha256()]["physics_sha256"]]) == set(
-        PHYSICS_CHANGES_SINCE_280)
-    for parts in history["physics"].values():
-        assert _changed(parts_280, parts) <= set(PHYSICS_CHANGES_SINCE_280)
+    assert history["physics"][rows[registry_sha256()]["physics_sha256"]] \
+        == registry_physics_parts()
+    failures = check()
+    if failures and not (ROOT / "work" / "build_release_snapshot.py").is_file():
+        # A public snapshot carries one commit per release, so the engine
+        # commits and registry blobs this history cites cannot be read in it
+        # (2.9.0 round 2, CI rehearsal routes B and C: 143 rows "not in this
+        # repository's history").  The private clone's Stage 1 runs the check;
+        # the assertions above and below hold in every tree.
+        unreadable = ("is not in this repository's history",
+                      "is missing or is not a registry document")
+        if all(any(text in failure for text in unreadable)
+               for failure in failures):
+            failures = []
+    assert failures == [], "recorded identity differs from its committed registry"
     for row in rows.values():
         assert re.fullmatch(r"[0-9a-f]{10}", row["commit"])
         parts = history["physics"][row["physics_sha256"]]
@@ -1215,15 +1367,44 @@ def test_a_read_condition_holds_only_at_its_value(settings, read):
     assert registry_knob_is_read("radt", settings) is True
 
 
+def test_a_knob_that_gained_a_per_domain_form_reuses_an_earlier_preparation():
+    """Breakage: 3.0.16 refused every earlier preparation for time_step_sound's new per-domain form."""
+    from gpuwm.physics_registry import canonical_sha256, REGISTRY_PHYSICS_IDENTITY_SCHEMA
+    spec = physics_registry()["parameters"]["time_step_sound"]
+    part = "parameters.time_step_sound"
+    assert spec["per_domain"] is True
+
+    def receipt(declaration):
+        return {"registry_physics": {
+            "schema": REGISTRY_PHYSICS_IDENTITY_SCHEMA,
+            "parts": {part: canonical_sha256(strip_registry_documentation(declaration))}}}
+
+    after = receipt(spec)
+    before = receipt({**spec, "per_domain": False})
+    assert physics_selection_differences(before, after, settings={"time_step_sound": 6}) == []
+    named = [f"registry physics of {part} (changed)"]
+    # Another default is physics, whatever its scope; and a scope taken away is named.
+    assert physics_selection_differences(
+        receipt({**spec, "per_domain": False, "default": 8}), after,
+        settings={"time_step_sound": 6}) == named
+    assert physics_selection_differences(after, before, settings={"time_step_sound": 6}) == named
+
+
 @pytest.mark.parametrize("knob,old_value,new_value", [
     ("aer_init_opt", 0, 2),
     ("mp28_aerosol_source", "auto", "analysis"),
+    ("num_soil_layers", 4, 5),
+    ("num_soil_layers", 4, 3),
+    ("num_soil_layers", 6, 3),
+    ("num_soil_layers", 9, 3),
 ])
 def test_enum_extension_reuses_only_previously_admitted_values(knob, old_value, new_value):
     from gpuwm.physics_registry import canonical_sha256, REGISTRY_PHYSICS_IDENTITY_SCHEMA
     spec = physics_registry()["parameters"][knob]
     part = "parameters." + knob
-    prior = {**spec, "enum": spec["compatible_previous_enums"][0]}
+    historical_enum = next(values for values in spec["compatible_previous_enums"]
+                           if old_value in values and new_value not in values)
+    prior = {**spec, "enum": historical_enum}
 
     def receipt(declaration):
         return {"registry_physics": {
@@ -1265,22 +1446,58 @@ def test_added_aerosol_refusals_preserve_only_admitted_prior_options():
 def test_without_the_configuration_an_added_knob_is_named(monkeypatch):
     """Unknown values cannot be shown off: name every knob added or
     implemented since 2.8.0, including A179's registered IEVA knob,
-    lane/282-namelist-tolerance's diff_opt and mix_full_fields, terrain
+    development branch's diff_opt and mix_full_fields, terrain
     drag, WRF's three advection orders, and the radiation-driver options
-    swint_opt, aer_opt, alb_sol and source cloud/smoke controls, and
-    WRF's cycling (the gsd_41 MYNN cycled start)."""
+    swint_opt, aer_opt, alb_sol and source cloud/smoke controls,
+    WRF's cycling (the gsd_41 MYNN cycled start), and the 2.9.4
+    capabilities campaign's registered parameters: development branch's
+    HAILCAST selectors, development branch's PWP controls and
+    development branch's prognostic sea ice, and the native modern/legacy
+    wind farm controls."""
     row = next(row for row in _receipts_2492999cd()
                if row["profile"] == PROFILE)
     _added_knobs(monkeypatch)
+    history = registry_physics_history()
+    legacy = history["physics"][history["documents"][DOCUMENT_280]["physics_sha256"]]
+    added = sorted(name for name, spec in physics_registry()["parameters"].items()
+                   if "parameters." + name not in legacy
+                   and spec.get("implemented", True))
+    # These declarations belong only to options this fixture does not select.
+    # Keep the list explicit so a newly dropped active part still fails.
+    unread = {
+        "bmj_rad_feedback", "cam_abs_freq_s", "co2tf",
+        "convtrans_avglen_m", "cu_diag", "cugd_avedx", "ensdim",
+        "fractional_seaice", "ifsnow", "maxens", "maxens2", "maxens3",
+        "maxiens", "mfshconv", "mynn_sfclay_variant", "nsas_dx_factor",
+        "num_urban_hi", "ruc_2m_diagnostic",
+        "ruc_irrigation", "ruc_qvg_cold_start", "ruc_snow", "ruc_soilprop",
+        "sas_pgcon", "scalar_pblmix", "sf_lake_physics",
+        "thompson_fork_snow_fall", "thompson_version", "urban_fvg",
+        "urban_treeoption", "urban_ttscheme", "urban_ucm_generation", "use_wudapt_lcz",
+        # 3.0.0: the paper SNICAR controls (Noah-MP opt_alb=3 only) and the
+        # WRF 4.7.1 MYNN tke_budget suboption (MYNN only).
+        "snicar_snowbc_intmix", "snicar_snowdust_intmix", "snicar_snowshape_opt",
+        "tke_budget",
+        # Noah-MP ground SCF selector (sf_surface_physics=4 only).
+        "opt_scf",
+        "snicar_fresh_grain_opt",
+    }
+    # aercu_fct and ocean_mld_climatology left this set when they took their
+    # citations (3.0.8): aercu_fct is then an active part as aercu_opt is,
+    # and ocean_mld_climatology an added one, as the other ocean rows are.
+    assert unread <= set(added)
+    added = sorted(set(added) - unread)
+    assert {"mosaic_cat", "use_rap_aero_icbc", "tracer_opt", "acc_phy_tend"} <= set(added)
     assert physics_selection_differences(
         row["named"], _expected_for(row, "named")) == _legacy_expected(row, "named",
         "registry physics of components.microphysics.options.thompson-mp8 (changed)",
         "registry physics of parameters.aer_init_opt (changed)",
         "registry physics of parameters.mp28_aerosol_source (changed)",
-        "registry physics of parameters.use_rap_aero_icbc (absent from the prepared registry)", *[
-        f"registry physics of parameters.{knob} (absent from the prepared "
-        "registry)"
-        for knob in ('aer_opt', 'alb_sol', 'bl_mynn_cloud_tendency_form', 'bl_mynn_gsd41_unsquared_qtke', 'bl_mynn_version', 'cycling', 'diff_6th_factor2', 'diff_6th_form', 'diff_opt', 'fractional_seaice', 'gwd_opt', 'h_mom_adv_order', 'lake_min_elev', 'lakedepth_default', 'mix_full_fields', 'mosaic_cat', 'mosaic_urban_canopy', 'mp_zero_out', 'mp_zero_out_all', 'mp_zero_out_thresh', 'rrtmg_aer3_type_source', 'rrtmg_cloud_optics_form', 'rrtmg_smoke_manifest', 'sf_lake_physics', 'sf_surface_mosaic', 'slope_rad', 'spp_conv', 'spp_pbl', 'swint_opt', 'thompson_fork_snow_fall', 'thompson_version', 'topo_shading', 'topo_wind', 'upper_wind_limiter_form', 'use_lakedepth', 'v_mom_adv_order', 'v_sca_adv_order', 'zadvect_implicit', 'zadvect_implicit_variant')])
+        "registry physics of parameters.num_soil_layers (changed)",
+        *[f"registry physics of parameters.{knob} (changed)"
+          for knob in ("nssl_2moment_on", "nssl_density_on", "nssl_hail_on")],
+        *[f"registry physics of parameters.{knob} (absent from the prepared registry)"
+          for knob in added])
 
 
 def test_a_new_receipt_resolves_to_its_own_parts():
@@ -1312,16 +1529,18 @@ def test_changed_mynn_parameter_only_binds_a_configuration_that_reads_it(pbl):
         assert differences == [f"registry physics of {key} (changed)"]
 
 
-def test_parts_in_another_identity_schema_resolve_through_the_document():
+@pytest.mark.parametrize("schema", ["gpuwm-physics-registry-parts-v1",
+                                    "gpuwm-physics-registry-parts-v3"])
+def test_parts_in_another_identity_schema_resolve_through_the_document(schema):
     """A receipt whose parts this build cannot read falls back to history."""
     row = next(row for row in _receipts_2492999cd()
                if row["profile"] == PROFILE)
     config = _loaded_config(row["switches"])
     expected = validate_single_domain_physics_profile(PROFILE, config=config)
     recorded = deepcopy(row["named"])
-    # v1's spelling: the parameters block as one part.
+    # Deliberately unusable old parts must resolve through the real document.
     recorded["registry_physics"] = {
-        "schema": "gpuwm-physics-registry-parts-v1",
+        "schema": schema,
         "parts": {"parameters": "0" * 64}}
     assert physics_selection_differences(
         recorded, expected, settings=config) \
@@ -1430,3 +1649,58 @@ def test_a_280_receipt_names_a_component_added_since_and_selected():
             "registry physics of components.urban.options.slucm (absent "
             "from the prepared registry)"):
         assert line in differences, differences
+
+
+#: The registry document 3.0.15 shipped (commit 434d4cbb73), as
+#: gpuwm/physics_registry_history.json holds it.
+DOCUMENT_3015 = "eec660a4de4b4811778b6ca611eb6cb7b0c0cebcb0a379d3a306385f4d53acc7"
+
+
+def _single_domain_profiles():
+    """The registry's templates a one-domain preparation can select."""
+    for profile in sorted(registry_module.physics_registry()["templates"]):
+        try:
+            single_domain_runtime_switches(profile)
+        except ValueError:
+            continue
+        yield profile
+
+
+@pytest.mark.parametrize("profile", _single_domain_profiles())
+def test_a_preparation_made_by_the_last_release_keeps_its_physics(profile):
+    """3.0.15's registry parts against this tree's, as a preparation meets them.
+
+    Breakage this prevents: dfi_opt's value list shortened from 0-3 to 0-1
+    late in 3.0.16 (29d15b5402), and every preparation 3.0.15 had made, with
+    the filter or without, differed in ``parameters.dfi_opt (changed)``.
+    The other tests here read 2.8-line receipts, which predate that knob.
+    """
+    config = _loaded_config(single_domain_runtime_switches(profile))
+    expected = single_domain_physics_selection(config)
+    recorded = deepcopy(dict(expected))
+    before = registry_module.recorded_registry_physics_parts(
+        {"registry_sha256": DOCUMENT_3015})
+    now = registry_module.registry_physics_parts()
+    # A receipt holds the parts its selection runs on, some of them scoped to
+    # it; the history holds the whole registry's.  A part the whole registry
+    # did not move is the one this build computes, a moved one is 3.0.15's.
+    # (Receipts 3.0.15's own code wrote for these profiles agreed, 16 Dec 2026.)
+    parts = recorded["registry_physics"]["parts"]
+    assert "parameters.dfi_opt" in parts
+    recorded["registry_physics"]["parts"] = {
+        name: digest if before[name] == now[name] else before[name]
+        for name, digest in parts.items() if name in before}
+    assert physics_selection_differences(recorded, expected, settings=config) == []
+
+
+def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for():
+    """Every option and template, the ones no profile selects included.
+
+    A part named here is one physics_selection_differences accepts from a
+    3.0.15 preparation; another name refuses some preparation until it is.
+    """
+    before = registry_module.recorded_registry_physics_parts(
+        {"registry_sha256": DOCUMENT_3015})
+    now = registry_module.registry_physics_parts()
+    assert sorted(part for part in before if before[part] != now.get(part)) == [
+        "parameters.time_step_sound"]

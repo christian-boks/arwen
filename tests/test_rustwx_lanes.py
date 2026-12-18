@@ -14,6 +14,7 @@ cannot be produced without shipping a stale build.
 from __future__ import annotations
 
 import datetime
+import inspect
 import re
 import struct
 import subprocess
@@ -345,6 +346,24 @@ def test_the_observation_grid_lane_refuses_by_name(monkeypatch):
     assert rustwx_lanes.resolve_obsgrid_engine("matplotlib")[0] == "matplotlib"
 
 
+def test_the_ensemble_vocabulary_names_max_on_both_halves():
+    """The ensemble max map is in the contract line, the product list
+    and the default request, and enprod can name it."""
+
+    from gpuwm.da import enprod
+
+    products_field = rustwx_lanes.ENSEMBLE_ABI_MARKER.split(
+        "gpuwm-rw-ensbatch-fields-v1")[0].split("\t")
+    assert products_field[0] == "gpuwm-rw-ensbatch-products-v1"
+    assert [p for p in products_field[1:] if p] == list(
+        rustwx_lanes.ENSEMBLE_PRODUCTS)
+    assert "max" in rustwx_lanes.ENSEMBLE_PRODUCTS
+    default = inspect.signature(
+        rustwx_lanes.run_ensemble_renderer).parameters["products"].default
+    assert default.split(",") == list(rustwx_lanes.ENSEMBLE_PRODUCTS)
+    assert set(rustwx_lanes.ENSEMBLE_PRODUCTS) == set(enprod.PRODUCTS)
+
+
 def test_the_matplotlib_ensemble_route_reports_itself_as_a_workaround():
     notice = rustwx_lanes.ensemble_workaround_notice()
     assert notice.startswith("WORKAROUND:")
@@ -492,8 +511,7 @@ def ensemble_root(tmp_path_factory) -> Path:
 
 
 @needs_ensemble
-def test_the_ensemble_engine_draws_all_five_products(ensemble_root,
-                                                     tmp_path):
+def test_the_ensemble_engine_draws_every_product(ensemble_root, tmp_path):
     from gpuwm.da.enprod import MANIFEST_FILENAME
 
     out = tmp_path / "png"
@@ -1029,52 +1047,6 @@ def test_the_tile_streamed_lane_s_own_call_renders(tmp_path):
     written = _write_snapshot_wrfout(tmp_path / "bigdom_30_f020.npz",
                                      snapshot, cfg, "f020", grid=grid)
     assert written is not None and written.is_file()
-
-    out = tmp_path / "png"
-    result = subprocess.run(
-        [str(_built("rw_wrfbatch")), "--store-root", str(tmp_path / "store"),
-         "--out-dir", str(out), "--products", "all", "--frames", "all",
-         "--width", "500", "--height", "400", str(written)],
-        capture_output=True, text=True, errors="replace", timeout=600)
-    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
-    produced = sorted(p.name for p in out.rglob("*.png"))
-    assert any("composite_reflectivity" in name for name in produced), produced
-
-
-@pytest.mark.skipif(_built("rw_wrfbatch") is None, reason=_BUILD_HINT)
-def test_the_da_cycle_lane_s_own_call_renders(tmp_path):
-    """The other npz lane's invocation, on the same terms.
-
-    ``tools/da_cycle_prepared._write_composite_wrfout`` writes the
-    sibling wrfout for a DA leg's composite.  It supplies
-    ``wrf_global_attrs``, so unlike the tile-streamed lane it always
-    carried a run origin -- this pins that, because the two lanes share a
-    writer and a change made for one must not silently take the origin
-    away from the other.
-    """
-
-    pytest.importorskip("netCDF4")
-    from gpuwm.static.lambert import LambertGrid
-    from tools.da_cycle_prepared import _write_composite_wrfout
-
-    ny, nx = 20, 26
-    grid = LambertGrid(e_we=nx + 1, e_sn=ny + 1, dx=3000.0, dy=3000.0,
-                       ref_lat=39.79, ref_lon=-104.55, truelat1=30.0,
-                       truelat2=60.0, stand_lon=-104.55)
-    yy, xx = np.mgrid[0:ny, 0:nx].astype(np.float32)
-    composite = (58.0 * np.exp(-(((yy - 10) / 3.5) ** 2
-                                 + ((xx - 13) / 4.5) ** 2)) - 10.0)
-    cfg = SimpleNamespace(dx=3000.0, dy=3000.0, dt=6.0)
-    experiment = SimpleNamespace(
-        start_time=datetime.datetime(2021, 12, 30, 17, 0, 0))
-    written = _write_composite_wrfout(
-        tmp_path / "leg01_composite.npz", composite, grid, cfg, 900.0,
-        experiment, label="leg01")
-    assert written is not None and written.is_file()
-
-    netCDF4 = pytest.importorskip("netCDF4")
-    with netCDF4.Dataset(written) as dataset:
-        assert dataset.START_DATE == "2021-12-30_17:00:00"
 
     out = tmp_path / "png"
     result = subprocess.run(

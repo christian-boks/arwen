@@ -10,7 +10,7 @@ fn options(args: &[String]) -> Result<BTreeMap<&str, &str>, Failure> {
     let mut out = BTreeMap::new();
     if args.len() % 2 != 0 { return Err(Failure::Usage("asset options need values".into())); }
     for pair in args.chunks(2) {
-        if !["--url", "--output", "--input", "--bytes", "--sha256", "--datasets", "--codec"].contains(&pair[0].as_str())
+        if !["--url", "--output", "--input", "--bytes", "--sha256", "--datasets", "--codec", "--gzip-decoder"].contains(&pair[0].as_str())
             || out.insert(pair[0].as_str(), pair[1].as_str()).is_some() {
             return Err(Failure::Usage(format!("unknown or repeated asset option {}", pair[0])));
         }
@@ -68,12 +68,23 @@ pub fn command(kind: &str, args: &[String]) -> Result<String, Failure> {
             let fetcher = Fetcher::new(None)?;
             let reporter = crate::ProgressReporter::start(fetcher.progress(), Box::new(|line| eprint!("{line}")));
             reporter.object(0);
-            let receipt = if kind == "asset" {
+            let doc = if kind == "asset" {
+                // A pinned object is fetched in chunks that survive a stopped
+                // process (resume.rs); the chunks left by an earlier call,
+                // from this source or another serving the same pin, are kept.
                 let (bytes, sha) = pin()?;
-                fetcher.stream_pinned_file(url, path, bytes, sha)?
-            } else { fetcher.stream_encoded_file(url, path)? };
+                fetcher.progress().set_total(bytes);
+                let outcome = crate::resume::fetch(fetcher.client(), url, path, bytes, sha, &|_| {})?;
+                let mut doc = serde_json::to_value(&outcome.receipt).map_err(|e| Failure::Refused(e.to_string()))?;
+                doc["resumed_bytes"] = outcome.resumed_bytes.into();
+                doc["fetched_bytes"] = outcome.fetched_bytes.into();
+                doc["streams_used"] = outcome.streams.into();
+                doc
+            } else {
+                serde_json::to_value(fetcher.stream_encoded_file(url, path)?).map_err(|e| Failure::Refused(e.to_string()))?
+            };
             reporter.finish();
-            serde_json::to_value(receipt).map_err(|e| Failure::Refused(e.to_string()))?
+            doc
         }
         "hash" => {
             let path = Path::new(get("--input")?);
@@ -88,7 +99,14 @@ pub fn command(kind: &str, args: &[String]) -> Result<String, Failure> {
         }
         "unpack" | "unpack-audit" => {
             let names = get("--datasets")?.split(',').map(str::to_owned).collect::<Vec<_>>();
-            let counts = unpack(Path::new(get("--input")?), Path::new(get("--output")?), &names, kind == "unpack-audit")?;
+            let counts = if let Some(program) = opt.get("--gzip-decoder") {
+                let root = Path::new(get("--output")?);
+                fs::create_dir(root).map_err(|e| Failure::Refused(e.to_string()))?;
+                let mut reader = ParallelGzip::open(Path::new(get("--input")?), program)?;
+                untar(&mut reader, root, &names, kind == "unpack-audit")?
+            } else {
+                unpack(Path::new(get("--input")?), Path::new(get("--output")?), &names, kind == "unpack-audit")?
+            };
             serde_json::to_value(counts).map_err(|e| Failure::Refused(e.to_string()))?
         }
         "decode" => {
@@ -250,6 +268,43 @@ fn untar(reader: &mut impl Read, root: &Path, datasets: &[String], audit: bool) 
 /// (a CRC, checksum or framing failure), so it is named as one.
 struct Decoding<R> { inner: R, label: String }
 
+// rapidgzip decodes ordinary single-stream gzip on independent workers. A
+// streaming tar walk consumes it once; seeking a gzip tar member used to
+// decompress the full archive twice. CRC and child status must both pass.
+struct ParallelGzip { child: std::process::Child, output: std::process::ChildStdout, ended: bool }
+impl ParallelGzip {
+    fn open(input: &Path, program: &str) -> Result<Self, String> {
+        let workers = std::env::var("RAYON_NUM_THREADS").ok()
+            .and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+        let mut child = std::process::Command::new(program)
+            .args(["--decompress", "--stdout", "--verify", "--decoder-parallelism", &workers.to_string()])
+            .arg(input).stdout(std::process::Stdio::piped()).spawn()
+            .map_err(|e| format!("parallel gzip decoder {program}: {e}"))?;
+        let output = child.stdout.take().ok_or("parallel gzip decoder has no output")?;
+        Ok(Self { child, output, ended: false })
+    }
+}
+impl Read for ParallelGzip {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.output.read(bytes)?;
+        if n == 0 && !bytes.is_empty() && !self.ended {
+            self.ended = true;
+            let status = self.child.wait()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("parallel gzip integrity failed: {status}")));
+            }
+        }
+        Ok(n)
+    }
+}
+impl Drop for ParallelGzip {
+    fn drop(&mut self) {
+        if !self.ended { let _ = self.child.kill(); }
+        let _ = self.child.wait();
+    }
+}
+
 impl<R: Read> Read for Decoding<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.read(buf).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}; compressed stream integrity failed", self.label)))
@@ -269,7 +324,9 @@ fn decoder(input: &Path, codec: &str) -> Result<Box<dyn Read>, String> {
     let label = format!("{codec} refused {name}");
     Ok(match codec {
         "zstd" => Box::new(Decoding { inner: zstd::stream::read::Decoder::with_buffer(file).map_err(|e| format!("{label}: {e}"))?, label }),
-        "bz2" => Box::new(Decoding { inner: bzip2::bufread::MultiBzDecoder::new(file), label }),
+        // Blocks decode on every core (bz2par); the output is byte-identical to
+        // MultiBzDecoder, which took 4-5 minutes on one core for WPS greenfrac.
+        "bz2" => { drop(file); Box::new(Decoding { inner: crate::bz2par::open(input).map_err(|e| format!("{label}: {e}"))?, label }) }
         "gz" => Box::new(Decoding { inner: flate2::bufread::MultiGzDecoder::new(file), label }),
         "none" => Box::new(file),
         other => return Err(format!("unknown codec {other:?}; an undecoded stream would be published as the pinned bytes")),

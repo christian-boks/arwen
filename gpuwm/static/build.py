@@ -63,20 +63,28 @@ HALO = 3
 GCELL_RATIO = 4.0
 
 
-# ``default`` is the exact Phase-3 dataset inventory.  Keeping it in one
-# immutable table makes the legacy ``build_static(grid, geog_root)`` call
-# byte-inert while allowing experiment configurations to resolve WPS
-# ``geog_data_res`` selectors explicitly.
+# ``default`` is the dataset inventory every configuration without a
+# ``geog_data_res`` selector builds from.  It carries only permissively
+# licensed sources (Owner, 2026-10-14: no default path into data whose
+# licence limits sale or use; 2026-10-21: the WPS_GEOG soil sources that
+# are not permissive are held out of the default geog set).  So soil
+# categories are the SoilGrids250m-derived NCAR tiles (CC BY 4.0) that
+# WPS 4.4+ selects with ``soilgrids``, not WPS's FAO-based
+# ``soiltype_*_30s`` default, and deep-soil temperature is the ERA5
+# climatology ``gpuwm fetch-geog`` builds (Licence to Use Copernicus
+# Products), not ISLSCP-I's ``soiltemp_1deg``; both replacements share the
+# replaced datasets' categories, units and tile layout.  WPS's own
+# datasets stay selectable by name: ``30s`` (soil) and ``islscp_soiltemp``.
 _DEFAULT_GEOG_DIRS = {
     "terrain": "topo_gmted2010_30s",
     "landuse": "modis_landuse_20class_30s_with_lakes",
-    "soil_top": "soiltype_top_30s",
-    "soil_bottom": "soiltype_bot_30s",
+    "soil_top": "soilgrids/texture_top",
+    "soil_bottom": "soilgrids/texture_bot",
     "greenfrac": "greenfrac_fpar_modis",
     "lai": "lai_modis_10m",
     "albedo": "albedo_modis",
     "snow_albedo": "maxsnowalb_modis",
-    "soil_temperature": "soiltemp_1deg",
+    "soil_temperature": "soiltemp_era5_1deg",
 }
 # The raw inventory of the full static builder. A published source that
 # serves it all needs no resampling from the WPS datasets. TMN is derived
@@ -98,7 +106,7 @@ _FIVE_MINUTE_GEOG_DIRS = {
     "lai": "lai_modis_10m",
     "albedo": "albedo_modis",
     "snow_albedo": "maxsnowalb_modis",
-    "soil_temperature": "soiltemp_1deg",
+    "soil_temperature": "soiltemp_era5_1deg",
 }
 # WPS 4.6 GEOGRID.TBL.ARW names the bare ``30s`` selector for SOILCTOP
 # and SOILCBOT. Other mandatory fields have no bare ``30s`` entry and
@@ -112,6 +120,14 @@ _THIRTY_SECOND_GEOG_DIRS = {
 _GEOG_TOKEN_DIRECTORIES = {
     "default": _DEFAULT_GEOG_DIRS,
     "30s": _THIRTY_SECOND_GEOG_DIRS,
+    # WPS 4.4+ GEOGRID.TBL.ARW SOILCTOP/SOILCBOT: rel_path soilgrids ->
+    # soilgrids/texture_top|texture_bot, the default here since 2026-10-21.
+    "soilgrids": {
+        "soil_top": "soilgrids/texture_top",
+        "soil_bottom": "soilgrids/texture_bot",
+    },
+    # WPS's own deep-soil temperature (ISLSCP-I, licence unclear), by name.
+    "islscp_soiltemp": {"soil_temperature": "soiltemp_1deg"},
     # WPS 4.6 GEOGRID.TBL.ARW's alternative 16-category soil inventory.
     # The scalar categorical tiles use the common Rust category sampler.
     "bnu_soil_30s": {
@@ -120,8 +136,89 @@ _GEOG_TOKEN_DIRECTORIES = {
     },
     "5m": _FIVE_MINUTE_GEOG_DIRS,
     "modis_lai": {"lai": "lai_modis_30s"},
+    # WPS 4.6 GEOGRID.TBL.ARW LANDUSEF: rel_path modis_15s ->
+    # modis_landuse_20class_15s/ (the 15 arc-second MODIS land use without
+    # the lake class), interp nearest_neighbor, landmask_water 17.  The
+    # builder reads the water class from the dataset's own index
+    # (iswater=17, no islake), so the landmask follows WPS's entry.
+    "modis_15s": {"landuse": "modis_landuse_20class_15s"},
+    # WPS 4.6 GEOGRID.TBL.ARW GREENFRAC: rel_path modis_fpar ->
+    # greenfrac_fpar_modis/ with the same interp_option as default, so the
+    # token selects exactly the default greenness fraction.
+    "modis_fpar": {"greenfrac": "greenfrac_fpar_modis"},
 }
 _SUPPORTED_GEOG_TOKENS = frozenset(_GEOG_TOKEN_DIRECTORIES)
+#: NUM_LAND_CAT geogrid stamps for each GEOG land-use dataset a token can
+#: select: its index's category_max - category_min + 1.  The two lake
+#: inventories carry MODIS's lake class 21; the 15 arc-second set has no
+#: lake class, so stock WPS 4.6.0 geogrid writes NUM_LAND_CAT = 20 and
+#: ISLAKE = -1 for it (measured with geogrid.exe, 2026-10-15), and WRF's
+#: real.exe stops when the namelist's num_land_cat differs
+#: (share/input_wrf.F, "Mismatch between namelist and wrf input files for
+#: dimension NUM_LAND_CAT").
+_LANDUSE_CATEGORY_COUNTS = {
+    "modis_landuse_20class_30s_with_lakes": 21,
+    "modis_landuse_20class_5m_with_lakes": 21,
+    "modis_landuse_20class_15s": 20,
+}
+
+
+def _held_out_geog_dirs() -> dict[str, str]:
+    """GEOG directories a token can select whose licence is held out of
+    the default geography, with the source's terms (gpuwm.geog_assets)."""
+    from gpuwm.geog_assets import BNU_SOIL_HOLD, FAO_DSMW_HOLD, ISLSCP_SOILTEMP_HOLD
+    return {"soiltype_top_30s": FAO_DSMW_HOLD,
+            "soiltype_bot_30s": FAO_DSMW_HOLD,
+            "soiltype_top_5m": FAO_DSMW_HOLD,
+            "soiltype_bot_5m": FAO_DSMW_HOLD,
+            "bnu_soiltype_top": BNU_SOIL_HOLD,
+            "bnu_soiltype_bot": BNU_SOIL_HOLD,
+            "soiltemp_1deg": ISLSCP_SOILTEMP_HOLD}
+
+
+_HELD_OUT_NAMED: set[str] = set()
+
+
+def _name_held_out_selection(directories) -> None:
+    """Say once per process which held-out datasets a selection reads.
+
+    Selecting one is an explicit opt-in (a ``geog_data_res`` token, or a
+    static source's own dataset that the user fetched into the tree by
+    name); the line names the licence it opts into, so the choice is never
+    silent.
+    """
+    import sys
+    held = _held_out_geog_dirs()
+    for directory in directories:
+        if directory in held and directory not in _HELD_OUT_NAMED:
+            _HELD_OUT_NAMED.add(directory)
+            print(f"geography: {directory} is held out of the default "
+                  f"geography and read here only because geog_data_res "
+                  f"names it, or because the static source's own datasets "
+                  f"were fetched into this tree -- {held[directory]}",
+                  file=sys.stderr)
+
+
+def geog_landuse_dataset(tokens) -> str:
+    """The GEOG land-use directory one ``geog_data_res`` value selects.
+
+    WPS resolves each field by the first token that has an entry for it,
+    else ``default`` (:meth:`GeogSelection.from_tokens`); a land-cover
+    token of ``[static.highres]`` names no GEOG directory and is skipped.
+    """
+    if isinstance(tokens, str):
+        tokens = tokens.split("+")
+    names = [str(token).strip().lower() for token in tokens
+             if str(token).strip()]
+    return next((_GEOG_TOKEN_DIRECTORIES[token]["landuse"]
+                 for token in names
+                 if "landuse" in _GEOG_TOKEN_DIRECTORIES.get(token, {})),
+                _DEFAULT_GEOG_DIRS["landuse"])
+
+
+def geog_landuse_category_count(tokens) -> int:
+    """NUM_LAND_CAT the static build stamps for ``tokens``' GEOG land use."""
+    return _LANDUSE_CATEGORY_COUNTS[geog_landuse_dataset(tokens)]
 
 
 @dataclass(frozen=True)
@@ -131,15 +228,23 @@ class GeogSelection:
     ``resolution_tokens`` preserves the ordered ``geog_data_res`` value
     declared by the WPS namelist path in :class:`CaseDataConfig`.  Dataset
     paths are always relative directories beneath that config's GEOG root.
-    The recognized set is ``default``, ``30s``, ``bnu_soil_30s``, ``5m``,
-    and ``modis_lai``.
-    ``30s`` selects the 30 arc-second soil datasets and falls through to
-    WPS's default dataset for fields with no ``30s`` table entry.
+    The recognized set is ``default``, ``30s``, ``soilgrids``,
+    ``bnu_soil_30s``, ``islscp_soiltemp``, ``5m``, ``modis_lai``,
+    ``modis_15s`` and ``modis_fpar``.  ``soilgrids`` selects the
+    SoilGrids250m soil categories ``default`` already reads;
+    ``islscp_soiltemp`` selects WPS's ISLSCP-I deep-soil temperature,
+    whose licence is unclear and which no default reads.  ``modis_15s`` selects
+    the 15 arc-second MODIS land use (no lake class) and ``modis_fpar``
+    the MODIS FPAR greenness fraction, as WPS 4.6 GEOGRID.TBL.ARW does.
+    ``30s`` selects WPS's FAO-UNESCO/STATSGO 30 arc-second soil datasets
+    (held out of the default for their licence, which the build names when
+    they are read) and falls through to the default dataset for fields with
+    no ``30s`` table entry.
     ``bnu_soil_30s`` selects WPS's alternative top and bottom 30
     arc-second soil-category tiles, leaving every other field unchanged. ``5m``
     selects NCAR's complete global low-resolution mandatory inventory;
     ``modis_lai`` is the available higher-resolution LAI override; and
-    ``default`` selects the established Phase-3 inventory.  A land-cover
+    ``default`` selects the permissively licensed default inventory.  A land-cover
     token of :data:`gpuwm.static.highres_fetch.LANDCOVER_SOURCES`
     (``cglc_modis_lcz``) is recognized too, and admitted only where the
     case's ``[static.highres]`` block builds that collection
@@ -168,11 +273,16 @@ class GeogSelection:
     orographic: tuple[str, ...] = ()
     #: The optional WPS depth dataset selected by the lake physics settings.
     lake_depth: bool = False
+    #: WRF v4.8.0's gwd_opt = 1 (gwdo_version "wrf_480"): ELVMAX and the VAR/CON/OA/OL statistics as WPS v4.8's
+    #: util/compute_gwdo.py writes them (WPS PR #281; :func:`gpuwm.static.orographic.build_gwdo_480_fields`).
+    gwdo_480: bool = False
     #: A published static file the configuration takes its geography from
     #: (:mod:`gpuwm.static.external_source`), or ``None`` -- every
     #: configuration that names no ``[static] source`` -- which builds
     #: exactly the field set it always built.
     static_source: object = None
+    #: ``with_own_recipe`` put a recipe-only source's datasets here.
+    recipe_applied: bool = False
 
     def with_orographic(self, names) -> "GeogSelection":
         """This selection, also building the named orographic fields."""
@@ -180,6 +290,44 @@ class GeogSelection:
 
         from .orographic import orographic_request
         return replace(self, orographic=orographic_request(names))
+
+    def with_off_grid_tokens(self, tokens: str | None) -> "GeogSelection":
+        """Apply a source's off-grid recipe only to the default selection.
+
+        Planning and building share this resolution without requiring staged
+        files. Explicit namelist selectors and non-dataset settings survive.
+        """
+        if tokens is None or self.resolution_tokens != ("default",):
+            return self
+        from dataclasses import replace
+        resolved = self.from_tokens(self.root, tokens)
+        return replace(self, resolution_tokens=resolved.resolution_tokens,
+                       **{field: getattr(resolved, field)
+                          for field in _DEFAULT_GEOG_DIRS})
+
+    def with_own_recipe(self) -> "GeogSelection":
+        """A recipe-only static source's datasets, which no grid changes.
+
+        Every reader of the selection then sees what the build reads: the
+        preflight catalog of a nested tree, its index hashes and the land-use
+        attributes of a history file.  Defect: the catalog kept the default
+        soil texture while the root was built on the recipe's, and every
+        nested HRRR start on a projection of its own stopped at "WPS d01 GEOG
+        selection differs from the sealed root static selection".  Datasets
+        the table chose and the tree lacks stay the default ones
+        (:func:`unstaged_recipe`).
+        """
+        source = self.static_source
+        if source is None or not source.recipe_only:
+            return self
+        from dataclasses import replace
+
+        from .external_source import off_grid_tokens
+        tokens, _ = without_held_datasets(source, off_grid_tokens(source, None), self.root)
+        if source.recipe_yields and unstaged_recipe(self, tokens):
+            return self
+        resolved = self.with_off_grid_tokens(tokens)
+        return self if resolved is self else replace(resolved, recipe_applied=True)
 
     @classmethod
     def fallback(cls, geog_root) -> "GeogSelection":
@@ -257,12 +405,17 @@ class GeogSelection:
                  if field in token_directories[token]),
                 fallback,
             )
+        _name_held_out_selection(directories.values())
         return cls(root=Path(geog_root), resolution_tokens=normalized,
                    **directories)
 
     @classmethod
-    def from_case_data(cls, data, domain_id: int = 1) -> "GeogSelection":
+    def from_case_data(cls, data, domain_id: int = 1, *,
+                       own_recipe: bool = True) -> "GeogSelection":
         """Resolve a domain selection from a ``CaseDataConfig``.
+
+        ``own_recipe=False`` leaves a recipe-only static source unresolved,
+        for the download plan, which asks before anything is staged.
 
         ``CaseDataConfig`` owns the GEOG root and the declared WPS namelist
         path.  A namelist without ``geog_data_res`` takes the WPS/default
@@ -294,12 +447,13 @@ class GeogSelection:
         # A configuration's static source rides on the same carrier; the
         # build decides per grid whether the source describes it.
         from .external_source import static_source_for
-        return replace(
+        selection = replace(
             cls.from_tokens(data.geog_root, str(value),
                             highres_landcover=_highres_landcover_on_slot(
                                 highres, namelist, index, str(value))),
             terrain_smoothing=smoothing,
             static_source=static_source_for(highres))
+        return selection.with_own_recipe() if own_recipe else selection
 
     def path(self, field: str) -> Path:
         try:
@@ -334,7 +488,11 @@ class GeogSelection:
         required = {
             "MMINLU": index.mminlu,
             "ISWATER": index.iswater,
-            "ISLAKE": index.islake,
+            # A land use with no lake class (the 15 arc-second MODIS set
+            # geog_data_res = 'modis_15s' selects) has no islake key; WPS
+            # 4.6 geogrid then writes ISLAKE = -1 (measured 2026-10-15),
+            # which every lake consumer reads as "no lake category".
+            "ISLAKE": -1 if index.islake is None else index.islake,
             "ISICE": index.isice,
             "ISURBAN": index.isurban,
             "NUM_LAND_CAT": (None if cmin is None or cmax is None
@@ -690,16 +848,6 @@ def _wps32_for(grid):
 # origin in the same coordinates.  All return float64 arrays shaped like
 # ``xi`` with NaN where the option does not apply (fall through).
 # ---------------------------------------------------------------------------
-
-def _corner_indices(vals, xi, yi, x0, y0):
-    fx = np.asarray(xi, dtype=np.float64) - x0
-    fy = np.asarray(yi, dtype=np.float64) - y0
-    ny, nx = vals.shape
-    ok = (fx >= 0.0) & (fx <= nx - 1.0) & (fy >= 0.0) & (fy <= ny - 1.0)
-    i0 = np.clip(np.floor(fx).astype(np.int64), 0, nx - 2)
-    j0 = np.clip(np.floor(fy).astype(np.int64), 0, ny - 2)
-    return fx, fy, i0, j0, ok
-
 
 def four_pt(vals, xi, yi, x0=1, y0=1):
     """Bilinear on the 4 surrounding pixels; NaN if any is missing."""
@@ -1519,9 +1667,18 @@ def monthly_interp_to_date(monthly, valid_time):
                 month1, month2 = 12, 1
             else:
                 month1, month2 = anchor, anchor + 1
-            return ((monthly[month2 - 1] * float(target - middle[anchor])
-                     + monthly[month1 - 1] * float(middle[anchor + 1] - target))
-                    / float(middle[anchor + 1] - middle[anchor]))
+            # real.exe holds the field in REAL and rounds each multiply, the
+            # sum and the division to float32 (no fused multiply-add in the
+            # reference build).  Blending in float64 and rounding once made
+            # 843 of 4,380 start VEGFRA words differ from native WRF on the
+            # January 2000 tutorial case; this order makes 0.
+            f32 = np.float32
+            later = monthly[month2 - 1].astype(f32, copy=False)
+            earlier = monthly[month1 - 1].astype(f32, copy=False)
+            blended = (later * f32(target - middle[anchor])
+                       + earlier * f32(middle[anchor + 1] - target))
+            return (blended
+                    / f32(middle[anchor + 1] - middle[anchor])).astype(f32)
     raise ValueError(f"no mid-month interval brackets {valid_time!r}")
 
 
@@ -1566,12 +1723,17 @@ def build_static(
         source = None if selection is None else selection.static_source
         served: frozenset[str] = frozenset()
         if source is not None:
-            from .external_source import sampling_window, served_names
-            if sampling_window(source.row, grid) is not None:
+            from .external_source import (off_grid_tokens, served_names,
+                                          source_window)
+            if source_window(source, grid) is not None:
                 served = served_names(source)
             else:
+                selection = _with_off_grid_recipe(
+                    selection, off_grid_tokens(source, grid), grid,
+                    source_coverage_report)
                 source = None
         complete_source = source is not None and _BASE_STATIC_FIELDS <= served
+        selection = _seam_repaired_selection(selection, geog_root, grid=grid)
         fields = ({} if complete_source else _build_static_routed(
             grid, geog_root, halo, selection=selection,
             source_coverage_report=source_coverage_report))
@@ -1585,6 +1747,11 @@ def build_static(
                 landuse_path=selection.path("landuse"),
                 tokens=selection.resolution_tokens, halo=halo,
                 coverage_report=source_coverage_report))
+        if selection is not None and selection.gwdo_480 and "ELVMAX" not in served:
+            # After the GEOGRID-table statistics: WPS v4.8 runs compute_gwdo.py on the finished geo_em, which
+            # writes ELVMAX and rewrites VAR, CON, OA1-4 and OL1-4 from the 30" terrain.
+            from .orographic import build_gwdo_480_fields
+            fields.update(build_gwdo_480_fields(grid, geog_root))
         lake = selection is not None and selection.lake_depth
         if lake and "LAKE_DEPTH" not in served:
             from .lake import build_lake_fields
@@ -1601,6 +1768,220 @@ def build_static(
         timing_report["seconds"] = time.perf_counter() - started
         timing_report["cells"] = int(grid.e_we) * int(grid.e_sn)
     return fields
+
+
+def without_held_datasets(source, tokens: str | None, geog_root
+                          ) -> tuple[str | None, tuple[str, ...]]:
+    """The recipe a static source's table chose, less the datasets whose
+    licence is held out of the default geography and that ``geog_root``
+    lacks; and those datasets.
+
+    ``geog_root=None`` asks for a download plan, which never stages them.
+    The breakage it prevents (3.0.16 cut, 2026-12-15): an HRRR start off
+    HRRR's own grid asked for the BNU soil pair, whose licence no one
+    states, so a default run depended on data gpuwm may not ship.  A tree
+    that holds them is read as before.  Datasets the user names
+    (``[static] geog_data_res``) are never set aside.
+    """
+    if tokens is None or source.geog_data_res:
+        return tokens, ()
+    held = _held_out_geog_dirs()
+    kept, missing = [], set()
+    for token in tokens.split("+"):
+        lacking = {directory for directory
+                   in _GEOG_TOKEN_DIRECTORIES[token.strip().lower()].values()
+                   if directory in held and (
+                       geog_root is None
+                       or not (Path(geog_root) / directory / "index").is_file())}
+        missing |= lacking
+        if not lacking:
+            kept.append(token)
+    return "+".join(kept) or None, tuple(sorted(missing))
+
+
+def unstaged_recipe(selection: GeogSelection, tokens: str | None,
+                    geog_root=None) -> tuple[str, ...]:
+    """The recipe's datasets that a tree lacks, or ``()`` when it can build.
+
+    Asked by the build and by ``gpuwm go``'s preflight alike.  The breakage
+    it prevents: a static source's table gains a dataset, and a geography
+    tree staged before that lacks it, so an upgrade stopped runs the
+    release before made.
+    """
+    resolved = selection.with_off_grid_tokens(tokens)
+    root = Path(selection.root if geog_root is None else geog_root)
+    return tuple(sorted(
+        {getattr(resolved, field) for field in _DEFAULT_GEOG_DIRS
+         if getattr(resolved, field) != getattr(selection, field)
+         and not (root / getattr(resolved, field) / "index").is_file()}))
+
+
+def unstaged_recipe_line(source_id: str, missing, geog_root) -> str:
+    """The one line a run prints when it builds without the recipe."""
+    held = set(missing) & set(_held_out_geog_dirs())
+    return (f"static source {source_id}: its own datasets "
+            f"{', '.join(missing)} are not in {geog_root}, so the statics "
+            "build on the default ones"
+            + (" (their licence is not stated, so only their names fetch them)"
+               if held else "")
+            + f"; gpuwm fetch-geog --datasets {','.join(missing)} "
+            f"--root {geog_root} adds them")
+
+
+def _with_off_grid_recipe(selection: GeogSelection, tokens: str | None, grid,
+                          report: MutableMapping[str, object] | None
+                          ) -> GeogSelection:
+    """``selection`` rebuilt with a static source's off-grid tokens.
+
+    A configuration that names a published static file (``[static]
+    source``) on a grid the file does not describe used to build WPS's
+    default inventory there.  The file's row may name the WPS tokens that
+    rebuild its own datasets (:func:`gpuwm.static.external_source.
+    off_grid_tokens`); this takes them, but only where the namelist chose
+    nothing itself (``geog_data_res = 'default'``): a namelist naming its
+    own datasets keeps them.  The breakage this prevents (1 km
+    HRRR-physics runs scored cold and moist against stations,
+    2026-10-05): HRRR's analysed soil moisture, made on HRRR's BNU soil
+    texture, was integrated on WPS's STATSGO texture, which disagrees with
+    it on 63% of land cells and read 0.05 wetter in RUC's moisture
+    availability.
+    """
+    if selection.recipe_applied:
+        # Resolved with the case's selection already: record and print it here
+        # as for a selection that was not.
+        from dataclasses import replace
+        selection = replace(selection, resolution_tokens=("default",),
+                            recipe_applied=False, **_DEFAULT_GEOG_DIRS)
+    if tokens is None or selection.resolution_tokens != ("default",):
+        return selection
+    source_id = selection.static_source.id
+    asked = tokens
+    tokens, held = without_held_datasets(selection.static_source, tokens, selection.root)
+    missing = unstaged_recipe(selection, tokens)
+    if tokens is None or (missing and selection.static_source.recipe_yields):
+        missing = tuple(sorted({*held, *missing}))
+        if report is not None:
+            report["static_source_recipe"] = {
+                "id": source_id, "status": "NOT_STAGED",
+                "geog_data_res": "default", "fields": {},
+                "missing": list(missing),
+                "reason": f"{asked} is not in the geography tree; the "
+                          "default datasets were built"}
+        print(unstaged_recipe_line(source_id, missing, selection.root),
+              flush=True)
+        return selection
+    if missing:
+        raise FileNotFoundError(
+            f"[static] source {source_id!r} does not describe this "
+            f"{grid.dx:g} m grid, so its statics are rebuilt from WPS_GEOG "
+            f"with the source's own datasets ({tokens}), and "
+            f"{', '.join(missing)} is not staged under {selection.root}.  "
+            "Run: gpuwm "
+            f"fetch-geog --datasets {','.join(missing)} --source ncar --root "
+            f"{selection.root}")
+    if held:
+        print(unstaged_recipe_line(source_id, held, selection.root), flush=True)
+    resolved = selection.with_off_grid_tokens(tokens)
+    changed = {field: getattr(resolved, field) for field in _DEFAULT_GEOG_DIRS
+               if getattr(resolved, field) != getattr(selection, field)}
+    if report is not None:
+        report["static_source_recipe"] = {
+            "id": source_id, "status": "OFF_GRID_RECIPE",
+            "geog_data_res": "+".join(resolved.resolution_tokens),
+            "fields": dict(sorted(changed.items())),
+            **({"missing": list(held)} if held else {}),
+            "reason": ("the grid's map cone is not the source's"
+                       if selection.static_source.recipe_only else
+                       f"grid spacing {grid.dx:g} m is not the source's"),
+        }
+    print(f"static source {source_id}: this {grid.dx:g} m grid is not a "
+          f"sub-window of the source, so its statics are built from WPS_GEOG "
+          f"with the source's own datasets (geog_data_res {tokens}: "
+          + ", ".join(f"{field}={directory}" for field, directory
+                      in sorted(changed.items())) + ")", flush=True)
+    return resolved
+
+
+#: A domain whose edge comes within this many degrees of 180 is told what
+#: the repair changed there (the soil void is half a degree wide; the rest
+#: is the sampling halo of a coarse grid).
+_SEAM_NOTE_REACH_DEG = 2.0
+
+
+def _grid_reaches_180(grid) -> bool:
+    """Does ``grid`` come within :data:`_SEAM_NOTE_REACH_DEG` of 180 degrees?
+
+    Read on the grid's own edge: a domain that holds the line in its
+    interior is crossed by it at the edge too (a domain over a pole
+    included, where neighbouring edge points jump by more than half a
+    turn).  A grid this cannot be read from is treated as reaching it, so
+    the lines print.
+    """
+    import numpy as np
+
+    try:
+        nx, ny = int(grid.e_we), int(grid.e_sn)
+        x = np.arange(1, nx + 1, dtype=np.float64)
+        y = np.arange(1, ny + 1, dtype=np.float64)
+        ring_x = np.concatenate([x, np.full(ny, float(nx)), x[::-1], np.ones(ny)])
+        ring_y = np.concatenate([np.ones(nx), y, np.full(nx, float(ny)), y[::-1]])
+        _, lon = grid.ij_to_latlon(ring_x, ring_y)
+        lon = ((np.asarray(lon, dtype=np.float64) + 180.0) % 360.0) - 180.0
+    except Exception:  # noqa: BLE001 - an unreadable grid keeps the lines
+        return True
+    if not np.all(np.isfinite(lon)):
+        return True
+    if np.any(np.abs(lon) >= 180.0 - _SEAM_NOTE_REACH_DEG):
+        return True
+    return bool(np.any(np.abs(np.diff(np.append(lon, lon[0]))) > 180.0))
+
+
+def _seam_repaired_selection(selection: GeogSelection | None, geog_root,
+                             *, grid=None) -> GeogSelection | None:
+    """``selection`` reading its land use from the copy whose columns at
+    180 degrees are repaired (:func:`gpuwm.static.geog.seam_repaired_dataset`)
+    and its soil sets from the copy whose void beside 180 degrees is filled
+    (:func:`gpuwm.static.geog.soil_void_repaired_dataset`), or unchanged
+    where no dataset needs a repair or none is staged.
+
+    Every build of a domain's statics passes here (the Rust route and the
+    numpy reference, a corridor crop and a direct build alike), so the
+    land use, land mask, lake and orographic fields all read one set of
+    bytes.  THE BREAKAGE IT PREVENTS: a strip of water and ice down Taveuni
+    along 180 degrees in a 1 km domain's land mask, from water, lake and
+    ice classes the WPS_GEOG MODIS tiles carry in their edge columns.
+    """
+    from dataclasses import replace
+
+    from contextlib import nullcontext
+
+    from .geog import (quiet_seam_notes, seam_repaired_dataset,
+                       soil_void_repaired_dataset)
+
+    base = GeogSelection.fallback(geog_root) if selection is None else selection
+    # The lines saying what was repaired are for a domain that reaches 180
+    # degrees; every other domain reads the same copy and is told nothing
+    # about pixels it never samples.  With no grid named, they print.
+    # A fresh context per dataset: quiet_seam_notes() can be entered once.
+    notes = (nullcontext if grid is None or _grid_reaches_180(grid)
+             else quiet_seam_notes)
+    # The soil sets' void beside 180 (soil_void_repaired_dataset): before,
+    # every land cell in the 0.5 degrees west of the line took silty clay
+    # loam for SoilGrids' water soil there.
+    changes = {}
+    for role, repair in (("landuse", seam_repaired_dataset),
+                         ("soil_top", soil_void_repaired_dataset),
+                         ("soil_bottom", soil_void_repaired_dataset)):
+        source = base.path(role)
+        if not (source / "index").is_file():
+            continue
+        with notes():
+            repaired = repair(source)
+        if repaired != source:
+            changes[role] = str(repaired)
+    if not changes:
+        return selection
+    return replace(base, **changes)
 
 
 def _build_static_routed(
@@ -1642,6 +2023,22 @@ def _build_static_routed(
             f"geog_root {root}")
     handle = grid._rust_sampling_handle(bridge)
     paths = {role: selection.path(role) for role in _DEFAULT_GEOG_DIRS}
+    # Name what is missing and the command that stages it.  Breakage it
+    # prevents (2.9.4 R6 sweep, RTX 5070 Ti, 2026-10-22): the default soil set
+    # moved to soilgrids + soiltemp_era5_1deg on 2026-10-21, and a WPS_GEOG
+    # tree staged before that (every existing install) failed deep in the
+    # bridge with "WPS GEOG index .../soilgrids/texture_top/index is
+    # unreadable: No such file or directory", naming no remedy.
+    missing = sorted({Path(path).relative_to(root).parts[0]
+                      for path in paths.values()
+                      if not (Path(path) / "index").is_file()
+                      and Path(path).is_relative_to(root)})
+    if missing:
+        raise FileNotFoundError(
+            f"WPS_GEOG at {root} does not hold {', '.join(missing)}, which "
+            f"this domain's geography ({'+'.join(selection.resolution_tokens)}) "
+            "reads.  Run: gpuwm fetch-geog --datasets "
+            f"{','.join(missing)} --root {root}")
     try:
         if selection.terrain_smoothing.is_default:
             fieldset = bridge.build_fields(handle, paths, int(halo))
@@ -1717,8 +2114,8 @@ def build_terrain(grid, geog_root, halo: int = HALO, *,
             f"geog_root {root}")
     source = selection.static_source
     if source is not None:
-        from .external_source import sampling_window, overlay_static_source, served_names
-        if "HGT_M" in served_names(source) and sampling_window(source.row, grid) is not None:
+        from .external_source import overlay_static_source, served_names, source_window
+        if "HGT_M" in served_names(source) and source_window(source, grid) is not None:
             return overlay_static_source(
                 {}, grid, root, source, requested=("HGT_M",))["HGT_M"]
 
@@ -1869,18 +2266,25 @@ def geog_selection_from_catalog(catalog, domain_id: int) -> GeogSelection:
         raise ValueError(
             "catalog must contain exactly one wps_namelist file for "
             f"per-domain static selection, found {len(wps_paths)}")
-    geog_indices = tuple(Path(item.path) for item in files
+    # ``location``, when a record names its file inside the GEOG tree
+    # (``WPS_GEOG/<dataset>/index``) rather than by where it was read.
+    geog_indices = tuple(Path(getattr(item, "location", None) or item.path)
+                         for item in files
                          if getattr(item, "role", None) == "geog_index")
     if not geog_indices:
         raise ValueError(
             "catalog contains no geog_index files; run input preflight "
             "before child initialization")
-    roots = {path.resolve().parent.parent for path in geog_indices}
-    if len(roots) != 1:
-        raise ValueError(
-            "catalog geog_index files do not share one resolved GEOG root: "
-            f"{sorted(map(str, roots))}")
-    geog_root = roots.pop()
+    # Defect: resolving shared baseline symlinks loses the selected root,
+    # then optional physics looks for its supplemental datasets in the donor.
+    geog_root = getattr(catalog, "geog_root", None)
+    if geog_root is None:
+        roots = {path.resolve().parent.parent for path in geog_indices}
+        if len(roots) != 1:
+            raise ValueError(
+                "catalog geog_index files do not share one resolved GEOG root: "
+                f"{sorted(map(str, roots))}")
+        geog_root = roots.pop()
     return GeogSelection.from_case_data(
         SimpleNamespace(wps_namelist=wps_paths[0], geog_root=geog_root,
                         static_highres=getattr(catalog, "static_highres",
@@ -1909,8 +2313,10 @@ def build_static_for_domain(grid, catalog, domain_id: int, *, cfg=None,
     if not isinstance(grid, ProjectedGrid):
         raise TypeError("grid must be a ProjectedGrid")
     selection = geog_selection_from_catalog(catalog, domain_id)
-    from .lake import with_lake_statics
-    selection = with_lake_statics(selection, cfg)
+    # Preparation previously omitted the configured terrain-drag fields,
+    # leaving a sealed bundle that failed only after acquiring GPUs.
+    from .orographic import with_terrain_drag_statics
+    selection = with_terrain_drag_statics(selection, cfg)
     geog_root = selection.root
     # known_x/known_y are part of the projected geometry: two placements of
     # a relocating nest share every other parameter (translated grids keep

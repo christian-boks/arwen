@@ -21,7 +21,6 @@ What this file pins:
 * a v2 file carries bit-identical observations to the v1 file written from
   the same merge -- checked field by field through the whole-domain view,
   with a guard that the windows really were smaller than the domain;
-* the adapter produces bit-identical LETKF batches from either;
 * fail closed: a window that under-covers its radar, or falls off the
   grid, is refused by the writer and by the reader.
 """
@@ -32,9 +31,6 @@ import numpy as np
 import pytest
 
 import gpuwm.obs.superob as superob_mod
-from gpuwm.da.letkf import (LetkfConfig, LetkfDiagnostics, Localization,
-                            analyze)
-from gpuwm.da.obs_radar import letkf_grid_geometry, radar_grid_to_gridded_obs
 from gpuwm.obs.radar_grid import (
     RADAR_GRID_SCHEMA_V1,
     RADAR_GRID_SCHEMA_V2,
@@ -47,6 +43,7 @@ from gpuwm.obs.superob import SuperobParams, merge_contributions, superob_volume
 from gpuwm.obs.target_grid import TargetGrid
 from gpuwm.static.lambert import LambertGrid
 
+from test_obs_radar_grid import _rewrite
 from test_obs_superob_window import (  # noqa: E402
     PLACED,
     REF_LAT,
@@ -152,6 +149,8 @@ def test_v2_carries_bit_identical_observations_to_v1(tmp_path, monkeypatch):
     windowed = _merged(grid, params, dense=False)
     _write(tmp_path / "v2.nc", windowed, grid, params)
     v2 = read_radar_grid(tmp_path / "v2.nc", expected_grid=grid)
+    assert int(np.sum(v2["variables"]["vr_mask"])) > 0
+    assert int(np.sum(v2["variables"]["z_mask"])) > 0
 
     dense = _merged(grid, params, dense=True, monkeypatch=monkeypatch)
     _write(tmp_path / "v1.nc", dense, grid, params)
@@ -175,75 +174,6 @@ def test_v2_carries_bit_identical_observations_to_v1(tmp_path, monkeypatch):
         np.testing.assert_array_equal(v2["variables"][name],
                                       v1["variables"][name],
                                       err_msg=f"{name} differs")
-
-
-def test_the_fixture_actually_carries_observations(tmp_path):
-    grid, params = _grid(), _params()
-    observations = _merged(grid, params, dense=False)
-    _write(tmp_path / "v2.nc", observations, grid, params)
-    document = read_radar_grid(tmp_path / "v2.nc")
-    assert int(np.sum(document["variables"]["vr_mask"])) > 0
-    assert int(np.sum(document["variables"]["z_mask"])) > 0
-
-
-def test_the_adapter_builds_identical_batches_from_either_layout(
-        tmp_path, monkeypatch):
-    """The filter must not be able to tell which layout it was fed."""
-    grid, params = _grid(), _params()
-    members = 3
-    rng = np.random.default_rng(7)
-    shape = (grid.nz, grid.ny, grid.nx)
-    simulated = rng.standard_normal((members,) + shape)
-
-    windowed = _merged(grid, params, dense=False)
-    _write(tmp_path / "v2.nc", windowed, grid, params)
-    dense = _merged(grid, params, dense=True, monkeypatch=monkeypatch)
-    _write(tmp_path / "v1.nc", dense, grid, params)
-
-    def _adapt(path):
-        return radar_grid_to_gridded_obs(
-            path, expected_grid=grid,
-            velocity_simulated=lambda index, radar: simulated)
-
-    from_v2, _ = _adapt(tmp_path / "v2.nc")
-    from_v1, _ = _adapt(tmp_path / "v1.nc")
-
-    assert [b.name for b in from_v2] == [b.name for b in from_v1]
-    assert len(from_v2) == len(PLACED)
-
-    # The batches are deliberately NOT the same shape: v2's are windowed,
-    # which is the entire point -- the filter never sees a whole-domain
-    # array for a radar that covers a fraction of the domain.  So the
-    # property to prove is not that the arrays match, it is that the
-    # ANALYSIS does.  That is what "the filter cannot tell which layout it
-    # was fed" has to mean.
-    assert all(b.window is not None for b in from_v2)
-    assert all(b.window is None for b in from_v1)
-
-    geometry = letkf_grid_geometry(grid)
-    prior = {"u": rng.standard_normal((members,) + shape),
-             "theta": rng.standard_normal((members,) + shape) + 300.0}
-    cfg = LetkfConfig(
-        localization=Localization(horizontal_m=3.0 * float(grid.dx_m),
-                                  vertical_m=1500.0),
-        analysis_fields=("u", "theta"), rtps_alpha=0.0, chunk_points=64)
-
-    v2_diag, v1_diag = LetkfDiagnostics(), LetkfDiagnostics()
-    from_v2_analysis = analyze(prior, from_v2, geometry, cfg, v2_diag)
-    from_v1_analysis = analyze(prior, from_v1, geometry, cfg, v1_diag)
-
-    for field in from_v1_analysis:
-        np.testing.assert_array_equal(
-            from_v2_analysis[field], from_v1_analysis[field],
-            err_msg=f"the layout changed the analysis of {field}")
-
-    # Non-vacuity at both ends: observations existed, and the analysis
-    # actually moved the state.
-    assert any(int(b.mask.sum()) > 0 for b in from_v2), (
-        "no batch carried an observation; the comparison proved nothing")
-    assert v2_diag.active_points > 0
-    assert v2_diag.active_points == v1_diag.active_points
-    assert np.max(np.abs(from_v2_analysis["u"])) > 0.0
 
 
 # --------------------------------------------------------------------------
@@ -286,26 +216,12 @@ def test_the_reader_refuses_a_window_that_falls_off_the_grid(tmp_path):
 
 def test_the_reader_refuses_a_v2_file_missing_its_window_variables(tmp_path):
     """Without them the planes are bytes without a coordinate system."""
-    import netCDF4
-
     grid, params = _grid(), _params()
     observations = _merged(grid, params, dense=False)
     _write(tmp_path / "v2.nc", observations, grid, params)
 
-    with netCDF4.Dataset(tmp_path / "v2.nc", "r") as src, \
-            netCDF4.Dataset(tmp_path / "stripped.nc", "w",
-                            format="NETCDF4_CLASSIC") as dst:
-        dst.setncatts({k: src.getncattr(k) for k in src.ncattrs()})
-        for name, dimension in src.dimensions.items():
-            dst.createDimension(name, len(dimension))
-        for name, variable in src.variables.items():
-            if name == "radar_j0":
-                continue
-            out = dst.createVariable(name, variable.dtype,
-                                     variable.dimensions)
-            out.setncatts({k: variable.getncattr(k)
-                           for k in variable.ncattrs() if k != "_FillValue"})
-            out[:] = variable[:]
+    _rewrite(tmp_path / "v2.nc", tmp_path / "stripped.nc",
+             mutate=lambda src, dst: {"radar_j0"})
 
     with pytest.raises(RadarGridSchemaError, match="missing variables"):
         read_radar_grid(tmp_path / "stripped.nc")

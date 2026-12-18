@@ -12,7 +12,7 @@ SOURCE_TRANSITION_SHA256="e77eb3f8f3ce1c483a53b4e89c9784824df37b305a2f1b0da57837
 def _measured_current_sources(receipt):
     """Retain the historical GPU archive and gate the corrected native proof."""
     import hashlib
-    from assembled_legacy_proofs import validate_coordinate, validate_coordinate_negative
+    from assembled_legacy_proofs import validate_coordinate, validate_coordinate_negative, _sealed_extension
     # The prior witness is retained byte for byte; it is not relabeled as a
     # zero-change transition after the 25435 incorrect old words were fixed.
     historical=(DATA/"measured-source-transition.json").read_bytes()
@@ -21,7 +21,9 @@ def _measured_current_sources(receipt):
     validate_coordinate_negative(DATA.parents[2])
     assert proof["prior_gpu_archive_sha256"]==receipt["archive_sha256"]
     assert proof["native_archive_sha256"]==receipt["native_archive_sha256"]
-    return {name: proof["capture_identity"]["module_source_sha256"][name]
+    transitions = _sealed_extension(DATA.parents[2]).get("module_sources", {})
+    return {name: transitions.get(name, {}).get("after",
+                proof["capture_identity"]["module_source_sha256"][name])
             for name in ("smag2d","diff_opt1")}
 
 
@@ -176,11 +178,13 @@ def test_metric_diffusion_matches_merged_oracle_fix_baseline():
     words in diff2-merged-baseline.npz, every 2.8.7 move attributed by the
     merge receipt.  diff2-288-baseline.npz is the 2.8.8 release line's
     measurement; diff2-288-repin.json records what moved and why
-    (test_288_repin_receipt_seals_its_pins).  No tolerance: every word.
+    (test_288_repin_receipt_seals_its_pins).  diff2-3016-baseline.npz is
+    3.0.16's: its open-edge cases moved, its periodic ones did not
+    (test_3016_repin_receipt_seals_its_pins).  No tolerance: every word.
     """
     from tools.wrf_diffopt1_oracle.model_case import configuration,model_state,word_arrays
     from gpuwm.core.dycore import step
-    with np.load(DATA/"diff2-288-baseline.npz") as expected:
+    with np.load(DATA/"diff2-3016-baseline.npz") as expected:
         for km in (2,4):
             for boundary in (False,True):
                 for moist in (False,True):
@@ -235,7 +239,6 @@ def test_legacy_metric_checkpoint_resumes_exact_trajectory(tmp_path,km):
     from the same stored bytes, so no word here depends on the card that
     recorded the fixture.  No tolerance: every word.
     """
-    import re
     from dataclasses import replace
     from tools.wrf_diffopt1_oracle.model_case import configuration,model_state,word_arrays
     from gpuwm.checkpoint_identity import DYCORE_MIXING_ALGORITHM_IDENTITY
@@ -277,16 +280,15 @@ def test_legacy_metric_checkpoint_resumes_exact_trajectory(tmp_path,km):
     with pytest.raises(RestartMismatchError,match="mix_full_fields"):
         restore_restart(path,model_state(cfg),replace(cfg,mix_full_fields=False))
     # A checkpoint integrated before 2.8.8 records no dycore mixing identity
-    # and is refused before restore with the scheme named, even under the
-    # terrain clock it ran (no configuration change resumes it).
+    # and is refused before restore, even under the terrain clock it ran (no
+    # configuration change resumes it).  Since 2.9.11 it is also a format-6
+    # file, and the format gate, which runs first, names that: it lacks the
+    # stored MF_VX_INV map inverse format 7 carries.
     original=DATA/f"diff2-legacy-k{km}.npz"
     assert "dycore_mixing" not in read_restart_header(original)["physics_setup"]["algorithms"]
     old_cfg=replace(cfg,moist_cq=False,terrain_clock="measured")
-    sentence=(f"was integrated by scheme implementations this build does not run: "
-              f"km_opt={km}, diff_6th_opt=2 (dycore mixing): none recorded -> "
-              f"{DYCORE_MIXING_ALGORITHM_IDENTITY}")
     for live in (old_cfg,cfg):
-        with pytest.raises(RestartMismatchError,match=re.escape(sentence)):
+        with pytest.raises(RestartMismatchError,match="checkpoint format 6"):
             restore_restart(original,model_state(live),live)
 
 
@@ -349,6 +351,23 @@ def test_metric_merge_receipt_preserves_original_words_and_seals_attribution():
     with np.load(DATA/"diff2-legacy.npz") as old,np.load(DATA/"diff2-merged-legacy.npz") as current:
         measured.update({"legacy_"+key:stats(current[key],old[key]) for key in old.files})
     assert {row["name"]:row["merged_vs_original"] for row in receipt["fields"]}==measured
+
+
+def test_3016_repin_receipt_seals_its_pins():
+    """Open domains run WRF's positive-definite final stage since 3.0.16: the receipt names every word that moved, and
+    no periodic case is among them."""
+    import hashlib
+    receipt=json.loads((DATA/"diff2-3016-repin.json").read_text())
+    digest=lambda name:hashlib.sha256((DATA/name).read_bytes()).hexdigest()
+    assert receipt["baseline_sha256"]==digest("diff2-3016-baseline.npz")
+    assert receipt["previous_baseline_sha256"]==digest("diff2-288-baseline.npz")
+    with np.load(DATA/"diff2-3016-baseline.npz") as new,np.load(DATA/"diff2-288-baseline.npz") as old:
+        assert set(new.files)==set(old.files)
+        moved={key:int(np.count_nonzero(new[key].view("u4")!=old[key].view("u4"))) for key in new.files}
+    fields=receipt["moved_vs_2_8_8"]["fields"]
+    assert {key:count for key,count in moved.items() if count}=={key:row["moved"] for key,row in fields.items()}
+    assert fields and all("_b1_" in key for key in fields)
+    assert receipt["attribution"]["moved_words_before_the_merge"]==0
 
 
 def test_288_repin_receipt_seals_its_pins():

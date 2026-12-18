@@ -9,9 +9,12 @@ import numpy as np
 import pytest
 
 from conftest import requires_gpu
+from test_mynn_surface import (
+    _assert_ulp, _budget, INPUT_ALIASES, INPUT_NAMES, ISFFLX0_ZEROED,
+    NARROW_CASES, WIDE_CASES,
+)
 from _toolchain_rows import toolchain_row
 
-from gpuwm.core.fp32_ulp import fp32_ulp_distance
 
 
 ORACLE_DIR = Path(__file__).parents[1] / "tests" / "data" / "oracles" / "mynn"
@@ -19,16 +22,6 @@ ORACLE = ORACLE_DIR / "surface-layer.csv"
 WIDE_ORACLE = ORACLE_DIR / "surface-layer-wide.csv"
 WRAPPER_ORACLE = ORACLE_DIR / "surface-layer-wrapper.csv"
 
-NARROW_CASES = (
-    "stable_land", "unstable_land", "neutral_land", "snow_land",
-    "stable_water", "unstable_water",
-)
-WIDE_CASES = (
-    "strong_stable_land", "clipped_stable_land", "damped_stable_land",
-    "neutral_land", "free_convective_land", "land_qsfc_unset",
-    "thin_land_level2_wind", "thin_land_log10_wind", "midres_water",
-    "coarse_water",
-)
 
 # The FP32 ULP distance of the CUDA kernel from the unmodified WRF v4.6.1
 # oracle, measured per (stage, output, column) -- one integer per compared
@@ -249,8 +242,8 @@ NARROW_ULP_BY_TOOLCHAIN = {
 #: (cupy-cuda12x), reads the sm_120 row A146 re-recorded under 13.4: every
 #: reading this file's tests take, and the device result behind each, is
 #: bit-identical under the two compilers.  Before this row 12.9.86 failed
-#: here by name (tests/_toolchain_rows.py).  MEASURED 2026-10-01 on node-4's
-#: RTX 5070 Ti and node-2's RTX 5090, two processes per compiler, at
+#: here by name (tests/_toolchain_rows.py).  MEASURED 2026-10-01 on test host 4's
+#: RTX 5070 Ti and test host 2's RTX 5090, two processes per compiler, at
 #: integrate/2.8 9dbb4a2db.
 NARROW_ULP_BY_TOOLCHAIN[("120", (12, 9))] = (
     NARROW_ULP_BY_TOOLCHAIN[("120", (13, 4))])
@@ -259,7 +252,7 @@ NARROW_ULP_BY_TOOLCHAIN[("120", (12, 9))] = (
 #: returns the RTX 5090's words for every output these gates compare:
 #: 16,518 words, zero differing, NVRTC 13.4, 2026-10-05.  The default row,
 #: recorded before those pins, no longer describes it: it failed 31 gates
-#: on the RTX 4090 with no kernel change.  MEASURED on node-1's RTX 4090
+#: on the RTX 4090 with no kernel change.  MEASURED on test host 1's RTX 4090
 #: under NVRTC 12.9, 13.3 and 13.4: every gate passes on the sm_120 row.
 NARROW_ULP_BY_TOOLCHAIN[("89", (12, 9))] = NARROW_ULP_BY_TOOLCHAIN[("120", (13, 4))]
 NARROW_ULP_BY_TOOLCHAIN[("89", (13, 3))] = NARROW_ULP_BY_TOOLCHAIN[("120", (13, 4))]
@@ -362,20 +355,7 @@ WRAPPER_ULP_BY_TOOLCHAIN[("89", (13, 4))] = WRAPPER_ULP_BY_TOOLCHAIN[("120", (13
 #:
 #: This is where the old per-fixture table was worst: it handed these thirteen
 #: the ISFFLX=1 budgets, so CH and CHS measured 0 ULP against a budget of 77.
-ISFFLX0_ZEROED = (
-    "hfx", "qfx", "flhc", "flqc", "lh", "chs", "ch", "chs2", "cqs2",
-    "ck", "cd", "cka", "cda",
-)
 
-INPUT_ALIASES = {
-    "hfx": "hfx_input", "qfx": "qfx_input", "znt": "znt_input",
-    "qsfc": "qsfc_input", "ust": "ust_input",
-}
-INPUT_NAMES = (
-    "u1", "v1", "t1", "qv1", "p1", "rho1", "dz1",
-    "u2", "v2", "dz2", "psfc", "tsk", "pblh", "mavail",
-    "hfx", "qfx", "znt", "qsfc", "ust", "xland", "snowh",
-)
 
 
 def _rows(path: Path):
@@ -416,36 +396,8 @@ def _device_inputs(fields):
     }
 
 
-def _budget(table, name, cases, zeroed=()):
-    """The measured per-column residue for ``name``, or zeros."""
-
-    row = () if name in zeroed else table.get(name, ())
-    if not row:
-        return np.zeros(len(cases), dtype=np.int64)
-    assert len(row) == len(cases), name
-    return np.asarray(row, dtype=np.int64)
 
 
-def _assert_ulp(actual, expected, name, budget, cases):
-    """Fail when any column of ``name`` passes its measured ULP residue.
-
-    ``budget`` is per column, so the message names the case that drifted
-    instead of only the output: a field-wide number cannot say which of the
-    ten columns moved, and that is the information a regression needs.
-    """
-
-    residue = fp32_ulp_distance(np.ravel(actual), np.ravel(expected))
-    budget = np.broadcast_to(
-        np.asarray(budget, dtype=np.int64), residue.shape
-    )
-    over = np.flatnonzero(residue > budget)
-    if over.size:
-        worst = int(over[np.argmax(residue[over] - budget[over])])
-        raise AssertionError(
-            f"{name}[{cases[worst]}]: {int(residue[worst])} ULP from the "
-            f"unmodified WRF oracle exceeds the measured {int(budget[worst])} "
-            f"({over.size} of {residue.size} columns over)"
-        )
 
 
 def _assert_parity(actual, fields, names, table, cases, zeroed=()):

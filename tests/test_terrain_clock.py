@@ -619,8 +619,9 @@ def _snapshot(valid_time, jet):
     return Era5Snapshot(
         valid_time=valid_time, levels_hpa=levels, latitude=lat,
         longitude=lon, fields={
-            "UU": uu, "VV": np.zeros(shape),
-            "GHT": np.broadcast_to(heights[:, None, None], shape).copy()})
+            # As the ERA5 decoders name them: geopotential, not height.
+            "U": uu, "V": np.zeros(shape),
+            "Z": 9.81 * np.broadcast_to(heights[:, None, None], shape)})
 
 
 def test_the_run_route_reads_the_forcing_over_the_window(monkeypatch):
@@ -860,8 +861,9 @@ def _global_snapshot(lon, jet_lon, jet=90.0):
     return Era5Snapshot(
         valid_time=datetime(2025, 1, 10, 0), levels_hpa=levels,
         latitude=lat, longitude=lon, fields={
-            "UU": uu, "VV": np.zeros(shape),
-            "GHT": np.broadcast_to(heights[:, None, None], shape).copy()})
+            # As the ERA5 decoders name them: geopotential, not height.
+            "U": uu, "V": np.zeros(shape),
+            "Z": 9.81 * np.broadcast_to(heights[:, None, None], shape)})
 
 
 @pytest.mark.parametrize("axis, domain_lon, jet_lon", [
@@ -2102,7 +2104,11 @@ def test_a_pinned_adaptive_domain_takes_no_ceiling():
                              _wind(70.0, crest=4500.0))
     assert pinned.ceiling is None and pinned.division == 1
     assert pinned.advice[2] == measured.ceiling
-    assert "an adaptive step capped at" in pinned.pinned_sentence()
+    line = pinned.pinned_sentence()
+    assert "an adaptive step capped at" in line
+    # It runs its adaptive clock, not a fixed 12 s step (okc3-hrrr, 2.9.3).
+    assert "runs its adaptive clock as configured, starting at 12 s" in line
+    assert "12 s steps on" not in line
 
 
 def test_the_pinned_receipt_carries_the_clock_and_the_advice():
@@ -2263,3 +2269,24 @@ def test_a_pinned_run_reads_a_tree_prepared_under_the_measured_clock():
         effective_prepared_domain_config(measured),
         effective_prepared_domain_config(moved))
     assert differing == ["run.dt"]
+
+
+@pytest.mark.parametrize("dx, slope, crest, wind, dt, expected_counts, expected_sound", [
+    (3000.0, 0.05, 900.0, 90.0, 15, [4], 4),
+    (1000.0, 0.6, 6456.0, 60.0, 5, [4, 6], 6),
+])
+def test_only_reads_alternative_sound_count_when_clock_needs_it(
+        dx, slope, crest, wind, dt, expected_counts, expected_sound):
+    table = tc.measured_map()
+    calls = []
+
+    def read(count):
+        calls.append(count)
+        return tc.read_map(dx, crest, slope, wind, count, table)
+
+    result = tc._derive_measured(
+        1, _Run(dx=dx, dy=dx), Fraction(dt), slope,
+        _wind(wind, crest=crest), table=table, read=read)
+    assert calls == expected_counts
+    assert result.time_step_sound == expected_sound
+    assert result.dt == Fraction(dt)

@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from types import SimpleNamespace
+
 from gpuwm.core.nest_spawn import SpawnConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -32,11 +34,10 @@ REPO = Path(__file__).resolve().parents[1]
 GUARDED_FRONT_DOORS = {
     "gpuwm/era5_direct.py": "ERA5-direct prepared-cache",
     "gpuwm/gfs_direct.py": "GFS-direct prepared-cache",
-    "gpuwm/mapped_direct.py": "mapped-adapter prepared-cache",
+    # A mapped TREE prepares dormant slots (the prepared tree route spawns
+    # them, docs/storm-nests.md); a mapped single-domain bundle still refuses.
+    "gpuwm/mapped_direct.py": "mapped-adapter single-domain prepared-cache",
     "gpuwm/prepared_single_domain_forecast.py": "prepared single-domain",
-    "gpuwm/prepared_domain_tree_forecast.py": "prepared domain-tree",
-    "gpuwm/da/nested_forecast.py": "DA nested free-forecast",
-    "gpuwm/native_hierarchy.py": "native hierarchy export",
 }
 
 
@@ -86,40 +87,6 @@ def test_the_audit_list_is_the_whole_set_of_callers():
 # ---------------------------------------------------------------------------
 # The one front door that is a pure function: prove the real refusal
 # ---------------------------------------------------------------------------
-
-def test_the_da_nested_leg_refuses_a_dormant_child():
-    from gpuwm.da import nested_forecast as nf
-    from test_da_nested_forecast import _nowcast_experiment
-
-    exp = _nowcast_experiment()
-    child = nf.nest_domain_config(
-        exp, nf.NestGeometry(ratio=3, nx=126, ny=126))
-
-    # Control: an ordinary child is admitted, unchanged by the guard.
-    assert nf.nested_experiment(exp, child).domains[1] is child
-
-    dormant = replace(child, spawn=SpawnConfig(
-        trigger="uh", threshold=60.0, earliest_s=0.0, latest_s=3600.0))
-    with pytest.raises(ValueError, match="does not implement "
-                                         "spawn-triggered"):
-        nf.nested_experiment(exp, dormant)
-
-
-def test_the_refusal_names_the_route_and_the_domain():
-    from gpuwm.da import nested_forecast as nf
-    from test_da_nested_forecast import _nowcast_experiment
-
-    exp = _nowcast_experiment()
-    child = nf.nest_domain_config(
-        exp, nf.NestGeometry(ratio=3, nx=126, ny=126))
-    dormant = replace(child, spawn=SpawnConfig(
-        trigger="time", at_s=600.0))
-    with pytest.raises(ValueError) as err:
-        nf.nested_experiment(exp, dormant)
-    message = str(err.value)
-    assert "DA nested free-forecast" in message
-    assert f"d{int(child.grid_id):02d}" in message
-
 
 # ---------------------------------------------------------------------------
 # The run route watches AND lands the newborn: the lift, and its evidence
@@ -187,7 +154,8 @@ def test_the_land_state_machinery_the_lift_claims_really_exists():
     source = Path(runtime.__file__).read_text(encoding="utf-8")
     assert "spawn_land_state_from_parent(" in source
     assert "rebuild_child_driver_from_land_state(" in source
-    preparer = runtime.RealSpawnChildPreparer.__call__
+    assert "_prepare" in runtime.RealSpawnChildPreparer.__call__.__code__.co_names
+    preparer = runtime.RealSpawnChildPreparer._prepare
     assert "spawn_land_state_from_parent" in preparer.__code__.co_names
     # The duck-typed receipt seam the runner reads (relocation's idiom).
     assert "last_receipt" in runtime.RealSpawnChildPreparer.__init__.__code__ \
@@ -197,7 +165,7 @@ def test_the_land_state_machinery_the_lift_claims_really_exists():
     assert '"land_surface": land_receipt' in spawn_init
 
 
-def test_the_run_route_still_refuses_a_dormant_nest_with_no_parent():
+def test_the_run_route_still_refuses_a_dormant_nest_with_no_parent(tmp_path):
     """The other direction: the single-domain path walks no tree, so a
     dormant nest there has nothing to be born from and still refuses."""
     from types import SimpleNamespace
@@ -206,12 +174,17 @@ def test_the_run_route_still_refuses_a_dormant_nest_with_no_parent():
 
     from gpuwm.core.streaming import OFF as _STREAMING_OFF
 
+    # root: the body asks the root's run whether DFI owns the start first.
+    domain = SimpleNamespace(grid_id=1, spawn=object(),
+                             run=SimpleNamespace(dfi_opt=0))
     exp = SimpleNamespace(
-        domains=(SimpleNamespace(grid_id=1, spawn=object()),),
+        domains=(domain,), root=domain,
         relocation=SimpleNamespace(enabled=False, follow=None, moves=()),
         tiles=_STREAMING_OFF)
+    # The refusal lives in the body: run_experiment opens the step log off
+    # exp.start_time first (01d3e4ec2f), which this stub does not carry.
     with pytest.raises(ValueError, match="single-domain path runs no tree"):
-        runtime.run_experiment(exp, None, "out-single-spawn")
+        runtime._run_experiment(exp, None, tmp_path / "out-single-spawn")
 
 
 def test_the_driver_exists_where_the_lift_claims_it_does():
@@ -239,3 +212,37 @@ def test_the_run_route_admits_an_ordinary_nest():
     with pytest.raises(Exception) as err:
         runtime.run_experiment(exp, None, "out-control")
     assert "never born" not in str(err.value)
+
+
+def test_the_prepared_tree_route_spawns_instead_of_refusing():
+    """The prepared domain-tree runner reserves dormant slots, walks legs and
+    crops each newborn from its corridor; a slot with no corridor refuses by
+    name before anything restores."""
+    from gpuwm import prepared_domain_tree_forecast as tree
+    from gpuwm import runtime
+
+    source = Path(tree.__file__).read_text(encoding="utf-8")
+    assert "runtime.walk_spawn_legs(" in source
+    assert "runtime.build_prepared_tree_spawn_runner(" in source
+    assert "_refuse_dormant_without_corridor(exp, preparation)" in source
+    assert callable(runtime.build_prepared_tree_spawn_runner)
+    with pytest.raises(ValueError, match="seals no statics corridor"):
+        tree._refuse_dormant_without_corridor(
+            SimpleNamespace(domains=(SimpleNamespace(grid_id=1, spawn=None, parent_id=0),
+                                     SimpleNamespace(grid_id=2, spawn=object(), parent_id=1))),
+            {"statics_corridor": {"domains": {}}})
+
+
+def test_the_hierarchy_export_prepares_dormant_slots_but_not_their_stock_wrf_twin():
+    """The native export prepares a dormant slot at its placeholder (the
+    prepared tree route spawns it); the unchanged-WRF companion set, which
+    cannot spawn, refuses it by name."""
+    from gpuwm import native_hierarchy
+    from gpuwm.wrf_direct import StockWrfExportUnsupported
+
+    tree = SimpleNamespace(domains=(SimpleNamespace(grid_id=1, spawn=None),
+                                    SimpleNamespace(grid_id=2, spawn=object())))
+    with pytest.raises(StockWrfExportUnsupported, match="d02 spawn mid-run"):
+        native_hierarchy._dormant_stock_export_refusal(tree)
+    native_hierarchy._dormant_stock_export_refusal(
+        SimpleNamespace(domains=(SimpleNamespace(grid_id=1, spawn=None),)))

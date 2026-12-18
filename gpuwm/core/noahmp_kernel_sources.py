@@ -4,9 +4,9 @@ Five source files are fragments rather than standalone translation units:
 ``noahmp_driver``, ``noahmp_energy``, ``noahmp_thermal``, ``noahmp_glacier``
 and ``noahmp_libm_slab``. They borrow the r_pow/r_exp/r_log helpers from
 ``noahmp_leaves``; the slab also borrows helpers from ``noahmp_energy``.
-Some standalone units carry independent libm transcriptions. In particular,
+Some standalone units carry independent WOOF float32 math routines. In particular,
 prepending leaves to fluxprep would introduce duplicate definitions. Nothing
-here changes CUDA math or consolidates those transcriptions.
+here changes CUDA math or consolidates those routines.
 
 Runtime factories and memory measurement share :func:`runtime_unit`, which
 binds ordered parts, the common preamble, exact compiler options and all global
@@ -28,6 +28,7 @@ platform in :mod:`gpuwm.core.kernel_frame_recordings`
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -35,7 +36,7 @@ import re
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels"
 
-#: The shared helper transcription for composed units. Its ``r_pow``,
+#: WOOF's shared float32 helpers for composed units. Its ``r_pow``,
 #: ``r_exp`` and ``r_log`` are what the composed units below are missing.
 LIBM_UNIT = "noahmp_leaves"
 
@@ -48,7 +49,7 @@ NOAHMP_TRANSLATION_UNITS: dict[str, tuple[str, ...]] = {
     "noahmp_fluxprep": ("noahmp_fluxprep",),
     # NOAHMP_GLACIER borrows r_pow/r_exp/r_log (and the AD/SU/MU/DV
     # macros plus NMP_* constants) from the libm unit and carries only its
-    # own glibc atanf copy, like noahmp_bareflux does.
+    # own float32 atan routine, like noahmp_bareflux does.
     "noahmp_glacier": (LIBM_UNIT, "noahmp_glacier"),
     "noahmp_leaves": ("noahmp_leaves",),
     # The slab composition's elementwise transcendentals borrow r_pow/r_exp/
@@ -63,6 +64,7 @@ NOAHMP_TRANSLATION_UNITS: dict[str, tuple[str, ...]] = {
     "noahmp_vegeflux": ("noahmp_vegeflux",),
     "noahmp_vegprecip": ("noahmp_vegprecip",),
     "noahmp_water": ("noahmp_water",),
+    "noahmp_output": ("noahmp_output",),
 }
 
 #: The units that are *fragments*: they need :data:`LIBM_UNIT` in front and
@@ -113,11 +115,13 @@ __all__ = [
 # particular, load_module("noahmp_driver") must STILL fail: that is a fragment,
 # not the unit the driver factory compiles.  The old standalone census and its
 # measurements retain their meanings.
-DEFAULT_OPTIONS = ("-std=c++17",)
+DEFAULT_OPTIONS = ("-std=c++17", "--ftz=false")
 
 
 def pricing_key(name: str) -> str:
     """The memory-inventory key for the runtime unit (never a raw fragment)."""
+    if name == "noahmp_gecros":
+        return name
     parts = NOAHMP_TRANSLATION_UNITS[name]
     if len(parts) > 1:
         return name + "_composed"
@@ -160,7 +164,8 @@ class RuntimeUnit:
         payload = {
             "name": self.name,
             "pricing_key": self.key,
-            "parts": [{"file": name + ".cu", "sha256": digest}
+            "parts": [{"file": name if name.endswith(".cuh") else name + ".cu",
+                       "sha256": digest}
                       for name, digest in self.parts],
             "preamble_sha256": self.preamble_sha256,
             "source_sha256": _sha(self.source),
@@ -208,7 +213,19 @@ def _assemble(texts, prefix):
     return prefix + "".join(text for _, text in texts)
 
 
-def runtime_unit(name: str, *, kernel_dir: Path = KERNEL_DIR) -> RuntimeUnit:
+def validate_vege_atan_profile(profile: str) -> str:
+    """Validate capture arithmetic metadata without importing CUDA."""
+    if profile not in ("glibc_2_39", "glibc_2_43"):
+        raise ValueError("unknown Noah-MP atan profile")
+    return profile
+
+
+def runtime_unit(name: str, *, kernel_dir: Path = KERNEL_DIR,
+                 atan_profile: str = "glibc_2_39",
+                 log10_profile: str = "glibc_2_39",
+                 selected_options: bool = False,
+                 runoff_split: tuple[int, int] | None = None,
+                 fast_libm: bool = False) -> RuntimeUnit:
     """Snapshot the production composition and options, including VEGE_FLUX.
 
     All custom runtime factories and the compile-only measurement harness use
@@ -216,19 +233,99 @@ def runtime_unit(name: str, *, kernel_dir: Path = KERNEL_DIR) -> RuntimeUnit:
     kernels.load_module; the CPU factory-interception tests enforce that too.
     ``kernel_dir`` composes the unit from another tree's kernel files (the
     A146 census gates the tree it scans, A193).
+
+    ``atan_profile`` selects VEGE_FLUX's native libm generation explicitly;
+    it never follows the execution host. The default retains existing 2.39
+    oracle arithmetic. The opt-in 2.43 profile uses the retained CORE-MATH
+    header and records it as a source component. No other libm is switched.
     """
+    if name == "noahmp_gecros":
+        base = runtime_unit("noahmp_vegeflux", kernel_dir=kernel_dir,
+                            atan_profile=atan_profile, selected_options=True,
+                            fast_libm=fast_libm)
+        headers = ([] if atan_profile == "glibc_2_43" else ["glibc_trig_flt32.cuh"]) + [
+            "noahmp_gecros.cuh", "noahmp_gecros_lifecycle.cuh", "noahmp_gecros_flux.cuh"]
+        extra = tuple((h, (Path(kernel_dir)/h).read_text(encoding="ascii")) for h in headers)
+        extra=tuple((h,("#define glibc_atanf nmp_gecros_atanf\n"+t+"\n#undef glibc_atanf\n") if h=="glibc_trig_flt32.cuh" else t) for h,t in extra)
+        source = base.source + "\n" + _assemble(extra, "")
+        return RuntimeUnit(name=name, source=source,
+            parts=base.parts+tuple((h,_sha(t)) for h,t in extra),
+            preamble_sha256=base.preamble_sha256,
+            options=("-std=c++17","--ftz=false"), exports=exported_kernels(source))
+    validate_vege_atan_profile(atan_profile)
+    if atan_profile != "glibc_2_39" and name != "noahmp_vegeflux":
+        raise ValueError("the selected atan profile is implemented only for VEGE_FLUX")
     parts = NOAHMP_TRANSLATION_UNITS[name]
     # Read each component ONCE so its recorded digest and compiled text cannot
     # describe different reads of a concurrently edited file.
     texts = _component_texts(parts, kernel_dir)
+    if log10_profile not in ("glibc_2_39","glibc_2_43"):
+        raise ValueError("unknown Noah-MP native LOG10 profile")
+    if log10_profile != "glibc_2_39":
+        if name != "noahmp_thermal":
+            raise ValueError("native LOG10 profile is implemented only for THERMOPROP")
+        header="noahmp_log10_profile.cuh"
+        texts=((header,(Path(kernel_dir)/header).read_text(encoding="ascii")),)+tuple(
+            (part,text.replace("r_log10(satratio)","noahmp_native_log10(satratio)"))
+            for part,text in texts)
+
+    if selected_options:
+        if name not in {"noahmp_vegprecip", "noahmp_thermal", "noahmp_leaves", "noahmp_water", "noahmp_bareflux", "noahmp_glacier", "noahmp_radiation",
+                        "noahmp_vegeflux"}:
+            raise ValueError(f"no selected option unit for {name}")
+        # Default images retain their source, exports and measured identity.
+        # Extensions reuse its helpers and add separately sealed entry points.
+        if name == "noahmp_radiation":
+            trig = "glibc_trig_flt32.cuh"
+            texts = texts + ((trig, (Path(kernel_dir) / trig).read_text(encoding="ascii")),)
+        if name=="noahmp_leaves":
+            header="noahmp_carbon_options.cuh"
+            texts=texts+((header,(Path(kernel_dir)/header).read_text(encoding="ascii")),)
+            header="noahmp_crop_options.cuh"
+            texts=texts+((header,(Path(kernel_dir)/header).read_text(encoding="ascii")),)
+            header="noahmp_soil_options.cuh"
+            texts=texts+((header,(Path(kernel_dir)/header).read_text(encoding="ascii")),)
+        if name in ("noahmp_thermal", "noahmp_glacier"):
+            # opt_tksno: written from published formulas; selected images only.
+            header = "noahmp_tksno_options.cuh"
+            texts = texts + ((header, (Path(kernel_dir) / header).read_text(encoding="ascii")),)
+        header = name + "_options.cuh"
+        texts = texts + ((header, (Path(kernel_dir) / header).read_text(encoding="ascii")),)
+        if name=="noahmp_water":
+            header="noahmp_groundwater_options.cuh"
+            texts=texts+((header,(Path(kernel_dir)/header).read_text(encoding="ascii")),)
+            if runoff_split is not None:
+                # opt_runsrf/opt_runsub split (re-implemented from published
+                # descriptions, not bitwise to upstream). Only the split module
+                # carries it; stock and selected images never see this text.
+                srf, sub = (int(v) for v in runoff_split)
+                header="noahmp_water_split.cuh"
+                defines = "".join(f"#define NOAHMP_SPLIT_{k} {v}" + chr(10) for k, v in (("SRF", srf), ("SUB", sub)))
+                texts=texts+((header,defines+(Path(kernel_dir)/header).read_text(encoding="ascii")),)
+    if runoff_split is not None and not (selected_options and name == "noahmp_water"):
+        raise ValueError("runoff_split is a selected noahmp_water unit only")
     if name == "noahmp_vegeflux":
         prefix = ""
-        options = ("-std=c++14",)
+        options = ("-std=c++14", "--ftz=false")
+        if atan_profile == "glibc_2_43":
+            # The constructed parent referee uses glibc 2.43. Preserve the
+            # glibc 2.39 default used by the existing WRF oracle fixtures.
+            header = (Path(kernel_dir) / "glibc_trig_flt32.cuh").read_text(
+                encoding="ascii")
+            prefix = ("#define glibc_atanf noahmp_glibc243_atanf\n" + header
+                      + "\n#undef glibc_atanf\n"
+                      + "#define GPUWM_NOAHMP_ATAN_GLIBC243 1\n")
+            texts = (("glibc_trig_flt32.cuh", header),) + texts
+            options = ("-std=c++17", "--ftz=false")
     else:
         from gpuwm.core.kernels import _preamble
         prefix = _preamble(kernel_dir)
         options = DEFAULT_OPTIONS
-    source = _assemble(texts, prefix)
+    source = _assemble(texts[1:] if atan_profile == "glibc_2_43" else texts,
+                       prefix)
+    if fast_libm:
+        from gpuwm.core import regional_speed
+        source = regional_speed.rewrite_noahmp_fast_libm(source)
     return RuntimeUnit(
         name=name, source=source,
         parts=tuple((part, _sha(text)) for part, text in texts),
@@ -238,10 +335,15 @@ def runtime_unit(name: str, *, kernel_dir: Path = KERNEL_DIR) -> RuntimeUnit:
 
 def compile_runtime_unit(name: str, *, module_key: str,
                          options: tuple[str, ...] | None = None,
-                         source: str | None = None, log_stream=None):
+                         source: str | None = None, log_stream=None,
+                         atan_profile: str = "glibc_2_39",
+                         log10_profile: str = "glibc_2_39",
+                         selected_options: bool = False,
+                         runoff_split: tuple[int, int] | None = None,
+                         fast_libm: bool | None = None):
     """Compile and load one Noah-MP runtime unit; no launch, no constant upload.
 
-    THE one ``cp.RawModule`` site for Noah-MP.  Every runtime factory
+    The one direct-NVRTC route for Noah-MP. Every runtime factory
     (driver, energy, thermal, glacier, the libm slab, the generic loader's
     standalone units) and the frame measurement in
     :func:`gpuwm.core.noahmp_frame_provenance.measure_live` compile through
@@ -253,25 +355,31 @@ def compile_runtime_unit(name: str, *, module_key: str,
     suites compile (a perturbed copy, ``-fmad=false``); they are recorded
     under the caller's own ``module_key`` and are not the production unit.
     """
-    unit = runtime_unit(name)
+    if fast_libm is None:
+        if source is None:
+            from gpuwm.core import regional_speed
+            use_fast = regional_speed.fast_libm_enabled()
+        else:
+            use_fast = False
+    else:
+        use_fast = bool(fast_libm) and (source is None)
+    unit = runtime_unit(name, atan_profile=atan_profile, log10_profile=log10_profile,
+                        selected_options=selected_options, runoff_split=runoff_split,
+                        fast_libm=use_fast)
     code = unit.source if source is None else source
     opts = unit.options if options is None else tuple(options)
+    if use_fast:
+        module_key = f"{module_key}:fwd_speed_libm"
     return _compile_loaded_module(code, opts, module_key, log_stream)
 
 
 def _compile_loaded_module(code, opts, module_key, log_stream=None):
     """Keep generated transfers and scientific units on the same compile route."""
-    import cupy as cp
-    from gpuwm.certify.kernel_manifest import record_module
-
-    module = cp.RawModule(code=code, options=opts, backend="nvrtc",
-                          name_expressions=None)
-    if log_stream is None:
-        module.compile()
-    else:
-        module.compile(log_stream=log_stream)
-    record_module(module_key, source=code, options=opts, module=module)
-    return module
+    from gpuwm.core.ieee_module import compile_module
+    # Negative controls may supply their own options; they still need the
+    # production subnormal arithmetic to isolate the expression they change.
+    opts = tuple(o for o in opts if o.lstrip('-').split('=')[0] != 'ftz') + ('--ftz=false',)
+    return compile_module(code, opts, module_key, log_stream)
 
 
 def compile_generated_slab_kernel(source, name):
@@ -281,7 +389,55 @@ def compile_generated_slab_kernel(source, name):
     return module.get_function(name)
 
 
+@lru_cache(maxsize=None)
+def _selected_module_on(device, name, fast_libm=False):
+    return compile_runtime_unit(
+        name, module_key=f"gpuwm.core.noahmp.selected:{name}",
+        selected_options=True, fast_libm=fast_libm)
+
+
+#: Correct-mode SN1 (gpuwm/correct_mode.py): the NVRTC define that compiles
+#: the Noah-MP land snowmelt reset with ESTG (and bare QSFC) re-evaluated at
+#: the reset ground temperature.  Without it the units are WRF's arithmetic.
+MELT_RESET_ESAT_DEFINE = "-DGPUWM_NOAHMP_MELT_RESET_ESAT=1"
+
+
+#: Set only while the staged per-column seam answers one leaf batch for a
+#: run with SN1 on (noahmp_runtime._melt_reset_leaves); the slab passes the
+#: switch explicitly.
+from contextvars import ContextVar
+STAGED_MELT_RESET: ContextVar = ContextVar("noahmp_staged_melt_reset", default=False)
+
+
+@lru_cache(maxsize=None)
+def _melt_reset_module_on(device, name, fast_libm=False):
+    unit = runtime_unit(name, selected_options=True, fast_libm=fast_libm)
+    return compile_runtime_unit(
+        name, module_key=f"gpuwm.core.noahmp.selected:{name}:melt-reset-esat",
+        options=tuple(unit.options) + (MELT_RESET_ESAT_DEFINE,),
+        selected_options=True, fast_libm=fast_libm)
+
+
+def melt_reset_kernel(name, symbol):
+    """``symbol`` from the selected image of ``name`` compiled with SN1."""
+    import cupy as cp
+    from gpuwm.core import regional_speed
+    return _melt_reset_module_on(
+        cp.cuda.runtime.getDevice(), name, regional_speed.fast_libm_enabled()
+    ).get_function(symbol)
+
+
+def selected_kernel(name, symbol):
+    """Selected leaf image, isolated from the measured default image."""
+    import cupy as cp
+    from gpuwm.core import regional_speed
+    return _selected_module_on(
+        cp.cuda.runtime.getDevice(), name, regional_speed.fast_libm_enabled()
+    ).get_function(symbol)
+
+
 
 __all__ += ["DEFAULT_OPTIONS", "NOAHMP_PRICING_MODULES", "RuntimeUnit",
             "compile_runtime_unit", "compile_generated_slab_kernel", "exported_kernels", "pricing_key",
-            "runtime_unit"]
+            "runtime_unit", "selected_kernel", "melt_reset_kernel",
+            "MELT_RESET_ESAT_DEFINE"]

@@ -211,10 +211,9 @@ _AUTHORED_RUSTWX_CRATES = (
 #: it is debt with a name, and `test_the_crlf_debt_does_not_rot` fails
 #: the moment an entry is fixed or deleted without being struck off.
 _CRLF_DEBT = frozenset({
-    # the repository root -- CRLF since before v2.3.3, and the only root
-    # file that is: CHANGELOG.md and pyproject.toml were flipped by the
-    # 2.4 line and are LF again.
-    ".gitignore",
+    # the repository root: .gitignore left this list in the 3.0 fold (the
+    # public-aerosol merge 00c2d5939cd wrote it back LF); CHANGELOG.md and
+    # pyproject.toml were flipped by the 2.4 line and are LF again.
     # gpuwm/ -- the wheel's own sources.  gpuwm/core/kernels/shinhong.cu
     # left this list at A146: its constant-divisor rewrite (a98f2482e) wrote
     # the file back LF, and restoring the CR bytes is a commit the line-ending
@@ -224,7 +223,6 @@ _CRLF_DEBT = frozenset({
     # gpuwm/da/letkf.py left this list in the DA speed integration: the
     # obs-ops lane wrote it back LF (e13abf285) and the line-ending hook
     # refuses restoring the CR bytes, so the file stays normalized.
-    "gpuwm/da/obs_goes.py",
     # gpuwm/da/obs_radar.py left this list when the DA line merged into
     # 2.8.7: the radar reflectivity rebuild (098029d01, DA lane 2) wrote it
     # back LF together with its content change, and the line-ending hook
@@ -232,7 +230,6 @@ _CRLF_DEBT = frozenset({
     "gpuwm/obs/goes_cwp.py",
     "gpuwm/obs/goes_grid.py",
     "gpuwm/obs/goes_pack.py",
-    "gpuwm/state_digest.py",
     "gpuwm/verify/cases/nest_spawn_ideal.py",
     "gpuwm/verify/feedback_reference.py",
     "gpuwm/verify/obs/battery.py",
@@ -243,16 +240,16 @@ _CRLF_DEBT = frozenset({
     # tests/
     "tests/data/wrfout_global_attribute_set_v1.json",
     "tests/goes_pack_fixtures.py",
-    "tests/test_certification_capsule.py",
     "tests/test_goes_cwp.py",
-    "tests/test_goes_pack_crosslane.py",
     "tests/test_grayzone_nest_config.py",
     "tests/test_inflow_fetch_meter.py",
     "tests/test_les_tornado_attempt1_config.py",
     "tests/test_obs_battery.py",
-    "tests/test_obs_battery_ingest.py",
+    # tests/test_obs_battery_ingest.py left this list in 2.9.2: the radar
+    # feeds lane (47c97c0c) wrote it back LF with its one-line change, and
+    # the line-ending hook refuses restoring the CR bytes, so the file stays
+    # normalized.
     "tests/test_obs_controls.py",
-    "tests/test_obs_model_source.py",
     "tests/test_obs_promotion.py",
     "tests/test_render_basemap_delivery.py",
     "tests/test_spawn_runner.py",
@@ -270,7 +267,6 @@ _CRLF_DEBT = frozenset({
     "tools/obs_radar_grid_build.py",
     "tools/obs_radar_grid_from_pack.py",
     "tools/rustwx/crates/rw-fetch/Cargo.toml",
-    "tools/rustwx/crates/rw-fetch/src/main.rs",
     "tools/rustwx/crates/rw-wrfbatch/src/grib_import.rs",
     "tools/rustwx/crates/rw-wrfbatch/src/wrf_volumes.rs",
     # docs/ -- receipts are transcripts and sit outside the surface

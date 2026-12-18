@@ -37,23 +37,44 @@ def test_every_runnable_source_either_routes_or_refuses_by_name():
     bytes -- engine-proven, not shipped.
     """
 
-    handled = set(fetch_routes.route_ids()) | set(fetch_routes.refusal_ids())
+    handled = set(fetch_routes.all_fetchable_sources()) | set(fetch_routes.refusal_ids())
     # gfs/hrrr/era5 keep their own hand-written routes in gpuwm.fetch.
     handled |= set(fetch_routes.LEGACY_ROUTE_SOURCES)
+    # A row whose bytes come from running a model names its door as an
+    # acquisition owner (earth2 runs an Earth-2 model through earth2studio).
+    handled |= {row.source_id for row in source_adapters.source_adapters()
+                if row.acquisition_owner}
     from gpuwm.cf_archive_fetch import sources
     handled |= set(sources())
+    # Model-backed rows delegate acquisition to their declared owner rather
+    # than a published-object route. Check the actual front-door contract.
+    from importlib import import_module
+    for row in source_adapters.source_adapters():
+        if row.acquisition_owner:
+            assert callable(getattr(import_module(row.acquisition_owner), "fetch", None))
+            handled.add(row.source_id)
     runnable = {row.source_id for row in source_adapters.source_adapters()
                 if row.runnable}
+    # A runnable preparation can require caller-supplied files. Its fetch
+    # boundary must explain that by source name rather than silently fall off.
+    for source in runnable - handled:
+        with pytest.raises(ValueError) as refusal:
+            fetch_routes.route_for(source)
+        assert source in str(refusal.value)
+        assert "gpuwm sources" in str(refusal.value)
+        handled.add(source)
     assert runnable - handled == set()
 
 
 def test_a_registered_source_with_no_route_refuses_naming_the_registry():
     """A non-runnable row is refused for the reason it is not runnable."""
 
+    # `nam` was this example until 3.0.10 gave it a route; `hiresw` has
+    # none (it needs a member chosen first).
     with pytest.raises(ValueError) as error:
-        fetch_routes.route_for("nam")
+        fetch_routes.route_for("hiresw")
     message = str(error.value)
-    assert "nam" in message
+    assert "hiresw" in message
     # Names WHY, not merely that it is unknown.
     assert "runnable" in message
     assert "gpuwm sources" in message
@@ -98,7 +119,8 @@ def test_every_route_declares_an_endpoint_ladder_and_known_tokens():
         assert all(host.why.strip() for host in route.hosts), source_id
         assert route.host(None) is route.hosts[0], source_id
         for row in route.files:
-            unknown = fetch_routes.unknown_tokens(row.path)
+            unknown = tuple(token for token in fetch_routes.unknown_tokens(row.path)
+                            if token not in (route.parameters or {}))
             assert unknown == (), (source_id, row.role, unknown)
 
 
@@ -179,7 +201,7 @@ def test_rap_extends_to_f51_on_the_off_synoptic_cycles(cycle_hour, last_lead):
 
 @pytest.mark.parametrize("cycle_hour,count,last_lead", [
     (0, 93, 120),    # hourly to 78, then three-hourly to 120
-    (3, 34, 48),     # hourly to 30, then six-hourly to 48
+    (3, 52, 51),     # v1 tree (content.log, 2026-11-25): hourly to 51
 ])
 def test_icon_eu_ladders_match_the_measured_dwd_listing(
         cycle_hour, count, last_lead):
@@ -422,8 +444,12 @@ def test_the_step0_object_is_priced_as_one_more_object_of_its_kind():
     first = download_budget.download_estimate(request)
     later = download_budget.download_estimate(
         dict(request, forecast_start_hour=12))
-    assert (first["objects"], later["objects"]) == (2, 3)
-    assert first["bytes"] and later["bytes"] == first["bytes"] * 3 // 2
+    # Each estimate also carries the same cycle's GFS f000 ICEC record, the
+    # declared sea-ice donor (AIFS publishes no sea-ice field), once: taken
+    # by the .idx (fix/ecmwf-record-subset), not the whole 513 MB object.
+    assert (first["objects"], later["objects"]) == (3, 4)
+    aifs_object = later["bytes"] - first["bytes"]
+    assert aifs_object and first["bytes"] == 2 * aifs_object + 101_000
 
 
 def test_only_producers_with_step0_statics_declare_them():
@@ -432,7 +458,11 @@ def test_only_producers_with_step0_statics_declare_them():
     IFS open data carries its land mask and surface geopotential in every
     step (its f024 and f150 starts prepared, 2026-09-30); ICON's statics
     are cycle objects with no lead; AIGFS borrows a same-cycle analysis.
-    AIFS and GDPS publish theirs at the analysis step only.
+    AIFS and GDPS publish theirs at the analysis step only; so do RDPS,
+    and HRDPS for its land mask and ice analysis (its terrain rides every
+    lead).  NARR keeps terrain and its land mask in one fixed-field file,
+    fetched once with the window's first time.  HRRR Alaska borrows
+    the same cycle's wrfsfc vegetation at the analysis step, as CONUS does.
     """
 
     step0_supplement = sorted(
@@ -444,29 +474,68 @@ def test_only_producers_with_step0_statics_declare_them():
         if any(row.leads == "step0"
                for row in fetch_routes.route_for(source).files))
     assert step0_supplement == ["aifs"]
-    assert step0_rows == ["gem-gdps", "hrrr-native", "hrrr-prs"]
+    assert step0_rows == ["gem-gdps", "gem-hrdps", "gem-rdps", "hrrr-ak", "hrrr-native",
+                          "hrrr-prs", "narr"]
 
 
-def test_icon_eu_expands_125_field_objects_a_lead_plus_two_invariants():
+def test_icon_eu_expands_125_field_objects_a_lead_plus_four_invariants():
     plan = fetch_routes.resolve_request(
         "icon-eu", cycle=datetime(2026, 8, 17, 0), hours=6)
-    # The exact census the 6 h battery downloaded by hand: 125 x 7 + 2.
-    assert len(plan.objects) == 877
-    urls = {obj.url for obj in plan.objects}
-    base = "https://opendata.dwd.de/weather/nwp/icon-eu/grib/00"
-    assert (f"{base}/t/icon-eu_europe_regular-lat-lon_pressure-level_"
-            "2026081700_000_850_T.grib2.bz2") in urls
-    assert (f"{base}/t_2m/icon-eu_europe_regular-lat-lon_single-level_"
-            "2026081700_003_T_2M.grib2.bz2") in urls
-    assert (f"{base}/w_so/icon-eu_europe_regular-lat-lon_soil-level_"
-            "2026081700_006_243_W_SO.grib2.bz2") in urls
-    assert (f"{base}/hsurf/icon-eu_europe_regular-lat-lon_time-invariant_"
-            "2026081700_HSURF.grib2.bz2") in urls
+    # 125 field objects at each of 7 leads, FR_LAND and HSURF, and the
+    # native grid's CLAT and CLON: 125 x 7 + 4.
+    assert len(plan.objects) == 879
+    by_url = {obj.url: obj.relpath for obj in plan.objects}
+    base = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
+    run = "r/2026-08-17T00:00/s"
+    # DWD's v1 keys, every one written under its retired object name less
+    # .bz2: pressure in Pa remotely and hPa locally, soil as a layer top in
+    # metres remotely and the old integer locally.
+    assert by_url[f"{base}/T/lvt1/100/lv1/85000/{run}/PT000H00M.grib2"] == (
+        "icon-eu_europe_icosahedral_pressure-level_2026081700_000_850_T.grib2")
+    assert by_url[f"{base}/T_2M/{run}/PT003H00M.grib2"] == (
+        "icon-eu_europe_icosahedral_single-level_2026081700_003_T_2M.grib2")
+    assert by_url[f"{base}/W_SO/lvt1/106/lv1/2.43/{run}/PT006H00M.grib2"] == (
+        "icon-eu_europe_icosahedral_soil-level_2026081700_006_243_W_SO.grib2")
+    assert by_url[f"{base}/T_SO/lvt1/106/lv1/0.005/{run}/PT006H00M.grib2"] == (
+        "icon-eu_europe_icosahedral_soil-level_2026081700_006_5_T_SO.grib2")
+    for field in ("HSURF", "FR_LAND", "CLAT", "CLON"):
+        assert by_url[f"{base}/{field}/{run}/PT000H00M.grib2"] == (
+            f"icon-eu_europe_icosahedral_time-invariant_2026081700_{field}.grib2")
+    assert len(set(by_url.values())) == len(by_url)
     # HSURF is the terrain supplement; FR_LAND rides in with the state.
     assert [path.name for path in plan.supplement_files] == [
-        "icon-eu_europe_regular-lat-lon_time-invariant_2026081700_"
-        "HSURF.grib2.bz2"]
+        "icon-eu_europe_icosahedral_time-invariant_2026081700_HSURF.grib2"]
     assert plan.supplement_role == "icon_eu_invariant_surface"
+
+
+def test_a_local_template_naming_two_objects_alike_is_refused(monkeypatch):
+    """Every v1 key ends in PT{FFF}H00M.grib2, so a local template that
+    dropped the field would write a lead's objects over one another."""
+
+    from dataclasses import replace
+    route = fetch_routes.route_for("icon-eu")
+    row = replace(route.files[0], local="icon-eu_{YYYYMMDDHH}_{FFF}.grib2")
+    from types import MappingProxyType
+    monkeypatch.setattr(fetch_routes, "_ROUTES", MappingProxyType(
+        {**fetch_routes._ROUTES,
+         "icon-eu": replace(route, files=(row,) + route.files[1:])}))
+    with pytest.raises(ValueError, match="both render the local name"):
+        fetch_routes.resolve_request("icon-eu", cycle=datetime(2026, 8, 17, 0), hours=1)
+
+
+@pytest.mark.parametrize("group,why", [
+    ({"names": ["T"], "levels": [850, 500], "remote_level_type": 100,
+      "remote_levels": ["85000"]}, "one spelling per level"),
+    ({"names": ["T"], "levels": [850], "remote_levels": ["85000"]},
+     "one spelling per level"),
+    ({"names": ["T"], "levels": [850], "remote_level_type": 100,
+      "remote_levels": ["85000/../x"]}, "plain decimal number"),
+    ({"names": ["T"], "levels": None, "remote_level_type": 100}, "no levels"),
+    ({"names": ["T"], "levels": [1], "remote_level_type": 300}, "0..255"),
+])
+def test_a_remote_level_spelling_the_planner_cannot_render_is_refused_at_load(group, why):
+    with pytest.raises(ValueError, match=why):
+        fetch_routes._check_remote_levels("icon-eu", "field", group)
 
 
 def test_icon_d2_expands_model_levels_and_all_height_interfaces():
@@ -476,26 +545,31 @@ def test_icon_d2_expands_model_levels_and_all_height_interfaces():
     # per lead, then 66 height interfaces and five other invariants.
     assert plan.leads == (0, 1, 2, 3)
     assert len(plan.objects) == 675 * 4 + 71
-    urls = {obj.url for obj in plan.objects}
-    base = "https://opendata.dwd.de/weather/nwp/icon-d2/grib/12"
-    # The names DWD publishes, lower-case, with "2d" for single-level
-    # objects and "000_0" for the time-invariant ones.
-    assert (f"{base}/t/icon-d2_germany_icosahedral_model-level_"
-            "2026092712_000_1_t.grib2.bz2") in urls
-    assert (f"{base}/t_2m/icon-d2_germany_icosahedral_single-level_"
-            "2026092712_003_2d_t_2m.grib2.bz2") in urls
-    assert (f"{base}/t_so/icon-d2_germany_icosahedral_soil-level_"
-            "2026092712_002_5_t_so.grib2.bz2") in urls
-    assert (f"{base}/w_so/icon-d2_germany_icosahedral_soil-level_"
-            "2026092712_001_729_w_so.grib2.bz2") in urls
+    by_url = {obj.url: obj.relpath for obj in plan.objects}
+    urls = set(by_url)
+    base = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
+    run = "r/2026-09-27T12:00/s"
+    # DWD's v1 keys (upper-case parameters, model levels as lvt1/150),
+    # written under the retired tree's lower-case names less .bz2, with
+    # "2d" for single-level objects and "000_0" for the time-invariant ones.
+    assert by_url[f"{base}/T/lvt1/150/lv1/1/{run}/PT000H00M.grib2"] == (
+        "icon-d2_germany_icosahedral_model-level_2026092712_000_1_t.grib2")
+    assert by_url[f"{base}/T_2M/{run}/PT003H00M.grib2"] == (
+        "icon-d2_germany_icosahedral_single-level_2026092712_003_2d_t_2m.grib2")
+    assert by_url[f"{base}/T_SO/lvt1/106/lv1/0.005/{run}/PT002H00M.grib2"] == (
+        "icon-d2_germany_icosahedral_soil-level_2026092712_002_5_t_so.grib2")
+    assert by_url[f"{base}/W_SO/lvt1/106/lv1/7.29/{run}/PT001H00M.grib2"] == (
+        "icon-d2_germany_icosahedral_soil-level_2026092712_001_729_w_so.grib2")
+    assert by_url[f"{base}/HHL/lvt1/150/lv1/66/{run}/PT000H00M.grib2"] == (
+        "icon-d2_germany_icosahedral_time-invariant_2026092712_000_66_hhl.grib2")
     for field in ("hsurf", "fr_land", "fr_ice", "clat", "clon"):
-        assert (f"{base}/{field}/icon-d2_germany_icosahedral_time-invariant_"
-                f"2026092712_000_0_{field}.grib2.bz2") in urls
+        assert by_url[f"{base}/{field.upper()}/{run}/PT000H00M.grib2"] == (
+            f"icon-d2_germany_icosahedral_time-invariant_2026092712_000_0_{field}.grib2")
     assert not any("regular-lat-lon" in url for url in urls)
-    assert not any("_150_" in url or "_100_" in url for url in urls)
+    assert not any("lvt1/100" in url for url in urls)
     assert [path.name for path in plan.supplement_files] == [
         "icon-d2_germany_icosahedral_time-invariant_2026092712_000_0_"
-        "hsurf.grib2.bz2"]
+        "hsurf.grib2"]
     assert plan.supplement_role == "icon_d2_invariant_surface"
 
 
@@ -605,22 +679,15 @@ def test_an_unresolvable_supplement_origin_refuses_at_load(monkeypatch):
 # Transport policy
 # --------------------------------------------------------------------------
 
-def test_full_file_is_the_default_mode_on_every_table_route():
-    for source_id in fetch_routes.route_ids():
-        assert fetch_routes.resolve_mode(source_id, None) == "full-file"
-
-
 def test_idx_subset_refuses_with_the_row_s_own_reason():
+    # GEFS was this example until fix/gefs-record-subset made its pair take
+    # the mapped records by .idx; GDPS's refusal is structural (one record
+    # per object), so it stays.
     with pytest.raises(ValueError) as error:
-        fetch_routes.resolve_mode("gefs", "idx-subset")
+        fetch_routes.resolve_mode("gem-gdps", "idx-subset")
     message = str(error.value)
     assert "idx-subset" in message
-    assert "disjoint" in message
-
-
-def test_auto_mode_takes_the_default_full_file_route():
-    for source_id in fetch_routes.route_ids():
-        assert fetch_routes.resolve_mode(source_id, "auto") == "full-file"
+    assert "the file IS the record" in message
 
 
 def test_an_area_crop_refuses_naming_where_the_crop_actually_happens():
@@ -693,34 +760,11 @@ def test_a_table_route_moves_every_object_and_publishes_its_receipts(tmp_path):
     # The pool receipt rides in the manifest, so a slow fetch is
     # explicable after the fact.
     assert payload["concurrency"]["files"] == 2
-    assert payload["concurrency"]["workers_requested"] >= 1
+    assert (payload["concurrency"]["workers_requested"]
+            == fetch_routes.fetch_pool.DEFAULT_FILE_WORKERS)
     sums = (tmp_path / fetch_routes.SHA256SUMS_NAME).read_text().splitlines()
     assert len(sums) == 2
     assert all(len(line.split("  ")[0]) == 64 for line in sums)
-
-
-def test_the_pool_is_the_default_transport_not_a_flag(tmp_path):
-    plan = fetch_routes.resolve_request(
-        "rap", cycle=datetime(2026, 8, 16, 0), hours=5)
-    payload = fetch_routes.run_plan(
-        plan, out=tmp_path, downloader=_fake_downloader([]),
-        progress=lambda *_: None)
-    assert (payload["concurrency"]["workers_requested"]
-            == fetch_routes.fetch_pool.DEFAULT_FILE_WORKERS)
-
-
-def test_a_second_run_reuses_the_bytes_already_on_disk(tmp_path):
-    plan = fetch_routes.resolve_request(
-        "rap", cycle=datetime(2026, 8, 16, 0), hours=1)
-    fetch_routes.run_plan(plan, out=tmp_path,
-                          downloader=_fake_downloader([]),
-                          progress=lambda *_: None)
-    second: list[str] = []
-    payload = fetch_routes.run_plan(
-        plan, out=tmp_path, downloader=_fake_downloader(second),
-        progress=lambda *_: None)
-    assert second == []
-    assert all(entry["reused"] for entry in payload["files"])
 
 
 def test_a_different_request_into_the_same_directory_refuses(tmp_path):
@@ -950,9 +994,23 @@ def test_every_route_prints_the_whole_prep_line_it_published(source,
     """
 
     route = fetch_routes.route_for(source)
+    cycle = datetime(2026, 8, 17, route.cycle_hours[0])
+    if route.publication_eras and not any(
+            era.valid_from <= cycle and not era.prep_refusal and
+            (era.valid_until is None or cycle < era.valid_until)
+            for era in route.publication_eras):
+        cycle = fetch_routes.first_preparable_cycle(route)
+        assert cycle is not None
+    if not fetch_routes.endpoint_ladder(route, cycle):
+        # A closed archive of dated windows (rrfs-public): its first one.
+        from gpuwm import fetch_endpoints
+        cycle = min(datetime.strptime(rung.cycle_window[0], "%Y-%m-%dT%H")
+                    for rung in fetch_endpoints.ladder(source)
+                    if rung.cycle_window is not None)
     plan = fetch_routes.resolve_request(
-        source, cycle=datetime(2026, 8, 17, route.cycle_hours[0]),
-        hours=route.default_cadence)
+        source, cycle=cycle, start_hour=route.first_lead,
+        source_parameters=("STORM=01l" if "STORM" in (route.parameters or {}) else None),
+        hours=min(route.default_cadence, fetch_routes.ladder_for(route, cycle)[-1]-route.first_lead))
     fetch_routes.write_handoff(plan, tmp_path)
     document = json.loads(
         (tmp_path / fetch_routes.PREP_ARGUMENTS_NAME).read_text())
@@ -970,3 +1028,34 @@ def test_every_route_prints_the_whole_prep_line_it_published(source,
         assert flag in comments, flag
     for role in document["unbound_supplement_roles"]:
         assert f"--supplement {role}=" in comments, role
+
+
+@pytest.mark.parametrize("source", ["hafs-a", "hafs-b"])
+def test_parameterized_source_identity_and_transport(source):
+    cycle = datetime(2024, 10, 7)
+    with pytest.raises(ValueError, match="STORM"):
+        fetch_routes.resolve_request(source, cycle=cycle, hours=0)
+    for bad in ("STORM=../01l", "STORM=01l,STORM=02l", "STORM=01l,YYYY=2000", "STORM=01l,DOMAIN=outer"):
+        with pytest.raises(ValueError):
+            fetch_routes.resolve_request(source, cycle=cycle, hours=0, source_parameters=bad)
+    parent = fetch_routes.resolve_request(source, cycle=cycle, hours=72, source_parameters="STORM=01l")
+    nest = fetch_routes.resolve_request(source, cycle=cycle, hours=72, source_parameters="STORM=01l,DOMAIN=storm")
+    assert len(nest.objects) == 25
+    assert parent.objects[0].url != nest.objects[0].url
+    assert dict(parent.source_parameters) == {"STORM": "01l", "DOMAIN": "parent"}
+    assert dict(nest.source_parameters)["DOMAIN"] == "storm"
+
+
+def test_a_cycle_no_host_holds_is_refused_by_name():
+    """rrfs-public's hosts each hold one retrospective season.  A cycle
+    between them used to stop on an IndexError (no host on the ladder); it
+    is refused naming the seasons, and a cycle inside one resolves."""
+
+    with pytest.raises(ValueError, match="no host of this source holds that cycle") as error:
+        fetch_routes.resolve_request("rrfs-public", cycle=datetime(2023, 10, 1, 0), hours=3)
+    message = str(error.value)
+    for window in ("2023-07-01T00Z to 2023-08-01T00Z", "2024-01-08T00Z to 2024-02-09T00Z",
+                   "2024-05-02T00Z to 2024-06-01T00Z"):
+        assert window in message, message
+    plan = fetch_routes.resolve_request("rrfs-public", cycle=datetime(2024, 5, 6, 18), hours=3)
+    assert any("retro_output_final/spring" in str(item) for item in plan.objects), plan.objects

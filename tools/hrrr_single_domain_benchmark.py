@@ -1751,6 +1751,32 @@ def _microphysics_table_authority(profile: str) -> dict[str, object] | None:
     switches = (_native_hrrr_runtime_switches(profile)
                 if isinstance(profile, str) else asdict(profile))
     mp_physics = int(switches["mp_physics"])
+    if mp_physics == 38:
+        from gpuwm.core.thompson_contract import (
+            HAIL_TABLE_ASSETS, HAIL_TABLE_SET_ID, WRF_REFERENCE_COMMIT,
+            WRF_REFERENCE_VERSION, validate_table_assets,
+        )
+        from gpuwm.core.thompson_aerosol_contract import AEROSOL_TABLE_ASSETS
+        from gpuwm.physics_compat import thompson_hail_table_root
+        from gpuwm.table_assets import require_thompson_tables
+
+        root = Path(thompson_hail_table_root()).resolve()
+        assets = validate_table_assets(root, HAIL_TABLE_ASSETS)
+        aerosol_root = Path(require_thompson_tables(assets=AEROSOL_TABLE_ASSETS)).resolve()
+        aerosol_assets = validate_table_assets(aerosol_root, AEROSOL_TABLE_ASSETS)
+        def inventory(items):
+            return [{"filename": item.filename, "bytes": item.bytes,
+                     "sha256": item.sha256} for item in items]
+        return {
+            "schema": "gpuwm-prepared-microphysics-table-authority-v1",
+            "mp_physics": 38, "table_root": str(root),
+            "table_set": HAIL_TABLE_SET_ID,
+            "wrf_reference_version": WRF_REFERENCE_VERSION,
+            "wrf_reference_commit": WRF_REFERENCE_COMMIT,
+            "assets": inventory(assets),
+            "aerosol_authority": {"table_root": str(aerosol_root),
+                                  "assets": inventory(aerosol_assets)},
+        }
     if mp_physics in (THOMPSON_MP_PHYSICS, 28):
         from gpuwm.core.thompson_contract import (
             CLASSIC_TABLE_ASSETS,
@@ -1835,6 +1861,9 @@ def _configured_physics_receipt(cfg, profile=None, *, acknowledgements=()):
     receipt = {
         "schema": "gpuwm-prepared-physics-profile-v1", "profile": profile,
         "front_door_selection": selection, "selection": "configured d01",
+        # The registry's 4/4 radiation option names the spectral pair
+        # ('rte-rrtmgp'); the engine that computes it is ra_rrtmg_variant.
+        "radiation_engine": getattr(cfg, "ra_rrtmg_variant", None),
         "resolved": resolved,
         "hrrr_initialization_contract": {
             "analyzed_mass_fields": ["QC", "QR", "QI", "QS", "QG"],
@@ -2118,10 +2147,17 @@ def _validate_native_hrrr_physics_profile(
 #: switch this map does not name is now a named refusal here rather than
 #: a silent default three layers down.
 _PROFILE_SWITCH_HOMES = MappingProxyType({
+    'oml_gamma': "shared",
+    'oml_hml0': "shared",
+    'oml_relaxation_time': "shared",
+    'sf_ocean_physics': "shared",
     "aer_init_opt": "shared",
     "alb_sol": "shared",
     "bl_mynn_gsd41_unsquared_qtke": "shared",
     "bl_mynn_mixlength": "shared",
+    # Admitted with the MYNN TKE-advection port (QKE_ADV scalar transport);
+    # the HRRR profiles declare it false, as the operational namelists do.
+    "bl_mynn_tkeadvect": "shared",
     "bl_mynn_version": "shared",
     "bl_pbl_physics": "shared",
     "cu_physics": "shared",
@@ -2299,7 +2335,7 @@ def _experiment_tables(
     defaults = recipe_physics_defaults("hrrr")
     for name, value in defaults.items():
         if name in ("usemonalb", "rdlai2d"):
-            # 3e5245839, lane/ruc-evap-gap: prescribed monthly fields have
+            # 3e5245839, development branch: prescribed monthly fields have
             # consumers in Noah (2) and RUC (3). Preserve each profile's
             # declared controls, including explicit false.
             if int(switches["sf_surface_physics"]) in (2, 3):
@@ -2703,10 +2739,44 @@ def _initial_hrrr_microphysics_receipt(
     seeded_numbers = cold_start_seeded_numbers(cfg)
     closure = (initialization.get("cold_start_moment_closure")
                if seeded_numbers else None)
+    from gpuwm.ingest.handover_numbers import closure_active as _hn1_active
+    morrison_hn1 = int(cfg.mp_physics) == 10 and _hn1_active(cfg)
+    # Numbers the source itself published (HRRR's own NCONCD, NCCICE and
+    # SPNCR, gpuwm.preparation_assets.HRRR_START_EXTRAS) are installed by
+    # initialize_real from the analysis; they are not source-absent.
+    carried_numbers = {
+        state_name: source_name for source_name, state_name in (
+            ((initialization.get("number_moments") or {})
+             .get("retained_correspondence") or {}).items())}
     for name, raw_expected in defaults.items():
         value = getattr(state, name, None)
         expected = np.float32(raw_expected)
         dtype = None if value is None else np.dtype(value.dtype)
+        if name in carried_numbers:
+            if (value is None or dtype != np.dtype(np.float32)
+                    or not bool(scalar(((value >= 0) & (value < np.inf)).all()))):
+                raise ValueError(
+                    f"native HRRR selection {selection_label!r} number {name} "
+                    f"carried from the source's {carried_numbers[name]} must be "
+                    "finite FP32 at or above zero")
+            exact_fields[name] = {"carried_from_source": carried_numbers[name],
+                                  "all_finite_at_or_above_zero": True}
+            numbers[name] = {"carried_from_source": carried_numbers[name]}
+            continue
+        if morrison_hn1 and name == "nc":
+            # Correct-mode HN1 (gpuwm.ingest.handover_numbers): Morrison's
+            # droplet number starts at the scheme's own NDCNST diagnostic
+            # everywhere (morrison.cu nc3d = NDCNST*1e6/rho), not zero.
+            if (value is None or dtype != np.dtype(np.float32)
+                    or not bool(scalar(((value > 0) & (value < np.inf)).all()))):
+                raise ValueError(
+                    f"native HRRR selection {selection_label!r} Morrison nc must be "
+                    "the finite, positive NDCNST droplet number under correct-mode "
+                    "hydrometeor_handover_numbers")
+            exact_fields[name] = {"ndcnst_droplet_number": True,
+                                  "all_finite_above_zero": True}
+            numbers[name] = {"ndcnst_droplet_number": True}
+            continue
         if name in seeded_numbers:
             mass_name, seed_key = seeded_numbers[name]
             label = (f"native HRRR selection {selection_label!r} Thompson "
@@ -2782,9 +2852,17 @@ def _initial_hrrr_microphysics_receipt(
                     "all_exact_expected": True,
                 }
             )
-    if seeded_numbers:
+    if morrison_hn1:
+        number_policy = (
+            "correct-mode HN1 Morrison: nc at the NDCNST droplet number; "
+            "QNRAIN/QNICE/QNSNOW/QNGRAUPEL exact zero where the paired mass "
+            "is zero and closed from it where it is above zero")
+    elif seeded_numbers:
         makers = {"nc": "make_DropletNumber", "nr": "make_RainNumber",
-                  "ni": "make_IceNumber"}
+                  "ni": "make_IceNumber",
+                  "ng": "the scheme's own single-moment graupel number",
+                  "volg": "its volume at 500 kg m-3",
+                  "qvolg": "its volume at 400 kg m-3"}
         number_policy = (
             "real.exe Thompson cold start: "
             + "/".join(sorted(seeded_numbers))
@@ -3167,7 +3245,7 @@ def _boundary_static_sides(static, grid, run_cfg, *, width):
     """
     return _compact_boundary_static(
         static, run_cfg, width=width,
-        latlon_mass=(grid.latlon_mass() if int(run_cfg.mp_physics) == 28
+        latlon_mass=(grid.latlon_mass() if int(run_cfg.mp_physics) in (28, 38)
                      else None))
 
 
@@ -3250,6 +3328,7 @@ def _initialize_boundary_sides(
                 p_top=p_top, sfcp_to_sfcp=sfcp_to_sfcp,
                 preprocess_backend=preprocess,
                 state_backend="preprocess",
+                boundary_only=True,
                 flag_sh_surface_fallback=(
                     strip_met.flag_sh_surface_fallback),
                 boundary_species=_native_boundary_species())
@@ -3286,6 +3365,32 @@ def _initialize_boundary_sides(
 _PREPARE_WORKER_CONTEXT = None
 
 
+def _exit_with_parent():
+    """End this spawned worker the moment its parent process dies.
+
+    Breakage it prevents (shared host, 2026-10-27): when the
+    preparation process was killed (cgroup OOM killer, a pool child barrier,
+    a restart), its boundary workers blocked forever on the executor's call
+    queue, because each worker holds a copy of that queue's write end, so no
+    EOF ever arrives.  Two such workers kept 866 MiB CUDA contexts each on a
+    card for 8.5 h, invisible to the card pool.  The parent sentinel is the
+    pipe multiprocessing gives every spawned child for exactly this; it reads
+    EOF only when the parent is gone.  No-op outside a spawned child.
+    """
+    import multiprocessing.connection
+    import threading
+
+    parent = multiprocessing.parent_process()
+    if parent is None or parent.sentinel is None:
+        return
+
+    def watch(sentinel=parent.sentinel):
+        multiprocessing.connection.wait([sentinel])
+        os._exit(70)
+
+    threading.Thread(target=watch, name="exit-with-parent", daemon=True).start()
+
+
 def _prepare_worker_init(
         run_cfg, static_sides, eta, p_top, width,
         preprocess_backend, cpu_preprocess_bridge, sfcp_to_sfcp=True,
@@ -3301,6 +3406,7 @@ def _prepare_worker_init(
     backend carries for the same reason.
     """
     global _PREPARE_WORKER_CONTEXT
+    _exit_with_parent()
     _PREPARE_WORKER_CONTEXT = (
         run_cfg, static_sides, tuple(float(value) for value in eta),
         float(p_top), int(width), preprocess_backend,
@@ -3838,7 +3944,7 @@ def _await_admitted(admitter, producer, lead, *, poll_seconds=1.0,
     fail first (it exits at once on a series it cannot read).  The decoder
     is looked at between waits, so its failure is raised now, not once the
     lead posts: the breakage this prevents is a preparation that sat out a
-    lead's whole budget beside a decoder that had already died (node-4,
+    lead's whole budget beside a decoder that had already died (test host D,
     HRRR 2026-10-01T06, 30 minutes).  ``between`` is called between waits
     too (the build loop writes the intervals already built).
     """
@@ -4280,6 +4386,18 @@ def _carry_vertical_routes(expected, actual, context):
                 f"{route!r}, the controller as {known[0]!r}")
 
 
+def _within_worker_allocation(count, allocation):
+    """Whether a job's native worker count is a positive count within its
+    allocation (see :func:`_require_preprocess_receipt`)."""
+
+    def whole(value):
+        return (isinstance(value, (int, np.integer))
+                and not isinstance(value, (bool, np.bool_)))
+
+    return (whole(count) and whole(allocation)
+            and 1 <= int(count) <= int(allocation))
+
+
 def _require_preprocess_receipt(
         controller_receipt, observed, context, *,
         expected_native_workers=None):
@@ -4293,6 +4411,21 @@ def _require_preprocess_receipt(
     as part of the receipt, where the controller's names the whole
     budget and a slot's its share, so a CPU preparation with two or more
     boundary hours was refused at its first boundary hour.
+
+    A count is held to AT MOST its allocation, not to equality with it.
+    The bound is the breakage this check prevents (d31071e093, "bound
+    preprocess workers"): a job on more than its share, such as a slot
+    on the controller's whole budget, oversubscribes the host while the
+    other slots run.  A job on fewer is the backend's own answer to the
+    host: :func:`gpuwm.ingest.preparation_workers.effective_workers`
+    caps every count by the CPU and memory headroom it measures when the
+    job's backend is built, and work splits only across independent
+    columns, so the count moves no byte.  Equality turned load into a
+    failure: on a busy host the CPU preparation was refused with
+    "f00 mapping used 20 native workers; expected 24": the host narrowed
+    the running scope's CPUs from 0-23 to 4-23 after
+    :func:`gpuwm.ingest.cpu_backend.automatic_workers` had taken (and
+    cached) its 24-CPU budget and before the backend counted its own.
 
     The vertical routes are the other place: a spawned boundary worker
     keeps its own route record, one entry per source level count it
@@ -4318,10 +4451,11 @@ def _require_preprocess_receipt(
         expected.pop("parallelism", None)
         actual.pop("parallelism", None)
         observed_workers = actual.pop("workers", None)
-        if observed_workers != expected_native_workers:
+        if not _within_worker_allocation(
+                observed_workers, expected_native_workers):
             raise RuntimeError(
                 f"{context} used {observed_workers!r} native workers; "
-                f"expected {expected_native_workers!r}")
+                f"its allocation is at most {expected_native_workers!r}")
         expected_chain = expected.get("masked_surface_chain")
         if isinstance(expected_chain, dict):
             expected["masked_surface_chain"] = {
@@ -4331,11 +4465,12 @@ def _require_preprocess_receipt(
         if isinstance(observed_chain, dict):
             observed_chain = dict(observed_chain)
             chain_workers = observed_chain.pop("workers", None)
-            if chain_workers != expected_native_workers:
+            if not _within_worker_allocation(
+                    chain_workers, expected_native_workers):
                 raise RuntimeError(
                     f"{context} ran the masked surface fields on "
-                    f"{chain_workers!r} native workers; expected "
-                    f"{expected_native_workers!r}")
+                    f"{chain_workers!r} native workers; its allocation is "
+                    f"at most {expected_native_workers!r}")
             actual["masked_surface_chain"] = observed_chain
     elif expected_native_workers is not None:
         raise RuntimeError(
@@ -4559,8 +4694,13 @@ def run(args):
     # subset already follows.  Read unasked, a pair NCEP masks with a
     # GRIB2 bitmap at a later lead stopped an as-posted default-profile
     # preparation that never used it.
-    from gpuwm.preparation_assets import analyzed_aerosol_domains
+    from gpuwm.preparation_assets import (analyzed_aerosol_domains,
+                                          hrrr_start_decoder_extras)
     decoder_reads_analyzed_aerosol = bool(analyzed_aerosol_domains(exp))
+    # HRRR's own W and numbers, when the series' fetch brought them
+    # (gpuwm.preparation_assets.HRRR_START_EXTRAS).
+    decoder_extras = hrrr_start_decoder_extras(
+        getattr(args, "pipeline_series", None), getattr(args, "as_posted", None))
     source_identity = {
         **_source_identity(),
         "source_cycle": requested_cycle.isoformat(),
@@ -4602,6 +4742,8 @@ def run(args):
         physical_provider = PostedPhysicalProvider.open(
             physical_provider_path, cpu_bridge=args.cpu_preprocess_bridge,
             workers=host_step_workers(preprocess))
+        from gpuwm.correct_mode import resolution_of
+        physical_provider.physics_mode = resolution_of(dc.run).mode
         from tools.hrrr_posted_reuse import SharedPostedHrrr
         shared_posted = SharedPostedHrrr(
             physical_provider.source_context(physical_member_index),
@@ -4661,6 +4803,11 @@ def run(args):
     restore_cached = args.prepared_cache is not None \
         and args.prepared_cache.exists()
     chain = None if restore_cached else _chained_bundle(args)
+    nudging_writer = None
+    if getattr(exp, "nudging", None) is not None and not restore_cached:
+        from gpuwm.spectral_nudging.prepared import analysis_writer_from_request
+        nudging_writer = analysis_writer_from_request(args, exp, chain,
+            tuple(model_start_time + timedelta(hours=hour) for hour in requested_hours))
     sealed_leads = _SealedBridgeLeads()
     #: As posted: the lead admission, the fetch's lead wait, and each lead's
     #: decoded-file record by lead (_decoded_lead_record).
@@ -4860,7 +5007,8 @@ def run(args):
             workers=args.pipeline_workers,
             log=args.pipeline_signals.with_suffix(".decoder.log"),
             admissions=admitter.admissions,
-            analyzed_aerosol=decoder_reads_analyzed_aerosol)
+            analyzed_aerosol=decoder_reads_analyzed_aerosol,
+            extras=decoder_extras)
         started = time.perf_counter()
         pipeline_producer.start()
         admitter.start()
@@ -4910,7 +5058,8 @@ def run(args):
             window=source_window.bridge_tuple(),
             workers=args.pipeline_workers,
             log=args.pipeline_signals.with_suffix(".decoder.log"),
-            analyzed_aerosol=decoder_reads_analyzed_aerosol)
+            analyzed_aerosol=decoder_reads_analyzed_aerosol,
+            extras=decoder_extras)
         started = time.perf_counter()
         pipeline_producer.start()
         pipeline_producer.wait_preflight()
@@ -5057,13 +5206,24 @@ def run(args):
                     shared_posted.context.physical_stream.times[0])
                 root_surface = shared_surface(shared_posted.checked,
                     base_met=base_store.read(0), member_met=initial_physical.read(0))
+            # THE START STATE TAKES THE HOST'S COLUMN THREADS, NOT THE JOB
+            # SLOTS.  --prepare-workers counts the forcing times prepared at
+            # once (default 2); f00 runs alone before any of them, so handing
+            # it that count left a 1262 x 1224 1 km start state at 1.1-1.6
+            # busy cores for 108 s while the card waited. The column helpers are slab-exact
+            # (tests/test_real_init.py), so the count moves no byte; the
+            # backend's own host-step budget bounds the threads and their RAM.
+            from gpuwm.ingest.real import (
+                _column_worker_count, _default_column_workers)
+            f00_column_workers = _column_worker_count(
+                _default_column_workers(f00_preprocess, f00_native_workers))
             with _prep_step(args, "root_initialize",
                             label="Initialize the start state"):
                 result, met, horizontal, vertical, state_timing = _initialize_state(
                     snapshot, dc, grid, static, eta, mapping,
                     p_top=p_top, sfcp_to_sfcp=case_policy["sfcp_to_sfcp"],
                     water_temperature_statics=water_statics,
-                    column_workers=args.prepare_workers,
+                    column_workers=f00_column_workers,
                     surface_fallback_radius=(
                         target.surface_fallback_radius_cells),
                     preprocess_backend=f00_preprocess,
@@ -5085,6 +5245,8 @@ def run(args):
             from gpuwm.ingest.prepared_cache import select_prepared_met_fields
 
             root_result = result
+            if nudging_writer is not None:
+                nudging_writer.write(0, root_result)
             root_aerosol_initialization = dict(
                 getattr(result, "aerosol_initialization", {}) or {})
             # Physics setup/cache writing need only this detached host subset.
@@ -5109,7 +5271,7 @@ def run(args):
                 "horizontal_seconds": horizontal,
                 "state_seconds": vertical,
                 "state_timing_seconds": state_timing,
-                "column_workers": int(args.prepare_workers),
+                "column_workers": int(f00_column_workers),
                 "preprocess_worker_slot": f00_worker_slot,
                 "effective_native_workers": f00_native_workers,
                 "completed_seconds_from_startup": (
@@ -5205,6 +5367,19 @@ def run(args):
                 mapping = {}
                 mapping_started = time.perf_counter()
                 hour_physical = resolve_physical_hour(hour, hour_snapshot.valid_time)
+                if nudging_writer is not None:
+                    # The ordinary boundary path keeps its exact strip arrays.
+                    # A selected analysis additionally needs the full domain;
+                    # it uses the same native mapper and column initializer.
+                    analysis, analysis_met, _, _, _ = _initialize_state(
+                        hour_snapshot, dc, grid, static, eta, {}, p_top=p_top,
+                        sfcp_to_sfcp=case_policy['sfcp_to_sfcp'],
+                        water_temperature_statics=water_statics,
+                        column_workers=f00_column_workers,
+                        surface_fallback_radius=target.surface_fallback_radius_cells,
+                        preprocess_backend=hour_preprocess, state_backend='preprocess')
+                    nudging_writer.write(requested_hours.index(hour), analysis)
+                    del analysis, analysis_met
                 if hour_physical is not None:
                     met = hour_physical.read(0 if physical_provider is not None else hour)
                     if met.valid_time != hour_snapshot.valid_time:
@@ -5428,7 +5603,7 @@ def run(args):
                             # awaited, so each interval is written once its
                             # two hours are built: collected only when its
                             # slot came round again, interval k waited for
-                            # lead k + slots, not k + 1 (node-4, HRRR
+                            # lead k + slots, not k + 1 (test host D, HRRR
                             # 2026-10-01T08, two slots: interval 3 waited for
                             # f005 although f004 was in at 09:02Z).  Collection
                             # order moves no byte (segments are written in

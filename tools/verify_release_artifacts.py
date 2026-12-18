@@ -33,6 +33,7 @@ import json
 from pathlib import Path
 import re
 import tarfile
+import sys
 from types import SimpleNamespace
 import zipfile
 
@@ -43,13 +44,30 @@ _PINS_MEMBER = "gpuwm/data/bridges/bridge-pins.json"
 #: is proved against when --repo-root is not given.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: PyPI's per-file cap, taken at its STRICTER reading.  "100 MB" is
-#: spelled 100,000,000 B in some of warehouse's own copy and
-#: 104,857,600 B (100 MiB) in others, and a cut must not depend on
-#: which one the index means that day, so the decimal number is the
-#: one enforced here and both headrooms are recorded.
-PYPI_FILE_CAP_BYTES = 100_000_000
-PYPI_FILE_CAP_BYTES_BINARY = 104_857_600
+#: PyPI's per-file cap as PyPI enforces it: 100 MiB, 104,857,600 B.
+#: In warehouse (github.com/pypi/warehouse, main, read 2026-12-04),
+#: warehouse/constants.py has ``ONE_MIB = 1 * 1024 * 1024`` and
+#: ``MAX_FILESIZE = 100 * ONE_MIB``; ``Project.upload_limit_size`` in
+#: warehouse/packaging/models.py is the highest of MAX_FILESIZE and any
+#: project or organisation limit; and warehouse/forklift/legacy.py
+#: refuses an upload only ``if file_size > file_size_limit``, printing
+#: the limit as ``file_size_limit // ONE_MIB`` "MB" -- the "100 MB" of
+#: PyPI's prose.  This is the one place the number is declared:
+#: tools/battery/wheel_size.py imports it, and the publisher
+#: (tools/promote_prepared_release.py) and the release cut's
+#: distributions check, which each run alone, carry the same number,
+#: pinned equal to this one by their tests; every one refuses only
+#: above it.  Until 3.0.11 this
+#: verifier refused at 100,000,000 B, which refused a 100,343,524 B
+#: Linux wheel that PyPI takes.
+PYPI_FILE_CAP_BYTES = 104_857_600
+PYPI_FILE_CAP_BYTES_BINARY = PYPI_FILE_CAP_BYTES
+
+#: The decimal line this verifier used to refuse at.  It is reported as
+#: a headroom and a file past it draws a WARNING, never a refusal: it is
+#: the sign that the next release must move a bulk data tree out of
+#: that distribution.
+PYPI_FILE_DECIMAL_LINE_BYTES = 100_000_000
 
 #: How a platform-tagged wheel is told from the universal one.  The
 #: universal wheel is the only artifact PyPI receives today.
@@ -72,7 +90,8 @@ def _size_record(path: Path, *, published: bool) -> dict:
         "sha256": _sha256(path),
         "published": published,
         "cap_verdict": "PASS" if size <= PYPI_FILE_CAP_BYTES else "OVER",
-        "headroom_bytes_vs_100e6": PYPI_FILE_CAP_BYTES - size,
+        "headroom_bytes": PYPI_FILE_CAP_BYTES - size,
+        "headroom_bytes_vs_100e6": PYPI_FILE_DECIMAL_LINE_BYTES - size,
         "headroom_bytes_vs_100MiB": PYPI_FILE_CAP_BYTES_BINARY - size,
     }
 
@@ -95,7 +114,7 @@ def _refuse_over_cap(records: list[dict]) -> None:
         return
     lines = [
         f"  {record['filename']}: {record['bytes']:,} B, over by "
-        f"{-record['headroom_bytes_vs_100e6']:,} B"
+        f"{-record['headroom_bytes']:,} B"
         for record in over
     ]
     raise SystemExit(
@@ -108,6 +127,23 @@ def _refuse_over_cap(records: list[dict]) -> None:
           "when the single wheel reached 103.62 MiB -- or externalise a "
           "table through `gpuwm fetch-tables` (the route freezeH2O.dat "
           "and qr_acr_qg_V4.dat already take).  Do not drop a decoder.")
+
+
+def _warn_past_decimal_line(records: list[dict]) -> None:
+    """A published file PyPI takes but past 100,000,000 B: warn, do not refuse."""
+
+    for record in records:
+        if (record["published"] and record["cap_verdict"] == "PASS"
+                and record["headroom_bytes_vs_100e6"] < 0):
+            print(
+                f"WARNING: {record['filename']}: {record['bytes']:,} B is "
+                f"{-record['headroom_bytes_vs_100e6']:,} B past "
+                f"{PYPI_FILE_DECIMAL_LINE_BYTES:,} B; PyPI's per-file cap is "
+                f"{PYPI_FILE_CAP_BYTES:,} B, {record['headroom_bytes']:,} B "
+                "left.  Next release: move a bulk data tree out of this "
+                "distribution into a companion package "
+                "(gpuwm.data_assets.COMPANION_TREES, or a new companion "
+                "when the existing ones are full).", file=sys.stderr)
 
 
 def _sibling_distributions(directory: Path, published: set[str]) -> list[Path]:
@@ -131,12 +167,15 @@ def _sibling_distributions(directory: Path, published: set[str]) -> list[Path]:
 
 def private_host_members(wheel: Path,
                          repo_root: Path | None = None) -> list[dict]:
-    """Data members of ``wheel`` that name a private machine.
+    """Members of ``wheel`` that name a private machine or internal folder.
 
     The breakage this refuses: a private machine's name published in a
     wheel.  2.8.1's fetch route table carried the lab host that watched
     the posting times in 20 measured rows (A154), and nothing between the
-    tree and PyPI read a wheel's data files for one.  The rule, its scope,
+    tree and PyPI read a wheel's data files for one; 2.9.0's wheel carried
+    lab host and internal folder names in 61 members, nearly all code,
+    because this read data members only.  Every installed member is read,
+    code included; the wheel's own metadata is not.  The rule, its scope,
     its patterns and its one allowance are ``tools/release_exclusions.py``'s,
     the same the public-tree scan applies; a member is read as text when its
     first block holds no NUL, and a NetCDF container by its printable runs.
@@ -146,15 +185,16 @@ def private_host_members(wheel: Path,
     """
 
     from tools.release_exclusions import (PRIVATE_HOST_MARKERS,
-                                          is_wheel_data_member,
+                                          is_wheel_member,
+                                          pinned_kernel_source_digests,
                                           pinned_record_digests)
 
-    pinned = (frozenset() if repo_root is None
-              else pinned_record_digests(repo_root))
+    pinned = pinned_kernel_source_digests() | (
+        frozenset() if repo_root is None else pinned_record_digests(repo_root))
     rows = []
     with zipfile.ZipFile(wheel) as archive:
         for info in archive.infolist():
-            if info.is_dir() or not is_wheel_data_member(info.filename):
+            if info.is_dir() or not is_wheel_member(info.filename):
                 continue
             payload = archive.read(info)
             if info.filename.lower().endswith((".nc", ".nc4")):
@@ -184,9 +224,10 @@ def _refuse_private_hosts(wheel: Path, repo_root: Path) -> list[str]:
     if rows:
         raise SystemExit(
             f"{wheel.name} publishes a private machine's name in "
-            f"{len(rows)} data member line(s): {rows[:10]}.  Reword the "
+            f"{len(rows)} member line(s): {rows[:10]}.  Reword the "
             "record to name the measurement rather than the machine it "
-            "ran on (tools/release_exclusions.py holds the rule).")
+            "ran on or the folder it was filed in "
+            "(tools/release_exclusions.py holds the rule).")
     return sorted({row["member"] for row in found})
 
 
@@ -314,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
                                           {wheel.name, sdist.name}):
         distributions.append(_size_record(sibling, published=False))
     _refuse_over_cap(distributions)
+    _warn_past_decimal_line(distributions)
     pinned_records_with_machine_names = _refuse_private_hosts(
         wheel, REPO_ROOT if repo is None else repo)
 
@@ -585,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
             "sha256": distributions[0]["sha256"],
             "pins_bytes_exact": True,
             "record_digest_and_size_exact": True,
-            "private_machine_names_in_data_members": 0,
+            "private_machine_names_in_members": 0,
             "pinned_records_allowed_their_machine_names":
                 pinned_records_with_machine_names,
         },

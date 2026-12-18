@@ -8,6 +8,7 @@ recorded per hour and per quantity so another invocation can finish the run.
 from __future__ import annotations
 
 import argparse
+import functools
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,10 @@ _CALL_DEADLINE = ContextVar("verification_deadline", default=None)
 _LOCAL_ONLY = ContextVar("verification_local_only", default=False)
 _BACKGROUND_PROCESSES = []
 TERMINAL_SOURCE_STATES = frozenset(("ready", "unavailable"))
+
+
+class _NoCover(Exception):
+    """The reference arm has no grid point over the domain."""
 
 # Archive posting budgets determine finality, not whether an earlier report
 # can be scored. Before the budget ends a station snapshot stays provisional.
@@ -112,11 +117,17 @@ def _run_lock(root: Path, *, name=".verification.lock"):
 
 
 @contextmanager
-def verification_scope(enabled: bool = True):
-    """Carry a run option to in-process and subprocess finish hooks."""
+def verification_scope(enabled: bool | None = True):
+    """Carry a run option to in-process and subprocess finish hooks.
+
+    ``None`` sets nothing and only gives the variable back on exit, so a
+    door that sets it from its flag (``gpuwm run --no-verify-visuals``)
+    bounds that to its own call when the CLI is driven in-process.
+    """
     key = "GPUWM_VERIFY_VISUALS"
     previous = os.environ.get(key)
-    os.environ[key] = "1" if enabled else "0"
+    if enabled is not None:
+        os.environ[key] = "1" if enabled else "0"
     try:
         yield
     finally:
@@ -124,6 +135,28 @@ def verification_scope(enabled: bool = True):
             os.environ.pop(key, None)
         else:
             os.environ[key] = previous
+
+
+def add_argument(parser) -> None:
+    """``--no-verify-visuals``, one spelling and one meaning on every forecast door.
+
+    ``gpuwm go`` had it; ``gpuwm sim`` and ``gpuwm run`` had only the
+    ``GPUWM_VERIFY_VISUALS`` variable, so a caller of those doors could not
+    find the switch for the CPU check that starts when the forecast ends
+    (2026-11-11, an outside runner: the check outlived the card lease).
+    """
+    parser.add_argument(
+        "--no-verify-visuals", action="store_false", dest="verify_visuals", default=None,
+        help="skip postforecast observation verification; the physical run is unchanged "
+             "(also GPUWM_VERIFY_VISUALS=0)")
+
+
+def requested(args=None) -> bool:
+    """The door's ``--no-verify-visuals`` when given, else ``GPUWM_VERIFY_VISUALS``."""
+    flag = getattr(args, "verify_visuals", None)
+    if flag is not None:
+        return bool(flag)
+    return os.environ.get("GPUWM_VERIFY_VISUALS", "1").lower() not in ("0", "false", "off")
 
 
 @contextmanager
@@ -158,6 +191,93 @@ def _verifier_identity():
         return None
     stat = path.stat()
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+RUN_REPORT_NAME = "report.json"
+
+
+def _identity_summary(identity, *, origin):
+    """Commit, tree and a dirty flag from one provenance identity mapping.
+
+    ``dirty`` counts TRACKED changes only (``??`` rows are run output, not
+    code) and is ``None`` when git was not asked, which is a different
+    statement from "clean".  When no commit can be named the reason says
+    which resolver answered instead, so a reader never mistakes a bare
+    content hash for a git id.
+    """
+    if not isinstance(identity, dict):
+        return {"origin": origin, "git_commit": None, "git_tree": None, "dirty": None,
+                "identity_source": None, "reason": "no provenance identity was recorded"}
+    status = identity.get("git_status_short")
+    tracked = None if status is None else [str(line) for line in status
+                                           if not str(line).startswith("??")]
+    summary = {"origin": origin, "git_commit": identity.get("git_commit"),
+               "git_tree": identity.get("git_tree"),
+               "dirty": None if tracked is None else bool(tracked),
+               "dirty_paths": tracked[:20] if tracked else [],
+               "identity_source": identity.get("identity_source")}
+    if identity.get("distribution_manifest_sha256"):
+        summary["distribution_manifest_sha256"] = identity["distribution_manifest_sha256"]
+    content = identity.get("installed_source_content")
+    if isinstance(content, dict) and content.get("content_sha256"):
+        summary["source_content_sha256"] = content["content_sha256"]
+    if not summary["git_commit"]:
+        summary["reason"] = (f"resolver {summary['identity_source'] or 'unknown'} names no git commit; "
+                             "run from a checkout, an editable install of one, or a sealed distribution")
+    return summary
+
+
+def _forecast_engine_identity(root: Path):
+    """The engine that MADE the scored frames, from the run's own report."""
+    path = Path(root) / RUN_REPORT_NAME
+    report = _read(path, None)
+    if not isinstance(report, dict):
+        return {"origin": str(path), "git_commit": None, "git_tree": None, "dirty": None,
+                "identity_source": None,
+                "reason": "the run folder has no forecast report naming its engine"}
+    summary = _identity_summary(report.get("runtime_source_identity"), origin=str(path))
+    # The run-plan path records its install in a ``provenance`` receipt
+    # block (gpuwm.provenance_gate.receipt_block) rather than in
+    # ``runtime_source_identity``; its ``git`` mapping names the commit.
+    block = report.get("provenance")
+    git = block.get("git") if isinstance(block, dict) else None
+    if not summary["git_commit"] and isinstance(git, dict) and git.get("commit_full"):
+        summary.update(git_commit=git["commit_full"], dirty=git.get("dirty"),
+                       identity_source="provenance-receipt-git")
+        summary.pop("reason", None)
+        if git.get("branch"):
+            summary["branch"] = git["branch"]
+        if git.get("dirty") is None and git.get("dirty_unknown_reason"):
+            summary["dirty_unknown_reason"] = git["dirty_unknown_reason"]
+    if report.get("gpuwm_version"):
+        summary["gpuwm_version"] = report["gpuwm_version"]
+    return summary
+
+
+@functools.lru_cache(maxsize=1)
+def _verifier_engine_identity():
+    """The engine doing the scoring, as the package resolver names it."""
+    from gpuwm.runtime_manifest import IdentityError, provenance
+
+    root = Path(__file__).resolve().parents[1]
+    try:
+        identity = provenance(root)
+    # The scorer's own name is a receipt line, never a reason to fail the
+    # scoring: any resolver error is recorded as the reason instead.
+    except (IdentityError, OSError, subprocess.SubprocessError, ValueError, LookupError) as error:
+        return {"origin": str(root), "git_commit": None, "git_tree": None, "dirty": None,
+                "identity_source": None, "reason": f"{type(error).__name__}: {error}"}
+    return _identity_summary(identity, origin=str(root))
+
+
+def _engine_line(identity) -> str:
+    if not identity:
+        return "unrecorded"
+    commit = identity.get("git_commit")
+    if not commit:
+        return f"no git commit ({identity.get('reason', 'unrecorded')})"
+    state = {True: "dirty", False: "clean", None: "worktree state not asked"}[identity.get("dirty")]
+    return f"git {commit} ({state})"
 
 
 def _signature(request: dict, *, include_metadata=True, include_verifier=True) -> str:
@@ -210,6 +330,28 @@ def _sources_complete(sources):
                                  for source in sources.values())
 
 
+def _reference_covers(arm, bbox) -> bool:
+    """Whether a prepared reference arm has a grid point inside the domain box (west, south, east, north).
+
+    HRRR, the default reference, covers CONUS only: over Hawaii or Puerto Rico every pair it joins is empty, and the
+    paired scores drop every station and every radar cell.  An arm that cannot be read is taken as covering."""
+    if bbox is None or arm.get("kind") != "npz":
+        return True
+    try:
+        import numpy as np
+        with np.load(arm["path"], allow_pickle=False) as data:
+            if "lat" not in data.files or "lon" not in data.files:
+                return True
+            lat = np.asarray(data["lat"], dtype=float)
+            lon = (np.asarray(data["lon"], dtype=float) + 180.0) % 360.0 - 180.0
+    except (OSError, ValueError, KeyError):
+        return True
+    west, south, east, north = (float(v) for v in bbox)
+    west, east = (west + 180.0) % 360.0 - 180.0, (east + 180.0) % 360.0 - 180.0
+    in_lon = (lon >= west) & (lon <= east) if west <= east else (lon >= west) | (lon <= east)
+    return bool(np.any((lat >= south) & (lat <= north) & in_lon))
+
+
 def _reuse_pair(request, entry, selection):
     pair = entry.get("paired_input")
     if not pair or len(pair.get("arms", [])) < 2:
@@ -248,7 +390,15 @@ def discover_histories(root: Path, *, label="WOOF", paths=None,
                        cycle=None, include_missing=False) -> list[dict]:
     """Discover only path metadata; native inventory checks the field content."""
     frames = []
-    for path in sorted(paths if paths is not None else root.rglob("wrfout_d*")):
+    if paths is None:
+        # A resumed run writes the frames after its checkpoint again, in
+        # its own segment folder; read each valid time once.
+        from gpuwm.stage_reuse import drop_superseded_frames
+        paths = sorted(drop_superseded_frames(root, root.rglob("wrfout_d*")),
+                       key=lambda path: (path.name, str(path)))
+    else:
+        paths = sorted(paths)
+    for path in paths:
         path = Path(path)
         # Ready receipts share the frame basename. Importing a trailing JSON
         # receipt as NetCDF would replace a valid retained scheduling request.
@@ -267,6 +417,87 @@ def discover_histories(root: Path, *, label="WOOF", paths=None,
         if previous:
             row["arms"][0]["previous_path"] = previous["arms"][0]["path"]
     return frames
+
+
+def select_run_requests(root: Path, *, cycle=None, domain=None,
+                        first_hour=None, last_hour=None) -> list[dict]:
+    """A run folder's requests, narrowed to the domain and hours the caller named.
+
+    The same rows :func:`score_available` takes when it is handed none (the
+    retained requests of ``verification.json`` plus the frames on disk), then
+    only those of ``domain`` and of forecast hours ``first_hour`` to
+    ``last_hour``.  Hours count from ``cycle`` when it is given and otherwise
+    from the earliest frame of the run.
+
+    THE BREAKAGE THIS PREVENTS (3.0.0 artefact check, 2026-11-10):
+    ``gpuwm verify-visuals RUN --domain d02 --first-hour 2 --last-hour 3``
+    took the three flags and read none of them on a run folder, so a user who
+    asked for two hours of one nest waited for the whole sweep of every domain.
+    """
+    root = Path(root).resolve()
+    previous_state = _read(root / MANIFEST_NAME, {}) or {}
+    rows = {key: row["request"] for key, row in previous_state.get("hours", {}).items()
+            if row.get("request")}
+    for row in discover_histories(root, cycle=cycle):
+        rows[f"{row['domain']}/{row['valid_time']}"] = row
+    rows = list(rows.values())
+    if not rows:
+        raise ValueError(f"{root} holds no finished history frame to score")
+    start = _time(cycle) if cycle else min(_time(row["valid_time"]) for row in rows)
+    kept = []
+    for row in rows:
+        if domain is not None and row["domain"] != domain:
+            continue
+        lead = (_time(row["valid_time"]) - start).total_seconds() / 3600.0
+        if first_hour is not None and lead < first_hour:
+            continue
+        if last_hour is not None and lead > last_hour:
+            continue
+        kept.append(row)
+    if not kept:
+        named = ", ".join(sorted({row["domain"] for row in rows}))
+        last = max((_time(row["valid_time"]) - start).total_seconds() / 3600.0 for row in rows)
+        asked = " ".join(f"{flag} {value}" for flag, value in (
+            ("--domain", domain), ("--first-hour", first_hour), ("--last-hour", last_hour))
+            if value is not None)
+        raise ValueError(
+            f"no finished frame matches {asked}: this run holds "
+            f"{named} through hour {last:g} from {_stamp(start)}")
+    return kept
+
+
+def histories_before_restart(paths, cycle):
+    """This run's histories from before a checkpoint restart, beside its frames.
+
+    A run resumed from a checkpoint reports only the frames it wrote after the
+    restart. Its earlier hours are already on disk beside them; without them
+    those hours got no verification input and the first resumed hour no hourly
+    precipitation (2.9.1 audit: a killed ensemble member resumed from 13Z
+    lacked its 12Z and 13Z inputs and its 14Z precipitation_1h).
+    """
+    if cycle is None:
+        return []
+    start, first, reported = _time(cycle), {}, set()
+    for path in map(Path, paths):
+        matched = HISTORY_NAME.fullmatch(path.name)
+        if matched:
+            domain, date, hour, minute, second = matched.groups()
+            when = _time(f"{date}T{hour}:{minute}:{second}Z")
+            key = (path.parent, domain)
+            first[key] = min(first.get(key, when), when)
+            reported.add(path.resolve())
+    earlier = []
+    for (directory, domain), resumed in first.items():
+        if resumed <= start or not directory.is_dir():
+            continue
+        for path in sorted(directory.glob(f"wrfout_{domain}_*")):
+            matched = HISTORY_NAME.fullmatch(path.name)
+            if not matched or not path.is_file() or path.resolve() in reported:
+                continue
+            _, date, hour, minute, second = matched.groups()
+            if start <= _time(f"{date}T{hour}:{minute}:{second}Z") < resumed:
+                earlier.append(path)
+    return earlier
 
 
 def _assignments(values):
@@ -362,11 +593,44 @@ def fetch_stations(request, bbox, folder, *, timeout, refresh=False) -> Path:
     return surface
 
 
+#: MRMS's own regional mosaics on the public bucket (noaa-mrms-pds top-level
+#: directories), as (region, south, north, west, east) of the area each
+#: covers; a domain whose centre lies in none of them is graded on CONUS.
+#: Breakage it prevents: a Hawaii domain (HiresW HI, 2026-11-06) asked the
+#: CONUS 7000 x 3500 mosaic for its box and every radar hour stayed pending
+#: ("selects no cell of the 7000x3500 MRMS grid") while HAWAII has the same
+#: MergedReflectivityQCComposite product.
+MRMS_REGIONS = (
+    ("HAWAII", 15.0, 26.5, -165.0, -150.0),
+    ("CARIB", 10.0, 24.0, -76.0, -58.0),
+    ("GUAM", 8.0, 20.0, 139.0, 151.0),
+    ("ALASKA", 48.0, 76.0, -180.0, -125.0),
+)
+
+
+def mrms_region(bbox) -> str:
+    """The MRMS mosaic whose area holds the centre of ``bbox`` (west, south, east, north)."""
+    if bbox is None:
+        return "CONUS"
+    west, south, east, north = (float(v) for v in bbox)
+    lat = 0.5 * (south + north)
+    # A box across the dateline (west 170, east -120: the HiresW Alaska
+    # domain) has its centre at 205 = -155, not at the plain mean 25, which
+    # sent Alaska to the CONUS mosaic (2026-11-06 AK proof: no MRMS echo).
+    if east < west:
+        east += 360.0
+    lon = (0.5 * (west + east) + 180.0) % 360.0 - 180.0
+    for region, s, n, w, e in MRMS_REGIONS:
+        if s <= lat <= n and w <= lon <= e:
+            return region
+    return "CONUS"
+
+
 def fetch_radar(request, row, bbox, folder, *, timeout, refresh=False) -> dict:
     from gpuwm.obs.frontdoor import MRMS
 
     folder.mkdir(parents=True, exist_ok=True)
-    product = ["--product", row["product"]]
+    product = ["--product", row["product"], "--region", mrms_region(bbox)]
     nearest = _door(MRMS, "nearest", [*product, "--valid-time", request["valid_time"],
                      "--window-seconds", "240"], "gpuwm-obs.mrms-nearest.v1", timeout=timeout)
     stamp = nearest["frame"]["valid_time"]
@@ -476,6 +740,9 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
         state.update(schema=STATE_SCHEMA, updated_at=_stamp(now),
                      retry_command=f"gpuwm verify-visuals \"{root}\"", run_dir=str(root))
         entries = state.setdefault("hours", {})
+        engine_identity = {"forecast": _forecast_engine_identity(root),
+                           "verifier": _verifier_engine_identity()}
+        state["engine_identity"] = engine_identity
         requests = _preserve_inputs(root, requests, state, station_mode=station_mode, timeout=timeout,
                                    reference=reference, reference_dir=reference_dir)
         deadline = None if budget_seconds is None else time.monotonic() + budget_seconds
@@ -525,6 +792,7 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
                 if inventory.get("dy_km") is not None:
                     request.setdefault("dy_km", inventory["dy_km"])
                 if reference and len(request["arms"]) == 1:
+                    single = json.loads(json.dumps(request))
                     try:
                         origin = request.get("cycle") or inventory.get("init_time") or cycle
                         if not origin:
@@ -542,6 +810,9 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
                             "path": ref["path"], "model": ref["model"], "hour": ref["hour"]}]
                         request = prepare_verification(request, workdir=cache / "paired-inputs",
                                                        timeout=_timeout(max(timeout, 900)))
+                        if not _reference_covers(request["arms"][-1], bbox):
+                            raise _NoCover(f"the {reference} reference has no grid point over this domain; the hour "
+                                           "is scored without a comparison arm")
                         entry["request"] = json.loads(json.dumps(request))
                         entry["paired_input"] = json.loads(json.dumps(request))
                         entry["paired_first_signature"] = _first_input_signature(request)
@@ -550,6 +821,9 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
                         sources["reference"] = {"status": "ready", "input": request["arms"][-1]["path"]}
                         inventory = verification_inventory(request, workdir=cache, timeout=_timeout(timeout))
                         entry["input_validated_signature"] = _first_input_signature(request)
+                    except _NoCover as error:
+                        request = single
+                        sources["reference"] = {"status": "unavailable", "reason": str(error)}
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         sources["reference"] = {"status": "pending", "reason": str(error)}
                 support_sets = [set(arm.get("quantities", [])) for arm in inventory.get("arms", [])]
@@ -629,6 +903,7 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
                              prepared_request=request,
                              artifacts=receipt.get("artifacts", []),
                              score_gaps=score_gaps,
+                             engine_identity=engine_identity,
                              status="ready" if _sources_complete(sources) else "partial")
                 entry.pop("reason", None)
             except (OSError, ValueError, RuntimeError, LookupError, subprocess.SubprocessError) as error:
@@ -671,6 +946,9 @@ def append_results(state, folder: Path):
                 continue
             text = f"\n\n{marker}\n\n## Observed verification, {hour['valid_time']}\n\n"
             text += f"Native receipt: `{hour['receipt_path']}`.\n\n"
+            engines = hour.get("engine_identity") or state.get("engine_identity") or {}
+            text += (f"Forecast engine: {_engine_line(engines.get('forecast'))}. "
+                     f"Scoring engine: {_engine_line(engines.get('verifier'))}.\n\n")
             for method_key in ("temperature_method", "station_interpolation", "wind_metric"):
                 if receipt.get(method_key):
                     text += f"{method_key.replace('_', ' ').capitalize()}: {receipt[method_key]}.\n\n"
@@ -722,6 +1000,36 @@ def finish_run(root, *, sections=None) -> dict | None:
     return state
 
 
+def finish_line(state) -> str | None:
+    """The one line a finished forecast prints about its verification step.
+
+    The step used to be silent: a detached CPU process started after the last
+    model step and could outlive the forecast's card lease, and nothing named
+    it or its switch (2026-11-11, an outside runner's pool record
+    ``cpu-only-tail=2``).
+    """
+    if not isinstance(state, dict):
+        return None
+    record = Path(state["run_dir"]) / BACKGROUND_NAME if state.get("run_dir") else None
+    if state.get("pid"):
+        return (f"verification: CPU check queued as process {state['pid']} (no card), which "
+                f"may run on after this forecast exits; record {record}; "
+                f"--no-verify-visuals or GPUWM_VERIFY_VISUALS=0 skips it, and then the "
+                f"history is not made compact")
+    if state.get("status") == "pending" and state.get("reason"):
+        return f"verification: pending ({state['reason']}); later: {state.get('retry_command')}"
+    return None
+
+
+def _configured_cycle(config):
+    """The forecast's start time from its experiment TOML, as the worker reads it."""
+    if not config or Path(config).suffix.lower() != ".toml":
+        return None
+    import tomllib
+    metadata = tomllib.loads(Path(config).read_text(encoding="utf-8"))
+    return metadata.get("experiment", {}).get("start_time")
+
+
 def _finish_run(root, *, sections=None) -> dict | None:
     """Only the daemon launcher performs metadata I/O and process creation."""
     root = Path(root).resolve()
@@ -754,6 +1062,10 @@ def _finish_run(root, *, sections=None) -> dict | None:
                "local_only": True, "foreground_cap_seconds": FINISH_FOREGROUND_SECONDS,
                "queued_at": _stamp(datetime.now(UTC)),
                "retry_command": f'gpuwm verify-visuals "{root}"'}
+        # A run whose hours are all still ahead queues the worker too: it
+        # makes the history's compact verification inputs and releases the
+        # .keep lease, which is work even when no hour can be scored yet
+        # (item 8 review; the worker is CPU only and holds no card).
         _atomic_json(root / BACKGROUND_NAME, job)
         env = os.environ.copy()
         env.update(CUDA_VISIBLE_DEVICES="", GPUWM_NO_LOCAL_GPU="1", GPUWM_VERIFY_VISUALS="0")
@@ -959,11 +1271,10 @@ def _finish_worker(root, token, *, coverage_attempt=0):
             return 0
         cycle = job.get("cycle")
         config = job.get("config_path")
-        if cycle is None and config and Path(config).suffix.lower() == ".toml":
-            import tomllib
-            metadata = tomllib.loads(Path(config).read_text(encoding="utf-8"))
-            cycle = metadata.get("experiment", {}).get("start_time")
+        if cycle is None:
+            cycle = _configured_cycle(config)
         paths = [Path(path) for path in job.get("history_paths", [])]
+        paths = [*histories_before_restart(paths, cycle), *paths]
         requests = discover_histories(root, paths=paths or None, cycle=cycle, include_missing=bool(paths))
         if not job.get("expected_inputs"):
             job["expected_inputs"] = _expected_inputs([{"path": request["arms"][0]["path"]} for request in requests])
@@ -1005,9 +1316,16 @@ def command_main(args):
         elif args.point_arm or args.field_arm:
             if not args.cycle:
                 raise ValueError("packaged verification needs --cycle to bind each valid hour")
-            requests = discover_packaged(cycle=args.cycle, domain=args.domain,
+            first = 1 if args.first_hour is None else args.first_hour
+            last = 48 if args.last_hour is None else args.last_hour
+            requests = discover_packaged(cycle=args.cycle, domain=args.domain or "d01",
                 point_arms=args.point_arm, field_arms=args.field_arm, grid=args.grid,
-                station_table=args.station_table, hours=range(args.first_hour, args.last_hour + 1))
+                station_table=args.station_table, hours=range(first, last + 1))
+        elif (args.domain is not None or args.first_hour is not None
+              or args.last_hour is not None):
+            requests = select_run_requests(
+                args.run_dir, cycle=args.cycle, domain=args.domain,
+                first_hour=args.first_hour, last_hour=args.last_hour)
         else:
             requests = None
         if args.list_pending:
@@ -1023,6 +1341,21 @@ def command_main(args):
         return 2
 
 
+def domain_id(text: str) -> str:
+    """``--domain`` as the frames name it: ``1``, ``d1``, ``D01`` and ``d01`` are all ``d01``.
+
+    THE BREAKAGE THIS PREVENTS (3.0.3 candidate check, 2026-11-15):
+    ``gpuwm verify-visuals RUN --domain 1`` exited 2 with "no finished frame
+    matches ... this run holds d01", which reads as if the run had no frame,
+    when the only fault was the spelling of the domain.
+    """
+    matched = re.fullmatch(r"\s*[dD]?0*([1-9][0-9]?)\s*", str(text))
+    if not matched:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a domain: give its number or its frame name, for example 1 or d01")
+    return f"d{int(matched.group(1)):02d}"
+
+
 def register_cli(subparsers):
     parser = subparsers.add_parser("verify-visuals", help="score and render finished hours against arrived observations")
     parser.add_argument("run_dir", type=Path)
@@ -1030,14 +1363,22 @@ def register_cli(subparsers):
     parser.add_argument("--cycle", help="UTC cycle, YYYY-MM-DDTHH[:MM:SS]Z")
     parser.add_argument("--reference", default="hrrr", help="reference row in the native renderer table")
     parser.add_argument("--reference-dir", type=Path, help="existing native reference files, named by its metadata table")
-    parser.add_argument("--domain", default="d01")
+    parser.add_argument("--domain", default=None, type=domain_id, metavar="N|dNN",
+                        help="on a run folder, score this domain only, by number or frame name "
+                             "(1 and d01 are the same; default: every domain); "
+                             "with packaged arms, the domain they belong to (default d01)")
     parser.add_argument("--point-arm", action="append", default=[], metavar="LABEL=DIR")
     parser.add_argument("--field-arm", action="append", default=[], metavar="LABEL=TEMPLATE",
                         help="NPZ path template, for example LABEL=fields/run-f{hour:02d}.npz")
     parser.add_argument("--grid", type=Path, help="native lat/lon NPZ for archived field arrays")
     parser.add_argument("--station-table", type=Path, help="frozen station table used by point extracts")
-    parser.add_argument("--first-hour", type=int, default=1)
-    parser.add_argument("--last-hour", type=int, default=48)
+    parser.add_argument("--first-hour", type=int, default=None,
+                        help="first forecast hour to score, counted from --cycle or, on a run folder "
+                             "without it, from the run's first frame (default: 1 for packaged arms, "
+                             "every finished hour of a run folder)")
+    parser.add_argument("--last-hour", type=int, default=None,
+                        help="last forecast hour to score (default: 48 for packaged arms, every "
+                             "finished hour of a run folder)")
     parser.add_argument("--station-mode", choices=("observed", "error"), default="observed")
     parser.add_argument("--timeout", type=int, default=120, help="seconds allowed for each public-source command")
     parser.add_argument("--refresh", action="store_true", help="refetch observations and regenerate receipts")

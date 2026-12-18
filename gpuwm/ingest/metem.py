@@ -54,10 +54,32 @@ _SPECIFIC_STACKS = (
 #: WRF's six flagged metgrid mass categories, including supplied hail.
 _HYDROMETEOR_STACKS = ("QC", "QR", "QI", "QS", "QG", "QH")
 
-#: 2-D fields read under their own names.  ``PSFC`` and ``SOILHGT`` are
-#: essential -- ``initialize_real`` refuses without a source orography
-#: for either pressure policy: moisture integrates on the analyzed surface.
-_REQUIRED_2D = ("PSFC", "SOILHGT", "HGT_M")
+#: 2-D fields read under their own names.  ``PSFC`` anchors the surface
+#: pseudo-level and ``HGT_M`` is the model terrain.  ``SOILHGT`` (the
+#: driving model's terrain) is NOT here: real.exe treats it as optional
+#: (``flag_soilhgt``, module_initialize_real.F:947-957 and :1392-1428) and
+#: so does this reader; see :data:`SOILHGT_ABSENT_NOTE`.
+_REQUIRED_2D = ("PSFC", "HGT_M")
+
+#: Why each required surface field is needed, and how to supply it, for the
+#: refusal a met_em without it gets.
+_REQUIRED_2D_WHY = {
+    "PSFC": ("PSFC (the driving model's surface pressure) anchors the bottom of "
+             "every column, in real.exe as here; include the surface pressure in "
+             "the ungrib input (ERA5: single-level 'surface_pressure', param 134, "
+             "which Vtable.ECMWF names PSFC) and rerun metgrid"),
+    "HGT_M": ("HGT_M is the model terrain geogrid writes into every met_em; rerun "
+              "metgrid from the domain's geo_em file"),
+}
+
+#: The one run-log sentence for a met_em made without the driving model's
+#: terrain.  Printed by the door, kept in the preparation receipt.
+SOILHGT_ABSENT_NOTE = (
+    "met_em: these files carry no SOILHGT (the driving model's terrain; for ERA5 it "
+    "comes from the invariant surface geopotential). As real.exe does without it, "
+    "surface pressure is taken from sea-level pressure (sfcprs) and the skin and "
+    "soil temperatures are not adjusted for the height difference between the "
+    "driving model's terrain and the WRF terrain.")
 
 #: 2-D fields carried through when present and named when absent only in
 #: the receipt, never as a refusal: ArWen's real initialization does not
@@ -81,17 +103,6 @@ _OPTIONAL_3D_STATIC = (
     "LAI12M",
 )
 
-#: Global attributes that must be there, because every one of them is
-#: consumed: the grid shape, the projection, and the land-use identity
-#: that decides which category integer means water.
-_REQUIRED_GLOBALS = (
-    "WEST-EAST_GRID_DIMENSION", "SOUTH-NORTH_GRID_DIMENSION",
-    "DX", "DY", "MAP_PROJ", "TRUELAT1", "TRUELAT2", "STAND_LON",
-    "CEN_LAT", "CEN_LON", "MOAD_CEN_LAT",
-    "MMINLU", "NUM_LAND_CAT", "ISWATER", "ISLAKE", "ISICE", "ISURBAN",
-    "ISOILWATER",
-)
-
 #: How far apart ``PRES(k)`` may be across the domain before the level
 #: stops being isobaric.  float32 stores 1e5 Pa to about 0.008 Pa, and
 #: the RH lane REPLACES the file's own 3-D pressure with a flat ladder
@@ -101,17 +112,51 @@ _REQUIRED_GLOBALS = (
 #: isobaric spacing (2500 Pa).
 ISOBARIC_TOLERANCE_PA = 1.0
 
+#: The lane of a met_em that carries RH and no SPECHUMD on levels that are
+#: not isobaric (a model-level source: Arwen Global tapes, ECMWF model
+#: levels, any hybrid ungrib table without SPECHUMD).  real.exe takes such
+#: a file (rh_to_mxrat1 on the 3-D ``p_gc``, module_initialize_real.F:1113-
+#: 1142); the RH lane cannot, because it replaces the 3-D pressure with a
+#: flat ladder.  The reader forms the specific humidity real.exe's
+#: conversion implies (:func:`gpuwm.ingest.real.relative_humidity_to_specific_humidity`)
+#: and hands it to the FLAG_SH lane, which reads ``PRES`` per column.
+RH_DERIVED_LANE = "specific_humidity_from_rh"
+
 #: ``PRES(0) == PSFC`` is how the surface pseudo-level is proven.  The
 #: two are the same float32 bytes in both staged files (max |difference|
 #: measured 0.0 Pa), so this tolerance only absorbs a producer that
 #: rounded one of them.
 SURFACE_LEVEL_TOLERANCE_PA = 1.0
 
+#: One WPS date, in both spellings metgrid writes: YYYY-MM-DD_HH:MM:SS,
+#: and YYYY-MM-DD_HH_MM_SS when namelist.wps sets nocolons = .true.
+#: metgrid applies that spelling to the file name AND to the Times
+#: record inside it, and real.exe reads either, so the name rule and the
+#: Times rule are this one pattern.
+_WPS_DATE = (r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})_"
+             r"(?P<hour>\d{2})[:_](?P<minute>\d{2})[:_](?P<second>\d{2})")
 _NAME_RE = re.compile(
-    r"^met_em\.(?P<domain>d\d{2})\."
-    r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})_"
-    r"(?P<hour>\d{2})[:_](?P<minute>\d{2})[:_](?P<second>\d{2})"
-    r"(?:\.nc)?$")
+    r"^met_em\.(?P<domain>d\d{2})\." + _WPS_DATE + r"(?:\.nc)?$")
+_TIMES_RE = re.compile(r"^" + _WPS_DATE + r"$")
+
+
+def _wps_instant(parts) -> datetime:
+    return datetime(
+        int(parts["year"]), int(parts["month"]), int(parts["day"]),
+        int(parts["hour"]), int(parts["minute"]), int(parts["second"]))
+
+
+def parse_met_em_times(record: str) -> datetime:
+    """A met_em ``Times`` record, colon or nocolons spelling.
+
+    Raises ``ValueError`` for anything else (a ``T`` separator, a space,
+    dashes in the clock, an impossible date).
+    """
+
+    matched = _TIMES_RE.match(record)
+    if matched is None:
+        raise ValueError(f"{record!r} is not YYYY-MM-DD_HH:MM:SS or YYYY-MM-DD_HH_MM_SS")
+    return _wps_instant(matched.groupdict())
 
 
 def parse_met_em_name(path: Path | str) -> tuple[str, datetime]:
@@ -126,9 +171,7 @@ def parse_met_em_name(path: Path | str) -> tuple[str, datetime]:
             "underscores instead of colons).")
     parts = matched.groupdict()
     try:
-        instant = datetime(
-        int(parts["year"]), int(parts["month"]), int(parts["day"]),
-            int(parts["hour"]), int(parts["minute"]), int(parts["second"]))
+        instant = _wps_instant(parts)
     except ValueError as error:
         raise MetgridRefusal(f"{name}: invalid filename time: {error}") from None
     return parts["domain"], instant
@@ -281,14 +324,18 @@ class MetgridCase:
     #: geogrid HGT_M -- the TARGET terrain the model runs on.
     terrain: np.ndarray
     #: met_em SOILHGT -- the SOURCE analysis terrain that the sfcprs2
-    #: surface-pressure adjustment corrects from.
-    source_orography: np.ndarray
+    #: surface-pressure adjustment corrects from.  ``None`` when the file
+    #: carries no SOILHGT (real.exe's flag_soilhgt = 0).
+    source_orography: np.ndarray | None
     geometry: Mapping[str, object]
     landuse: Mapping[str, object]
     statics: Mapping[str, np.ndarray]
     soil: Mapping[str, object]
-    #: ``"rh"`` (pressure-level RH, WRF's FLAG_QV-absent lane) or
-    #: ``"specific_humidity"`` (metgrid SPECHUMD present -- WRF FLAG_SH).
+    #: ``"rh"`` (pressure-level RH, WRF's FLAG_QV-absent lane),
+    #: ``"specific_humidity"`` (metgrid SPECHUMD present -- WRF FLAG_SH), or
+    #: ``RH_DERIVED_LANE`` (RH on levels that are not isobaric, such as
+    #: model levels: the specific humidity real.exe's rh_to_mxrat1 forms
+    #: from RH, TT and the 3-D PRES, carried on the FLAG_SH lane).
     lane: str
     #: Which metgrid level was proven to be the surface pseudo-level, or
     #: ``None`` when the file carries no surface anchor.
@@ -353,9 +400,11 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
         raise MetgridRefusal(f"{path.name}: Times must have shape (1, 19) on Time/DateStrLen")
     try:
         record = b"".join(bytes(item) for item in np.asarray(times[...]).reshape(-1)).decode("ascii")
-        record_time = datetime.strptime(record, "%Y-%m-%d_%H:%M:%S")
+        record_time = parse_met_em_times(record)
     except (ValueError, UnicodeError, TypeError):
-        raise MetgridRefusal(f"{path.name}: invalid ASCII Times record") from None
+        raise MetgridRefusal(
+            f"{path.name}: invalid ASCII Times record; metgrid writes "
+            "YYYY-MM-DD_HH:MM:SS, or YYYY-MM-DD_HH_MM_SS with nocolons") from None
     if record_time != valid_time:
         raise MetgridRefusal(f"{path.name}: Times {record} disagrees with the filename; restore the correctly dated file")
 
@@ -416,11 +465,14 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
 
     two_d: dict[str, np.ndarray] = {}
     for name in _REQUIRED_2D:
-        two_d[name] = _read(
-            dataset, name, want=mass2,
-            why=("PSFC anchors the surface pseudo-level; SOILHGT is the "
-                 "source orography the sfcprs2 adjustment corrects from; "
-                 "HGT_M is the model terrain"))
+        two_d[name] = _read(dataset, name, want=mass2, why=_REQUIRED_2D_WHY[name])
+    flag_soilhgt = _field_flag(dataset, "SOILHGT")
+    if flag_soilhgt == 1 and "SOILHGT" not in dataset.variables:
+        raise MetgridRefusal(f"{path.name}: FLAG_SOILHGT=1 but SOILHGT is absent")
+    if "SOILHGT" in dataset.variables:
+        two_d["SOILHGT"] = _read(
+            dataset, "SOILHGT", want=mass2,
+            why="SOILHGT is the source orography the sfcprs2/sfcprs3 adjustment corrects from")
 
     # ---- the surface pseudo-level, proven rather than assumed ---------
     difference = np.abs(stacks["PRES"][0] - two_d["PSFC"])
@@ -465,15 +517,28 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
         fields["PMSL"] = _read(dataset, "PMSL", want=mass2,
             why="FLAG_SLP=1 declares sea-level pressure for sfcprs3")
         field_map["PMSL"] = "PMSL"
-    field_map["SOILHGT"] = "source_orography"
+    if (flag_soilhgt != 1 and _field_flag(dataset, "TAVGSFC") == 1
+            and "TAVGSFC" in dataset.variables):
+        # real.exe's sfcprs takes its "easy way" from the time-averaged
+        # surface temperature when metgrid supplied one (we_have_tavgsfc,
+        # module_initialize_real.F:589-592, :1413-1420).  Only the route
+        # without SOILHGT reads it.
+        fields["TAVGSFC"] = _read(dataset, "TAVGSFC", want=mass2,
+            why="FLAG_TAVGSFC=1 declares the mean surface temperature sfcprs uses")
+        field_map["TAVGSFC"] = "TAVGSFC (sfcprs ez_method)"
+    if "SOILHGT" in two_d:
+        field_map["SOILHGT"] = "source_orography"
     field_map["HGT_M"] = "terrain (initialize_real positional)"
 
     notes: list[str] = []
     if "RH" in stacks and _unit_transform(dataset.variables["RH"], "RH") != (1.0, 0.0):
         rh_units = str(dataset.variables["RH"].attributes.get("units", ""))
         notes.append(f"RH units {rh_units!r} converted to percent by the Rust reader")
-    ght_gap = float(np.abs(stacks["GHT"][surface_level]
-                           - two_d["SOILHGT"]).max())
+    ght_gap = (float(np.abs(stacks["GHT"][surface_level]
+                            - two_d["SOILHGT"]).max())
+               if "SOILHGT" in two_d else 0.0)
+    if "SOILHGT" not in two_d or flag_soilhgt == 0:
+        notes.append(SOILHGT_ABSENT_NOTE)
     if ght_gap > 1.0:
         notes.append(
             f"GHT level {surface_level} differs from SOILHGT by up to "
@@ -482,9 +547,40 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
             "orography either way.")
 
     # ---- which moisture lane this file can drive ---------------------
+    retained = stacks["PRES"][keep]
+    spread = retained.reshape(retained.shape[0], -1)
+    level_spread = np.ascontiguousarray(spread.max(axis=1) - spread.min(axis=1))
+    levels_pa = np.ascontiguousarray(spread.mean(axis=1, dtype=np.float64))
     lane = "rh"
     if specific:
         lane = "specific_humidity"
+    elif np.any(level_spread > ISOBARIC_TOLERANCE_PA):
+        # RH on levels that are not isobaric.  The RH lane would flatten
+        # them onto levels_hpa, so the file goes the way real.exe takes
+        # it: qv from RH on the 3-D pressure, here as the specific
+        # humidity the FLAG_SH lane converts back, on that lane's PRES.
+        from gpuwm.ingest.real import relative_humidity_to_specific_humidity
+        lane = RH_DERIVED_LANE
+        k = int(np.flatnonzero(level_spread > ISOBARIC_TOLERANCE_PA)[0])
+        with np.errstate(over="ignore", invalid="ignore"):
+            derived = relative_humidity_to_specific_humidity(
+                stacks["TT"], stacks["PRES"], stacks["RH"])
+        if not np.isfinite(derived).all():
+            raise MetgridRefusal(
+                f"{path.name}: specific humidity derived from RH, TT and "
+                "PRES is non-finite; TT or PRES holds a value no "
+                "saturation relation can use")
+        stacks["SPECHUMD"] = np.ascontiguousarray(derived, dtype=np.float32)
+        del stacks["RH"], fields["RH"], fields["RH2"]
+        for key in [key for key, value in field_map.items()
+                    if value in ("RH", "RH2")]:
+            del field_map[key]
+        notes.append(
+            f"RH on levels that are not isobaric (level {k + surface_level + 1} "
+            f"of PRES spans {float(level_spread[k]):.4g} Pa): specific "
+            "humidity formed from RH, TT and PRES by WRF's rh_to_mxrat1 "
+            "relation and carried on the specific-humidity lane")
+    if lane != "rh":
         for met_name, arwen, surface in _SPECIFIC_STACKS:
             stack = stacks.get(met_name)
             if stack is None:
@@ -492,11 +588,14 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
                     dataset, met_name, want=mass3,
                     why=("the specific-humidity lane interpolates "
                          f"{met_name} columns"))
+            source = met_name
+            if lane == RH_DERIVED_LANE and met_name == "SPECHUMD":
+                source = "rh_to_mxrat1(RH, TT, PRES)"
             fields[arwen] = np.ascontiguousarray(stack[keep])
-            field_map[f"{met_name}[{surface_level + 1}:]"] = arwen
+            field_map[f"{source}[{surface_level + 1}:]"] = arwen
             if surface is not None:
                 fields[surface] = np.ascontiguousarray(stack[surface_level])
-                field_map[f"{met_name}[{surface_level}]"] = surface
+                field_map[f"{source}[{surface_level}]"] = surface
     for name in (*_HYDROMETEOR_STACKS, *METGRID_NUMBER_FIELDS):
         flag = _field_flag(dataset, name)
         if flag == 1 and name not in dataset.variables:
@@ -513,25 +612,7 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
         elif name in dataset.variables:
             notes.append(f"{name} is not flagged as analyzed input; retained WRF absent-field initialization")
 
-    # ---- the isobaric ladder -----------------------------------------
-    retained = stacks["PRES"][keep]
-    spread = retained.reshape(retained.shape[0], -1)
-    level_spread = np.ascontiguousarray(spread.max(axis=1) - spread.min(axis=1))
-    levels_pa = np.ascontiguousarray(spread.mean(axis=1, dtype=np.float64))
-    if lane == "rh":
-        bad = np.flatnonzero(level_spread > ISOBARIC_TOLERANCE_PA)
-        if bad.size:
-            k = int(bad[0])
-            raise MetgridRefusal(
-                f"met_em level {k + surface_level + 1} of PRES spans "
-                f"{float(level_spread[k]):.4g} Pa across the domain, so "
-                "it is not an isobaric level.  ArWen's pressure-level "
-                "lane REPLACES the file's 3-D pressure with a flat "
-                "ladder broadcast from levels_hpa "
-                "(gpuwm/ingest/real.py:2694), which would silently "
-                "flatten this level.  A non-isobaric source needs the "
-                "specific-humidity lane, which metgrid writes only when "
-                "the ungrib table supplies SPECHUMD.")
+    # ---- the level ladder (levels_pa, level_spread: above) ------------
     order = np.argsort(-levels_pa)
     if not np.array_equal(order, np.arange(levels_pa.size)) and not \
             np.array_equal(order, np.arange(levels_pa.size)[::-1]):
@@ -564,7 +645,8 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
             statics[name] = _read(dataset, name, want=(shape[1], ny, nx), why="category fields share the declared C grid")
             field_map[name] = f"static {name}"
     statics["HGT_M"] = two_d["HGT_M"]
-    statics["SOILHGT"] = two_d["SOILHGT"]
+    if "SOILHGT" in two_d:
+        statics["SOILHGT"] = two_d["SOILHGT"]
 
     soil = _read_soil(dataset, mass2, field_map)
 
@@ -600,8 +682,8 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
     return MetgridCase(
         path=path, domain=domain, valid_time=valid_time, snapshot=snapshot,
         terrain=np.ascontiguousarray(two_d["HGT_M"], dtype=np.float64),
-        source_orography=np.ascontiguousarray(
-            two_d["SOILHGT"], dtype=np.float64),
+        source_orography=(np.ascontiguousarray(two_d["SOILHGT"], dtype=np.float64)
+                          if "SOILHGT" in two_d else None),
         geometry=MappingProxyType(geometry),
         landuse=MappingProxyType(landuse),
         statics=MappingProxyType(statics),
@@ -805,6 +887,8 @@ def check_met_em_series(cases: Sequence[MetgridCase], *, interval_seconds: float
                 raise MetgridRefusal(f"{item.path.name}: static coordinate field {name} changed within the series")
         if item.snapshot.levels_hpa.shape != first.snapshot.levels_hpa.shape:
             raise MetgridRefusal(f"{item.path.name}: vertical forcing level count changed")
+        # Only the RH lane flattens PRES onto levels_hpa; RH_DERIVED_LANE,
+        # like the specific-humidity lane, reads PRES per column.
         if first.lane == "rh" and not np.allclose(item.snapshot.levels_hpa, first.snapshot.levels_hpa, rtol=0.0, atol=0.01):
             raise MetgridRefusal(f"{item.path.name}: isobaric forcing levels changed within the series")
         # Specific-humidity PRES is a physical, time-varying 3-D coordinate;

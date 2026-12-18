@@ -63,8 +63,8 @@ for reflectivity; see below for pressure), ``earliest_s`` and
 and the nest never spawns), and admit an optional ``search_box = [i_lo,
 j_lo, i_hi, j_hi]`` (1-based inclusive parent cells).  ``trigger =
 "time"`` is the manual, deterministic form for testability: it requires
-``at_s`` alone and spawns at the DECLARED placement at the first cadence
-at or after ``at_s``.  Every key is honored or refused, never ignored,
+``at_s`` alone and spawns at the DECLARED placement at ``at_s``: the walk
+ends a leg there (the next whole root step when ``at_s`` is not one).  Every key is honored or refused, never ignored,
 and the constructed config echoes its values
 (:meth:`SpawnConfig.to_json`).
 
@@ -135,6 +135,9 @@ SPAWN_KEYS = frozenset({
     # which surface the vortex is looked for on, and how far from its
     # extremum the centroid may draw.
     "level_hpa", "radius_km",
+    # How often a FIELD watch looks (s): the spawn-leg length.  Absent keeps
+    # the leg on the tree's relocation cadence or root history interval.
+    "cadence_s",
 })
 
 _LOG = logging.getLogger("gpuwm.nest_spawn")
@@ -179,8 +182,20 @@ class SpawnConfig:
     #: it stays ``None`` for the maximum triggers, which take their
     #: centroid from a footprint-sized window and are bounded that way.
     radius_km: float | None = None
+    #: How often a field watch looks, in seconds of model time; the spawn
+    #: walk's leg length is the shortest declared one (it must be a whole
+    #: number of root steps, which the walk's schedule builder enforces).
+    cadence_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.cadence_s is not None:
+            if self.trigger == "time":
+                raise ValueError(
+                    "spawn trigger = 'time' refuses cadence_s: the manual "
+                    "trigger fires at at_s and watches no field")
+            if not math.isfinite(float(self.cadence_s)) or float(self.cadence_s) <= 0.0:
+                raise ValueError(
+                    f"spawn cadence_s must be finite and > 0, got {self.cadence_s!r}")
         if self.trigger not in SPAWN_TRIGGERS:
             raise ValueError(
                 f"spawn trigger must be one of {SPAWN_TRIGGERS}, got "
@@ -263,10 +278,10 @@ class SpawnConfig:
         else:
             radius = (DEFAULT_CENTROID_RADIUS_KM if self.radius_km is None
                       else float(self.radius_km))
-            if not (RADIUS_KM_MIN <= radius <= RADIUS_KM_MAX):
+            if not (RADIUS_KM_MIN <= radius < RADIUS_KM_MAX):
                 raise ValueError(
                     f"spawn radius_km = {self.radius_km!r} is outside "
-                    f"{RADIUS_KM_MIN}-{RADIUS_KM_MAX} km. It is how far "
+                    f"a finite radius of at least {RADIUS_KM_MIN} km. It is how far "
                     "from the signal's extremum the centroid may draw -- "
                     "the size of the vortex, not of the parent. A tropical "
                     "cyclone's core is 20-100 km; the default is "
@@ -292,6 +307,8 @@ class SpawnConfig:
                 self.level_hpa,
                 defaulted=bool(getattr(self, "_level_defaulted", False))))
             out["radius_km"] = float(self.radius_km)
+        if self.cadence_s is not None:
+            out["cadence_s"] = float(self.cadence_s)
         return out
 
 
@@ -332,7 +349,8 @@ def build_spawn_config(table: dict, source: str, *,
             f"trigger in {label} of {source} must be a string, got "
             f"{trigger!r}")
     kwargs: dict[str, object] = {"trigger": trigger}
-    for key in ("threshold", "earliest_s", "latest_s", "at_s", "radius_km"):
+    for key in ("threshold", "earliest_s", "latest_s", "at_s", "radius_km",
+                "cadence_s"):
         if key in table:
             kwargs[key] = float(_require_number(table, key, source, label))
     if "level_hpa" in table:
@@ -827,8 +845,12 @@ class SpawnController:
                 parent_id, active_footprints, grids={parent_id}))
 
     def evaluate_all(self, parent_states, t: float, *,
-                     active_footprints=()) -> tuple[SpawnEvent, ...]:
+                     active_footprints=(), timed_only: bool = False
+                     ) -> tuple[SpawnEvent, ...]:
         """Evaluate every pending watch at one cadence boundary.
+
+        ``timed_only`` asks the ``time`` triggers alone, at a boundary taken
+        for one of them between two ticks of the field watches' cadence.
 
         ``parent_states`` maps parent grid_id -> live parent state.
         ``active_footprints`` are the live nests' footprints, each
@@ -844,6 +866,8 @@ class SpawnController:
         grids = {self.parent_of[gid] for gid in self.pending}
         exclusions = list(active_footprints)
         for gid in self.pending:
+            if timed_only and self.watches[gid].config.trigger != "time":
+                continue
             parent_id = self.parent_of[gid]
             if parent_id not in parent_states:
                 # Escalation ladders legitimately declare a dormant child of

@@ -86,7 +86,7 @@ from gpuwm.core.ruc import (RUC_DRIVER_ARW_FORCING,
                             ruc_initialize_cold_start, ruc_soil_geometry)
 from gpuwm.core.ruc_contract import (NUM_SOIL_LAYERS,
                                      RUC_PACKAGE_STATE_FIELDS,
-                                     RUC_SOIL_LEVELS_M,
+                                     RUC_SOIL_LEVELS_M as RUC_SOIL_LEVELS_M,
                                      WRF_SUPPORTED_NUM_SOIL_LAYERS)
 from gpuwm.core.surface_forcing import SurfacePrecipitationForcing
 
@@ -609,7 +609,7 @@ def _cold_start_once(inputs, params):
     Breakage it removes: a DA card server wires every member leg from the
     same prepared cache, and each wire re-ran the scalar ``ruclsminit``
     transcription over the whole slab -- several seconds of one host core
-    per member leg (7.4 s under the profiler on box L, 2026-10-06) with the
+    per member leg (7.4 s under the profiler on a rented box, 2026-10-06) with the
     card idle.  The function is pure (it copies its inputs), so the stored
     result is the recomputed one byte for byte.
     """
@@ -713,57 +713,10 @@ def ruc_device_sfctmp_sets():
             RUC_DEVICE_ARRAYS)
 
 
-def ruc_lsm_step(
-    fields,
-    atmosphere: Mapping[str, object],
-    *,
-    params: RucRuntimeParameters,
-    precipitation: SurfacePrecipitationForcing,
-    dt: float,
-    itimestep: int,
-    mosaic_lu: int,
-    mosaic_soil: int,
-    flag_sm_adj: int,
-    spp_lsm: int,
-    lakemodel: int = 0,
-    pattern_spp_lsm=None,
-    field_sf=None,
-    ruc_irrigation: str = "wrf_461",
-    ruc_soilprop: str = "wrf_45",
-    ruc_qvg_cold_start: str = "wrf",
-    ruc_2m_diagnostic: str = "flux",
-    ruc_snow: str = "wrf_461",
-    alb_sol: int = 0,
-) -> dict[str, int]:
-    """One ``CASE (RUCLSMSCHEME)`` arm.  Mutates ``fields`` in place.
-
-    Returns a small census -- land, water, lake and sea-ice column counts --
-    so a test can tell "RUC ran" apart from "RUC ran on any land".  The
-    counts are reconstructed from the same masks the driver dispatches on
-    (``module_sf_ruclsm.F:823-826``, ``:828`` and ``:855``).
-    """
-    import cupy as cp
-
-    if int(alb_sol) == 1:
-        fields = dict(fields, albedo=fields["albsol"],
-                      albbck=fields["albbcksol"])
-
-    if int(itimestep) < 1:
-        raise ValueError("LSMRUC ktau is one-based and starts at 1")
-    if params.rdlai2d and not getattr(params, "_seeded_lai_verified", False):
-        # initialize_physics starts LAI not-a-number under rdlai2d; every
-        # road that has the monthly LAI12M field seeds it before the first
-        # step.  One that did not would integrate RUC on no leaf area at
-        # all, so it is refused here, once per run, by name.
-        if not bool(cp.isfinite(fields["lai"]).all()):
-            raise ValueError(
-                "rdlai2d=true keeps the monthly LAI12M leaf area interpolated "
-                "to the start date as RUC's LAI (module_sf_ruclsm.F:7075), "
-                "but this road seeded no LAI field before the first land-"
-                "surface step, so RUC would read no leaf area at all. Run "
-                "from a source whose static catalogue carries LAI12M, or set "
-                "rdlai2d=false for SOILVEGIN's table LAI")
-        params._seeded_lai_verified = True
+def _validate_runtime_options(
+        mosaic_lu, mosaic_soil, lakemodel, flag_sm_adj, spp_lsm,
+        ruc_irrigation, ruc_soilprop, ruc_qvg_cold_start,
+        ruc_2m_diagnostic, ruc_snow):
     # Second line behind validate_run_config, at the seam that consumes each
     # value, so the registry's citation of this file is true for all five.
     from gpuwm.core.ruc_mosaic import irrigation_form, mosaic_option
@@ -796,6 +749,105 @@ def ruc_lsm_step(
             "it at setup, through "
             "gpuwm.ingest.ruc_soil.remap_soil_to_ruc_levels"
             "(moisture_adjustment=True)")
+
+    return enabled_spp
+
+
+def _mass_work(fields):
+    """The snow closure's binary64 SWE: SNOW plus its carried remainder."""
+    import cupy as cp
+    lo = fields.get("ruc_swe_lo")
+    if lo is None:
+        lo = cp.zeros_like(fields["snow"])
+        fields["ruc_swe_lo"] = lo
+    return cp.ascontiguousarray(fields["snow"].astype(cp.float64)
+                                + lo).reshape(-1)
+
+
+def _mass_commit(fields, work, params, lakemodel):
+    """Keep what binary32 SNOW could not hold as ``ruc_swe_lo`` (land only)."""
+    import cupy as cp
+    high = fields["snow"]
+    land = (fields["xland"] < 1.5) & (fields["xice"] < params.xice_threshold)
+    if lakemodel:
+        land &= fields["lakemask"] != 1
+    fields["ruc_swe_lo"][...] = cp.where(land, work.reshape(high.shape) - high,
+                                         0.)
+
+
+def ruc_lsm_step(
+    fields,
+    atmosphere: Mapping[str, object],
+    *,
+    params: RucRuntimeParameters,
+    precipitation: SurfacePrecipitationForcing,
+    dt: float,
+    itimestep: int,
+    mosaic_lu: int,
+    mosaic_soil: int,
+    flag_sm_adj: int,
+    spp_lsm: int,
+    lakemodel: int = 0,
+    pattern_spp_lsm=None,
+    field_sf=None,
+    ruc_irrigation: str = "wrf_461",
+    ruc_soilprop: str = "wrf_45",
+    ruc_qvg_cold_start: str = "wrf",
+    ruc_2m_diagnostic: str = "flux",
+    ruc_snow: str = "wrf_461",
+    alb_sol: int = 0,
+    ruc_snow_closure: bool = False,
+) -> dict[str, int]:
+    """One ``CASE (RUCLSMSCHEME)`` arm.  Mutates ``fields`` in place.
+
+    Returns a small census -- land, water, lake and sea-ice column counts --
+    so a test can tell "RUC ran" apart from "RUC ran on any land".  The
+    counts are reconstructed from the same masks the driver dispatches on
+    (``module_sf_ruclsm.F:823-826``, ``:828`` and ``:855``).
+    """
+    import cupy as cp
+
+    from gpuwm.core.ruc_tier import (ruc_snow_closure_active,
+                                     ruc_snow_closure_scope)
+    if ruc_snow_closure and not ruc_snow_closure_active():
+        # Experimental, opt-in: the snow energy closure compiles and runs
+        # for this step only (gpuwm.core.ruc_tier._RUC_SNOW_CLOSURE).
+        with ruc_snow_closure_scope(True):
+            return ruc_lsm_step(
+                fields, atmosphere, params=params,
+                precipitation=precipitation, dt=dt, itimestep=itimestep,
+                mosaic_lu=mosaic_lu, mosaic_soil=mosaic_soil,
+                flag_sm_adj=flag_sm_adj, spp_lsm=spp_lsm, lakemodel=lakemodel,
+                pattern_spp_lsm=pattern_spp_lsm, field_sf=field_sf,
+                ruc_irrigation=ruc_irrigation, ruc_soilprop=ruc_soilprop,
+                ruc_qvg_cold_start=ruc_qvg_cold_start,
+                ruc_2m_diagnostic=ruc_2m_diagnostic, ruc_snow=ruc_snow,
+                alb_sol=alb_sol, ruc_snow_closure=True)
+
+    if int(alb_sol) == 1:
+        fields = dict(fields, albedo=fields["albsol"],
+                      albbck=fields["albbcksol"])
+
+    if int(itimestep) < 1:
+        raise ValueError("LSMRUC ktau is one-based and starts at 1")
+    if params.rdlai2d and not getattr(params, "_seeded_lai_verified", False):
+        # initialize_physics starts LAI not-a-number under rdlai2d; every
+        # road that has the monthly LAI12M field seeds it before the first
+        # step.  One that did not would integrate RUC on no leaf area at
+        # all, so it is refused here, once per run, by name.
+        if not bool(cp.isfinite(fields["lai"]).all()):
+            raise ValueError(
+                "rdlai2d=true keeps the monthly LAI12M leaf area interpolated "
+                "to the start date as RUC's LAI (module_sf_ruclsm.F:7075), "
+                "but this road seeded no LAI field before the first land-"
+                "surface step, so RUC would read no leaf area at all. Run "
+                "from a source whose static catalogue carries LAI12M, or set "
+                "rdlai2d=false for SOILVEGIN's table LAI")
+        params._seeded_lai_verified = True
+    enabled_spp = _validate_runtime_options(
+        mosaic_lu, mosaic_soil, lakemodel, flag_sm_adj, spp_lsm,
+        ruc_irrigation, ruc_soilprop, ruc_qvg_cold_start,
+        ruc_2m_diagnostic, ruc_snow)
 
     if enabled_spp:
         # The retained orchestration stays on the GPU. The disabled route
@@ -852,38 +904,10 @@ def _ruc_lsm_step_reference(
 
     if int(itimestep) < 1:
         raise ValueError("LSMRUC ktau is one-based and starts at 1")
-    # Second line behind validate_run_config, at the seam that consumes each
-    # value, so the registry's citation of this file is true for all five.
-    from gpuwm.core.ruc_mosaic import irrigation_form, mosaic_option
-    mosaic_option(mosaic_lu, "mosaic_lu")
-    mosaic_option(mosaic_soil, "mosaic_soil")
-    mosaic_option(lakemodel, "lakemodel")
-    irrigation_form(ruc_irrigation)
-    from gpuwm.core.ruc_tier import (ruc_2m_diagnostic_form,
-                                     ruc_qvg_cold_start_form, ruc_snow_form,
-                                     ruc_soilprop_form)
-    ruc_soilprop_form(ruc_soilprop)
-    ruc_qvg_cold_start_form(ruc_qvg_cold_start)
-    ruc_2m_diagnostic_form(ruc_2m_diagnostic)
-    ruc_snow_form(ruc_snow)
-    from gpuwm.core.ruc_spp import validate_spp_mode
-    enabled_spp = validate_spp_mode(spp_lsm)
-    if int(flag_sm_adj) != 0:
-        # Not a runtime knob at all: share/module_soil_pre.F:2063 reads it
-        # inside init_soil_3_real, i.e. in real.exe.  It is refused here
-        # rather than accepted-and-ignored so a plan that asks for it is told,
-        # and it stays refused now that a RUC ingest exists -- LSMRUC is a
-        # timestep, and by the time it runs the adjustment has either already
-        # happened at setup or never will.  It belongs to
-        # gpuwm.ingest.ruc_soil.remap_soil_to_ruc_levels, whose
-        # moisture_adjustment argument implements it at max_ulp 0.
-        raise ValueError(
-            f"flag_sm_adj={flag_sm_adj}: this is a real.exe knob "
-            "(share/module_soil_pre.F:2063, RUC soil-moisture adjustment "
-            "from a Noah initial state) and not an LSMRUC argument.  Ask for "
-            "it at setup, through "
-            "gpuwm.ingest.ruc_soil.remap_soil_to_ruc_levels"
-            "(moisture_adjustment=True)")
+    _validate_runtime_options(
+        mosaic_lu, mosaic_soil, lakemodel, flag_sm_adj, spp_lsm,
+        ruc_irrigation, ruc_soilprop, ruc_qvg_cold_start,
+        ruc_2m_diagnostic, ruc_snow)
 
     names_2d = tuple(RUC_STATE_BINDING) + (
         "swdown", "glw", "chs", "chs2", "cqs2", "flqc", "flhc", "cpm",
@@ -959,6 +983,9 @@ def _ruc_lsm_step_reference(
         raise AssertionError(
             f"RUC seam binding omits LSMRUC arguments: {sorted(missing)}")
 
+    from gpuwm.core.ruc_tier import ruc_snow_closure_active
+    if ruc_snow_closure_active():
+        values["_swe"] = _mass_work(fields)
     leaves, stages, device_arrays = ruc_device_sfctmp_sets()
     result = ruc_land_surface_step(
         values, dt=float(dt), ktau=int(itimestep), zs=params.zs,
@@ -1060,6 +1087,8 @@ def _ruc_lsm_step_reference(
     for name, array in device_3d.items():
         fields[name][...] = array
 
+    if "_swe" in values:
+        _mass_commit(fields, values["_swe"], params, lakemodel)
     lake = (device["lakemask"] == np.float32(1.0)) & bool(lakemodel)
     water = ((device["xland"] - np.float32(1.5) >= np.float32(0.0))
              & ~lake)

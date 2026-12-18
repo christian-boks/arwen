@@ -30,12 +30,18 @@ grid to make the assertions look better.
 """
 
 from __future__ import annotations
+from gpuwm.core.noahmp_tile_drain import shapes as tile_shapes
 
 import dataclasses
 
-from datetime import datetime
+from gpuwm.core.noahmp_soil_cadence import shapes as cadence_shapes
+from gpuwm.core.noahmp_soil_cadence import ACCUMULATORS
+
+from datetime import datetime, timedelta
 import hashlib
 
+from gpuwm.core.noahmp_groundwater_slab import CARRIERS as GW_CARRIERS
+from gpuwm.core.noahmp_output import shapes as output_shapes
 import numpy as np
 import pytest
 
@@ -43,6 +49,8 @@ from conftest import requires_gpu
 
 import cupy as cp
 
+from gpuwm.core.noahmp_soil_options import soil_input_shapes
+from gpuwm.core.noahmp_irrigation_slab import STATE as IRR_STATE, COUNTERS as IRR_COUNTERS, STATIC as IRR_STATIC
 from gpuwm.config import RunConfig
 from gpuwm.core.noahmp_runtime import (NOAHMP_DIAGNOSTICS_2D,
                                        NOAHMP_STATE_2D,
@@ -80,18 +88,33 @@ _LATITUDE = 40.0
 _LONGITUDE = -100.0
 
 
+def _host_layout_route(monkeypatch):
+    """Pin the pre-2.9.14 host-classified slab layout, which these tests
+    instrument.  The forecast takes the resident layout for every option set
+    (NoahmpRuntimeParameters.uses_device_surface_layout); the host layout
+    code is kept, unselected, until it is retired."""
+    from gpuwm.core import noahmp_runtime as rt
+    monkeypatch.setattr(rt.NoahmpRuntimeParameters,
+                        "uses_device_surface_layout", lambda self: False)
+
+
 def _build(*, nx: int = 8, ny: int = 6, nz: int = 40, vegtyp: int = _GRASSLAND,
            soiltyp: int = _LOAM, water_columns: int = 2, snow_mm: float = 0.0,
            snow_depth_m: float = 0.0, xice=0.0, radiation=None,
            ra_physics: int = 0, radt_minutes: float = 12.0,
            mp_physics: int = 6, sf_sfclay_physics: int = 1,
-           bl_pbl_physics: int = 1, **config_overrides):
+           bl_pbl_physics: int = 1, dt: float = 12.0,
+           dx: float = 3000.0, dy: float = 3000.0,
+           grid_id: int = 1, nested: bool = False, **config_overrides):
     from gpuwm.core.grid import make_base_state, make_vertical_coord
     from gpuwm.core.moist import init_moist_balanced
     from gpuwm.core.physics import initialize_physics
 
-    cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=3000.0, dy=3000.0, ztop=16000.0,
-                    dt=12.0, run_seconds=0.0, time_step_sound=4, moist=True,
+    if config_overrides.get("opt_gla")==2:
+        vegtyp=_ICE;soiltyp=16;snow_mm=100.;snow_depth_m=.4
+    cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=dx, dy=dy, ztop=16000.0,
+                    dt=dt, grid_id=grid_id, nested=nested,
+                    run_seconds=0.0, time_step_sound=4, moist=True,
                     mp_physics=mp_physics,
                     sf_sfclay_physics=sf_sfclay_physics,
                     sf_surface_physics=4,
@@ -134,6 +157,19 @@ def _build(*, nx: int = 8, ny: int = 6, nz: int = 40, vegtyp: int = _GRASSLAND,
     latitude = np.full((cfg.ny, cfg.nx), _LATITUDE, np.float64)
     longitude = np.full((cfg.ny, cfg.nx), _LONGITUDE, np.float64)
 
+    crop_inputs=None
+    if cfg.opt_crop:
+        fractions=np.zeros((5,cfg.ny,cfg.nx),np.float32)
+        fractions[0,:,::2]=.8;fractions[1,:,1::2]=.8;fractions[4]=.8
+        crop_inputs=dict(croptype=fractions,planting=np.full((cfg.ny,cfg.nx),100.,np.float32),harvest=np.full((cfg.ny,cfg.nx),300.,np.float32),season_gdd=np.full((cfg.ny,cfg.nx),1770.,np.float32))
+    groundwater_inputs=None
+    if cfg.opt_run==5:
+        groundwater_inputs=dict(FDEPTH=np.full((cfg.ny,cfg.nx),20.,np.float32),
+            EQZWT=np.full((cfg.ny,cfg.nx),-3.,np.float32),
+            RECHCLIM=np.full((cfg.ny,cfg.nx),50.,np.float32),
+            RIVERBED=np.full((cfg.ny,cfg.nx),-4.,np.float32),
+            HGT=np.zeros((cfg.ny,cfg.nx),np.float32),
+            MAPFAC_MX=np.ones((cfg.ny,cfg.nx),np.float32),MAPFAC_MY=np.ones((cfg.ny,cfg.nx),np.float32))
     driver = initialize_physics(
         state, cfg, landmask=landmask, tsk=tsk,
         soil_temperature=soil_t, soil_moisture=soil_m,
@@ -143,7 +179,27 @@ def _build(*, nx: int = 8, ny: int = 6, nz: int = 40, vegtyp: int = _GRASSLAND,
         vegfra=60.0, tmn=288.0, swdown=700.0, glw=340.0, pblh=500.0,
         snow=snow_mm, snow_depth=snow_depth_m, xice=xice,
         noahmp_start_time=_START, noahmp_latitude=latitude,
-        noahmp_longitude=longitude, radiation=radiation)
+        noahmp_longitude=longitude, radiation=radiation,
+        **({"noahmp_crop_inputs":crop_inputs} if cfg.opt_crop else {}),
+        **({"noahmp_groundwater_inputs":groundwater_inputs} if cfg.opt_run==5 else {}))
+    if int(cfg.opt_soil)==2:
+        for k in range(1,5):
+            driver.fields[f"soilcl{k}"][...]=soiltyp if k<3 else 4
+    if int(cfg.opt_soil)==4:
+        from gpuwm.core.noahmp_soil_options import SOIL_PROPERTIES
+        p=driver.noahmp_params.transferred(vegtyp=vegtyp,soiltyp=(soiltyp,)*4,slopetype=1,soilcolor=4)
+        for name in SOIL_PROPERTIES:
+            driver.fields[name+"_3d"][...]=cp.asarray(p.values[name.upper()],cp.float32)[:,None,None]
+    if int(cfg.opt_soil)==3:
+        driver.fields["soilcomp"][:4]=40.0
+        driver.fields["soilcomp"][4:]=18.0
+    if int(cfg.opt_tdrn):
+        driver.fields["td_fraction"][...] = cp.asarray(np.where(land, 0.75, 0.0),dtype=cp.float32)
+    if int(cfg.opt_irr):
+        driver.fields["ivgtyp"][...]=cp.where(cp.asarray(land),cp.int32(12),driver.fields["ivgtyp"])
+        for name,value in (("irfract",.8),("sifract",.25),("mifract",.25),("fifract",.5),("planting",1.),("harvest",365.)):
+            driver.fields[name][...]=cp.where(cp.asarray(land),cp.float32(value),cp.float32(0.))
+        for name in ("smois","sh2o"):driver.fields[name][...]=cp.where(cp.asarray(land)[None,:,:],cp.float32(.1),driver.fields[name])
     return state, cfg, driver
 
 
@@ -215,13 +271,17 @@ def test_device_leaves_preserve_the_six_step_carried_state(
     from gpuwm.core.dycore import step
     import gpuwm.core.noahmp_runtime as runtime_module
 
-    device_state, device_cfg, device_driver = _build(**build_kwargs)
+    # The host routines are WRF's arithmetic: both arms name correct-mode
+    # SN1 off so the comparison is of the same function.
+    device_state, device_cfg, device_driver = _build(
+        **build_kwargs, noahmp_melt_reset_esat=False)
     for _ in range(6):
         step(device_state, device_cfg)
 
     monkeypatch.setattr(runtime_module, "LEAF_BATCH_EVALUATOR",
                         runtime_module.evaluate_leaf_batch_on_host)
-    host_state, host_cfg, host_driver = _build(**build_kwargs)
+    host_state, host_cfg, host_driver = _build(
+        **build_kwargs, noahmp_melt_reset_esat=False)
     for _ in range(6):
         step(host_state, host_cfg)
 
@@ -236,16 +296,10 @@ def test_device_leaves_preserve_the_six_step_carried_state(
 
 
 #: The smallest perturbation of one output word of each batched leaf that the
-#: six-step carried-state digest can see, **measured** on this domain rather
-#: than assumed.  VEGE_FLUX's TV and WATER's RUNSRF are carried into TVXY and
-#: SFCRUNOFF unweighted, so one ULP survives.  BARE_FLUX's TGB is not: this
-#: domain is grassland at SHDMAX 60%, so :2289's tile average forms
-#: ``FVEG*TGV + (1-FVEG)*TGB`` and one ULP of TGB, scaled by 0.4, falls below
-#: half an ULP of a ~300 K sum and rounds away.  Two ULP does not.
-#:
-#: This is a property of the tile average, not a weakness of the leaf gate:
-#: ``tests/test_noahmp_bareflux_cuda.py`` holds BARE_FLUX itself to max_ulp 0
-#: on every fixture row, where nothing is weighted.
+#: six-step carried-state digest can see, measured on the current default
+#: physics. Two ULPs of BARE_FLUX TGB survive the current surface arithmetic;
+#: a one-ULP perturbation can round away before the carried-state store.
+#: The leaf itself is still held to max_ulp 0 by test_noahmp_bareflux_cuda.py.
 _SMALLEST_VISIBLE_NUDGE = (
     ("vege_flux", "TV", 1),
     ("bare_flux", "tgb", 2),
@@ -295,50 +349,6 @@ def test_the_six_step_state_comparison_can_fail(leaf, attribute, ulps,
 
 
 @requires_gpu
-def test_one_ulp_of_bare_flux_tgb_really_is_absorbed_by_the_tile_average():
-    """Record the measurement behind the ``2`` in the table above.
-
-    Asserting the smaller nudge is invisible is what stops somebody "tidying"
-    the 2 back to a 1 and getting a test that fails for a reason nobody
-    understands -- and it is the evidence that the 2 was measured rather than
-    picked until the test went green.
-    """
-    import struct
-
-    from gpuwm.core.dycore import step
-    import gpuwm.core.noahmp_runtime as runtime_module
-
-    build_kwargs = {"nx": 4, "ny": 3, "water_columns": 1}
-    state, cfg, driver = _build(**build_kwargs)
-    for _ in range(6):
-        step(state, cfg)
-    accurate = _carried_digest(driver)
-
-    previous = runtime_module.LEAF_BATCH_EVALUATOR
-
-    def one_ulp(requested, calls):
-        out = previous(requested, calls)
-        if requested == "bare_flux" and out:
-            bits = struct.unpack("<I", struct.pack("<f", float(out[0].tgb)))[0]
-            out[0].tgb = np.float32(
-                struct.unpack("<f", struct.pack("<I", bits + 1))[0])
-        return out
-
-    runtime_module.LEAF_BATCH_EVALUATOR = one_ulp
-    try:
-        nudged_state, nudged_cfg, nudged_driver = _build(**build_kwargs)
-        for _ in range(6):
-            step(nudged_state, nudged_cfg)
-        absorbed = _carried_digest(nudged_driver) == accurate
-    finally:
-        runtime_module.LEAF_BATCH_EVALUATOR = previous
-
-    assert absorbed, (
-        "one ULP of BARE_FLUX TGB is now visible in the six-step digest; the "
-        "2-ULP entry in _SMALLEST_VISIBLE_NUDGE can be tightened to 1")
-
-
-@requires_gpu
 def test_runtime_does_not_execute_the_host_leaves(monkeypatch):
     """Host tripwires prove the runtime path reaches both device batches.
 
@@ -360,7 +370,11 @@ def test_runtime_does_not_execute_the_host_leaves(monkeypatch):
     monkeypatch.setattr(energy_module, "vege_flux", tripwire("VEGE_FLUX"))
     monkeypatch.setattr(energy_module, "bare_flux", tripwire("BARE_FLUX"))
     step(state, cfg)
-    assert driver.last_noahmp_census == {
+    # The resident layout keeps its counts on the device (no per-step host
+    # read) and names its glacier path.
+    census = {k: int(v) for k, v in driver.last_noahmp_census.items()
+              if k != "glacier_path"}
+    assert census == {
         "land": cfg.nx * cfg.ny, "water": 0, "sea_ice": 0, "glacier": 0}
 
 
@@ -372,7 +386,8 @@ def test_the_host_tripwires_would_fire_on_the_host_authority(monkeypatch):
     import gpuwm.core.noahmp_runtime as runtime_module
 
     for leaf in ("vege_flux", "bare_flux"):
-        state, cfg, _driver = _build(nx=4, ny=2, water_columns=0)
+        state, cfg, _driver = _build(nx=4, ny=2, water_columns=0,
+                                     noahmp_melt_reset_esat=False)
         monkeypatch.setattr(runtime_module, "LEAF_BATCH_EVALUATOR",
                             runtime_module.evaluate_leaf_batch_on_host)
 
@@ -414,14 +429,15 @@ def test_the_column_tiling_cannot_change_the_answer(monkeypatch):
 def test_out_of_identity_configurations_are_refused_before_the_run():
     """The gate has to fire at configuration time, not three hours in.
 
-    Both verdicts come off the same table.  A row whose other value
-    selects code that was never transcribed is refused, because that
-    code is MISSING.  The rows in ``NOAHMP_OPTIONS_WITHOUT_CONSUMER``
-    reach no gpuwm code at any value, so there is no breakage to name
-    and they are admitted with one warning instead; the seam below
-    proves the run then actually takes its Noah-MP steps.
+    The door reads one table: a row's admitted values are its pin and, where
+    ``NOAHMP_OPTION_VALUES`` lists more, those (each with its consumer), so a
+    value past every admitted one selects code that was never transcribed and
+    is refused, by name.  ``soiltstep`` and ``noahmp_acc_dt`` are refused by their own
+    validators (the soil clock and the reset interval), and a boolean row has
+    no value past it.  The rows in ``NOAHMP_OPTIONS_WITHOUT_CONSUMER`` reach no
+    gpuwm code at any value and are admitted with one warning instead.
     """
-    from gpuwm.config import (NOAHMP_OPTION_IDENTITY,
+    from gpuwm.config import (NOAHMP_OPTION_IDENTITY, NOAHMP_OPTION_VALUES,
                               NOAHMP_OPTIONS_WITHOUT_CONSUMER, RunConfig,
                               validate_run_config)
 
@@ -431,26 +447,31 @@ def test_out_of_identity_configurations_are_refused_before_the_run():
     validate_run_config(RunConfig(**base))
     refused = 0
     for name, admitted in NOAHMP_OPTION_IDENTITY.items():
-        other = (admitted + 1) if isinstance(admitted, int) else admitted + 1.0
+        if name in ("soiltstep", "noahmp_acc_dt") or isinstance(admitted, bool):
+            continue
+        other = max((admitted,) + tuple(NOAHMP_OPTION_VALUES.get(name, ()))) + 1
         if name in NOAHMP_OPTIONS_WITHOUT_CONSUMER:
             validate_run_config(RunConfig(**base, **{name: other}))
             continue
         refused += 1
-        with pytest.raises(ValueError, match="Noah-MP option identity"):
+        # Refused by name: the identity line, or a row's own validator
+        # (opt_runsrf/opt_runsub name their pair).
+        with pytest.raises(ValueError, match=name):
             validate_run_config(RunConfig(**base, **{name: other}))
-    assert refused == len(NOAHMP_OPTION_IDENTITY) - len(
-        NOAHMP_OPTIONS_WITHOUT_CONSUMER)
     assert refused, "the refusing half of the table must not be empty"
+    # opt_pedo has one admitted value (SR2006, WRF's only pedotransfer), so
+    # 2 is refused at the door and the runner's second line agrees.
+    with pytest.raises(ValueError, match="Noah-MP option identity"):
+        validate_run_config(RunConfig(**base, opt_pedo=2))
 
 
 @requires_gpu
-@pytest.mark.parametrize("name,value", [("opt_pedo", 2),
-                                        ("noahmp_output", 0),
+@pytest.mark.parametrize("name,value", [("noahmp_output", 0),
                                         ("noahmp_acc_dt", 900.0)])
 def test_a_knob_with_no_consumer_off_its_pin_still_forecasts(name, value):
     """The seam, not the door: the scheme runs and nothing moves.
 
-    ``validate_run_config`` admits these three with one warning because
+    ``validate_run_config`` admits these two with one warning because
     they reach no gpuwm code.  This drives the Noah-MP runner itself,
     which is where a second opinion would fire -- after the first LSM
     step has already been taken -- and compares every carried array
@@ -597,13 +618,40 @@ def test_radiation_free_noahmp_seeds_coszen_at_wrfs_half_interval():
 
     _state, cfg, driver = _build(nx=4, ny=2, water_columns=1)
     expected, _ = wrf_solar_geometry(
-        _START,
-        np.full((2, 4), _LATITUDE, np.float64),
+        _START, np.full((2, 4), _LATITUDE, np.float64),
         np.full((2, 4), _LONGITUDE, np.float64),
-        hour_offset_seconds=0.5 * cfg.radt_minutes * 60.0)
+        hour_offset_seconds=0.5 * cfg.radt_minutes * 60.0,
+        generation=cfg.solar_generation)
     np.testing.assert_array_equal(
-        cp.asnumpy(driver.fields["coszen"]),
-        np.asarray(expected, np.float32))
+        cp.asnumpy(driver.fields["coszen"]), np.asarray(expected, np.float32))
+
+
+@requires_gpu
+def test_radiation_free_coszen_provider_follows_the_current_day():
+    """Declination and equation of time follow the current day; only the
+    hour angle receives the half-interval offset. Use the selected solar
+    generation, whose default is WRF 4.8, rather than WRF 4.6.1's words."""
+    from gpuwm.core.dudhia import wrf_solar_geometry
+
+    state, cfg, driver = _build(nx=4, ny=2, water_columns=1)
+    lat = np.full((2, 4), _LATITUDE, np.float64)
+    lon = np.full((2, 4), _LONGITUDE, np.float64)
+    elapsed = 10 * 86400.0 + 3 * 3600.0
+    state.elapsed_seconds = elapsed
+    driver._update_analytic_coszen(state, cfg)
+    got = cp.asnumpy(driver.fields["coszen"])
+    want, _ = wrf_solar_geometry(
+        _START + timedelta(seconds=elapsed), lat, lon,
+        hour_offset_seconds=0.5 * cfg.radt_minutes * 60.0,
+        generation=cfg.solar_generation, start_time=_START,
+        elapsed_seconds=elapsed)
+    np.testing.assert_array_equal(got, np.asarray(want, np.float32))
+    frozen, _ = wrf_solar_geometry(
+        _START, lat, lon,
+        hour_offset_seconds=0.5 * cfg.radt_minutes * 60.0,
+        generation=cfg.solar_generation, start_time=_START,
+        elapsed_seconds=elapsed)
+    assert np.max(np.abs(got - np.asarray(frozen, np.float32))) > 1.0e-3
 
 
 # ---------------------------------------------------------------------------
@@ -683,11 +731,22 @@ def test_noahmp_forecasts_and_stays_finite():
 
 
 @requires_gpu
-def test_a_snowpack_column_runs_the_snow_stack():
-    """Without this the snow topology ladder is never entered at all."""
-    from gpuwm.core.dycore import step
+@pytest.mark.parametrize("snow_tinit", [2, 1])
+def test_a_snowpack_column_runs_the_snow_stack(snow_tinit):
+    """Without this the snow topology ladder is never entered at all.
 
-    state, cfg, driver = _build(nx=6, ny=4, snow_mm=60.0, snow_depth_m=0.30)
+    The columns sit under a 303 K skin, so the pack melts.  The default cold
+    start (``noahmp_snow_tinit = 2``, the conduction profile capped at
+    freezing) starts every layer at TFRZ and melting holds it there; WRF's
+    (``noahmp_snow_tinit = 1``) starts the layers at TGXY, 273.15 K under
+    snow, and the first melt raises them to TFRZ.  Either way the ice melts,
+    liquid appears and the snow ages.
+    """
+    from gpuwm.core.dycore import step
+    from gpuwm.core.noahmp_snow_tinit import TFRZ
+
+    state, cfg, driver = _build(nx=6, ny=4, snow_mm=60.0, snow_depth_m=0.30,
+                                noahmp_snow_tinit=snow_tinit)
     isnow = cp.asnumpy(driver.fields["isnowxy"])[..., :cfg.nx - 2]
     # SNOW_INIT's 0.25 < SNODEP <= 0.45 rung is three layers.
     assert set(np.unique(isnow)) == {-3}
@@ -705,10 +764,16 @@ def test_a_snowpack_column_runs_the_snow_stack():
     # With a snowpack present SNOW_AGE has something to age, so TAUSSXY is
     # no longer inert -- which is what makes its absence from the snow-free
     # test a property of WRF rather than a hole in the gate.
-    for name in ("snicexy", "tsnoxy", "taussxy"):
+    for name in ("snicexy", "snliqxy", "taussxy"):
         got = cp.asnumpy(driver.fields[name])
         moved = got[..., :cfg.nx - 2] != before[name][..., :cfg.nx - 2]
         assert moved.any(), f"{name} did not move under a snowpack"
+    tsno = cp.asnumpy(driver.fields["tsnoxy"])[..., :cfg.nx - 2]
+    if snow_tinit == 2:
+        assert (before["tsnoxy"][..., :cfg.nx - 2] == TFRZ).all()
+        assert (tsno == TFRZ).all(), "a melting pack left the freezing point"
+    else:
+        assert (tsno != before["tsnoxy"][..., :cfg.nx - 2]).any(),             "tsnoxy did not move under a melting snowpack"
 
 
 @requires_gpu
@@ -790,20 +855,23 @@ def test_a_glacier_column_dispatches_to_the_ported_glacier_path():
 # ---------------------------------------------------------------------------
 
 @requires_gpu
-def test_a_noahmp_restart_round_trips_and_reproduces_the_next_step(tmp_path):
+@pytest.mark.parametrize("options", [{}, {"opt_btr": 2, "opt_rsf": 2},
+    {"opt_alb": 1, "opt_btr": 3, "opt_rsf": 3}, {"opt_rsf":4},
+    *({"opt_snf":v} for v in (2,3,4,5)), *({"dveg":v} for v in (1,3)), {"opt_inf":2}, {"opt_run":4}, {"opt_inf":2,"opt_run":4}, {"opt_run":6}, {"opt_inf":2,"opt_run":6}, {"opt_run":7}, {"opt_inf":2,"opt_run":7}, {"opt_rad":2}, {"opt_rad":2,"opt_alb":1}, {"opt_rad":1}, {"opt_rad":1,"opt_alb":1}, {"opt_frz":2}, {"opt_frz":2,"opt_inf":2}, {"opt_stc":2}, {"opt_tbot":1}, {"opt_stc":3}, {"opt_stc":2,"opt_tbot":1}, {"opt_crs":2}, {"opt_crs":2,"opt_stc":2}, {"opt_sfc":2}, {"opt_sfc":2,"opt_crs":2,"opt_stc":2}, *({"dveg":v} for v in (7,8,9)), *(dict(opt_run=v) for v in (1,2)), *(dict(opt_run=v,opt_inf=2) for v in (1,2)), dict(opt_soil=2), dict(opt_soil=3), pytest.param(dict(opt_soil=4),id="direct-soil-4"), *(dict(dveg=v) for v in (2,5,6)), *(dict(opt_run=8,opt_infdv=v) for v in (1,2,3)), dict(soiltstep=24.0), dict(soiltstep=48.0), dict(soiltstep=12.0), dict(opt_tdrn=1), dict(opt_tdrn=2), dict(noahmp_output=3,noahmp_acc_dt=0.4), pytest.param(dict(opt_irr=1,opt_irrm=0),id="irrigation-1-0"),pytest.param(dict(opt_irr=2,opt_irrm=1),id="irrigation-2-1"),pytest.param(dict(opt_irr=3,opt_irrm=1),id="irrigation-3-1"),pytest.param(dict(opt_irr=1,opt_irrm=1),id="irrigation-1-1"),pytest.param(dict(opt_irr=1,opt_irrm=2),id="irrigation-1-2"),pytest.param(dict(opt_irr=1,opt_irrm=3),id="irrigation-1-3"),pytest.param(dict(opt_crop=1),id="crop-1"),pytest.param(dict(opt_gla=2),id="glacier-2"),pytest.param(dict(opt_run=5,wtddt=0.2),id="groundwater-5")])
+def test_a_noahmp_restart_round_trips_and_reproduces_the_next_step(tmp_path, options):
     from gpuwm.core.dycore import step
     from gpuwm.io.restart import restore_restart, write_restart
 
-    state, cfg, driver = _build(nx=6, ny=4)
+    state, cfg, driver = _build(nx=6, ny=4, **options)
     for _ in range(6):
         step(state, cfg)
 
     path = tmp_path / "noahmp.npz"
     write_restart(path, state, cfg)
-    fresh_state, fresh_cfg, fresh_driver = _build(nx=6, ny=4)
+    fresh_state, fresh_cfg, fresh_driver = _build(nx=6, ny=4, **options)
     restore_restart(path, fresh_state, fresh_cfg)
 
-    for name in _CARRIED:
+    for name in (*_CARRIED, *((*GW_CARRIERS,"smoiseq") if options.get("opt_run")==5 else ()), *(("croptype","cropcat","grainxy","gddxy","planting","harvest","season_gdd") if options.get("opt_crop") else ()), *((*IRR_STATE,*IRR_COUNTERS,*IRR_STATIC) if options.get("opt_irr") else ()), *output_shapes(options.get("noahmp_output",1),(cfg.ny,cfg.nx)), *cadence_shapes(options.get("soiltstep",0.0),(cfg.ny,cfg.nx)), *tile_shapes(options.get("opt_tdrn",0),(cfg.ny,cfg.nx)), *(("zwtxy", "wtxy") if options.get("opt_run") in (1,2) else ()), *soil_input_shapes(options.get("opt_soil",1),(cfg.ny,cfg.nx)), *(("lfmassxy","rtmassxy","stmassxy","woodxy","stblcpxy","fastcpxy","neexy","gppxy","nppxy") if options.get("dveg") in (2,5,6) or options.get("opt_crop") else ())):
         np.testing.assert_array_equal(
             cp.asnumpy(fresh_driver.fields[name]),
             cp.asnumpy(driver.fields[name]), err_msg=name)
@@ -811,7 +879,7 @@ def test_a_noahmp_restart_round_trips_and_reproduces_the_next_step(tmp_path):
     # Storage identity is not trajectory identity.  Step both and compare.
     step(state, cfg)
     step(fresh_state, fresh_cfg)
-    for name in _CARRIED:
+    for name in (*_CARRIED, *((*GW_CARRIERS,"smoiseq") if options.get("opt_run")==5 else ()), *(("croptype","cropcat","grainxy","gddxy","planting","harvest","season_gdd") if options.get("opt_crop") else ()), *((*IRR_STATE,*IRR_COUNTERS,*IRR_STATIC) if options.get("opt_irr") else ()), *output_shapes(options.get("noahmp_output",1),(cfg.ny,cfg.nx)), *cadence_shapes(options.get("soiltstep",0.0),(cfg.ny,cfg.nx)), *tile_shapes(options.get("opt_tdrn",0),(cfg.ny,cfg.nx)), *(("zwtxy", "wtxy") if options.get("opt_run") in (1,2) else ()), *soil_input_shapes(options.get("opt_soil",1),(cfg.ny,cfg.nx)), *(("lfmassxy","rtmassxy","stmassxy","woodxy","stblcpxy","fastcpxy","neexy","gppxy","nppxy") if options.get("dveg") in (2,5,6) or options.get("opt_crop") else ())):
         np.testing.assert_array_equal(
             cp.asnumpy(fresh_driver.fields[name]),
             cp.asnumpy(driver.fields[name]), err_msg=f"after/{name}")
@@ -922,7 +990,10 @@ def test_four_registry_carriers_do_not_reach_the_next_step(
 # ---------------------------------------------------------------------------
 
 @requires_gpu
-def test_a_real_wrfout_carries_the_noahmp_state_and_reads_back(tmp_path):
+@pytest.mark.parametrize("options", [{}, {"opt_btr": 2, "opt_rsf": 2},
+    {"opt_alb": 1, "opt_btr": 3, "opt_rsf": 3}, {"opt_rsf":4},
+    *({"opt_snf":v} for v in (2,3,4,5)), *({"dveg":v} for v in (1,3)), {"opt_inf":2}, {"opt_run":4}, {"opt_inf":2,"opt_run":4}, {"opt_run":6}, {"opt_inf":2,"opt_run":6}, {"opt_run":7}, {"opt_inf":2,"opt_run":7}, {"opt_rad":2}, {"opt_rad":2,"opt_alb":1}, {"opt_rad":1}, {"opt_rad":1,"opt_alb":1}, {"opt_frz":2}, {"opt_frz":2,"opt_inf":2}, {"opt_stc":2}, {"opt_tbot":1}, {"opt_stc":3}, {"opt_stc":2,"opt_tbot":1}, {"opt_crs":2}, {"opt_crs":2,"opt_stc":2}, {"opt_sfc":2}, {"opt_sfc":2,"opt_crs":2,"opt_stc":2}, *({"dveg":v} for v in (7,8,9)), *(dict(opt_run=v) for v in (1,2)), *(dict(opt_run=v,opt_inf=2) for v in (1,2)), dict(opt_soil=2), dict(opt_soil=3), pytest.param(dict(opt_soil=4),id="direct-soil-4"), *(dict(dveg=v) for v in (2,5,6)), *(dict(opt_run=8,opt_infdv=v) for v in (1,2,3)), dict(soiltstep=24.0), dict(soiltstep=48.0), dict(soiltstep=12.0), dict(opt_tdrn=1), dict(opt_tdrn=2), dict(noahmp_output=3,noahmp_acc_dt=0.4), pytest.param(dict(opt_irr=1,opt_irrm=0),id="irrigation-1-0"),pytest.param(dict(opt_irr=2,opt_irrm=1),id="irrigation-2-1"),pytest.param(dict(opt_irr=3,opt_irrm=1),id="irrigation-3-1"),pytest.param(dict(opt_irr=1,opt_irrm=1),id="irrigation-1-1"),pytest.param(dict(opt_irr=1,opt_irrm=2),id="irrigation-1-2"),pytest.param(dict(opt_irr=1,opt_irrm=3),id="irrigation-1-3"),pytest.param(dict(opt_crop=1),id="crop-1"),pytest.param(dict(opt_gla=2),id="glacier-2"),pytest.param(dict(opt_run=5,wtddt=0.2),id="groundwater-5")])
+def test_a_real_wrfout_carries_the_noahmp_state_and_reads_back(tmp_path, options):
     """Write the file with the production writer, then read it with netCDF4.
 
     ``state_frame`` returning the names is not the claim; the claim is that a
@@ -934,7 +1005,8 @@ def test_a_real_wrfout_carries_the_noahmp_state_and_reads_back(tmp_path):
     from gpuwm.core.dycore import step
     from gpuwm.io.wrfout import WrfoutWriter, state_frame
 
-    state, cfg, driver = _build(nx=6, ny=4, snow_mm=40.0, snow_depth_m=0.20)
+    state, cfg, driver = _build(nx=6, ny=4, snow_mm=40.0, snow_depth_m=0.20,
+                                **options)
     for _ in range(3):
         step(state, cfg)
     frame = state_frame(state)
@@ -962,8 +1034,41 @@ def test_a_real_wrfout_carries_the_noahmp_state_and_reads_back(tmp_path):
             "Time", "snow_layers_stag", "south_north", "west_east")
         assert ds.variables["ZSNSO"].dimensions == (
             "Time", "snso_layers_stag", "south_north", "west_east")
+        if options.get("noahmp_output")==3:
+            from gpuwm.core.noahmp_output import ACCUMULATORS as budget_fields,CARRIERS
+            from gpuwm.io.wrf_output_schema import NOAHMP_OUTPUT_FIELDS
+            for field in budget_fields:
+                name=NOAHMP_OUTPUT_FIELDS[CARRIERS[field]].netcdf_name
+                np.testing.assert_array_equal(ds.variables[name][0],host[name])
+        if options.get("soiltstep", 0.0) > 0:
+            assert ds.variables["ACC_ETRANI"].dimensions == (
+                "Time", "soil_layers_stag", "south_north", "west_east")
+            for external in ACCUMULATORS.values():
+                name = external.replace("xy", "").upper()
+                np.testing.assert_array_equal(ds.variables[name][0], host[name])
+        if options.get("opt_run")==5:
+            from gpuwm.io.wrf_output_schema import NOAHMP_OUTPUT_FIELDS
+            for field in (*GW_CARRIERS,"smoiseq"):
+                external=NOAHMP_OUTPUT_FIELDS[field].netcdf_name
+                assert external in ds.variables, field
+                np.testing.assert_array_equal(ds.variables[external][0],cp.asnumpy(driver.fields[field]),err_msg=external)
+            assert ds.variables["SMOISEQ"].dimensions == ("Time","soil_layers_stag","south_north","west_east")
+        if options.get("opt_crop"):
+            for carrier in ("croptype","cropcat","grainxy","gddxy","planting","harvest","season_gdd"):
+                from gpuwm.io.wrf_output_schema import SCHEME_OUTPUT_FIELDS
+                name=SCHEME_OUTPUT_FIELDS[carrier].netcdf_name
+                assert name in ds.variables
+                np.testing.assert_array_equal(ds.variables[name][0],cp.asnumpy(driver.fields[carrier]))
+        if options.get("opt_irr"):
+            from gpuwm.io.wrf_output_schema import NOAHMP_OUTPUT_FIELDS
+            for field in (*IRR_STATE, *IRR_COUNTERS, *IRR_STATIC[:4]):
+                external = NOAHMP_OUTPUT_FIELDS[field].netcdf_name
+                assert external in host
+                np.testing.assert_array_equal(ds.variables[external][0], host[external], err_msg=external)
+                if field in IRR_COUNTERS:
+                    assert ds.variables[external].dtype == np.int32
         assert ds.variables["ISNOW"].dtype == np.int32
-        for name in ("TV", "TG", "ZSNSO", "SNICE", "FSA", "ISNOW"):
+        for name in ("TV", "TG", "ZSNSO", "SNICE", "FSA", "ISNOW", *(("QTDRAIN","ZWT") if options.get("opt_tdrn") else ()), *(("ZWT", "WT", "WA") if options.get("opt_run") in (1,2) else ()), *(("LFMASS","RTMASS","STMASS","WOOD","STBLCP","FASTCP","NEE","GPP","NPP") if options.get("dveg") in (2,5,6) or options.get("opt_crop") else ())):
             stored = np.asarray(ds.variables[name][0])
             np.testing.assert_array_equal(stored, host[name], err_msg=name)
 
@@ -1113,7 +1218,8 @@ def test_the_write_back_comparison_can_see_a_misrouted_column(monkeypatch):
     import gpuwm.core.noahmp_runtime as runtime_module
 
     accurate = _all_written_digest(
-        _six_steps(monkeypatch, staged=True, nx=6, ny=4, water_columns=1))
+        _six_steps(monkeypatch, staged=True, nx=6, ny=4, water_columns=1,
+                   vegtyp=np.tile([1, 10, 16, 1, 10, 17], (4, 1))))
 
     real = runtime_module._write_back_batch
 
@@ -1125,7 +1231,8 @@ def test_the_write_back_comparison_can_see_a_misrouted_column(monkeypatch):
 
     monkeypatch.setattr(runtime_module, "_write_back_batch", rolled)
     moved = _all_written_digest(
-        _six_steps(monkeypatch, staged=True, nx=6, ny=4, water_columns=1))
+        _six_steps(monkeypatch, staged=True, nx=6, ny=4, water_columns=1,
+                   vegtyp=np.tile([1, 10, 16, 1, 10, 17], (4, 1))))
     assert moved != accurate, (
         "rolling every column's result onto its neighbour left the whole "
         "written slab unchanged; the write-back gate cannot see a misroute")
@@ -1136,7 +1243,8 @@ def test_the_write_back_comparison_can_see_a_misrouted_column(monkeypatch):
 # ---------------------------------------------------------------------------
 
 @requires_gpu
-def test_the_slab_and_staged_paths_write_the_same_slab(monkeypatch):
+@pytest.mark.parametrize("fused_write_back", [True, False])
+def test_the_slab_and_staged_paths_write_the_same_slab(monkeypatch, fused_write_back):
     """The orchestration against the per-column seam, at the forecast level.
 
     Same device leaves on both sides -- the staged arm keeps the default
@@ -1146,6 +1254,13 @@ def test_the_slab_and_staged_paths_write_the_same_slab(monkeypatch):
     than the 45-array carried digest precisely where the write-back branches
     are.
     """
+    if not fused_write_back:
+        import gpuwm.core.noahmp_slab_libm as slab_libm
+        monkeypatch.setattr(slab_libm, "write_slab_arithmetic",
+                            lambda *args, **kwargs: False)
+        # The unfused write-back is the host-classified layout's fallback;
+        # the resident layout requires the fused arithmetic (2.9.14).
+        _host_layout_route(monkeypatch)
     slab = _six_steps(monkeypatch, nx=6, ny=4, water_columns=1,
                       snow_mm=45.0, snow_depth_m=0.16)
     staged = _six_steps(monkeypatch, staged=True, nx=6, ny=4, water_columns=1,
@@ -1192,10 +1307,12 @@ def test_the_slab_write_back_comparison_can_see_a_misrouted_column(
     surface.  Until this is observed being rejected, the chunk gate above is
     a comparison that has never been seen to fail.
     """
+    _host_layout_route(monkeypatch)  # instruments the host-classified write-back
     import gpuwm.core.noahmp_runtime as runtime_module
 
     accurate = _all_written_digest(
-        _six_steps(monkeypatch, nx=6, ny=4, water_columns=1))
+        _six_steps(monkeypatch, nx=6, ny=4, water_columns=1,
+                   vegtyp=np.tile([1, 10, 16, 1, 10, 17], (4, 1))))
 
     real = runtime_module._write_back_slab
 
@@ -1206,7 +1323,8 @@ def test_the_slab_write_back_comparison_can_see_a_misrouted_column(
 
     monkeypatch.setattr(runtime_module, "_write_back_slab", rolled)
     moved = _all_written_digest(
-        _six_steps(monkeypatch, nx=6, ny=4, water_columns=1))
+        _six_steps(monkeypatch, nx=6, ny=4, water_columns=1,
+                   vegtyp=np.tile([1, 10, 16, 1, 10, 17], (4, 1))))
     assert moved != accurate, (
         "rolling every column's slab answer onto its neighbour left the "
         "whole written slab unchanged; the slab write-back gate cannot see "

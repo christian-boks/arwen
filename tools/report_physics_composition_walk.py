@@ -45,7 +45,10 @@ from gpuwm.config import (  # noqa: E402
     CU_SCHEMES,
     KM_OPT_ZERO_ACK,
     LAND_SURFACE_SCHEMES,
+    MP_PHYSICS_ACCEPTED,
     PBL_SCHEMES,
+    RA_LW_PHYSICS_ACCEPTED,
+    RA_SW_PHYSICS_ACCEPTED,
     SASE_PBL_SCHEME,
     SURFACE_LAYER_SCHEMES,
     validated_soil_layer_count,
@@ -170,9 +173,8 @@ class Axis:
 
 
 #: The physics selectors a user sets per domain, with the admitted values
-#: taken from the validation code in ``gpuwm/config.py`` -- from the exported
-#: tuples where the code exports one, and from the inline literal in
-#: ``validate_run_config`` / ``validate_km_opt`` where it does not.  Tier E
+#: taken from the exported validation tuples in ``gpuwm/config.py`` and
+#: from ``validate_km_opt`` for turbulence. Tier E
 #: MEASURES each of these sets against the loader rather than trusting the
 #: transcription.
 AXES = (
@@ -182,26 +184,25 @@ AXES = (
     # the rest, so they belong in the swept set.  Leaving them out shrank
     # the measured space while the schema advertised them.  900 (TEMPO, the
     # one named scheme 2.8.8 admits) joins for the same reason, and 30
-    # (FAST_SBM) joined the same check with the 2.8.9 port merge.
-    Axis("mp_physics", (0, 1, 6, 8, 9, 10, 16, 18, 28, 30, 50, 900),
-         "gpuwm.config.validate_run_config, inline 'mp_physics must be' "
-         "check, plus its two by-name gates -- _P3_UNPORTED_VARIANTS and "
-         "the WDM5/WDM7 siblings -- each of which recites the same menu"),
+    # (FAST_SBM) joined the same check with the 2.8.9 port merge, 2 (Purdue
+    # Lin), 3 (WSM3), 4 (WSM5), 5 (Ferrier-Aligo), 24 (WSM7) and 106
+    # (WSM6R) with their ports.  ra_lw/ra_sw 5 (New Goddard, golden/ports-rad)
+    # joined the radiation checks below the same way in 2.9.0.
+    Axis("mp_physics", tuple(MP_PHYSICS_ACCEPTED),
+         "gpuwm.config.MP_PHYSICS_ACCEPTED"),
     Axis("bl_pbl_physics", tuple(PBL_SCHEMES),
          "gpuwm.config.PBL_SCHEMES"),
     Axis("sf_sfclay_physics", tuple(SURFACE_LAYER_SCHEMES),
          "gpuwm.config.SURFACE_LAYER_SCHEMES"),
     Axis("sf_surface_physics", tuple(LAND_SURFACE_SCHEMES),
          "gpuwm.config.LAND_SURFACE_SCHEMES"),
-    Axis("ra_lw_physics", (0, 1, 4, 90),
-         "gpuwm.config.validate_run_config, inline 'ra_lw_physics must be' "
-         "check (after gpuwm.config.radiation_scheme_ids resolution)"),
-    Axis("ra_sw_physics", (0, 1, 4, 90),
-         "gpuwm.config.validate_run_config, inline 'ra_sw_physics must be' "
-         "check (after gpuwm.config.radiation_scheme_ids resolution)"),
+    Axis("ra_lw_physics", tuple(RA_LW_PHYSICS_ACCEPTED),
+         "gpuwm.config.RA_LW_PHYSICS_ACCEPTED"),
+    Axis("ra_sw_physics", tuple(RA_SW_PHYSICS_ACCEPTED),
+         "gpuwm.config.RA_SW_PHYSICS_ACCEPTED"),
     Axis("cu_physics", tuple(CU_SCHEMES),
          "gpuwm.config.CU_SCHEMES"),
-    Axis("km_opt", (0, 1, 2, 3, 4),
+    Axis("km_opt", (0, 1, 2, 3, 4, 5),
          "gpuwm.config.validate_km_opt"),
 )
 
@@ -224,12 +225,22 @@ _TAG = {"mp_physics": "mp", "bl_pbl_physics": "pbl",
 #: asserted to be in the accepted set, so an anchor cannot silently become a
 #: refused configuration and hide a whole tier's worth of coverage.
 ANCHORS = {
+    "gbm-mm5-noah-rrtmgp": {
+        "mp_physics": 8, "bl_pbl_physics": 12, "sf_sfclay_physics": 1,
+        "sf_surface_physics": 2, "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "cu_physics": 1, "km_opt": 4},
     "mynn-rrtmgp-noah": {
         "bl_pbl_physics": 5, "sf_sfclay_physics": 5,
         "sf_surface_physics": 2, "ra_lw_physics": 4, "ra_sw_physics": 4,
         "km_opt": 1},
     "ysu-mm5-noah-rrtmgp": {
         "bl_pbl_physics": 1, "sf_sfclay_physics": 1,
+        "sf_surface_physics": 2, "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "km_opt": 1},
+    # CAM ZM (cu=7) owns a MYJ/CAM UW PBL contract. Include its native
+    # MYJ/Janjic background instead of measuring it only on refused pairs.
+    "myj-janjic-noah-rrtmgp": {
+        "bl_pbl_physics": 2, "sf_sfclay_physics": 2,
         "sf_surface_physics": 2, "ra_lw_physics": 4, "ra_sw_physics": 4,
         "km_opt": 1},
     "shinhong-mm5-noahmp-analytic": {
@@ -255,7 +266,7 @@ TIER_A_HELD = {"mp_physics": 8, "cu_physics": 1}
 #: ArWen-only SASE number.  ``-1`` is deliberately absent -- it is the UNSET
 #: sentinel of the radiation pair (``gpuwm.config.radiation_scheme_ids``),
 #: not a scheme, and tier C is where the unset spelling is walked.
-_SCAN = (-2,) + tuple(range(0, 100)) + (SASE_PBL_SCHEME, 901)
+_SCAN = (-2,) + tuple(range(0, 107)) + (SASE_PBL_SCHEME, 901)
 
 COVERAGE_RULE = (
     "TIER A -- FULL cartesian over the six coupled axes: bl_pbl_physics x "
@@ -268,9 +279,10 @@ COVERAGE_RULE = (
     "(8 / 1).",
     "TIER B -- FULL cartesian over the two axes tier A holds, mp_physics x "
     "cu_physics, crossed with every anchor suite.  The anchors are one "
-    "accepted tier-A suite per PBL family (none, YSU, MYNN, Shin-Hong, "
-    "SASE), so each microphysics and each cumulus scheme is seen against "
-    "five different backgrounds rather than one.",
+    "accepted tier-A suite per represented PBL family (none, YSU, MYJ, "
+    "MYNN, Shin-Hong, GBM, SASE). Each microphysics and each cumulus "
+    "scheme is measured on every background, including its named native "
+    "pairing when a different family is refused.",
     "TIER C -- the legacy ra_physics aggregate, every admitted value, "
     "crossed with every anchor, with the explicit LW/SW pair left unset.",
     "TIER D -- the km_opt=0 acknowledgement, both directions, on every "
@@ -286,7 +298,7 @@ COVERAGE_RULE = (
     "classic-RRTM/Dudhia-only rules are retired: independently selected "
     "spectra now compose, and accepted before/after pairs are not remedies.",
     "TIER E -- schema completeness.  For each axis, every integer in "
-    "[-1, 99] plus 900 and 901 is offered to the loader and classified by "
+    "[-1, 106] plus 900 and 901 is offered to the loader and classified by "
     "whether the refusal is the axis's own schema message.  The measured "
     "in-schema set is compared with the declared one, so the axis tables "
     "above are verified against the artifact instead of transcribed from "
@@ -398,6 +410,77 @@ _SASE = {"bl_pbl_physics": SASE_PBL_SCHEME, "sf_sfclay_physics": 1,
 #: these entries cover exactly the rules the walk produced -- a new refusal
 #: cannot land without someone demonstrating that its advice works.
 REMEDIES = (
+    {"id": "sms-3dtke-needs-surface-fluxes",
+     "remedy": "Select revised MM5 to supply the SMS lower boundary fluxes.",
+     "before": _suite(km_opt=5, bl_pbl_physics=0, sf_sfclay_physics=3, sf_surface_physics=0),
+     "after": _suite(km_opt=5, bl_pbl_physics=0, sf_sfclay_physics=1, sf_surface_physics=0)},
+    {"id": "keps-needs-surface-state",
+     "remedy": "Select revised MM5 to supply UST HFX QFX BR ZNT PSIM PSIH.",
+     "before": _suite(bl_pbl_physics=17, sf_sfclay_physics=0),
+     "after": _suite(bl_pbl_physics=17, sf_sfclay_physics=1)},
+    {"id": "myj-needs-eta-instead-of-gfs",
+     "remedy": "Select Eta similarity to supply AKHS AKMS THZ0 QZ0 UZ0 VZ0.",
+     "before": _suite(bl_pbl_physics=2, sf_sfclay_physics=3),
+     "after": _suite(bl_pbl_physics=2, sf_sfclay_physics=2)},
+    {"id": "gfs-surface-needs-gfs-pbl",
+     "remedy": "Select GFS PBL, which consumes the GFS surface contract.",
+     "before": _suite(bl_pbl_physics=5, sf_sfclay_physics=3),
+     "after": _suite(bl_pbl_physics=3, sf_sfclay_physics=3)},
+    {"id": "gfs-pbl-needs-paired-surface",
+     "remedy": "Select the GFS surface layer to supply GFS PBL exchange fields.",
+     "before": _suite(bl_pbl_physics=3, sf_sfclay_physics=0, sf_surface_physics=0),
+     "after": _suite(bl_pbl_physics=3, sf_sfclay_physics=3, sf_surface_physics=0)},
+    {"id": "flg-longwave-needs-active-shortwave",
+     "remedy": "select an active ra_sw_physics",
+     "before": _suite(ra_lw_physics=7, ra_sw_physics=0),
+     "after": _suite(ra_lw_physics=7, ra_sw_physics=1)},
+    {"id": "flg-shortwave-needs-active-longwave",
+     "remedy": "select an implemented ra_lw_physics",
+     "before": _suite(ra_lw_physics=0, ra_sw_physics=7),
+     "after": _suite(ra_lw_physics=1, ra_sw_physics=7)},
+    {"id": "sms-3dtke-supplies-the-pbl-closure",
+     "remedy": "select bl_pbl_physics=0 when km_opt=5 supplies turbulence",
+     "before": _suite(km_opt=5),
+     "after": _suite(km_opt=5, bl_pbl_physics=0)},
+    {"id": "cloud-optics-without-effective-radii",
+     "remedy": "Set ra_rrtmg_variant='rrtmg_legacy' for the backend that diagnoses its own radii.",
+     "before": _suite(mp_physics=2, ra_lw_physics=4, ra_sw_physics=4),
+     "after": _suite(mp_physics=2, ra_lw_physics=4, ra_sw_physics=4,
+                     ra_rrtmg_variant="rrtmg_legacy",
+                     wrf_rrtmg_compatibility="wrf-rrtmg-4-4-legacy-v1")},
+    {"id": "ccpp-tke-edmf-needs-surface-stability-functions",
+     "remedy": "Select revised MM5 (sf_sfclay_physics=1), which supplies "
+               "the FM/FH stability functions the CCPP closure divides by",
+     "before": _suite(bl_pbl_physics=901, sf_sfclay_physics=0,
+                      sf_surface_physics=0, ra_lw_physics=0,
+                      ra_sw_physics=0),
+     "after": _suite(bl_pbl_physics=901, sf_sfclay_physics=1,
+                     sf_surface_physics=0, ra_lw_physics=0,
+                     ra_sw_physics=0)},
+    {"id": "temf-pbl-needs-its-surface-writer",
+     "remedy": "select sf_sfclay_physics=10 to write shared TEMF energy and height",
+     "before": _suite(bl_pbl_physics=10, sf_sfclay_physics=1),
+     "after": _suite(bl_pbl_physics=10, sf_sfclay_physics=10)},
+    {"id": "temf-surface-needs-its-pbl-writer",
+     "remedy": "select bl_pbl_physics=10 to advance shared TEMF energy and height",
+     "before": _suite(bl_pbl_physics=1, sf_sfclay_physics=10),
+     "after": _suite(bl_pbl_physics=10, sf_sfclay_physics=10)},
+    {"id": "gbm-requires-mm5-surface-inputs",
+     "remedy": "select sf_sfclay_physics=1 or 91 to supply GZ1OZ0 and PSIM",
+     "before": _suite(bl_pbl_physics=12, sf_sfclay_physics=5),
+     "after": _suite(bl_pbl_physics=12, sf_sfclay_physics=1)},
+    {"id": "gbm-requires-condensate-species",
+     "remedy": "select a microphysics with cloud-water and cloud-ice state",
+     "before": _suite(bl_pbl_physics=12, mp_physics=1),
+     "after": _suite(bl_pbl_physics=12, mp_physics=6)},
+    {"id": "qnse-pbl-requires-qnse-surface-layer",
+     "remedy": "Select sf_sfclay_physics=4 to produce the QNSE lower boundary state.",
+     "before": _suite(bl_pbl_physics=4, sf_sfclay_physics=1),
+     "after": _suite(bl_pbl_physics=4, sf_sfclay_physics=4)},
+    {"id": "qnse-surface-layer-requires-qnse-pbl",
+     "remedy": "Select bl_pbl_physics=4 to carry the TKE column the surface layer scans.",
+     "before": _suite(bl_pbl_physics=1, sf_sfclay_physics=4),
+     "after": _suite(bl_pbl_physics=4, sf_sfclay_physics=4)},
     # Independent spectrum composition retired the coupled-LW/SW and
     # classic-RRTM/Dudhia-only refusals. Their former before cases now
     # accept unchanged and are covered by the positive composition gate.
@@ -571,6 +654,13 @@ REMEDIES = (
      "before": _suite(ra_lw_physics=0, ra_sw_physics=0) | {
          "_radiation_ack_withheld": True},
      "after": _suite(ra_lw_physics=0, ra_sw_physics=0)},
+    # SBU-YLin supplies no native effective radii. Exercise its named
+    # native legacy-RRTMG remedy as well as the refused modern pairing.
+    {"id": "sbu-ylin-has-no-rte-rrtmgp-cloud-optics",
+     "remedy": "'Set ra_rrtmg_variant='rrtmg_legacy' (which computes its "
+               "own radii the way WRF does)'",
+     "before": _suite(mp_physics=13),
+     "after": _suite(mp_physics=13) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
     # FAST_SBM (mp_physics=30) on the default RTE+RRTMGP arm: a JUDGED
     # cloud-optics exclusion (gpuwm.core.rrtmgp._NO_CLOUD_OPTICS_COUPLING),
     # refused at the run door.  Followed the first way it names.
@@ -579,6 +669,46 @@ REMEDIES = (
                "own radii the way WRF does)'",
      "before": _suite(mp_physics=30),
      "after": _suite(mp_physics=30) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
+    {"id": "ntu-has-no-rte-rrtmgp-cloud-optics",
+     "remedy": "'Set ra_rrtmg_variant='rrtmg_legacy' (which computes its "
+               "own radii the way WRF does)'",
+     "before": _suite(mp_physics=56),
+     "after": _suite(mp_physics=56) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
+    {"id": "cam-zm-needs-native-pbl-temperature-excess",
+     "remedy": "'bl_pbl_physics=2 with sf_sfclay_physics=2'",
+     "before": _suite(cu_physics=7),
+     "after": _suite(cu_physics=7, bl_pbl_physics=2,
+                     sf_sfclay_physics=2)},
+    # The WRF 4.7.1 port's IDEALSCM prescribed-flux surface layer (89):
+    # WRF gives it no PBL isfc and no surface producer, so it runs alone.
+    {"id": "idealscm-surface-needs-pbl-off",
+     "remedy": "'sf_sfclay_physics=89 requires bl_pbl_physics=0'",
+     "before": _suite(sf_sfclay_physics=89, bl_pbl_physics=1,
+                      sf_surface_physics=0),
+     "after": _suite(sf_sfclay_physics=89, bl_pbl_physics=0,
+                     sf_surface_physics=0)},
+    {"id": "idealscm-surface-needs-land-surface-off",
+     "remedy": "'sf_sfclay_physics=89 requires sf_surface_physics=0'",
+     "before": _suite(sf_sfclay_physics=89, bl_pbl_physics=0,
+                      sf_surface_physics=2),
+     "after": _suite(sf_sfclay_physics=89, bl_pbl_physics=0,
+                     sf_surface_physics=0)},
+    # The port's MAD-WRF, UDM and Eta Ferrier schemes: judged RTE+RRTMGP
+    # cloud-optics exclusions, followed the legacy-RRTMG way they name.
+    {"id": "madwrf-has-no-rte-rrtmgp-cloud-optics",
+     "remedy": "'use --rrtmg-variant rrtmg_legacy'",
+     "before": _suite(mp_physics=96),
+     "after": _suite(mp_physics=96) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
+    {"id": "udm-has-no-rte-rrtmgp-cloud-optics",
+     "remedy": "'Set ra_rrtmg_variant='rrtmg_legacy' (which computes its "
+               "own radii the way WRF does)'",
+     "before": _suite(mp_physics=27),
+     "after": _suite(mp_physics=27) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
+    {"id": "eta-ferrier-has-no-rte-rrtmgp-cloud-optics",
+     "remedy": "'Set ra_rrtmg_variant='rrtmg_legacy' (which computes its "
+               "own radii the way WRF does)'",
+     "before": _suite(mp_physics=95),
+     "after": _suite(mp_physics=95) | {"ra_rrtmg_variant": "rrtmg_legacy"}},
 )
 
 
@@ -652,6 +782,12 @@ def render_config(combination: dict[str, object]) -> str:
     """The experiment TOML for one combination, companions resolved."""
 
     shared = dict(combination)
+    from gpuwm.physics_registry import column_surface_contract
+    contract = column_surface_contract(shared.get("sf_surface_physics", 0))
+    if contract:
+        for key, row in contract["admission"].items():
+            if key not in AXIS_VALUES and key not in shared and len(row["values"]) == 1:
+                shared[key] = row["values"][0]
     shared["num_soil_layers"] = _soil_layers(
         shared.get("sf_surface_physics", 0))
     if (shared.get("km_opt") == 0
@@ -752,6 +888,9 @@ def key_of(combination: dict[str, object]) -> str:
              for name in AXIS_NAMES if name in combination]
     if "ra_physics" in combination:
         parts.append(f"raagg{combination['ra_physics']}")
+    for name in ("ra_rrtmg_variant", "wrf_rrtmg_compatibility"):
+        if name in combination:
+            parts.append(f"{name}={combination[name]}")
     if combination.get("_radiation_ack_withheld"):
         parts.append("noradack")
     if combination.get("_ack_withheld"):
@@ -765,11 +904,96 @@ def key_of(combination: dict[str, object]) -> str:
 # The walk.
 # ---------------------------------------------------------------------------
 
+def _attempt_batch(rows):
+    """Evaluate independent loader calls; preserve their declared order."""
+    return [(tier, label, dict(combination), attempt(combination))
+            for tier, label, combination in rows]
+
+
+def _batches(rows, size=256):
+    rows = iter(rows)
+    while batch := list(itertools.islice(rows, size)):
+        yield batch
+
+
+def _default_composition_workers(available: int | None = None) -> int:
+    """Bounded default worker count for :class:`Walk`.
+
+    Honors ``GPUWM_TEST_SERIAL=1`` (forces 1) and explicit
+    ``GPUWM_COMPOSITION_WORKERS``. When running inside a parallel Stage 1 slot
+    (``PYTEST_XDIST_WORKER`` or ``STAGE1_SLOT``), caps inner workers cleanly so
+    parallel slots do not oversubscribe the host.
+    """
+    import os
+
+    if available is None:
+        available = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, 'sched_getaffinity')
+            else (os.cpu_count() or 1)
+        )
+    available = max(1, int(available))
+    if os.environ.get('GPUWM_TEST_SERIAL', '').strip().lower() in ('1', 'true', 'yes'):
+        return 1
+    raw = os.environ.get('GPUWM_COMPOSITION_WORKERS', '').strip()
+    if raw:
+        requested = int(raw)
+        if requested < 1:
+            raise ValueError('composition workers must be positive')
+        return min(requested, available)
+    if os.environ.get('PYTEST_XDIST_WORKER') or os.environ.get('STAGE1_SLOT'):
+        slots_raw = (
+            os.environ.get('STAGE1_SLOTS')
+            or os.environ.get('PYTEST_XDIST_WORKER_COUNT')
+            or ''
+        ).strip()
+        if slots_raw.isdigit() and int(slots_raw) > 0:
+            return max(1, min(4, available // int(slots_raw)))
+        return min(2, available)
+    return min(16, max(1, available // 2)) if available >= 4 else available
+
+
 class Walk:
     """Accumulates every attempt so the receipt can be built from it."""
 
-    def __init__(self) -> None:
+    def __init__(self, jobs: int | None = None) -> None:
+        import os
+        available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+        if jobs is None:
+            self.jobs = _default_composition_workers(available)
+        else:
+            if jobs < 1:
+                raise ValueError('composition workers must be positive')
+            self.jobs = min(jobs, available)
         self.rows: list[tuple[str, str, dict, Outcome]] = []
+        self._pool = None
+
+    def __enter__(self) -> "Walk":
+        if self.jobs > 1 and self._pool is None:
+            from concurrent.futures import ProcessPoolExecutor
+            self._pool = ProcessPoolExecutor(max_workers=self.jobs)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def run_many(self, rows) -> None:
+        # Bounded batches avoid one Future per combination in the full
+        # Cartesian. Ordered map keeps receipt bytes independent of scheduling.
+        if self.jobs == 1:
+            for batch in _batches(rows):
+                self.rows.extend(_attempt_batch(batch))
+            return
+        if self._pool is not None:
+            for outcomes in self._pool.map(_attempt_batch, _batches(rows)):
+                self.rows.extend(outcomes)
+            return
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=self.jobs) as pool:
+            for outcomes in pool.map(_attempt_batch, _batches(rows)):
+                self.rows.extend(outcomes)
 
     def run(self, tier: str, combination: dict[str, object],
             label: str = "") -> Outcome:
@@ -781,18 +1005,21 @@ class Walk:
     def tier_a(self) -> None:
         axes = ("bl_pbl_physics", "sf_sfclay_physics", "sf_surface_physics",
                 "ra_lw_physics", "ra_sw_physics", "km_opt")
-        for values in itertools.product(*(AXIS_VALUES[a] for a in axes)):
-            combination = dict(TIER_A_HELD)
-            combination.update(dict(zip(axes, values)))
-            self.run("A-nexus-cartesian", combination)
+        self.run_many(("A-nexus-cartesian", "", dict(TIER_A_HELD, **dict(zip(axes, values))))
+                      for values in itertools.product(*(AXIS_VALUES[a] for a in axes)))
 
     def tier_b(self) -> None:
-        for name, anchor in ANCHORS.items():
-            for mp, cu in itertools.product(
-                    AXIS_VALUES["mp_physics"], AXIS_VALUES["cu_physics"]):
-                combination = dict(anchor)
-                combination.update(mp_physics=mp, cu_physics=cu)
-                self.run("B-scheme-cartesian-on-anchors", combination, name)
+        def rows():
+            for name, anchor in ANCHORS.items():
+                for mp, cu in itertools.product(
+                        AXIS_VALUES["mp_physics"], AXIS_VALUES["cu_physics"]):
+                    combination = dict(anchor, mp_physics=mp, cu_physics=cu)
+                    yield "B-scheme-cartesian-on-anchors", name, combination
+                    if mp in (2, 13, 56) and combination.get("ra_lw_physics") == 4 and combination.get("ra_sw_physics") == 4:
+                        legacy = dict(combination, ra_rrtmg_variant="rrtmg_legacy",
+                                      wrf_rrtmg_compatibility="wrf-rrtmg-4-4-legacy-v1")
+                        yield "B-scheme-cartesian-on-anchors", name + ".legacy-cloud-optics", legacy
+        self.run_many(rows())
 
     def tier_c(self) -> None:
         for name, anchor in ANCHORS.items():
@@ -844,11 +1071,37 @@ class Walk:
             self.run("G-radiation-declaration", dict(suite),
                      f"{label}/supplied")
 
+    def column_remedies(self):
+        """Follow each registered column coupling's selector remedy."""
+        from gpuwm.physics_registry import column_surface_contract
+        for selector in LAND_SURFACE_SCHEMES:
+            contract = column_surface_contract(selector)
+            if not contract:
+                continue
+            admitted = contract["admission"]
+            after = _suite(sf_surface_physics=selector,
+                           ra_rrtmg_variant="rrtmg_legacy")
+            for key, row in admitted.items():
+                if len(row["values"]) == 1:
+                    after[key] = row["values"][0]
+            rejected = {"sf_sfclay_physics": 91, "bl_pbl_physics": 0,
+                        "ra_lw_physics": 90, "ra_sw_physics": 90}
+            for key, value in rejected.items():
+                if value in admitted[key]["values"]:
+                    continue
+                yield {"id": f"column-{selector}-{key}",
+                       "remedy": admitted[key]["reason"],
+                       "before": dict(after, **{key: value}), "after": after}
+            yield {"id": f"column-{selector}-spectral-carriers",
+                   "remedy": "Select ra_rrtmg_variant='rrtmg_legacy'.",
+                   "before": dict(after, ra_rrtmg_variant="rte-rrtmgp"),
+                   "after": after}
+
     def tier_f(self) -> list[dict[str, object]]:
         """Do what each refusal says to do, and see whether it works."""
 
         rows = []
-        for entry in REMEDIES:
+        for entry in (*REMEDIES, *self.column_remedies()):
             before = self.run("F-remedy-follow-through", entry["before"],
                               f"{entry['id']}/before")
             after = self.run("F-remedy-follow-through", entry["after"],
@@ -877,13 +1130,21 @@ class Walk:
 
         measured: dict[str, list[int]] = {}
         anchor = dict(ANCHORS["ysu-mm5-noah-rrtmgp"], **TIER_A_HELD)
+        probes: list[tuple[str, str, dict[str, object]]] = []
         for axis in AXES:
-            in_schema = []
             for candidate in _SCAN:
                 combination = dict(anchor)
                 combination[axis.name] = candidate
-                outcome = self.run(
-                    "E-schema-scan", combination, axis.name)
+                probes.append(("E-schema-scan", axis.name, combination))
+        start = len(self.rows)
+        self.run_many(probes)
+        results = self.rows[start:]
+        offset = 0
+        for axis in AXES:
+            in_schema = []
+            for candidate in _SCAN:
+                _tier, _label, _combination, outcome = results[offset]
+                offset += 1
                 # The predicate asks "did the loader recite this axis's
                 # whole menu", which is the shape every VALUE refusal
                 # takes and no COMBINATION refusal does.
@@ -909,7 +1170,7 @@ class Walk:
         return measured
 
 
-def evaluate() -> dict[str, object]:
+def evaluate(*, jobs: int | None = None) -> dict[str, object]:
     """Walk the space and return the receipt."""
 
     from datetime import datetime
@@ -918,14 +1179,14 @@ def evaluate() -> dict[str, object]:
         datetime.fromisoformat(START_TIME), RUN_SECONDS,
         ref_lat=REF_LAT, ref_lon=REF_LON)
 
-    walk = Walk()
-    walk.tier_a()
-    walk.tier_b()
-    walk.tier_c()
-    walk.tier_d()
-    walk.tier_g()
-    remedies = walk.tier_f()
-    measured = walk.tier_e()
+    with Walk(jobs=jobs) as walk:
+        walk.tier_a()
+        walk.tier_b()
+        walk.tier_c()
+        walk.tier_d()
+        walk.tier_g()
+        remedies = walk.tier_f()
+        measured = walk.tier_e()
 
     #: Tiers A-D are the composition measurement.  E is a schema probe (it
     #: deliberately offers values no schema admits) and F re-runs the same
@@ -1214,9 +1475,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--table", action="store_true",
                         help="print the human-readable table to stdout")
     parser.add_argument("--no-write", action="store_true")
+    parser.add_argument("--jobs", type=int, default=None, help="bounded loader workers (default 8)")
     args = parser.parse_args(argv)
 
-    report = evaluate()
+    report = evaluate(jobs=args.jobs)
     if not args.no_write:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_bytes(render(report))

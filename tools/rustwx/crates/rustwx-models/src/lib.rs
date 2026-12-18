@@ -7,6 +7,8 @@ use rustwx_core::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod members;
+mod archives;
+pub mod guidance;
 pub use members::{DeclaredMember, DeclaredRewrite, declared_member, declared_members, selected_member_product, product_member, member_url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,13 +75,21 @@ pub enum GribLevelKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RenderStyle {
+    WeatherWbgt,
+    WeatherHdw,
+    WeatherHaines,
+    WeatherLightningThreat,
+    WeatherFlashRate,
     WeatherCape,
     WeatherCin,
     WeatherReflectivity,
     WeatherUh,
+    WeatherVerticalVelocity,
     WeatherTemperature,
     WeatherDewpoint,
     WeatherRh,
+    WeatherSpecificHumidity,
+    WeatherOmega,
     WeatherProbability,
     WeatherWinds,
     WeatherHeight,
@@ -87,12 +97,22 @@ pub enum RenderStyle {
     WeatherWindGust,
     WeatherCloudCover,
     WeatherPrecipitableWater,
+    WeatherIvt,
     WeatherQpf,
     WeatherSnowfall,
+    /// Sleet and freezing-rain liquid in inches on the ice-accretion ladder
+    /// (0.01-2 in), the ensemble's colours for the same amounts.
+    WeatherIceLiquid,
+    WeatherSnowDepthChange,
+    WeatherHail,
     WeatherCategorical,
     WeatherVisibility,
     WeatherRadarReflectivity,
     WeatherSatellite,
+    /// Outgoing longwave radiation: the simulated IR table read through
+    /// the Stefan-Boltzmann law (a flux takes the colour of the brightness
+    /// temperature a black body emitting it has).
+    WeatherOlr,
     WeatherLightning,
     WeatherVorticity,
     WeatherStp,
@@ -104,6 +124,10 @@ pub enum RenderStyle {
     /// for orography would produce a plot of the wind over a field that
     /// does not vary.
     WeatherTerrain,
+    /// One signed wind component (u or v) in knots on a green/red
+    /// diverging scale centred on zero: green negative (easterly u,
+    /// northerly v), red positive (westerly u, southerly v).
+    WeatherWindComponent,
     /// The height of an isotherm in metres, on a sequential ramp whose
     /// cold end is a low level.
     WeatherIsothermHeight,
@@ -122,12 +146,20 @@ pub enum RenderStyle {
 fn recipe_lineage(slug: &str, family: ProductFamily) -> ProductLineage {
     match slug {
         "2m_theta_e_10m_winds" | "2m_heat_index" | "2m_wind_chill" => ProductLineage::Derived,
+        "wbgt_2m" | "hot_dry_windy" | "haines_low" | "haines_mid" | "haines_high" | "lightning_threat_1" | "lightning_threat_2" | "lightning_threat_3" | "pr92_flash_rate" => ProductLineage::Derived,
         "1h_qpf" => ProductLineage::Windowed,
         _ => family.default_lineage(),
     }
 }
 
+/// Whether a row is labelled experimental ([`recipe_maturity`]): the tile manifest's product row says so, so a page
+/// can.
+pub fn recipe_is_experimental(slug: &str) -> bool {
+    matches!(recipe_maturity(slug), ProductMaturity::Experimental)
+}
+
 fn recipe_maturity(slug: &str) -> ProductMaturity {
+    if matches!(slug, "lightning_threat_1" | "lightning_threat_2" | "lightning_threat_3" | "pr92_flash_rate") { return ProductMaturity::Experimental; }
     if slug.starts_with("nbm_qmd_") {
         return ProductMaturity::Experimental;
     }
@@ -157,6 +189,9 @@ fn recipe_maturity(slug: &str) -> ProductMaturity {
     }
     match slug {
         "simulated_ir_satellite" | "lightning_flash_density" => ProductMaturity::Experimental,
+        // New rows ship labelled experimental (the globe demo rows, 27 Nov 2026).
+        "mslp_10m_wind_speed" | "500mb_height_wind_speed" | "300mb_height_wind_speed" | "250mb_height_wind_speed"
+        | "500mb_cyclonic_vorticity_height_winds" | "2m_temperature_mslp_isobars" => ProductMaturity::Experimental,
         _ => ProductMaturity::Operational,
     }
 }
@@ -193,9 +228,29 @@ fn recipe_flags(slug: &str) -> Vec<ProductSemanticFlag> {
         "cloud_cover_levels" | "precipitation_type" | "composite_reflectivity_uh" => {
             vec![ProductSemanticFlag::Composite]
         }
+        _ if is_uh_layer_overlay_recipe(slug) => vec![ProductSemanticFlag::Composite],
         "1h_qpf" => vec![ProductSemanticFlag::Alias],
         _ => Vec::new(),
     }
+}
+
+/// The reflectivity recipes with an updraft-helicity layer contoured on
+/// top (WOOF uh-layers, 2026-11-02): composite reflectivity over the 0-1,
+/// 0-2 and 0-3 km layers, and 1 km AGL reflectivity over all four. The
+/// 2-5 km composite overlay keeps its own name, `composite_reflectivity_uh`.
+pub const UH_LAYER_OVERLAY_RECIPES: [&str; 7] = [
+    "composite_reflectivity_uh0to1km",
+    "composite_reflectivity_uh0to2km",
+    "composite_reflectivity_uh0to3km",
+    "1km_reflectivity_uh2to5km",
+    "1km_reflectivity_uh0to1km",
+    "1km_reflectivity_uh0to2km",
+    "1km_reflectivity_uh0to3km",
+];
+
+/// Whether `slug` is one of [`UH_LAYER_OVERLAY_RECIPES`].
+pub fn is_uh_layer_overlay_recipe(slug: &str) -> bool {
+    UH_LAYER_OVERLAY_RECIPES.contains(&slug)
 }
 
 fn recipe_window(slug: &str, lineage: ProductLineage) -> Option<ProductWindowSpec> {
@@ -544,7 +599,14 @@ const GFS_SOURCES: &[SourceDescriptor] = &[
         idx_available: false,
         priority: 4,
         max_age_hours: None,
-        notes: "Historical NCEI archive",
+        notes: "Historical NCEI archive; requested resolution is explicit",
+    },
+    SourceDescriptor {
+        id: SourceId::Gdex,
+        idx_available: false,
+        priority: 3,
+        max_age_hours: None,
+        notes: "GDEX d084001 (RDA ds084.1), CC BY 4.0",
     },
 ];
 
@@ -1148,6 +1210,49 @@ const FIELD_850_TEMP: GribFieldSpec = field_spec(
     Some(850),
     Some(FieldSelector::isobaric(CanonicalField::Temperature, 850)),
     &["TMP:850 mb"],
+);
+
+// The 600 hPa level (render-anywhere item 29, Lhasa and Everest, 22 Nov 2026): over a plateau whose ground stands
+// at 550-650 hPa, 850 and 700 hPa are underground and 500 hPa is the only level offered; 600 hPa is the level
+// people read over high ground.
+const FIELD_600_TEMP: GribFieldSpec = field_spec(
+    "temperature_600mb",
+    "600mb Temperature",
+    ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa,
+    Some(600),
+    Some(FieldSelector::isobaric(CanonicalField::Temperature, 600)),
+    &["TMP:600 mb"],
+);
+
+const FIELD_600_HEIGHT: GribFieldSpec = field_spec(
+    "height_600mb",
+    "600mb Height",
+    ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa,
+    Some(600),
+    Some(FieldSelector::isobaric(CanonicalField::GeopotentialHeight, 600)),
+    &["HGT:600 mb"],
+);
+
+const FIELD_600_U: GribFieldSpec = field_spec(
+    "u_600mb",
+    "600mb U Wind",
+    ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa,
+    Some(600),
+    Some(FieldSelector::isobaric(CanonicalField::UWind, 600)),
+    &["UGRD:600 mb"],
+);
+
+const FIELD_600_V: GribFieldSpec = field_spec(
+    "v_600mb",
+    "600mb V Wind",
+    ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa,
+    Some(600),
+    Some(FieldSelector::isobaric(CanonicalField::VWind, 600)),
+    &["VGRD:600 mb"],
 );
 
 const FIELD_700_TEMP: GribFieldSpec = field_spec(
@@ -3276,6 +3381,37 @@ const FIELD_REFS_SPRD_MSLP: GribFieldSpec = field_spec(
     &["MSLET:mean sea level", "PRMSL:mean sea level"],
 );
 
+const FIELD_IVT: GribFieldSpec = field_spec(
+    "integrated_vapor_transport", "Integrated Vapor Transport",
+    ProductFamily::Native, GribLevelKind::EntireAtmosphere, None,
+    Some(FieldSelector::entire_atmosphere(CanonicalField::IntegratedVaporTransport)), &[],
+);
+const FIELD_IVT_U: GribFieldSpec = field_spec(
+    "integrated_vapor_transport_u", "Eastward Integrated Vapor Transport",
+    ProductFamily::Native, GribLevelKind::EntireAtmosphere, None,
+    Some(FieldSelector::entire_atmosphere(CanonicalField::IntegratedVaporTransportU)), &[],
+);
+const FIELD_IVT_V: GribFieldSpec = field_spec(
+    "integrated_vapor_transport_v", "Northward Integrated Vapor Transport",
+    ProductFamily::Native, GribLevelKind::EntireAtmosphere, None,
+    Some(FieldSelector::entire_atmosphere(CanonicalField::IntegratedVaporTransportV)), &[],
+);
+const FIELD_925_HEIGHT: GribFieldSpec = field_spec(
+    "height_925mb", "925 hPa HEIGHT", ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa, Some(925),
+    Some(FieldSelector::isobaric(CanonicalField::GeopotentialHeight, 925)), &[],
+);
+const FIELD_925_U: GribFieldSpec = field_spec(
+    "u_925mb", "925 hPa U", ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa, Some(925),
+    Some(FieldSelector::isobaric(CanonicalField::UWind, 925)), &[],
+);
+const FIELD_925_V: GribFieldSpec = field_spec(
+    "v_925mb", "925 hPa V", ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa, Some(925),
+    Some(FieldSelector::isobaric(CanonicalField::VWind, 925)), &[],
+);
+
 const FIELD_PWAT: GribFieldSpec = field_spec(
     "precipitable_water",
     "Precipitable Water",
@@ -3556,6 +3692,11 @@ const FIELD_CATEGORICAL_SNOW: GribFieldSpec = field_spec(
     &["CSNOW:surface"],
 );
 
+const FIELD_FOG_FLAG: GribFieldSpec = field_spec(
+    "fog_flag_surface", "Low Visibility (< 1000 m)", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::FogFlag)), &[],
+);
+
 const FIELD_VISIBILITY: GribFieldSpec = field_spec(
     "visibility_surface",
     "Visibility",
@@ -3631,6 +3772,12 @@ const FIELD_ISOTHERM_HEIGHT_MINUS20C: GribFieldSpec = field_spec(
     &[],
 );
 
+const FIELD_ICE_WATER_PATH: GribFieldSpec = field_spec(
+    "ice_water_path", "Ice Water Path", ProductFamily::Native,
+    GribLevelKind::EntireAtmosphere, None,
+    Some(FieldSelector::entire_atmosphere(CanonicalField::IceWaterPath)), &[],
+);
+
 const FIELD_SUPERCOOLED_WATER_PATH: GribFieldSpec = field_spec(
     "supercooled_water_path",
     "Supercooled Liquid Water Path",
@@ -3658,6 +3805,16 @@ const FIELD_SUPERCOOLED_WATER_PATH_3_6KM: GribFieldSpec = field_spec(
     GribLevelKind::HeightAboveGroundLayer,
     None,
     Some(FieldSelector::height_layer_agl(CanonicalField::SupercooledLiquidWaterPath, 3000, 6000)),
+    &[],
+);
+
+const FIELD_CLOUD_FRACTION_COLUMN_MAX: GribFieldSpec = field_spec(
+    "cloud_fraction_column_max",
+    "Radiation Cloud Fraction, Column Maximum",
+    ProductFamily::Native,
+    GribLevelKind::ColumnMaximum,
+    None,
+    Some(FieldSelector::column_maximum(CanonicalField::TotalCloudCover)),
     &[],
 );
 
@@ -3712,6 +3869,56 @@ const FIELD_SNOW_10TO1: GribFieldSpec = field_spec(
 const FIELD_SNOW_KUCHERA: GribFieldSpec = field_spec(
     "snow_kuchera_window", "Kuchera snowfall depth, window total", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowfallKuchera)), &[],
+);
+const FIELD_SNOW_NBM_RATIO: GribFieldSpec = field_spec("snow_nbm_window", "NBM-ratio snowfall depth, window total", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowfallNbmRatio)), &[]);
+const FIELD_SNOWFALL_LIQUID_EQUIVALENT: GribFieldSpec = field_spec("snowfall_liquid_equivalent", "Snowfall liquid equivalent, window total", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowfallLiquidEquivalent)), &[]);
+// The last 24 h of each since-start snowfall, and the liquid since the start by precipitation type: the single run's
+// copies of the ensemble's winter fields (rw-wrfbatch ptype_series), drawn with the ensemble's titles and colours.
+const FIELD_SNOW_10TO1_24H: GribFieldSpec = field_spec("snowfall_10to1_24h", "24 h snowfall, 10:1", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::Snowfall10to1Day)), &[]);
+const FIELD_SNOW_KUCHERA_24H: GribFieldSpec = field_spec("snowfall_kuchera_24h", "24 h snowfall, Kuchera ratio", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowfallKucheraDay)), &[]);
+const FIELD_SNOW_MODEL_24H: GribFieldSpec = field_spec("snowfall_explicit_24h", "24 h snowfall, model snow", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::ModelSnowfallDay)), &[]);
+const FIELD_SNOW_NBM_24H: GribFieldSpec = field_spec("snowfall_nbm_24h", "24 h snowfall, NBM snow ratio", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowfallNbmRatioDay)), &[]);
+const FIELD_SNOW_LIQUID_ACCUMULATION: GribFieldSpec = field_spec("snow_liquid_accumulation", "Snow since the start (liquid)", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowLiquidAccumulation)), &[]);
+const FIELD_ICE_PELLETS_ACCUMULATION: GribFieldSpec = field_spec("ice_pellets_accumulation", "Sleet since the start (liquid)", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::IcePelletsAccumulation)), &[]);
+const FIELD_FREEZING_RAIN_ACCUMULATION: GribFieldSpec = field_spec("freezing_rain_accumulation", "Freezing rain since the start (liquid)", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::FreezingRainAccumulation)), &[]);
+const FIELD_RAIN_ACCUMULATION: GribFieldSpec = field_spec("rain_accumulation", "Rain since the start (not freezing)", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::RainAccumulation)), &[]);
+
+const FIELD_SNOW_DEPTH_TOTAL: GribFieldSpec = field_spec("snow_depth_total", "LSM snow depth", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowDepth)), &[]);
+
+const FIELD_SNOW_DEPTH_CHANGE: GribFieldSpec = field_spec("snow_depth_change", "LSM snow depth change", ProductFamily::Surface, GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::SnowDepthChange)), &[]);
+
+
+const FIELD_HAILMAXSURFACE: GribFieldSpec = field_spec(
+    "hail_max_surface", "PSD maximum hail diameter at lowest model level", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailMaxSurface)), &[],
+);
+const FIELD_HAILMAXCOLUMN: GribFieldSpec = field_spec(
+    "hail_max_column", "PSD maximum hail diameter over column", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailMaxColumn)), &[],
+);
+const FIELD_HAILMAXSURFACERUN: GribFieldSpec = field_spec(
+    "hail_max_surface_run", "Run maximum PSD surface hail diameter", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailMaxSurfaceRun)), &[],
+);
+const FIELD_HAILMAXCOLUMNRUN: GribFieldSpec = field_spec(
+    "hail_max_column_run", "Run maximum PSD column hail diameter", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailMaxColumnRun)), &[],
+);
+const FIELD_HAILCASTMAX: GribFieldSpec = field_spec(
+    "hail_max_hailcast", "HAILCAST maximum surviving ice diameter", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailcastMax)), &[],
+);
+const FIELD_HAILCASTMEAN: GribFieldSpec = field_spec(
+    "hail_max_hailcast_mean", "HAILCAST mean surviving ice diameter", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailcastMean)), &[],
+);
+const FIELD_HAILCASTSTD: GribFieldSpec = field_spec(
+    "hail_max_hailcast_std", "HAILCAST diameter standard deviation", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailcastStd)), &[],
+);
+const FIELD_HAILCASTRUN: GribFieldSpec = field_spec(
+    "hail_max_hailcast_run", "Run maximum HAILCAST diameter", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HailcastRun)), &[],
 );
 
 const FIELD_GRAUPEL_COLUMN_MAX: GribFieldSpec = field_spec(
@@ -3813,6 +4020,26 @@ const FIELD_PRECIPITATION_TYPE: GribFieldSpec = field_spec(
     ],
 );
 
+const FIELD_1KM_VERTICAL_VELOCITY: GribFieldSpec = field_spec(
+    "vertical_velocity_1km_agl",
+    "1 km AGL Vertical Velocity (upward positive)",
+    ProductFamily::Native,
+    GribLevelKind::HeightAboveGround,
+    Some(1000),
+    Some(FieldSelector::height_agl(CanonicalField::GeometricVerticalVelocity, 1000)),
+    &["DZDT:1000 m above ground"],
+);
+
+const FIELD_3KM_VERTICAL_VELOCITY: GribFieldSpec = field_spec(
+    "vertical_velocity_3km_agl",
+    "3 km AGL Vertical Velocity (upward positive)",
+    ProductFamily::Native,
+    GribLevelKind::HeightAboveGround,
+    Some(3000),
+    Some(FieldSelector::height_agl(CanonicalField::GeometricVerticalVelocity, 3000)),
+    &["DZDT:3000 m above ground"],
+);
+
 const FIELD_1KM_REFLECTIVITY: GribFieldSpec = field_spec(
     "radar_reflectivity_1km_agl",
     "1km AGL Reflectivity",
@@ -3850,6 +4077,57 @@ const FIELD_UH: GribFieldSpec = field_spec(
         5000,
     )),
     &["MXUPHL:5000-2000", "UPHL:5000-2000", "UHEL:"],
+);
+
+/// A low-level interval-max updraft helicity layer, as HRRR/RRFS write
+/// `UP_HELI_MAX01/02/03` (WOOF uh-layers, 2026-11-02). The WRF store path
+/// reads it by selector; no GRIB fetch pattern is claimed for it.
+const FIELD_UH_0TO1KM: GribFieldSpec = field_spec(
+    "updraft_helicity_0to1km",
+    "Updraft Helicity 0-1 km",
+    ProductFamily::Native,
+    GribLevelKind::HeightAboveGroundLayer,
+    None,
+    Some(FieldSelector::height_layer_agl(
+        CanonicalField::UpdraftHelicity,
+        0,
+        1000,
+    )),
+    &[],
+);
+
+/// A low-level interval-max updraft helicity layer, as HRRR/RRFS write
+/// `UP_HELI_MAX01/02/03` (WOOF uh-layers, 2026-11-02). The WRF store path
+/// reads it by selector; no GRIB fetch pattern is claimed for it.
+const FIELD_UH_0TO2KM: GribFieldSpec = field_spec(
+    "updraft_helicity_0to2km",
+    "Updraft Helicity 0-2 km",
+    ProductFamily::Native,
+    GribLevelKind::HeightAboveGroundLayer,
+    None,
+    Some(FieldSelector::height_layer_agl(
+        CanonicalField::UpdraftHelicity,
+        0,
+        2000,
+    )),
+    &[],
+);
+
+/// A low-level interval-max updraft helicity layer, as HRRR/RRFS write
+/// `UP_HELI_MAX01/02/03` (WOOF uh-layers, 2026-11-02). The WRF store path
+/// reads it by selector; no GRIB fetch pattern is claimed for it.
+const FIELD_UH_0TO3KM: GribFieldSpec = field_spec(
+    "updraft_helicity_0to3km",
+    "Updraft Helicity 0-3 km",
+    ProductFamily::Native,
+    GribLevelKind::HeightAboveGroundLayer,
+    None,
+    Some(FieldSelector::height_layer_agl(
+        CanonicalField::UpdraftHelicity,
+        0,
+        3000,
+    )),
+    &[],
 );
 
 const FIELD_SMOKE_MASS_DENSITY_8M: GribFieldSpec = field_spec(
@@ -3902,7 +4180,213 @@ const FIELD_AOD550: GribFieldSpec = field_spec(
     &["AOTK:entire atmosphere"],
 );
 
+const FIELD_850_Q: GribFieldSpec = field_spec(
+    "q_850mb", "850 hPa Specific Humidity", ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa, Some(850),
+    Some(FieldSelector::isobaric(CanonicalField::SpecificHumidity, 850)), &["SPFH:850 mb"],
+);
+const FIELD_500_OMEGA: GribFieldSpec = field_spec(
+    "omega_500mb", "500 hPa Pressure Vertical Velocity", ProductFamily::Pressure,
+    GribLevelKind::IsobaricHpa, Some(500),
+    Some(FieldSelector::isobaric(CanonicalField::Omega, 500)), &["VVEL:500 mb"],
+);
+const FIELD_100_WIND: GribFieldSpec = field_spec(
+    "wind_100m", "100 m AGL Wind Speed", ProductFamily::Native,
+    GribLevelKind::HeightAboveGround, Some(100),
+    Some(FieldSelector::height_agl(CanonicalField::WindSpeed, 100)), &["WIND:100 m above ground"],
+);
+
+// Native model-level moisture transport products.
+const FIELD_IVTMAGNITUDE: GribFieldSpec = field_spec("ivt_1000_300", "IVT 1000-300 hPa", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::IvtMagnitude)), &[]);
+const FIELD_IVTEASTWARD: GribFieldSpec = field_spec("ivt_eastward_1000_300", "Eastward IVT 1000-300 hPa", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::IvtEastward)), &[]);
+const FIELD_IVTNORTHWARD: GribFieldSpec = field_spec("ivt_northward_1000_300", "Northward IVT 1000-300 hPa", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::IvtNorthward)), &[]);
+const FIELD_INTEGRATEDWATERVAPOUR: GribFieldSpec = field_spec("integrated_water_vapour", "Integrated Water Vapour Surface to Model Top", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::IntegratedWaterVapour)), &[]);
+const FIELD_FULLCOLUMNIVTEASTWARD: GribFieldSpec = field_spec("ivt_eastward_full_column", "Eastward Water Vapour Flux Surface to Model Top", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::FullColumnIvtEastward)), &[]);
+const FIELD_FULLCOLUMNIVTNORTHWARD: GribFieldSpec = field_spec("ivt_northward_full_column", "Northward Water Vapour Flux Surface to Model Top", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::FullColumnIvtNorthward)), &[]);
+const FIELD_FULLCOLUMNIVTMAGNITUDE: GribFieldSpec = field_spec("ivt_full_column", "Water Vapour Flux Surface to Model Top", ProductFamily::Native, GribLevelKind::EntireAtmosphere, None, Some(FieldSelector::entire_atmosphere(CanonicalField::FullColumnIvtMagnitude)), &[]);
+
+const FIELD_WBGT: GribFieldSpec = field_spec(
+    "wbgt_2m", "Outdoor WBGT, radiation balance", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::Wbgt)), &[],
+);
+const FIELD_HOTDRYWINDY: GribFieldSpec = field_spec(
+    "hot_dry_windy", "Hot Dry Windy, instantaneous", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HotDryWindy)), &[],
+);
+const FIELD_HAINESLOW: GribFieldSpec = field_spec(
+    "haines_low", "Haines index, low elevation", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HainesLow)), &[],
+);
+const FIELD_HAINESMID: GribFieldSpec = field_spec(
+    "haines_mid", "Haines index, middle elevation", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HainesMid)), &[],
+);
+const FIELD_HAINESHIGH: GribFieldSpec = field_spec(
+    "haines_high", "Haines index, high elevation", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::HainesHigh)), &[],
+);
+const FIELD_LIGHTNINGTHREAT1: GribFieldSpec = field_spec(
+    "lightning_threat_1", "Lightning threat LTG1", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat1)), &[],
+);
+const FIELD_LIGHTNINGTHREAT2: GribFieldSpec = field_spec(
+    "lightning_threat_2", "Lightning threat LTG2", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat2)), &[],
+);
+const FIELD_LIGHTNINGTHREAT3: GribFieldSpec = field_spec(
+    "lightning_threat_3", "Lightning threat LTG3", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LightningThreat3)), &[],
+);
+const FIELD_PR92FLASHRATE: GribFieldSpec = field_spec(
+    "pr92_flash_rate", "PR92 maximum-updraft flash rate", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::Pr92FlashRate)), &[],
+);
+
+/// The title the four cloud-cover products take when their plane is a yes/no mask of cloud water or ice, not a
+/// fraction (stored in [`CLOUD_YES_NO_UNITS`]; rustwx-products `plot_design::cloud_plane_is_yes_no`): a run that
+/// wrote no cloud fraction.
+pub const CLOUD_YES_NO_TITLE: &str = "Cloud (cloud water or ice: yes/no)";
+
+/// The two classes of a yes/no cloud map, in words, in code order (0 clear, 1 cloud): the legend's labels.
+pub const CLOUD_YES_NO_LEGEND: [&str; 2] = ["clear", "cloud"];
+
+/// What every yes/no cloud title carries, so a title can be told for one.
+pub const CLOUD_YES_NO_MARK: &str = "(cloud water or ice: yes/no)";
+
+/// The units the import stores the four cloud-cover planes in when the frame carries no cloud fraction (no CLDFRA, no
+/// CLDFRA_BL) and each plane is cloud water or ice present, 100, or not, 0 (rw-wrfbatch `push_level_cloud_cover`). A
+/// fraction plane is stored in "%". This, not the plane's values, is what makes a cloud map yes/no
+/// (rustwx-products `plot_design::cloud_plane_is_yes_no`): the import knows what the frame carried, and it is the same
+/// for every hour and every view of a run, so every hour and view of a run get one style.
+pub const CLOUD_YES_NO_UNITS: &str = "yes/no (100 cloud water or ice, 0 none)";
+
+/// The yes/no title of each of the four cloud-cover products: one name a layer, so the four stay apart in a list.
+pub fn cloud_yes_no_title(slug: &str) -> &'static str {
+    match slug {
+        "low_cloud_cover" => "Low cloud (cloud water or ice: yes/no)",
+        "middle_cloud_cover" => "Middle cloud (cloud water or ice: yes/no)",
+        "high_cloud_cover" => "High cloud (cloud water or ice: yes/no)",
+        _ => CLOUD_YES_NO_TITLE,
+    }
+}
+
+/// The note those maps carry instead of [`recipe_note`]'s.
+pub const CLOUD_YES_NO_NOTE: &str = "This run wrote no cloud fraction: cells with cloud water or ice (low below 2 km above the ground, middle 2-6 km, high above; total any). Add --history-field cldfrac_bl --history-field cldfrac for fractions.";
+
+/// One line a map of the product says about what its values are, beside its legend (the tile manifest's product row
+/// `note`), for products whose source changes with what a run writes.
+pub fn recipe_note(slug: &str) -> Option<&'static str> {
+    match slug {
+        // The globe chart rows (27 Nov 2026): what each draws, in one line under its legend. The numbers are the
+        // rows' own (rustwx_products::plot_design::SMOOTH_FILL_ROWS and ROW_CONTOURS).
+        "mslp_10m_wind_speed" => Some(
+            "Experimental. 10 m wind speed shaded from 0 kt. Isobars every 4 hPa from sea-level pressure smoothed over 15 km (more over high ground), not drawn where the ground is above 2,500 m.",
+        ),
+        "2m_temperature_mslp_isobars" => Some(
+            "Experimental. Isobars every 4 hPa from sea-level pressure smoothed over 15 km (more over high ground), not drawn where the ground is above 2,500 m.",
+        ),
+        "500mb_height_wind_speed" => Some(
+            "Experimental. Wind speed shaded from 0 kt. Heights every 6 dam, labelled every 12 dam, smoothed over 15 km.",
+        ),
+        "300mb_height_wind_speed" | "250mb_height_wind_speed" => Some(
+            "Experimental. Wind speed shaded from 0 kt. Heights every 12 dam, smoothed over 15 km.",
+        ),
+        "500mb_cyclonic_vorticity_height_winds" => Some(
+            "Experimental. Absolute vorticity, its sign reversed south of the equator so cyclonic spin is positive in both hemispheres (it steps on the equator). Heights every 6 dam.",
+        ),
+        "cloud_cover" | "low_cloud_cover" | "middle_cloud_cover" | "high_cloud_cover" => Some(
+            "Cloud fraction on the model's levels: the model's own where the run writes it, else diagnosed from humidity and cloud water and ice (Xu and Randall 1996). Low below 2 km above the ground, middle 2-6 km, high above; total by maximum-random overlap of the three.",
+        ),
+        _ => None,
+    }
+}
+
+// The model's own CAPE and CIN (MPAS-A's diagnostics, `cape` and `cin`) and
+// top-of-atmosphere outgoing longwave: the planes a hex or MPAS frame carries
+// as itself (rw-wrfbatch `push_model_own_planes`). Before these rows they were
+// drawable only as generic `var:` maps, which the globe does not tile.
+const FIELD_MODEL_CAPE: GribFieldSpec = field_spec(
+    "model_cape", "Model CAPE (the model's own diagnostic)", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::ModelCape)), &[],
+);
+const FIELD_MODEL_CIN: GribFieldSpec = field_spec(
+    "model_cin", "Model CIN (the model's own diagnostic)", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::ModelCin)), &[],
+);
+const FIELD_OLR: GribFieldSpec = field_spec(
+    "outgoing_longwave_radiation", "Outgoing Longwave Radiation", ProductFamily::Native,
+    GribLevelKind::NominalTop, None,
+    Some(FieldSelector::nominal_top(CanonicalField::OutgoingLongwaveRadiationFlux)), &[],
+);
+// The model's own grid-scale snow accumulation since the run began (SNOWNC, MPAS `snownc`), liquid equivalent in
+// mm, one frame's own value: the globe's `nc` (its old hand-drawn lane drew the same quantity as a generic plane).
+const FIELD_GRID_SCALE_SNOW: GribFieldSpec = field_spec(
+    "grid_scale_snow_accumulation", "Grid-scale snow accumulation, run total (liquid equivalent)",
+    ProductFamily::Surface, GribLevelKind::Surface, None,
+    Some(FieldSelector::surface(CanonicalField::GridScaleSnowAccumulation)), &[],
+);
+
 const PLOT_RECIPES: &[PlotRecipe] = &[
+    PlotRecipe {
+        slug: "nc", title: "Grid-scale snow accumulation, run total (liquid equivalent)",
+        filled: FIELD_GRID_SCALE_SNOW, contours: None, barbs_u: None, barbs_v: None,
+        style: RenderStyle::WeatherSnowfall,
+    },
+    PlotRecipe {
+        slug: "cape", title: "Model CAPE (the model's own diagnostic)", filled: FIELD_MODEL_CAPE,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherCape,
+    },
+    PlotRecipe {
+        slug: "cin", title: "Model CIN (the model's own diagnostic)", filled: FIELD_MODEL_CIN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherCin,
+    },
+    PlotRecipe {
+        slug: "olr", title: "Outgoing Longwave Radiation", filled: FIELD_OLR,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherOlr,
+    },
+    PlotRecipe {
+        slug: "wbgt_2m", title: "Outdoor WBGT, radiation balance", filled: FIELD_WBGT,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherWbgt,
+    },
+    PlotRecipe {
+        slug: "hot_dry_windy", title: "Hot Dry Windy, instantaneous", filled: FIELD_HOTDRYWINDY,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHdw,
+    },
+    PlotRecipe {
+        slug: "haines_low", title: "Haines index, low elevation", filled: FIELD_HAINESLOW,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHaines,
+    },
+    PlotRecipe {
+        slug: "haines_mid", title: "Haines index, middle elevation", filled: FIELD_HAINESMID,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHaines,
+    },
+    PlotRecipe {
+        slug: "haines_high", title: "Haines index, high elevation", filled: FIELD_HAINESHIGH,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHaines,
+    },
+    PlotRecipe {
+        slug: "lightning_threat_1", title: "Lightning threat LTG1", filled: FIELD_LIGHTNINGTHREAT1,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
+    },
+    PlotRecipe {
+        slug: "lightning_threat_2", title: "Lightning threat LTG2", filled: FIELD_LIGHTNINGTHREAT2,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
+    },
+    PlotRecipe {
+        slug: "lightning_threat_3", title: "Lightning threat LTG3", filled: FIELD_LIGHTNINGTHREAT3,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherLightningThreat,
+    },
+    PlotRecipe {
+        slug: "pr92_flash_rate", title: "PR92 maximum-updraft flash rate", filled: FIELD_PR92FLASHRATE,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherFlashRate,
+    },
+
+    PlotRecipe { slug: "850mb_specific_humidity", title: "850 hPa Specific Humidity", filled: FIELD_850_Q,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSpecificHumidity },
+    PlotRecipe { slug: "500mb_omega", title: "500 hPa Omega (negative is ascent)", filled: FIELD_500_OMEGA,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherOmega },
+    PlotRecipe { slug: "100m_wind_speed", title: "100 m AGL Wind Speed", filled: FIELD_100_WIND,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherWinds },
     PlotRecipe {
         slug: "smoke_near_surface", title: "Near-Surface Smoke", filled: FIELD_SMOKE_MASS_DENSITY_8M,
         contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::AirQualityPm25,
@@ -4066,6 +4550,15 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         contours: Some(FIELD_700_HEIGHT),
         barbs_u: Some(FIELD_700_U),
         barbs_v: Some(FIELD_700_V),
+        style: RenderStyle::WeatherTemperature,
+    },
+    PlotRecipe {
+        slug: "600mb_temperature_height_winds",
+        title: "600mb Temperature / Height / Winds",
+        filled: FIELD_600_TEMP,
+        contours: Some(FIELD_600_HEIGHT),
+        barbs_u: Some(FIELD_600_U),
+        barbs_v: Some(FIELD_600_V),
         style: RenderStyle::WeatherTemperature,
     },
     PlotRecipe {
@@ -5608,6 +6101,82 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         barbs_v: Some(FIELD_10M_V),
         style: RenderStyle::WeatherWinds,
     },
+    // Signed wind components (kt) on the green/red diverging scale, with
+    // the full wind as barbs: the shear and turning a forecaster reads for
+    // rotating storms.  Earth-relative: the WRF import stores
+    // uvmet/uvmet10 (rotated) under these selectors, never grid ua/va.
+    PlotRecipe {
+        slug: "10m_u_wind",
+        title: "10m AGL U Wind Component",
+        filled: FIELD_10M_U,
+        contours: None,
+        barbs_u: Some(FIELD_10M_U),
+        barbs_v: Some(FIELD_10M_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "10m_v_wind",
+        title: "10m AGL V Wind Component",
+        filled: FIELD_10M_V,
+        contours: None,
+        barbs_u: Some(FIELD_10M_U),
+        barbs_v: Some(FIELD_10M_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "850mb_u_wind",
+        title: "850mb U Wind Component",
+        filled: FIELD_850_U,
+        contours: None,
+        barbs_u: Some(FIELD_850_U),
+        barbs_v: Some(FIELD_850_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "850mb_v_wind",
+        title: "850mb V Wind Component",
+        filled: FIELD_850_V,
+        contours: None,
+        barbs_u: Some(FIELD_850_U),
+        barbs_v: Some(FIELD_850_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "700mb_u_wind",
+        title: "700mb U Wind Component",
+        filled: FIELD_700_U,
+        contours: None,
+        barbs_u: Some(FIELD_700_U),
+        barbs_v: Some(FIELD_700_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "700mb_v_wind",
+        title: "700mb V Wind Component",
+        filled: FIELD_700_V,
+        contours: None,
+        barbs_u: Some(FIELD_700_U),
+        barbs_v: Some(FIELD_700_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "500mb_u_wind",
+        title: "500mb U Wind Component",
+        filled: FIELD_500_U,
+        contours: None,
+        barbs_u: Some(FIELD_500_U),
+        barbs_v: Some(FIELD_500_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
+    PlotRecipe {
+        slug: "500mb_v_wind",
+        title: "500mb V Wind Component",
+        filled: FIELD_500_V,
+        contours: None,
+        barbs_u: Some(FIELD_500_U),
+        barbs_v: Some(FIELD_500_V),
+        style: RenderStyle::WeatherWindComponent,
+    },
     PlotRecipe {
         slug: "10m_wind_gusts",
         title: "10m AGL Wind Gusts",
@@ -5616,6 +6185,27 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         barbs_u: None,
         barbs_v: None,
         style: RenderStyle::WeatherWindGust,
+    },
+    PlotRecipe {
+        slug: "ivt_column", title: "Integrated Vapor Transport (model column)", filled: FIELD_IVT,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherIvt,
+    },
+    PlotRecipe {
+        slug: "ivt_column_eastward", title: "Eastward Integrated Vapor Transport (model column)", filled: FIELD_IVT_U,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh,
+    },
+    PlotRecipe {
+        slug: "ivt_column_northward", title: "Northward Integrated Vapor Transport (model column)", filled: FIELD_IVT_V,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh,
+    },
+    PlotRecipe {
+        slug: "ivt_vectors", title: "Integrated Vapor Transport / Direction (model column)", filled: FIELD_IVT,
+        contours: None, barbs_u: Some(FIELD_IVT_U), barbs_v: Some(FIELD_IVT_V), style: RenderStyle::WeatherIvt,
+    },
+    PlotRecipe {
+        slug: "925mb_height_winds", title: "925mb Height / Winds", filled: FIELD_925_HEIGHT,
+        contours: Some(FIELD_925_HEIGHT), barbs_u: Some(FIELD_925_U), barbs_v: Some(FIELD_925_V),
+        style: RenderStyle::WeatherHeight,
     },
     PlotRecipe {
         slug: "precipitable_water",
@@ -5708,6 +6298,15 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherCloudCover,
     },
     PlotRecipe {
+        slug: "fog_flag",
+        title: "Low Visibility (< 1000 m)",
+        filled: FIELD_FOG_FLAG,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherCategorical,
+    },
+    PlotRecipe {
         slug: "visibility",
         title: "Visibility",
         filled: FIELD_VISIBILITY,
@@ -5756,6 +6355,11 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherIsothermHeight,
     },
     PlotRecipe {
+        slug: "ice_water_path", title: "Ice Water Path", filled: FIELD_ICE_WATER_PATH,
+        contours: None, barbs_u: None, barbs_v: None,
+        style: RenderStyle::WeatherSupercooledWaterPath,
+    },
+    PlotRecipe {
         slug: "supercooled_water_path",
         title: "Supercooled Liquid Water Path",
         filled: FIELD_SUPERCOOLED_WATER_PATH,
@@ -5781,6 +6385,15 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         barbs_u: None,
         barbs_v: None,
         style: RenderStyle::WeatherSupercooledWaterPath,
+    },
+    PlotRecipe {
+        slug: "cloud_fraction_column_max",
+        title: "Radiation Cloud Fraction, Column Maximum",
+        filled: FIELD_CLOUD_FRACTION_COLUMN_MAX,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherCloudCover,
     },
     PlotRecipe {
         slug: "cloud_water_column_max",
@@ -5824,7 +6437,7 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherSnowfall,
     },
     PlotRecipe {
-        slug: "snow_10to1_window", title: "10:1 snowfall, window total",
+        slug: "snow_10to1_window", title: "10:1 snowfall (snow and sleet), window total",
         filled: FIELD_SNOW_10TO1, contours: None, barbs_u: None, barbs_v: None,
         style: RenderStyle::WeatherSnowfall,
     },
@@ -5832,6 +6445,56 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         slug: "snow_kuchera_window", title: "Kuchera snowfall, window total",
         filled: FIELD_SNOW_KUCHERA, contours: None, barbs_u: None, barbs_v: None,
         style: RenderStyle::WeatherSnowfall,
+    },
+    PlotRecipe {
+        slug: "snow_nbm_window", title: "NBM-ratio snowfall, window total",
+        filled: FIELD_SNOW_NBM_RATIO, contours: None, barbs_u: None, barbs_v: None,
+        style: RenderStyle::WeatherSnowfall,
+    },
+    PlotRecipe { slug: "snowfall_liquid_equivalent", title: "Snowfall liquid equivalent, window total", filled: FIELD_SNOWFALL_LIQUID_EQUIVALENT, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherQpf },
+    // The ensemble's titles (rw-wrfbatch ensemble_products field_title) and colours: snowfall on the snowfall ladder,
+    // snow and rain liquid on the precipitation ladder, sleet and freezing rain liquid on the ice ladder (0.01-2 in).
+    PlotRecipe { slug: "snowfall_10to1_24h", title: "24 h snowfall, 10:1 (snow and sleet)", filled: FIELD_SNOW_10TO1_24H, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowfall },
+    PlotRecipe { slug: "snowfall_kuchera_24h", title: "24 h snowfall, Kuchera ratio", filled: FIELD_SNOW_KUCHERA_24H, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowfall },
+    PlotRecipe { slug: "snowfall_explicit_24h", title: "24 h snowfall, model snow (land model density)", filled: FIELD_SNOW_MODEL_24H, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowfall },
+    PlotRecipe { slug: "snowfall_nbm_24h", title: "24 h snowfall, NBM snow ratio", filled: FIELD_SNOW_NBM_24H, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowfall },
+    PlotRecipe { slug: "snow_liquid_accumulation", title: "Snow since the start (liquid)", filled: FIELD_SNOW_LIQUID_ACCUMULATION, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherQpf },
+    PlotRecipe { slug: "ice_pellets_accumulation", title: "Sleet since the start (liquid)", filled: FIELD_ICE_PELLETS_ACCUMULATION, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherIceLiquid },
+    PlotRecipe { slug: "freezing_rain_accumulation", title: "Freezing rain since the start (liquid)", filled: FIELD_FREEZING_RAIN_ACCUMULATION, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherIceLiquid },
+    PlotRecipe { slug: "rain_accumulation", title: "Rain since the start (not freezing)", filled: FIELD_RAIN_ACCUMULATION, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherQpf },
+    PlotRecipe { slug: "snow_depth_total", title: "LSM snow depth", filled: FIELD_SNOW_DEPTH_TOTAL, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowfall },
+    PlotRecipe { slug: "snow_depth_change", title: "LSM snow depth change", filled: FIELD_SNOW_DEPTH_CHANGE, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherSnowDepthChange },
+    PlotRecipe {
+        slug: "hail_max_surface", title: "PSD maximum hail diameter at lowest model level", filled: FIELD_HAILMAXSURFACE,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_column", title: "PSD maximum hail diameter over column", filled: FIELD_HAILMAXCOLUMN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_surface_run", title: "Run maximum PSD surface hail diameter", filled: FIELD_HAILMAXSURFACERUN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_column_run", title: "Run maximum PSD column hail diameter", filled: FIELD_HAILMAXCOLUMNRUN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_hailcast", title: "HAILCAST maximum surviving ice diameter", filled: FIELD_HAILCASTMAX,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_hailcast_mean", title: "HAILCAST mean surviving ice diameter", filled: FIELD_HAILCASTMEAN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_hailcast_std", title: "HAILCAST diameter standard deviation", filled: FIELD_HAILCASTSTD,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
+    },
+    PlotRecipe {
+        slug: "hail_max_hailcast_run", title: "Run maximum HAILCAST diameter", filled: FIELD_HAILCASTRUN,
+        contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherHail,
     },
     PlotRecipe {
         slug: "graupel_column_max",
@@ -6095,6 +6758,24 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherVorticity,
     },
     PlotRecipe {
+        slug: "1km_vertical_velocity",
+        title: "1 km AGL Vertical Velocity (upward positive)",
+        filled: FIELD_1KM_VERTICAL_VELOCITY,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherVerticalVelocity,
+    },
+    PlotRecipe {
+        slug: "3km_vertical_velocity",
+        title: "3 km AGL Vertical Velocity (upward positive)",
+        filled: FIELD_3KM_VERTICAL_VELOCITY,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherVerticalVelocity,
+    },
+    PlotRecipe {
         slug: "1km_reflectivity",
         title: "1km AGL Reflectivity",
         filled: FIELD_1KM_REFLECTIVITY,
@@ -6131,6 +6812,96 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherUh,
     },
     PlotRecipe {
+        slug: "uh_0to1km",
+        title: "Updraft Helicity 0-1 km",
+        filled: FIELD_UH_0TO1KM,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "uh_0to2km",
+        title: "Updraft Helicity 0-2 km",
+        filled: FIELD_UH_0TO2KM,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "uh_0to3km",
+        title: "Updraft Helicity 0-3 km",
+        filled: FIELD_UH_0TO3KM,
+        contours: None,
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherUh,
+    },
+    PlotRecipe {
+        slug: "composite_reflectivity_uh0to1km",
+        title: "Composite Reflectivity / UH 0-1 km",
+        filled: FIELD_COMPOSITE_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO1KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherReflectivity,
+    },
+    PlotRecipe {
+        slug: "composite_reflectivity_uh0to2km",
+        title: "Composite Reflectivity / UH 0-2 km",
+        filled: FIELD_COMPOSITE_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO2KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherReflectivity,
+    },
+    PlotRecipe {
+        slug: "composite_reflectivity_uh0to3km",
+        title: "Composite Reflectivity / UH 0-3 km",
+        filled: FIELD_COMPOSITE_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO3KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherReflectivity,
+    },
+    PlotRecipe {
+        slug: "1km_reflectivity_uh2to5km",
+        title: "1km AGL Reflectivity / UH 2-5 km",
+        filled: FIELD_1KM_REFLECTIVITY,
+        contours: Some(FIELD_UH),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherRadarReflectivity,
+    },
+    PlotRecipe {
+        slug: "1km_reflectivity_uh0to1km",
+        title: "1km AGL Reflectivity / UH 0-1 km",
+        filled: FIELD_1KM_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO1KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherRadarReflectivity,
+    },
+    PlotRecipe {
+        slug: "1km_reflectivity_uh0to2km",
+        title: "1km AGL Reflectivity / UH 0-2 km",
+        filled: FIELD_1KM_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO2KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherRadarReflectivity,
+    },
+    PlotRecipe {
+        slug: "1km_reflectivity_uh0to3km",
+        title: "1km AGL Reflectivity / UH 0-3 km",
+        filled: FIELD_1KM_REFLECTIVITY,
+        contours: Some(FIELD_UH_0TO3KM),
+        barbs_u: None,
+        barbs_v: None,
+        style: RenderStyle::WeatherRadarReflectivity,
+    },
+    PlotRecipe {
         slug: "smoke_pm25_native",
         title: "PM2.5 Smoke",
         filled: FIELD_SMOKE_MASS_DENSITY_8M,
@@ -6148,6 +6919,81 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         barbs_v: None,
         style: RenderStyle::WeatherTemperature,
     },
+    PlotRecipe { slug: "ivt", title: "IVT 1000-300 hPa and Transport Direction", filled: FIELD_IVTMAGNITUDE, contours: Some(FIELD_IVTMAGNITUDE), barbs_u: Some(FIELD_IVTEASTWARD), barbs_v: Some(FIELD_IVTNORTHWARD), style: RenderStyle::WeatherRh },
+
+    PlotRecipe { slug: "ar_outline", title: "AR Threshold: IVT >= 250 kg m-1 s-1", filled: FIELD_IVTMAGNITUDE, contours: Some(FIELD_IVTMAGNITUDE), barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+
+    PlotRecipe { slug: "iwv", title: "Integrated Water Vapour Surface to Model Top", filled: FIELD_INTEGRATEDWATERVAPOUR, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+
+    PlotRecipe { slug: "freezing_level", title: "Lowest 0 C Isotherm Height MSL", filled: FIELD_ISOTHERM_HEIGHT_0C, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+
+    PlotRecipe { slug: "ivt_full_column", title: "Water Vapour Flux Surface to Model Top", filled: FIELD_FULLCOLUMNIVTMAGNITUDE, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+    PlotRecipe { slug: "ivt_eastward_1000_300", title: "Eastward IVT 1000-300 hPa", filled: FIELD_IVTEASTWARD, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+    PlotRecipe { slug: "ivt_northward_1000_300", title: "Northward IVT 1000-300 hPa", filled: FIELD_IVTNORTHWARD, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+    PlotRecipe { slug: "ivt_eastward_full_column", title: "Eastward Water Vapour Flux Surface to Model Top", filled: FIELD_FULLCOLUMNIVTEASTWARD, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+    PlotRecipe { slug: "ivt_northward_full_column", title: "Northward Water Vapour Flux Surface to Model Top", filled: FIELD_FULLCOLUMNIVTNORTHWARD, contours: None, barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRh },
+
+    // Globe chart rows (27 Nov 2026): the same analyses as `mslp_10m_winds`, `NNNmb_height_winds`,
+    // `500mb_absolute_vorticity_height_winds` and `2m_temperature_10m_winds`, filled on one smooth ladder from a
+    // fixed start with no clear band (rustwx_products::plot_design::SMOOTH_FILL_ROWS holds their ladders and what each
+    // fill draws), contoured on their own levels from a smoothed field (plot_design::ROW_CONTOURS). Drawn only when
+    // named (plot_design::NAMED_ONLY_ROWS). Appended after every older row so a stored plane's style lookup by
+    // selector still finds the older row first.
+    PlotRecipe {
+        slug: "mslp_10m_wind_speed",
+        title: "MSLP Isobars / 10m Wind Speed",
+        filled: FIELD_MSLP,
+        contours: Some(FIELD_MSLP),
+        barbs_u: Some(FIELD_10M_U),
+        barbs_v: Some(FIELD_10M_V),
+        style: RenderStyle::WeatherWinds,
+    },
+    PlotRecipe {
+        slug: "500mb_height_wind_speed",
+        title: "500mb Heights / Wind Speed",
+        filled: FIELD_500_HEIGHT,
+        contours: Some(FIELD_500_HEIGHT),
+        barbs_u: Some(FIELD_500_U),
+        barbs_v: Some(FIELD_500_V),
+        style: RenderStyle::WeatherHeight,
+    },
+    PlotRecipe {
+        slug: "300mb_height_wind_speed",
+        title: "300mb Heights / Wind Speed",
+        filled: FIELD_300_HEIGHT,
+        contours: Some(FIELD_300_HEIGHT),
+        barbs_u: Some(FIELD_300_U),
+        barbs_v: Some(FIELD_300_V),
+        style: RenderStyle::WeatherHeight,
+    },
+    PlotRecipe {
+        slug: "250mb_height_wind_speed",
+        title: "250mb Heights / Wind Speed",
+        filled: FIELD_250_HEIGHT,
+        contours: Some(FIELD_250_HEIGHT),
+        barbs_u: Some(FIELD_250_U),
+        barbs_v: Some(FIELD_250_V),
+        style: RenderStyle::WeatherHeight,
+    },
+    PlotRecipe {
+        slug: "500mb_cyclonic_vorticity_height_winds",
+        title: "500mb Abs. Vorticity (Cyclonic +)",
+        filled: FIELD_500_ABSOLUTE_VORTICITY,
+        contours: Some(FIELD_500_HEIGHT),
+        barbs_u: Some(FIELD_500_U),
+        barbs_v: Some(FIELD_500_V),
+        style: RenderStyle::WeatherVorticity,
+    },
+    PlotRecipe {
+        slug: "2m_temperature_mslp_isobars",
+        title: "2m Temperature / MSLP Isobars",
+        filled: FIELD_2M_TEMP,
+        contours: Some(FIELD_MSLP),
+        barbs_u: Some(FIELD_10M_U),
+        barbs_v: Some(FIELD_10M_V),
+        style: RenderStyle::WeatherTemperature,
+    },
+
 ];
 
 pub fn built_in_models() -> &'static [ModelSummary] {
@@ -6344,6 +7190,13 @@ pub fn selector_supported_for_model(selector: FieldSelector, model: ModelId) -> 
             | CanonicalField::VWind,
             VerticalSelector::IsobaricHpa(level_hpa),
         ) if is_supported_upper_air_level(level_hpa) => true,
+        (
+            CanonicalField::GeopotentialHeight
+            | CanonicalField::Temperature
+            | CanonicalField::UWind
+            | CanonicalField::VWind,
+            VerticalSelector::IsobaricHpa(600),
+        ) => model_files_carry_600_hpa(model),
         (CanonicalField::Dewpoint, VerticalSelector::IsobaricHpa(level_hpa))
             if matches!(level_hpa, 700 | 850) =>
         {
@@ -6404,6 +7257,7 @@ pub fn selector_supported_for_model(selector: FieldSelector, model: ModelId) -> 
             VerticalSelector::Surface,
         ) => true,
         (CanonicalField::Visibility, VerticalSelector::Surface) => true,
+        (CanonicalField::FogFlag, VerticalSelector::Surface) => matches!(model,ModelId::WrfGdex),
         // Surface geopotential height is orography.  Every NWP source in
         // the catalog carries it (it is the model's own terrain), and the
         // store lane resolves it from the WRF import's `orography` plane.
@@ -6487,7 +7341,8 @@ pub fn selector_supported_for_model(selector: FieldSelector, model: ModelId) -> 
             VerticalSelector::EntireAtmosphere | VerticalSelector::HeightAboveGroundLayerMeters { .. },
         ) => matches!(model, ModelId::WrfGdex),
         (
-            CanonicalField::CloudWaterMixingRatio
+            CanonicalField::TotalCloudCover
+            | CanonicalField::CloudWaterMixingRatio
             | CanonicalField::RainWaterMixingRatio
             | CanonicalField::CloudIceMixingRatio
             | CanonicalField::SnowMixingRatio
@@ -6758,22 +7613,6 @@ pub fn latest_available_run_at_forecast_hour(
     )
 }
 
-pub fn latest_available_run_for_products(
-    model: ModelId,
-    source: Option<SourceId>,
-    date_yyyymmdd: &str,
-    products: &[&str],
-) -> Result<LatestRun, ModelError> {
-    let agent = build_agent();
-    latest_available_run_for_products_with_probe(
-        model,
-        source,
-        date_yyyymmdd,
-        products,
-        |resolved| availability_probe_ok(&agent, resolved),
-    )
-}
-
 pub fn latest_available_run_for_products_at_forecast_hour(
     model: ModelId,
     source: Option<SourceId>,
@@ -6811,6 +7650,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn latest_available_run_for_products_with_probe<F>(
     model: ModelId,
     source: Option<SourceId>,
@@ -7009,11 +7849,17 @@ fn should_use_range_probe(source: SourceId) -> bool {
     matches!(source, SourceId::Nomads)
 }
 
+/// Probes retry a 429/5xx (a rate-limited host is not a missing run) but
+/// not a transport failure: a dead host should answer "unavailable" fast.
+fn probe_policy() -> rw_http::Policy {
+    rw_http::Policy { max_transport_attempts: 1, ..rw_http::Policy::from_env() }
+}
+
 fn head_ok(agent: &ureq::Agent, url: &str) -> bool {
     let response = if url.contains("nomads.ncep.noaa.gov") {
-        agent.get(url).header("Range", "bytes=0-0").call()
+        rw_http::send_with(agent, rw_http::Method::Get, url, &[("Range", "bytes=0-0")], &probe_policy())
     } else {
-        agent.head(url).call()
+        rw_http::send_with(agent, rw_http::Method::Head, url, &[], &probe_policy())
     };
     match response {
         Ok(_) => true,
@@ -7023,7 +7869,7 @@ fn head_ok(agent: &ureq::Agent, url: &str) -> bool {
 }
 
 fn range_probe_ok(agent: &ureq::Agent, url: &str) -> bool {
-    match agent.get(url).header("Range", "bytes=0-0").call() {
+    match rw_http::send_with(agent, rw_http::Method::Get, url, &[("Range", "bytes=0-0")], &probe_policy()) {
         Ok(_) => true,
         Err(ureq::Error::StatusCode(code)) if code == 403 || code == 404 => false,
         Err(_) => false,
@@ -7031,6 +7877,9 @@ fn range_probe_ok(agent: &ureq::Agent, url: &str) -> bool {
 }
 
 fn build_grib_url(source: SourceId, request: &ModelRunRequest) -> Result<String, ModelError> {
+    if let Some(result) = archives::object_url(source, request) {
+        return result;
+    }
     Ok(match request.model {
         ModelId::Hrrr => build_hrrr_url(source, request),
         ModelId::HrrrAk => build_hrrr_ak_url(source, request),
@@ -7479,17 +8328,6 @@ fn build_ecmwf_url(source: SourceId, request: &ModelRunRequest) -> Result<String
         request.forecast_hour,
         stream
     ))
-}
-
-fn ecmwf_open_data_forecast_hour_supported(cycle_hour_utc: u8, forecast_hour: u16) -> bool {
-    match cycle_hour_utc {
-        0 | 12 => {
-            (forecast_hour <= 144 && forecast_hour % 3 == 0)
-                || (forecast_hour > 144 && forecast_hour <= 360 && forecast_hour % 6 == 0)
-        }
-        6 | 18 => forecast_hour <= 144 && forecast_hour % 3 == 0,
-        _ => false,
-    }
 }
 
 fn build_aifs_url(source: SourceId, request: &ModelRunRequest) -> Result<String, ModelError> {
@@ -8763,9 +9601,7 @@ fn model_specific_surface_field_gap(field: &GribFieldSpec, model: ModelId) -> Op
         (_, "wind_chill_2m_agl") => Some(
             "2m Wind Chill is surface-derived rather than native; the direct/native recipe registry does not yet wire the required T2/U10/V10 dependency bundle into one renderable product".to_string(),
         ),
-        (ModelId::WrfGdex, "visibility_surface") => Some(
-            "Visibility is not part of the current WRF/GDEX one-off path; no verified wrfout visibility field is wired yet".to_string(),
-        ),
+
         (ModelId::Aifs, "wind_gust_10m_agl" | "visibility_surface") => Some(format!(
             "{} is not present in the current Earth2Archive AIFS NetCDF schema",
             field.label
@@ -8803,8 +9639,30 @@ fn model_specific_surface_field_gap(field: &GribFieldSpec, model: ModelId) -> Op
 // NOTE: rustwx-io has a same-named fn with intentionally wider semantics
 // (every 25 hPa from 100 to 1000): that one is what extraction can admit;
 // this one is what recipe validation/UI exposes.
+/// The models whose wired files carry the 600 hPa temperature, height and wind (25 hPa pressure files, GFS and GDAS
+/// 0.25-degree pgrb2, ECMWF open data's pressure levels) and local WRF output, whose volumes are interpolated on a
+/// 25 hPa ladder. The rest (GEFS pgrb2a, SREF, the AI and ensemble products) do not, or are not verified, and stay
+/// blocked by name.
+fn model_files_carry_600_hpa(model: ModelId) -> bool {
+    matches!(
+        model,
+        ModelId::Hrrr
+            | ModelId::HrrrAk
+            | ModelId::Gfs
+            | ModelId::Gdas
+            | ModelId::Rap
+            | ModelId::Nam
+            | ModelId::RrfsA
+            | ModelId::Rrfs
+            | ModelId::RrfsPublic
+            | ModelId::RrfsFireWx
+            | ModelId::EcmwfOpenData
+            | ModelId::WrfGdex
+    )
+}
+
 fn is_supported_upper_air_level(level_hpa: u16) -> bool {
-    matches!(level_hpa, 200 | 250 | 300 | 500 | 700 | 850)
+    matches!(level_hpa, 200 | 250 | 300 | 500 | 700 | 850 | 925)
 }
 
 fn unsupported_selector_reason(selector: FieldSelector, model: ModelId) -> String {
@@ -8840,6 +9698,10 @@ fn summarize_plot_recipe_blockers(blockers: &[PlotRecipeBlocker]) -> String {
 // Model-identity-free by construction: a recipe's field set is a fact
 // about the recipe, not about any source model (gpuwm vendor divergence
 // dropped the unused ModelId parameter to make that explicit).
+/// The rows that read the model terrain besides their own fields: their isobars are smoothed more over high ground
+/// and not drawn over the high plateaus (rustwx_products::plot_design::ROW_CONTOURS).
+pub const RECIPES_READING_TERRAIN: &[&str] = &["mslp_10m_wind_speed", "2m_temperature_mslp_isobars"];
+
 fn collect_recipe_fields(recipe: &'static PlotRecipe) -> Vec<&'static GribFieldSpec> {
     let mut fields = match recipe.slug {
         "cloud_cover_levels" => vec![
@@ -8857,6 +9719,10 @@ fn collect_recipe_fields(recipe: &'static PlotRecipe) -> Vec<&'static GribFieldS
     };
     if let Some(contours) = &recipe.contours {
         fields.push(contours);
+    }
+    // A row whose isobars read the ground (rustwx_products::plot_design::ROW_CONTOURS' high ground).
+    if RECIPES_READING_TERRAIN.contains(&recipe.slug) {
+        fields.push(&FIELD_TERRAIN_HEIGHT);
     }
     if let Some(barbs_u) = &recipe.barbs_u {
         fields.push(barbs_u);

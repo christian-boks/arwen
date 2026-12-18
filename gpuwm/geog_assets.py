@@ -1,7 +1,7 @@
 """``gpuwm fetch-geog``: download and stage the WPS_GEOG static tree.
 
-The WRF static builder opens nine fixed WPS_GEOG dataset directories
-(:data:`gpuwm.domain_wizard.GEOG_DATASETS`); until this command existed,
+The WRF static builder opens nine WPS_GEOG dataset directories by
+default (:data:`gpuwm.domain_wizard.GEOG_DATASETS`); until this command existed,
 staging them was entirely manual.  ``fetch-geog`` downloads the dataset
 tarballs, verifies every byte, extracts them into the standard layout,
 and validates each dataset the same way ``gpuwm doctor`` does (the
@@ -18,11 +18,23 @@ WHICH DOOR needs a pin is a column of that table too
 (:data:`GEOG_CONSUMERS`, and each pin's ``required_by``), not a branch
 in the code that reads it.  ``wrf`` is the WRF static builder's nine;
 ``mesh`` is what ``gpuwm mesh`` must open to write the static half of
-its pair, which is seven of those nine plus the soil archive.  Every
+its pair: six of those nine, the soil archive, and (since its default
+became MPAS-A's own static in 2.9.0) the lake-free MODIS land use and
+the USGS land use native ``init_atmosphere`` reads.  Every
 reader -- the default fetch set, ``--datasets wrf``, and each of
 ``gpuwm doctor``'s two completeness verdicts -- is that column read at
 a different scope, so adding a dataset for a future door is a row and a
 consumer name rather than a new code path.
+
+The default set carries only permissively licensed sources.  Soil categories come from the SoilGrids250m
+tiles (CC BY 4.0) in the ``soilgrids`` archive, and deep-soil temperature
+from ``soiltemp_era5_1deg``, which is not downloaded at all: it is BUILT
+into the root from ERA5 by ``rw_zarr soiltemp-climatology``
+(:data:`GEOG_PRODUCERS`).  WPS's own defaults for those two fields, the
+FAO-UNESCO soil tiles and ISLSCP-I's ``soiltemp_1deg``, and the BNU soil
+pair WPS offers beside them are pins with a
+``licence_hold``: fetched and selected by name only, with their terms
+printed whenever they are.
 
 The dust door ``chem-dust`` adds three upstream-only archives. They are
 not in the mirror or mandatory bundle and are fetched only when selected.
@@ -78,8 +90,10 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 from pathlib import Path
 import shutil
+import sys
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -128,8 +142,8 @@ def default_geog_consumers() -> tuple[str, ...]:
                  if any(a.fetch_by_default and c in a.required_by for a in GEOG_ARCHIVES))
 
 #: The line that sets up the geography a WRF-grid forecast needs: the
-#: datasets the WRF static builder opens, and not the Noah-MP soil archive
-#: only ``gpuwm mesh`` reads.  Every place that tells a person to set the
+#: datasets the WRF static builder opens and HRRR's own soil texture, and
+#: not the land-use pins only ``gpuwm mesh`` reads.  Every place that tells a person to set the
 #: tree up quotes this one line (the run door's missing-input refusal, the
 #: web page's start buttons).
 WRF_FETCH_COMMAND = f"gpuwm fetch-geog --datasets {GEOG_CONSUMER_WRF}"
@@ -184,10 +198,28 @@ class GeogArchive:
     ``gpuwm mesh`` refuses.  Scoped by consumer, each verdict reads its
     own column and both are right. ``optional_for`` names consumers that
     read a dataset only when a selected model option needs it. It does not
-    change the consumer's mandatory geography set.
+    change the consumer's mandatory geography set. ``staged_for`` names
+    consumers whose ``--datasets`` selection brings the pin along although
+    their builder opens without it, because a start that names no dataset
+    reads it. Defect: an HRRR start on a projection of its own (every
+    ``gpuwm domain --source hrrr --point``) builds on HRRR's BNU soil
+    texture, and the tree ``--datasets wrf`` staged -- the one command the
+    web page names -- was refused by ``gpuwm go`` for that pair.
 
     ``available_sources`` lists the hosts that carry these exact bytes.
     The first serves requests whose preferred host does not carry the file.
+
+    ``producer`` names a row of :data:`GEOG_PRODUCERS` for a dataset that
+    is BUILT into the root from a public source rather than downloaded as
+    a tarball (no filename, no tarball pin; ``archive_bytes`` is what the
+    build reads over the network, so the size quoted before a fetch is
+    right).  ``licence_hold`` is non-empty for a dataset whose licence
+    does not clear the public-package bar (permissive terms only on any
+    default path; WPS_GEOG soil sources that are not permissive are held
+    out of the default geog set): it is
+    then never in the default fetch and never required by a door, only
+    fetched or selected by name, and the text -- the source's own terms --
+    is printed whenever it is staged or selected.
     """
 
     dataset: str
@@ -199,6 +231,7 @@ class GeogArchive:
     in_mandatory_bundle: bool = True
     required_by: tuple[str, ...] = (GEOG_CONSUMER_WRF,)
     optional_for: tuple[str, ...] = ()
+    staged_for: tuple[str, ...] = ()
     available_sources: tuple[str, ...] = GEOG_SOURCES
     # Optional consumers must opt in without changing the default fetch bill.
     fetch_by_default: bool = True
@@ -206,7 +239,118 @@ class GeogArchive:
     download_source: str | None = None
     pin_date: str = "2026-07-29"
     pin_host: str = "www2.mmm.ucar.edu"
+    producer: str | None = None
+    licence_hold: str = ""
 
+
+#: The terms of the WPS_GEOG sources held out of the default set, quoted
+#: from the datasets' own documentation: the licence table carries the
+#: source and licence lines; a source that is not permissive is said so and
+#: held out of the default geog set.
+FAO_DSMW_HOLD = (
+    "STATSGO (USDA NRCS, public domain) inside CONUS + the FAO-UNESCO "
+    "Digital Soil Map of the World elsewhere, whose notes (Version 3.6, "
+    "Jan 2003, https://swat.tamu.edu/media/116411/notes.txt) say "
+    "\"(C) FAO/UNESCO, 1995 All rights reserved worldwide\" and \"The user "
+    "shall not reproduce for the benefit of third parties the data\" "
+    "without permission from FAO's Publications Division: NOT PERMISSIVE, "
+    "held out of the default geography; the default soil categories are "
+    "SoilGrids250m (soilgrids/texture_top, texture_bot, CC BY 4.0)")
+ISLSCP_SOILTEMP_HOLD = (
+    "1-degree annual-mean 2 m air temperature from ISLSCP-I (ECMWF "
+    "1987-88 analyses, adjusted to 1000 mb) per the Noah-MP TBOT READ_ME; "
+    "the ISLSCP-I Vol. 4 record at CEDA "
+    "(https://catalogue.ceda.ac.uk/uuid/b9c3effaab9fe9a2206b58af500f157d) "
+    "states Permitted Use \"Unstated\" and NCAR states none: licence "
+    "UNCLEAR, so not cleared and held out of the default geography; the "
+    "default deep-soil temperature is soiltemp_era5_1deg (ERA5, Licence "
+    "to Use Copernicus Products)")
+BNU_SOIL_HOLD = (
+    "16-category soil texture listed by NCAR with no source, citation or "
+    "terms; its likely origin, Beijing Normal University's Global Soil "
+    "Dataset for Earth System Modeling "
+    "(http://globalchange.bnu.edu.cn/research/soilw, Shangguan et al. 2014), "
+    "states no licence and is built partly on the FAO-UNESCO Soil Map of the "
+    "World: licence UNCLEAR, so not cleared and held out of the default "
+    "geography; the default soil categories are SoilGrids250m "
+    "(soilgrids/texture_top, texture_bot, CC BY 4.0)")
+
+
+@dataclass(frozen=True)
+class GeogProducer:
+    """A WPS_GEOG dataset built from a public source by a native command.
+
+    ``command`` is the ``rw_zarr`` subcommand, ``request`` the JSON it
+    reads (sources, reduction constants); ``licence`` and ``attribution``
+    travel into the dataset's ``PROVENANCE.json`` and the fetch manifest.
+    """
+
+    command: str
+    request: dict
+    source: str
+    licence: str
+    attribution: str
+
+
+#: Deep-soil temperature, SOILTEMP: ERA5's 1990-2019 hourly climatology
+#: (WeatherBench 2's conservative 512x256 copy on Google Cloud, keyless),
+#: averaged over every hour and day (day 366 weighted 7/30, the leap days
+#: in 1990-2019) and reduced to sea level with the 0.0065 K/m lapse rate
+#: WRF's TMN = SOILTEMP - 0.0065 * HGT undoes -- the reduction the
+#: ISLSCP-I field it replaces carries.  Same 1-degree layout as
+#: soiltemp_1deg, so every reader of that dataset reads this one.
+GEOG_PRODUCERS: dict[str, GeogProducer] = {
+    "era5-annual-t2m-sea-level": GeogProducer(
+        command="soiltemp-climatology",
+        request={
+            "schema": "arwen.geog-soiltemp-climatology.request.v1",
+            "climatology_store": (
+                "https://storage.googleapis.com/weatherbench2/datasets/"
+                "era5-hourly-climatology/"
+                "1990-2019_6h_512x256_equiangular_conservative.zarr"),
+            "temperature": "2m_temperature",
+            "temperature_units": "K",
+            "static_store": (
+                "https://storage.googleapis.com/weatherbench2/datasets/era5/"
+                "1959-2022-6h-512x256_equiangular_conservative.zarr"),
+            "geopotential": "geopotential_at_surface",
+            "land_sea_mask": "land_sea_mask",
+            "lapse_rate_k_per_m": 0.0065,
+            "gravity_m_s2": 9.80665,
+            "leap_day_weight": 7.0 / 30.0,
+            "land_fraction_min": 0.001,
+            "description": ("Annual mean 2 m air temperature reduced to sea "
+                            "level, ERA5 1990-2019 climatology (Copernicus "
+                            "Climate Change Service)"),
+        },
+        source=("ERA5 hourly climatology 1990-2019 (WeatherBench 2, Google "
+                "Cloud public bucket gs://weatherbench2)"),
+        licence=("Licence to Use Copernicus Products (https://cds.climate."
+                 "copernicus.eu/api/v2/terms/static/licence-to-use-"
+                 "copernicus-products.pdf): "
+                 "free, worldwide, commercial use allowed, attribution "
+                 "required"),
+        attribution=("Contains modified Copernicus Climate Change Service "
+                     "information 2026 (ERA5, Hersbach et al. 2020, "
+                     "doi:10.1002/qj.3803), 1990-2019 climatology as "
+                     "processed by WeatherBench 2 (Rasp et al. 2024, "
+                     "doi:10.1029/2023MS004019). Neither the European "
+                     "Commission nor ECMWF is responsible for any use of "
+                     "this information.")),
+}
+
+
+#: The directories the WRF static builder's ``default`` selection opens,
+#: relative to the geog root (gpuwm/static/build.py ``_DEFAULT_GEOG_DIRS``;
+#: a test binds the two, and their owning pins to the ``wrf`` column).
+#: Soil categories and deep-soil temperature are the permissive ones
+#: (2026-10-21): SoilGrids250m tiles inside ``soilgrids`` and the ERA5
+#: climatology fetch-geog builds.
+WRF_DEFAULT_GEOG_DIRS = (
+    "topo_gmted2010_30s", "modis_landuse_20class_30s_with_lakes",
+    "soilgrids/texture_top", "soilgrids/texture_bot", "greenfrac_fpar_modis",
+    "lai_modis_10m", "albedo_modis", "maxsnowalb_modis", "soiltemp_era5_1deg",
+)
 
 #: Both doors need this pin; only the WRF static builder does; only the
 #: mesh one does.  Spelled out here so each row's scoping reads as a
@@ -215,7 +359,7 @@ _WRF_AND_MESH = (GEOG_CONSUMER_WRF, GEOG_CONSUMER_MESH)
 _WRF_ONLY = (GEOG_CONSUMER_WRF,)
 _MESH_ONLY = (GEOG_CONSUMER_MESH,)
 
-#: The pin inventory, with opt-in consumers after the default ten.
+#: The pin inventory, with opt-in consumers after the default rows.
 #: A test binds the ``wrf``-scoped names to
 #: gpuwm.domain_wizard.GEOG_DATASETS and the ``mesh``-scoped ones to
 #: gpuwm.rustwx_static.REQUIRED_GEOG_DATASETS through the child
@@ -226,19 +370,18 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         "topo_gmted2010_30s", "topo_gmted2010_30s.tar.bz2", 182721518,
         "20e02ef61b16c8d66753db8f1ede0edc0ac74e6e1b87961cdbdc483040ff22d7",
         1884949355, required_by=_WRF_AND_MESH),
+    # The WRF static builder's land use. The mesh door's native default
+    # reads the two rows after the soil archive, but `rw_mpas_static
+    # --legacy-static` opens this one, and the static builder gpuwm-hex
+    # 0.4.0 ships refuses an archive without it ("missing 1 dataset(s) a
+    # static needs"). Scoped WRF-only in 2.9.0, `gpuwm fetch-geog
+    # --datasets mesh` -- the line hex's own refusal prints -- staged an
+    # archive every hex point mesh then refused (2.9.1, 32 MB).
     GeogArchive(
         "modis_landuse_20class_30s_with_lakes",
         "modis_landuse_20class_30s_with_lakes.tar.bz2", 32532921,
         "fe052cc1000638c32ac7191c779ad070efae458ff0751bc4aa2a716e38bec578",
         933120358, required_by=_WRF_AND_MESH),
-    GeogArchive(
-        "soiltype_top_30s", "soiltype_top_30s.tar.bz2", 1639561,
-        "6d45d93cc0d14ac4019f1a2857e56fb1fbc860f135e12d89fc0a569278242315",
-        933120270, required_by=_WRF_AND_MESH),
-    GeogArchive(
-        "soiltype_bot_30s", "soiltype_bot_30s.tar.bz2", 1919818,
-        "818febf2d141a46152f0990877e3ca15fd23a61961d978f71f5fdd0ea80bb335",
-        933120273, required_by=_WRF_ONLY),
     GeogArchive(
         "greenfrac_fpar_modis", "greenfrac_fpar_modis.tar.bz2", 990624380,
         "a31d44c7b0c3dfcbaf933b3c30b4c6e52762a3451cf4e1951d7b49f3751b4d03",
@@ -255,20 +398,27 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         "maxsnowalb_modis", "maxsnowalb_modis.tar.bz2", 4446019,
         "eca29b1707e184c942eb8f1bfdbafbb4e6650cb97c15784c293fda39e24c1371",
         52359972, required_by=_WRF_AND_MESH),
+    # The default deep-soil temperature, built at fetch time from ERA5
+    # (GEOG_PRODUCERS) in soiltemp_1deg's exact layout.  459 MB is the
+    # network read (the 2 m temperature cube's 13 chunks on GCS, measured
+    # 2026-10-21; built in 8.4 s on a rented box); the dataset itself is
+    # two 69 kB tiles, its index and PROVENANCE.json.
     GeogArchive(
-        "soiltemp_1deg", "soiltemp_1deg.tar.bz2", 31057,
-        "c407c0b1d9d864ff49708fa3b6ba2f17078535ccfc05a944024ad052e5f914d4",
-        138645, required_by=_WRF_AND_MESH),
+        "soiltemp_era5_1deg", "", 459_000_000, "", 143_000,
+        in_mandatory_bundle=False, required_by=_WRF_AND_MESH,
+        available_sources=GEOG_SOURCES, pin_date="2026-10-21",
+        pin_host="storage.googleapis.com",
+        producer="era5-annual-t2m-sea-level"),
     # The Noah-MP soil products.  One upstream archive carries seven
     # dataset directories, each with its own WPS index, so the pin
     # declares the children rather than assuming an index at the top.
     # rw_mpas_static reads soilcomp for --soilcomp and texture_layer1..4
     # for --soilcl1..4; texture_top and texture_bot are the surface and
-    # bottom composites that ship alongside them.  The WRF static builder
-    # opens none of these, which is why GEOG_DATASETS stays at nine and
-    # why this row is scoped to the mesh door alone: a WRF-only install
-    # is not short of anything without it.  For the mesh door it is
-    # REQUIRED, not optional -- the one static writer emits the five
+    # bottom composites that ship alongside them.  Since 2026-10-21 the
+    # WRF static builder's default soil categories are texture_top and
+    # texture_bot (permissive, replacing the FAO-based soiltype_*_30s
+    # tiles), so both doors require this row.  For the mesh door it was
+    # always REQUIRED -- the one static writer emits the five
     # soil-composition variables and cannot invent them.
     # Pinned from a TLS download from UCAR on 2026-08-23, the same way
     # and from the same host as the nine above.  Unlike them it carries
@@ -283,7 +433,25 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         ("soilcomp", "texture_top", "texture_bot",
          "texture_layer1", "texture_layer2",
          "texture_layer3", "texture_layer4"),
-        in_mandatory_bundle=False, required_by=_MESH_ONLY),
+        in_mandatory_bundle=False, required_by=_WRF_AND_MESH),
+    # The mesh door's native static (2.9.0 default) reads land use exactly
+    # as MPAS-A v8.4.2 init_atmosphere does: MODIFIED_IGBP_MODIS_NOAH from
+    # the 20-class archive WITHOUT lakes (a lake is water, category 17;
+    # mpas_init_atm_static.F:403), and the gravity-wave-drag statistics over
+    # the USGS 30 s water mask (mpas_init_atm_gwd.F). Neither is on the
+    # mirror or verified in the mandatory bundle. Pinned from official TLS
+    # downloads on 2026-10-14 (sizes equal the server's Content-Length).
+    GeogArchive(
+        "modis_landuse_20class_30s", "modis_landuse_20class_30s.tar.bz2",
+        32334661,
+        "b21ca154d1038ec271abaa1be2fd38a0cd055b8a4ddfaab520719478ac48d326",
+        933120348, in_mandatory_bundle=False, required_by=_MESH_ONLY,
+        available_sources=("ncar",), pin_date="2026-10-14"),
+    GeogArchive(
+        "landuse_30s", "landuse_30s.tar.bz2", 20988479,
+        "143cd195ae91f64011a43eae52ca00228709672c6a2ba614cb437eeb4cd41160",
+        933120263, in_mandatory_bundle=False, required_by=_MESH_ONLY,
+        available_sources=("ncar",), pin_date="2026-10-14"),
     # CLM lake physics reads depth only when sf_lake_physics=1. This NCAR
     # archive is outside the mandatory bundle and is not on the mirror:
     # gpuwm fetch-geog --datasets lake_depth --source ncar
@@ -293,6 +461,23 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         "7f016173f4999e67d9757bddb9e80f1b1f3794bfe820fd78b215eb599d59fd76",
         1884949370, in_mandatory_bundle=False,
         required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+    # GSL terrain drag reads all twenty children together. Verified from
+    # the official TLS archive on 2026-10-12; optional to the baseline.
+    # In the default fetch because the packaged CONUS HRRR recipe
+    # (gpuwm/data/recipes/hrrr_v4_gsd41.toml, gwd_opt = 3) reads it.
+    # Defect (2.9.3 door 6): it was fetch_by_default=False, so `gpuwm setup
+    # --with-geog` staged a tree `gpuwm go` then refused for that recipe
+    # ("missing geography indexes ... orogwd3_10m/conls/index").  14 MB.
+    GeogArchive(
+        "orogwd3_10m", "orogwd3_10m.tar.bz2", 14957055,
+        "0ffb24427670e4114a8a64dc7106c260152e35ad0f3176e1da4149ed9eb10c84",
+        93319204,
+        tuple(f"{stat}{scale}" for scale in ("ls", "ss")
+              for stat in ("con", "var", "oa1", "oa2", "oa3", "oa4",
+                           "ol1", "ol2", "ol3", "ol4")),
+        in_mandatory_bundle=False, required_by=(), optional_for=_WRF_ONLY,
+        available_sources=("ncar",), fetch_by_default=True,
+        download_source="ncar", pin_date="2026-10-12"),
     # TLS pins measured 2026-09-30 on www2.mmm.ucar.edu. These products
     # are absent from the Hugging Face mirror and the mandatory bundle.
     GeogArchive("erod", "erod.tar.bz2", 131569,
@@ -310,18 +495,129 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         20250288, in_mandatory_bundle=False,
         required_by=(GEOG_CONSUMER_CHEM_DUST,), fetch_by_default=False,
         download_source="ncar", available_sources=("ncar",), pin_date="2026-09-30"),
+    # Held out of the default geography (licence, not physics): the FAO-
+    # based soil categories and the ISLSCP-I deep-soil temperature WPS
+    # ships as its defaults.  Selectable by name only -- geog_data_res
+    # '30s' (WPS's own selector for these soil tiles) or 'islscp_soiltemp'
+    # for the WRF builder, --soilcat-data STATSGO / --soiltemp-data ISLSCP
+    # for the mesh door -- and fetched from NCAR, never from the mirror.
+    # Pins and bundle membership as measured 2026-07-29.
+    GeogArchive(
+        "soiltype_top_30s", "soiltype_top_30s.tar.bz2", 1639561,
+        "6d45d93cc0d14ac4019f1a2857e56fb1fbc860f135e12d89fc0a569278242315",
+        933120270, required_by=(), optional_for=_WRF_AND_MESH,
+        available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=FAO_DSMW_HOLD),
+    GeogArchive(
+        "soiltype_bot_30s", "soiltype_bot_30s.tar.bz2", 1919818,
+        "818febf2d141a46152f0990877e3ca15fd23a61961d978f71f5fdd0ea80bb335",
+        933120273, required_by=(), optional_for=_WRF_ONLY,
+        available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=FAO_DSMW_HOLD),
+    GeogArchive(
+        "soiltemp_1deg", "soiltemp_1deg.tar.bz2", 31057,
+        "c407c0b1d9d864ff49708fa3b6ba2f17078535ccfc05a944024ad052e5f914d4",
+        138645, required_by=(), optional_for=_WRF_AND_MESH,
+        available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=ISLSCP_SOILTEMP_HOLD),
     # Alternative 30 arc-second, 16-category soil textures selected by
-    # geog_data_res=bnu_soil_30s. Pinned from official TLS downloads.
+    # geog_data_res=bnu_soil_30s. No one states their licence, so they are
+    # fetched by name only. An HRRR start off HRRR's own grid reads them where
+    # a tree holds them and builds on the default texture where it does not
+    # (gpuwm.static.build.without_held_datasets). Pinned from official TLS
+    # downloads.
     GeogArchive(
         "bnu_soiltype_top", "bnu_soiltype_top.tar.bz2", 8198836,
         "7a7eb86d585c3dc6b32297f1ea4622d929aacadc70f16e14e0193a06f233038a",
-        933120270, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+        933120270, in_mandatory_bundle=False, required_by=(),
+        optional_for=_WRF_ONLY, available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=BNU_SOIL_HOLD),
     GeogArchive(
         "bnu_soiltype_bot", "bnu_soiltype_bot.tar.bz2", 8078617,
         "49306298749e3ed2a6172dfe7af0023a5be0e9f5f5230a2cfd6421ebce3e81b1",
-        933120273, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",)),
+        933120273, in_mandatory_bundle=False, required_by=(),
+        optional_for=_WRF_ONLY, available_sources=("ncar",), fetch_by_default=False,
+        download_source="ncar", licence_hold=BNU_SOIL_HOLD),
+    # 30 arc-second MODIS LAI selected by geog_data_res = 'modis_lai' (WPS
+    # GEOGRID.TBL.ARW's rel_path for that token; the operational HRRR
+    # namelist names it).  The token was admitted with no pin, so a namelist
+    # naming it imported and then stopped at the missing dataset.  Not on
+    # the mirror or in the mandatory bundle; pinned from the official TLS
+    # download on 2026-10-15 (sha256 of the bytes, extracted size the sum of
+    # member sizes).
+    GeogArchive(
+        "lai_modis_30s", "lai_modis_30s.tar.bz2", 749633975,
+        "b8188f06717767d5ed8898e5afb3a9b8b5ad46b888a530177f161ef3623acf75",
+        11197440254, in_mandatory_bundle=False,
+        required_by=(), optional_for=_WRF_ONLY, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-15"),
+    # The native MPAS static path's other selectors (rw_mpas_static,
+    # MPAS-A v8.4.2 mpas_init_atm_static.F): --topo-data GTOPO30,
+    # --landuse-data MODIFIED_IGBP_MODIS_NOAH_15s, and the NCEP vegetation,
+    # albedo and snow-albedo choices, each read by its native directory name.
+    # The two land-use archives the native DEFAULT reads are required rows
+    # above; these are read only when a namelist or flag selects them, so
+    # they are optional for the mesh door and not in the default fetch.
+    # None was fetchable before 2.9.0, so selecting one stopped at "WPS_GEOG
+    # index ... is unreadable". Not on the mirror or in the mandatory bundle;
+    # downloaded from NCAR. Pinned from the official TLS downloads on
+    # 2026-10-14 (sha256 of the bytes, extracted size the sum of member sizes).
+    GeogArchive(
+        "topo_30s", "topo_30s.tar.bz2", 167515986,
+        "c4ce6bac221767e7946fe3e544a97c1fa5b10cc0c5ee02d9fee5319ddc12a51b",
+        1884949330, in_mandatory_bundle=False,
+        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+    # Also the WRF static builder's land use where a namelist.wps names
+    # geog_data_res = 'modis_15s' (WPS GEOGRID.TBL.ARW's rel_path for that
+    # token; the operational HRRR namelist names it).
+    GeogArchive(
+        "modis_landuse_20class_15s", "modis_landuse_20class_15s.tar.bz2", 65224208,
+        "9dd85b97221062c9a69ece3fe1dfd964702d516c35ff25cdc06c16aea6411028",
+        3732480347, in_mandatory_bundle=False,
+        required_by=(), optional_for=_WRF_AND_MESH, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+    GeogArchive(
+        "greenfrac", "greenfrac.tar.bz2", 2377411,
+        "38f4d78f386094d73bb384d7bdce99cf5dffb4231b245b6dad8d847fd2a38079",
+        37861126, in_mandatory_bundle=False,
+        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+    GeogArchive(
+        "albedo_ncep", "albedo_ncep.tar.bz2", 2074979,
+        "d13ad7b44ffaadaf9fab8a731eb0cc9f1db0a2a03e4254a4a3dbe6c7a4d54461",
+        37861126, in_mandatory_bundle=False,
+        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+    GeogArchive(
+        "maxsnowalb", "maxsnowalb.tar.bz2", 8886,
+        "62267cec1ea4b2b6868d646a27911bf097527e602abfc06c4ce006f1c86d6d1c",
+        69404, in_mandatory_bundle=False,
+        required_by=(), optional_for=_MESH_ONLY, available_sources=("ncar",),
+        fetch_by_default=False, download_source="ncar", pin_date="2026-10-14"),
+    # The other two orographic drag statistics, GEOGRID.TBL.ARW's
+    # ``default`` rows (gpuwm/static/orographic.py): orogwd_10m carries
+    # VAR/CON/OA1-4/OL1-4 for gwd_opt 1 and 3, varsso_10m the small-scale
+    # VAR_SSO.  A run that selects orographic drag reads them (the CONUS
+    # HRRR recipe's gwd_opt = 3 and WOOF Global's default suite read
+    # orogwd_10m beside orogwd3_10m), so the default fetch stages them or
+    # a fresh machine's default run refuses for want of the statistics.
+    # NCAR-only (the mirror does not carry them); pinned from TLS
+    # downloads from UCAR on 2026-10-06 (development branch).
+    GeogArchive(
+        "orogwd_10m", "orogwd_10m.tar.bz2", 3332672,
+        "0e8c292c901e5148cb80849dc154d19cc885393658c5725741da597859777e5c",
+        46658851,
+        ("con", "oa1", "oa2", "oa3", "oa4", "ol1", "ol2", "ol3", "ol4", "var"),
+        in_mandatory_bundle=False, required_by=(), optional_for=_WRF_ONLY,
+        available_sources=("ncar",), fetch_by_default=True,
+        download_source="ncar", pin_date="2026-10-06"),
+    GeogArchive(
+        "varsso_10m", "varsso_10m.tar.bz2", 783440,
+        "a2420ea9698a30afdb46a82a0c13961ca17603fb11a4e657c973cf2dff95c727",
+        6221332, in_mandatory_bundle=False, required_by=(),
+        optional_for=_WRF_ONLY, available_sources=("ncar",),
+        fetch_by_default=True, download_source="ncar", pin_date="2026-10-06"),
 )
 
 #: NCAR's "highest resolution mandatory fields" bundle: the fallback
@@ -342,6 +638,15 @@ MANDATORY_BUNDLE_DATASETS: frozenset[str] = frozenset(
 
 class GeogFetchError(RuntimeError):
     """An operational fetch failure with its remedy in the message."""
+
+
+class GeogResumeRefused(GeogFetchError):
+    """A resume the server answered at another offset.
+
+    The partial file is kept untouched for the user to move aside, so the
+    fallback to another source does not run: it would restart the same
+    file and overwrite the partial the message promises is kept.
+    """
 
 
 def geog_datasets() -> tuple[str, ...]:
@@ -365,6 +670,51 @@ def datasets_required_by(consumer: str) -> tuple[str, ...]:
                          f"expected one of {', '.join(GEOG_CONSUMERS)}")
     return tuple(archive.dataset for archive in GEOG_ARCHIVES
                  if consumer in archive.required_by)
+
+
+def datasets_staged_for(consumer: str) -> tuple[str, ...]:
+    """What ``--datasets CONSUMER`` stages: the door's own set and the pins
+    its default starts read besides (``staged_for``), in table order."""
+
+    required = datasets_required_by(consumer)
+    return tuple(archive.dataset for archive in GEOG_ARCHIVES
+                 if archive.dataset in required
+                 or consumer in archive.staged_for)
+
+
+def packaged_recipe_datasets() -> tuple[str, ...]:
+    """Pins the packaged recipes' terrain-drag options read, in table order.
+
+    The recipes under ``gpuwm/data/recipes`` select ``gwd_opt`` and
+    ``topo_wind`` in ``[shared]`` or per ``[[domain]]``; each selection
+    reads orographic datasets that no consumer column requires.  ``gpuwm
+    doctor`` checks these so it agrees with ``gpuwm go``'s geography
+    refusal on a default tree (defect: doctor said "all 9 WRF datasets
+    indexed" while go refused the packaged CONUS HRRR recipe for
+    orogwd3_10m).  Empty where the recipes or the static package are not
+    installed (the preprocessing-only wheel).
+    """
+
+    import tomllib
+    recipes = sorted((Path(__file__).parent / "data" / "recipes").glob("*.toml"))
+    try:
+        from gpuwm.static.orographic import (orographic_paths,
+                                             required_static_fields)
+    except ImportError:
+        return ()
+    required: set[str] = set()
+    for recipe in recipes:
+        raw = tomllib.loads(recipe.read_text(encoding="utf-8-sig"))
+        shared = raw.get("shared", {})
+        for table in [shared, *raw.get("domain", [])]:
+            names = required_static_fields(
+                int(table.get("topo_wind", shared.get("topo_wind", 0)) or 0),
+                int(table.get("gwd_opt", shared.get("gwd_opt", 0)) or 0))
+            if names:
+                required.update(path.as_posix() for path in
+                                orographic_paths(names, Path(".")).values())
+    owners = archive_names_for_paths(required)
+    return tuple(a.dataset for a in GEOG_ARCHIVES if a.dataset in owners)
 
 
 def size_phrase(datasets: tuple[str, ...] | None = None) -> str:
@@ -405,7 +755,8 @@ def parse_datasets(raw: str) -> tuple[str, ...]:
     explicit comma list.  They mix, and duplicates collapse.
 
     ``--datasets wrf`` is the subset spelling for an operator who knows
-    the mesh door is not theirs and does not want its ~13 GB.  It is a
+    the mesh door is not theirs and does not want the rest of the default
+    set (``fetch-geog --help`` states both sizes from the table).  It is a
     selector over the scoping column rather than a ``--skip`` flag,
     because a flag would have to be re-argued for every future door and
     this stays a row in the table.
@@ -425,7 +776,7 @@ def parse_datasets(raw: str) -> tuple[str, ...]:
     unknown: list[str] = []
     for name in requested:
         if name in GEOG_CONSUMERS:
-            picked.update(datasets_required_by(name))
+            picked.update(datasets_staged_for(name))
         elif name in known:
             picked.add(name)
         else:
@@ -467,19 +818,90 @@ def archive_url(filename: str, source: str) -> str:
     raise ValueError(f"unknown source {source!r}")
 
 
+#: The ``--geog-root`` help every door that prepares static fields shows.
+GEOG_ROOT_HELP = ("override the geography tree (default: the config's "
+                  "[case_data].geog_root or [static].geog_root, "
+                  "otherwise the staged WPS_GEOG tree)")
+
+
+def add_geog_root_argument(parser, *, help: str = GEOG_ROOT_HELP):
+    """Add the shared ``--geog-root DIR`` option to a door's parser.
+
+    One definition for the doors that prepare static fields, so their
+    spelling, type and default cannot drift.  Breakage (2.9.4 landing,
+    test host 2026-10-20): ``gpuwm earth2`` had no ``--geog-root`` while
+    ``gpuwm go`` had one, so an Earth-2 nest could only read the default
+    tree.
+    """
+
+    return parser.add_argument("--geog-root", type=Path, default=None,
+                               metavar="DIR", help=help)
+
+
+#: The variable that names one WPS_GEOG archive for every command.
+WPS_GEOG_ENV = "GPUWM_WPS_GEOG"
+
+
 def default_geog_root() -> Path:
     """The root fetch-geog stages into when ``--root`` is not given.
 
-    Exactly the tree the rest of gpuwm already reads:
+    ``$GPUWM_WPS_GEOG`` when it is set, otherwise
     ``$GPUWM_CASE_DATA_ROOT/WPS_GEOG`` -- the default ``geog_root`` in
     wizard-emitted configs and the path ``gpuwm doctor`` checks -- with
     the same unset-variable fallback as every other case-data path
     (:func:`gpuwm.case_data.case_data_root`).
+
+    THE BREAKAGE THE VARIABLE PREVENTS (ArWen Global 0.4.0 second-account
+    walk, 22 Nov 2026): on a shared host the second account exported
+    ``GPUWM_WPS_GEOG`` at the archive the first account staged, which
+    ``gpuwm mesh``, gpuwm-global's statics and the static door already
+    read, and ``gpuwm fetch-geog`` ignored it and staged a second copy
+    into that account's home: 2.7 GB fetched, 32 GB on disk.  The one
+    variable now moves the default every reader and the stager share.
     """
+
+    override = (os.environ.get(WPS_GEOG_ENV) or "").strip()
+    if override:
+        return Path(override).expanduser()
 
     from gpuwm.case_data import case_data_root
 
     return case_data_root() / "WPS_GEOG"
+
+
+def default_geog_root_reason() -> str:
+    """Which setting chose :func:`default_geog_root`, for the line that
+    names the root."""
+
+    if (os.environ.get(WPS_GEOG_ENV) or "").strip():
+        return f"${WPS_GEOG_ENV} chose it"
+    return (f"the $GPUWM_CASE_DATA_ROOT/WPS_GEOG default every other command "
+            f"reads; set ${WPS_GEOG_ENV} to use an archive that is already "
+            "on this host")
+
+
+def geog_root_from_tables(raw, *, base_dir: Path) -> Path:
+    """The saved geography root, independent of the forcing source."""
+    from gpuwm.case_data import expand_path_variables
+
+    value = raw.get("case_data", {}).get("geog_root")
+    if value is None:
+        value = raw.get("static", {}).get("geog_root")
+    if value is None:
+        return default_geog_root()
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("geog_root must be a non-empty path string")
+    path = Path(expand_path_variables(value, "geog_root", str(base_dir))).expanduser()
+    return (base_dir / path).resolve() if not path.is_absolute() else path.resolve()
+
+
+def config_geog_root(config: Path) -> Path:
+    """Resolve a configuration's geography root beside its TOML file."""
+    import tomllib
+
+    config = Path(config).resolve()
+    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    return geog_root_from_tables(raw, base_dir=config.parent)
 
 
 # ---------------------------------------------------------------------------
@@ -697,21 +1119,20 @@ def _content_range_start(value: str) -> int | None:
 
 def _rw_asset(kind: str, *, on_progress=None, **options) -> dict:
     """Drive the existing Rust bridge; no transport or hashing in Python."""
-    from gpuwm.rustwx_fetch import find_fetch_bin, fetch_remedy, _run
+    from gpuwm.rustwx_fetch import find_fetch_bin, fetch_remedy, probe_fetch_bin, _run
     binary = find_fetch_bin()
     if binary is None:
         raise GeogFetchError("rw_fetch is missing; static downloads cannot be "
                              "verified and published through Rust. " + fetch_remedy())
+    ok, evidence = probe_fetch_bin(binary)
+    if not ok:
+        raise GeogFetchError(evidence)
     command = [os.fspath(binary), kind]
     for name, value in options.items():
         command.extend(["--" + name.replace("_", "-"), str(value)])
     try:
         return _run(command, what=kind, on_progress=on_progress)
     except (RuntimeError, OSError) as error:
-        if "unknown subcommand" in str(error):
-            raise GeogFetchError("the installed rw_fetch predates pinned static assets; "
-                                 "unverified Python fallback would bypass the static pin. "
-                                 + fetch_remedy()) from error
         raise GeogFetchError(str(error)) from error
 
 
@@ -850,7 +1271,7 @@ def _download_archive_serial(url: str, dest: Path, *, expected_bytes: int,
                              else response_headers.get("Content-Range") or "")
                 start = _content_range_start(raw_range)
                 if start != offset:
-                    raise GeogFetchError(
+                    raise GeogResumeRefused(
                         f"{label}: resume asked for bytes {offset}- and the "
                         f"server answered 206 with Content-Range "
                         f"{raw_range!r}, which does not start there; the "
@@ -1215,12 +1636,100 @@ def publish_archive_entry(root: Path, filename: str, entry: dict) -> Path:
         return _write_manifest(root, manifest)
 
 
+PRODUCED_PROVENANCE_NAME = "PROVENANCE.json"
+PRODUCED_PROVENANCE_SCHEMA = "arwen.geog-produced-dataset.v1"
+
+
+def produce_dataset(root: Path, dataset: str, *, progress=print):
+    """Build a :data:`GEOG_PRODUCERS` dataset into ``root``.
+
+    The native reader (``rw_zarr <command>``) reads the public source,
+    reduces it and writes the WPS tiles and index; this function only
+    writes its request, relays its progress, records its receipt with the
+    source's licence and attribution in ``<dataset>/PROVENANCE.json`` (the
+    WPS readers open tiles by name, so the extra file is inert), and
+    moves the finished directory into place in one rename.  Returns the
+    ``(manifest key, entry, None, label, 1)`` tuple the fetch engine
+    publishes, so the dataset is receipted and re-validated exactly like
+    a downloaded one.
+    """
+
+    import subprocess
+
+    from gpuwm.zarr_bridge import resolve_zarr_bin
+
+    archive = archive_for(dataset)
+    producer = GEOG_PRODUCERS[archive.producer]
+    work = root / ARCHIVE_SUBDIR / f"{dataset}.produce"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    request_path = work / "request.json"
+    request_path.write_text(json.dumps(producer.request, indent=2,
+                                       sort_keys=True) + "\n",
+                            encoding="utf-8")
+    built = work / dataset
+    executable = resolve_zarr_bin()
+    progress(f"fetch-geog {dataset}: building from {producer.source}; "
+             f"{producer.licence}")
+    started = time.monotonic()
+    process = subprocess.Popen(
+        [os.fspath(executable), producer.command, os.fspath(request_path),
+         os.fspath(built)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    tail: list[str] = []
+    assert process.stderr is not None and process.stdout is not None
+    for line in process.stderr:
+        line = line.rstrip()
+        tail = (tail + [line])[-20:]
+        progress(f"fetch-geog {dataset}: {line}")
+    stdout = process.stdout.read()
+    if process.wait():
+        raise GeogFetchError(f"building {dataset} failed: "
+                             + " | ".join(tail))
+    receipt = json.loads(stdout)
+    if receipt.get("schema") != "arwen.geog-soiltemp-climatology.v1":
+        raise GeogFetchError(f"building {dataset}: the native reader "
+                             "returned an unknown receipt schema")
+    produced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tiles = {path.name: sha256_file(path) for path in sorted(built.iterdir())}
+    provenance = {
+        "schema": PRODUCED_PROVENANCE_SCHEMA, "dataset": dataset,
+        "producer": archive.producer, "source": producer.source,
+        "licence": producer.licence, "attribution": producer.attribution,
+        "request": producer.request, "receipt": receipt,
+        "sha256": tiles, "produced_at": produced_at,
+        "wall_s": round(time.monotonic() - started, 1),
+    }
+    (built / PRODUCED_PROVENANCE_NAME).write_text(
+        json.dumps(provenance, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+    target = root / dataset
+    if target.exists():
+        _quarantine(target, progress, dataset)
+    os.replace(built, target)
+    shutil.rmtree(work, ignore_errors=True)
+    files, total = dataset_corpus(root, dataset)
+    out = receipt.get("output", {})
+    progress(f"fetch-geog {dataset}: built in {provenance['wall_s']} s, "
+             f"{out.get('land_cells')} land cells, "
+             f"{out.get('min_k', 0):.2f}..{out.get('max_k', 0):.2f} K")
+    entry = {
+        "producer": archive.producer, "source": producer.source,
+        "licence": producer.licence, "attribution": producer.attribution,
+        "request": producer.request, "sha256": tiles,
+        "datasets": {dataset: {"files": files, "bytes": total}},
+        "fetched_at": produced_at,
+    }
+    return f"produced:{dataset}", entry, None, dataset, 1
+
+
 # ---------------------------------------------------------------------------
 # The command
 # ---------------------------------------------------------------------------
 
 def _print_listing(datasets: tuple[str, ...], source: str,
-                   root: Path) -> None:
+                   root: Path, *, explain: bool = False) -> None:
     # The total is what a fetch of this root would DOWNLOAD, so it sums
     # the datasets marked "needed" and nothing else -- the same skip
     # decision fetch_geog takes.  It used to sum every requested dataset
@@ -1241,22 +1750,47 @@ def _print_listing(datasets: tuple[str, ...], source: str,
             total_archive += archive.archive_bytes
             total_extracted += archive.extracted_bytes
         state = "staged" if ok else "needed"
-        actual_source = archive.download_source or source
+        if archive.producer:
+            producer = GEOG_PRODUCERS[archive.producer]
+            print(f"  {state}  {name}: built from {producer.source}, "
+                  f"~{archive.archive_bytes / (1024 * 1024):.0f} MiB read; "
+                  f"{producer.licence}")
+            continue
+        # The host the fetch itself will use (stage_one's choice), so the
+        # plan names the URL the download will actually open.
+        actual_source = archive.download_source or (
+            source if source in archive.available_sources
+            else archive.available_sources[0])
         source_note = (f"; {actual_source} only, absent from mirror"
-                       if archive.download_source else f"; source {source}")
+                       if actual_source != source else f"; source {source}")
         print(f"  {state}  {name}: {archive.filename} "
               f"{archive.archive_bytes / (1024 * 1024):.1f} MiB "
               f"(~{archive.extracted_bytes / (1024 * 1024):.0f} MiB "
               f"unpacked){source_note}")
+        if archive.licence_hold:
+            print(f"           held out of the default geography: "
+                  f"{archive.licence_hold}")
+        if explain:
+            needed_by = ", ".join(archive.required_by) or "no door by default"
+            optional = (f"; optional for {', '.join(archive.optional_for)}"
+                        if archive.optional_for else "")
+            print(f"           required by: {needed_by}{optional}"
+                  f"; from {archive_url(archive.filename, actual_source)}")
     if not needed:
         print(f"fetch-geog: all {len(datasets)} requested dataset(s) are "
               "staged; nothing to download")
         return
+    # Each total carries the decimal GB figure beside the GiB one: --help
+    # states sizes in GB (size_phrase), and the same bytes read as two
+    # different numbers on two surfaces of one command.
     print(f"fetch-geog: total {total_archive / (1024 ** 3):.2f} GiB "
-          f"download, ~{total_extracted / (1024 ** 3):.1f} GiB unpacked "
+          f"download ({total_archive / 1e9:.2f} GB), "
+          f"~{total_extracted / (1024 ** 3):.1f} GiB unpacked "
+          f"({total_extracted / 1e9:.1f} GB) "
           f"for the {needed} of {len(datasets)} dataset(s) still needed; "
           f"bundle alternative {MANDATORY_BUNDLE_BYTES / (1024 ** 3):.2f} "
-          "GiB download (--bundle, NCAR only)")
+          f"GiB download ({MANDATORY_BUNDLE_BYTES / 1e9:.2f} GB) "
+          "(--bundle, NCAR only)")
 
 
 def _human_size(n: int) -> str:
@@ -1273,6 +1807,31 @@ def _bytes_label(n: int) -> str:
     """Exact bytes first (they match Content-Length sums), human after."""
     exact = f"{n:,} B"
     return exact if n < 1024 else f"{exact} (~{_human_size(n)})"
+
+
+def _share_with_root_group(folder: Path, root: Path) -> None:
+    """Give ``folder`` the group write and setgid bits a shared ``root`` has.
+
+    A geography root shared through a group (DATA.md, "A host shared by
+    several accounts") is group-writable; the download folder fetch-geog
+    makes inside it under umask 022 was not, so the next account of the
+    group could not stage a dataset there.  Only the folder's owner can
+    change its mode, and a folder of another account is left as it is (the
+    check before any download names it).  No-op on Windows.
+    """
+
+    if os.name != "posix":
+        return
+    try:
+        root_mode = root.stat().st_mode
+        info = folder.stat()
+        if not root_mode & 0o020 or info.st_uid != os.geteuid():
+            return
+        wanted = info.st_mode | 0o070 | (root_mode & 0o2000)
+        if wanted != info.st_mode:
+            folder.chmod(wanted & 0o7777)
+    except OSError:
+        return
 
 
 def fetch_geog(*, root: Path, datasets: tuple[str, ...], source: str,
@@ -1299,6 +1858,86 @@ def fetch_geog(*, root: Path, datasets: tuple[str, ...], source: str,
             progress=progress, urlopen_fn=urlopen_fn)
 
 
+# GMTED EAST OF 180.  The WPS_GEOG GMTED2010 30" terrain stores 0 m on land
+# in the strip east of 180 degrees (tile column 21601-22800, 180 to 190 E):
+# all of Taveuni east of the line (1,127 pixels; Vanua Levu just west of it
+# reaches 870 m), and land in the Lau group, Tonga, the Aleutians, Chukotka
+# and the Chatham Islands.  Every static built from the tiles -- the WRF
+# route, the MPAS/hex route, the gravity-wave-drag statistics -- had a flat
+# island there.  The repair is a table, not a code path per reader: each such
+# pixel (MODIS 20-class land, GMTED 0 m) gets the mean Copernicus GLO-30 height
+# of its 30" cell, from a shipped patch (data/geog_repairs, built by
+# tools/build_gmted_e180_patch.py), written into the tiles once per geography
+# root, so every reader of the tiles reads the island.  Same-size rewrite: the
+# install receipt's file and byte counts still hold.  GPUWM_GEOG_SEAM_REPAIR=off
+# reads the tiles as stored (WPS geogrid parity), as for the land-use seam.
+GMTED_DATASET = "topo_gmted2010_30s"
+GMTED_E180_PATCH = Path(__file__).resolve().parent / "data" / "geog_repairs" / "gmted2010_e180_glo30.npz"
+GMTED_E180_MARK = ".topo_gmted2010_30s.e180-glo30-v1"
+
+
+def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
+    """Write the GMTED EAST OF 180 patch into ``root``'s GMTED tiles, once.
+
+    Returns the number of terrain pixels written (0 when already repaired, off,
+    absent, or the tiles are not the layout the patch was made for)."""
+    import numpy as np
+
+    directory = root / GMTED_DATASET
+    mark = root / GMTED_E180_MARK
+    if os.environ.get("GPUWM_GEOG_SEAM_REPAIR", "").strip().lower() in ("off", "0", "no", "false"):
+        return 0
+    if mark.is_file() or not (directory / "index").is_file() or not GMTED_E180_PATCH.is_file():
+        return 0
+    from gpuwm.static.geog import parse_index
+    idx = parse_index(directory / "index")
+    layout = (idx.wordsize == 2 and idx.tile_x == 1200 and idx.tile_y == 1200
+              and abs(idx.dx - 1 / 120) < 1e-7 and abs(idx.dy - 1 / 120) < 1e-7
+              and abs(idx.known_lon - 0.004166667) < 1e-6 and abs(idx.known_lat + 89.99583) < 1e-5
+              and (idx.known_x, idx.known_y) == (1.0, 1.0))
+    if not layout:
+        progress(f"fetch-geog {GMTED_DATASET}: not the 43200 x 21600 layout from 0 E the east-of-180 "
+                 "repair was made for; read as stored")
+        return 0
+    patch = np.load(GMTED_E180_PATCH)
+    xs, ys, hs = patch["x"].astype(np.int64), patch["y"].astype(np.int64), patch["h"].astype(np.int16)
+    b = int(idx.tile_bdr or 0)
+    side = (1200 + 2 * b)
+    dtype = (">" if idx.endian != "little" else "<") + "i2"
+    written = 0
+    # every tile whose interior or border holds a patched pixel
+    tiles: dict[tuple[int, int], list[int]] = {}
+    for i, (x, y) in enumerate(zip(xs, ys)):
+        for tx in {(x - 1 - d) // 1200 for d in (-b, 0, b)}:
+            for ty in {(y - 1 - d) // 1200 for d in (-b, 0, b)}:
+                c, r = x - (tx * 1200 + 1) + b, y - (ty * 1200 + 1) + b
+                if 0 <= c < side and 0 <= r < side:
+                    tiles.setdefault((tx, ty), []).append(i)
+    for (tx, ty), idxs in sorted(tiles.items()):
+        name = f"{tx * 1200 + 1:05d}-{tx * 1200 + 1200:05d}.{ty * 1200 + 1:05d}-{ty * 1200 + 1200:05d}"
+        path = directory / name
+        if not path.is_file() or path.stat().st_size != side * side * 2:
+            continue
+        a = np.fromfile(path, dtype).reshape(side, side)
+        sel = np.asarray(idxs)
+        c = xs[sel] - (tx * 1200 + 1) + b
+        r = ys[sel] - (ty * 1200 + 1) + b
+        change = a[r, c] == 0              # only what the source stored as 0 m
+        if not change.any():
+            continue
+        a[r[change], c[change]] = hs[sel][change]
+        part = path.with_name(path.name + ".e180-part")
+        a.astype(dtype).tofile(part)
+        os.replace(part, path)
+        written += int(change.sum())
+    mark.write_text(json.dumps({"patch": GMTED_E180_PATCH.name, "pixels": int(xs.size), "written": written,
+                                "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}) + "\n")
+    progress(f"fetch-geog {GMTED_DATASET}: east of 180 degrees, {written} land pixels stored as 0 m now carry "
+             "their Copernicus GLO-30 height (Taveuni, Lau, Tonga, the Aleutians, Chukotka; "
+             "GPUWM_GEOG_SEAM_REPAIR=off reads the tiles as stored)")
+    return written
+
+
 def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                        bundle: bool, keep_archives: bool, allow_drift: bool,
                        progress, urlopen_fn) -> int:
@@ -1312,12 +1951,51 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
         else:
             needed.append(name)
     if not needed:
+        if GMTED_DATASET in datasets:
+            try:
+                repair_gmted_east_of_180(root, progress=progress)
+            except OSError as error:
+                # A shared archive another account staged and this one
+                # may only read (its modes, or a read-only mount): the
+                # readers still read it as it is.
+                if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                progress(f"fetch-geog {GMTED_DATASET}: the east-of-180 repair "
+                         f"is not written, because this account cannot write "
+                         f"{root}; the next fetch-geog by its owner writes it")
         progress(f"fetch-geog: all {len(datasets)} requested datasets "
                  f"already staged and valid at {root}")
         return 0
+    if not os.access(root, os.W_OK):
+        # A refusal with its remedy, before any download, rather than a
+        # PermissionError traceback after one.
+        raise ValueError(
+            f"{root} lacks {', '.join(needed)} (missing or not verified), and "
+            f"this account cannot write there.  Ask the folder's owner to run "
+            f"gpuwm fetch-geog with {WPS_GEOG_ENV} (or --root) naming it, or "
+            f"set {WPS_GEOG_ENV} or --root to a folder this account can write")
+    archive_dir = root / ARCHIVE_SUBDIR
+    if archive_dir.is_dir() and not os.access(archive_dir, os.W_OK | os.X_OK):
+        # The breakage (3.0.6 user confirmation, 24 Nov 2026): an account in
+        # the group that may write a shared archive passed the check above,
+        # then stopped with a raw "Permission denied" creating its download
+        # in the download folder another account had made under umask 022.
+        raise ValueError(
+            f"{root} lacks {', '.join(needed)} (missing or not verified), and "
+            f"this account cannot write its download folder {archive_dir}, "
+            f"which another account made.  Ask the folder's owner to run "
+            f"gpuwm fetch-geog with {WPS_GEOG_ENV} (or --root) naming {root}, "
+            f"or to let the group write {archive_dir} (chmod g+w), or set "
+            f"{WPS_GEOG_ENV} or --root to a folder this account can write")
 
+    for name in needed:
+        if archive_for(name).licence_hold:
+            progress(f"fetch-geog {name}: held out of the default "
+                     f"geography -- {archive_for(name).licence_hold}")
+    produced = tuple(name for name in needed if archive_for(name).producer)
     if bundle:
-        outside = sorted(set(needed) - MANDATORY_BUNDLE_DATASETS)
+        outside = sorted(set(needed) - MANDATORY_BUNDLE_DATASETS
+                         - set(produced))
         if outside:
             raise ValueError(
                 f"--bundle cannot serve {', '.join(outside)}: the "
@@ -1333,15 +2011,17 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
     # need staging (the ones above were skipped as already valid);
     # under --bundle the download is the one bundle archive however few
     # datasets are extracted from it.
-    download = (MANDATORY_BUNDLE_BYTES if bundle else
+    download = ((MANDATORY_BUNDLE_BYTES
+                 + sum(archive_for(name).archive_bytes for name in produced))
+                if bundle else
                 sum(archive_for(name).archive_bytes for name in needed))
     unpacked = sum(archive_for(name).extracted_bytes for name in needed)
     progress(f"fetch-geog: {len(needed)} of {len(datasets)} requested "
              f"datasets need staging: {_bytes_label(download)} download, "
              f"~{_human_size(unpacked)} unpacked")
 
-    archive_dir = root / ARCHIVE_SUBDIR
     archive_dir.mkdir(parents=True, exist_ok=True)
+    _share_with_root_group(archive_dir, root)
     staged = 0
 
     def run_archive(filename: str, expected_bytes: int,
@@ -1355,12 +2035,45 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                      "and pin-verified -- reusing")
             observed, pinned = expected_sha256, True
         else:
-            record = download_archive(url, dest, expected_bytes=expected_bytes,
-                             progress=progress, label=label,
-                             strict_size=not (allow_drift
-                                              and actual_source == "ncar"),
-                             urlopen_fn=urlopen_fn,
-                             expected_sha256=expected_sha256)
+            # Every source of one archive, in order: the mirror serves the
+            # NCAR archive's pinned bytes, so when it refuses or stops the
+            # same pin is asked of NCAR (and a stopped Rust download
+            # resumes there).  An explicit base URL is the only source.
+            tries = [actual_source]
+            served_by = next((item.available_sources for item in GEOG_ARCHIVES
+                              if item.filename == filename), ())
+            if (actual_source == "hf" and "ncar" in served_by
+                    and not (os.environ.get(GEOG_URL_BASE_ENV) or "").strip()):
+                tries.append("ncar")
+            failures = []
+            for index, try_source in enumerate(tries):
+                url = archive_url(filename, try_source)
+                try:
+                    record = download_archive(
+                        url, dest, expected_bytes=expected_bytes,
+                        progress=progress, label=label,
+                        strict_size=not (allow_drift and try_source == "ncar"),
+                        urlopen_fn=urlopen_fn,
+                        expected_sha256=expected_sha256)
+                except GeogResumeRefused:
+                    raise
+                except (GeogFetchError, OSError) as error:
+                    failures.append(f"[{index + 1}] {url} -> "
+                                    + " ".join(str(error).split())[:300])
+                    if index + 1 < len(tries):
+                        progress(f"fetch-geog {label}: {url} failed; asking "
+                                 f"{archive_url(filename, tries[index + 1])}")
+                    continue
+                actual_source = try_source
+                break
+            else:
+                raise GeogFetchError(
+                    f"{label}: no source served {filename} "
+                    f"({expected_bytes:,} bytes, SHA-256 {expected_sha256}): "
+                    + "; ".join(failures)
+                    + f".  To fix it by hand, put that archive at {dest} "
+                    "(copied from a machine that has it) and run the same "
+                    "command again: it is checked against the pin and used")
             if record is not None:
                 observed, pinned = record["sha256"], True
             else:
@@ -1392,6 +2105,8 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
         # The main thread owns the re-entrant root lock. Workers never reacquire it.
         publish_archive_entry(root, filename, entry)
         staged += count
+        if dest is None:
+            return
         if keep_archives:
             progress(f"fetch-geog {label}: kept archive {dest}")
         else:
@@ -1400,11 +2115,18 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                      f"{dest.name} (--keep-archives retains it)")
 
     if bundle:
-        publish_finished(run_archive(MANDATORY_BUNDLE_FILENAME, MANDATORY_BUNDLE_BYTES,
-                    MANDATORY_BUNDLE_SHA256, tuple(needed), "bundle"))
+        for name in produced:
+            publish_finished(produce_dataset(root, name, progress=progress))
+        downloaded = tuple(name for name in needed if name not in produced)
+        if downloaded:
+            publish_finished(run_archive(
+                MANDATORY_BUNDLE_FILENAME, MANDATORY_BUNDLE_BYTES,
+                MANDATORY_BUNDLE_SHA256, downloaded, "bundle"))
     else:
         def stage_one(name):
             archive = archive_for(name)
+            if archive.producer:
+                return produce_dataset(root, name, progress=progress)
             actual_source = (source if source in archive.available_sources
                              else archive.available_sources[0])
             if actual_source != source:
@@ -1432,6 +2154,10 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
     if failures:
         raise GeogFetchError(
             "post-stage validation failed:\n  " + "\n  ".join(failures))
+    if GMTED_DATASET in datasets:
+        if GMTED_DATASET in needed:
+            (root / GMTED_E180_MARK).unlink(missing_ok=True)    # freshly extracted tiles: repair them again
+        repair_gmted_east_of_180(root, progress=progress)
     progress(f"fetch-geog: {staged} dataset(s) staged; all "
              f"{len(datasets)} requested datasets valid at {root} "
              "(each carries its parsing WPS `index`); `gpuwm doctor` "
@@ -1439,16 +2165,42 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
     return staged
 
 
-def geography_for_run(config_path: Path) -> dict:
+def archive_names_for_paths(required) -> set[str]:
+    """Resolve dataset children using the archive table's container metadata.
+
+    Defect: a static reader asks for a child dataset directory, while the
+    fetcher stages its whole container. Comparing those names directly refused
+    a supported full-physics recipe before any input preparation.
+    """
+    owners = {archive.dataset: archive.dataset for archive in GEOG_ARCHIVES}
+    for archive in GEOG_ARCHIVES:
+        for child in archive.index_subdirs:
+            owners[f"{archive.dataset}/{child}"] = archive.dataset
+    missing = set(required) - set(owners)
+    if missing:
+        raise GeogFetchError(f"selected datasets {sorted(missing)} have no archive pins; fetching another resolution would change the static fields")
+    return {owners[name] for name in required}
+
+
+def geography_for_run(config_path: Path, *, geog_root: Path | None = None) -> dict:
     """Read the same selectors and grid applicability as the static builder.
+
+    Without ``geog_root`` this is what ``fetch-geog --config`` stages.  With
+    it, what a run builds from that tree: datasets a static source's table
+    chose and the tree lacks give way to the default ones, as they do in the
+    build (gpuwm.static.build.unstaged_recipe), and ``unstaged_recipe`` maps
+    the source to them.  A table's choice of a dataset whose licence is held
+    out is never staged: only its name on ``--datasets`` fetches one.
 
     A complete published source supplies the unchanged default legend metadata.
     Partial sources retain the entire baseline because the builder builds it all.
     """
     from gpuwm.case_data import optional_case_data_from_tables
     from gpuwm.experiment import load_experiment
-    from gpuwm.static.build import GeogSelection, _DEFAULT_GEOG_DIRS, _BASE_STATIC_FIELDS
-    from gpuwm.static.external_source import sampling_window, served_names
+    from gpuwm.static.build import (GeogSelection, _DEFAULT_GEOG_DIRS, _BASE_STATIC_FIELDS,
+                                    unstaged_recipe, without_held_datasets)
+    from gpuwm.static.external_source import (off_grid_tokens, served_names,
+                                             source_window)
     from gpuwm.static.projection import grids_from_wps_namelist, grids_from_projection_config
     from gpuwm.static.highres_production import resolve_static_highres
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text
@@ -1461,6 +2213,17 @@ def geography_for_run(config_path: Path) -> dict:
     fetch = raw.get("fetch", {})
     carrier = resolve_static_highres(raw, source=str(fetch.get("source") or "configuration"), base_dir=config_path.parent)
     experiment = load_experiment(config_path)
+    # `gpuwm go` hands its preparation the WPS twin beside the configuration
+    # when one is there (gpuwm.companion_domains.configuration_wps_namelist),
+    # so its geog_data_res is what the run builds.  Defect: this reader
+    # ignored the twin and named the default datasets, so fetch-geog
+    # --config staged the wrong land use and LAI for an imported
+    # operational namelist (modis_15s, modis_lai) and go's preflight passed
+    # a tree its preparation then could not build from.
+    beside = config_path.with_name(f"{config_path.stem}.namelist.wps")
+    if data is None and beside.is_file():
+        data = SimpleNamespace(geog_root=Path("."), wps_namelist=beside,
+                               static_highres=carrier)
     if data is not None:
         data = SimpleNamespace(geog_root=data.geog_root, wps_namelist=data.wps_namelist,
                                static_highres=carrier)
@@ -1471,19 +2234,38 @@ def geography_for_run(config_path: Path) -> dict:
         grids = grids_from_projection_config(experiment)
         ids = [domain.grid_id for domain in experiment.domains]
     domains = {domain.grid_id: domain for domain in experiment.domains}
-    required, statics = set(), set()
+    required, statics, unstaged = set(), set(), {}
     for domain_id, grid in zip(ids, grids):
         if data is not None:
-            selection = GeogSelection.from_case_data(data, domain_id=domain_id)
+            selection = GeogSelection.from_case_data(data, domain_id=domain_id, own_recipe=False)
         else:
             from dataclasses import replace
             from gpuwm.static.external_source import static_source_for
             selection = replace(GeogSelection.fallback(Path(".")), static_source=static_source_for(carrier))
         source = selection.static_source
         served = frozenset()
-        if source is not None and sampling_window(source.row, grid) is not None:
-            served = served_names(source)
-            statics.add(source.row.id)
+        if source is not None:
+            if source_window(source, grid) is not None:
+                served = served_names(source)
+                statics.add(source.row.id)
+            else:
+                # A native source's child can rebuild from different WPS
+                # datasets. Resolve its row's recipe exactly as build_static
+                # does, before fetch-geog stages or go checks those datasets.
+                #
+                # Defect (2026-10-24, WOOF HRRR 3 km/1 km runs): this plan
+                # named the default inventory, go's preflight passed, and
+                # preparation then refused at the 1 km nest for the recipe's
+                # datasets, which `fetch-geog --config` never staged.
+                tokens = (off_grid_tokens(source, grid)
+                          if selection.resolution_tokens == ("default",) else None)
+                tokens, held = without_held_datasets(source, tokens, geog_root)
+                lacking = (unstaged_recipe(selection, tokens, geog_root)
+                           if geog_root is not None and source.recipe_yields else ())
+                if geog_root is not None and (held or lacking):
+                    unstaged[source.id] = tuple(sorted({*held, *lacking}))
+                if not lacking:
+                    selection = selection.with_off_grid_tokens(tokens)
         if _BASE_STATIC_FIELDS <= served:
             from gpuwm.static.geog import DEFAULT_LANDUSE_ATTRS as _DEFAULT_LANDUSE_ATTRS
             attrs = source.row.attrs_map
@@ -1496,32 +2278,167 @@ def geography_for_run(config_path: Path) -> dict:
         cfg = domains[domain_id].run
         if getattr(cfg, "sf_lake_physics", 0) and "LAKE_DEPTH" not in served:
             required.add("lake_depth")
-        from gpuwm.static.orographic import required_static_fields, orographic_paths
-        drag = tuple(name for name in required_static_fields(
-            getattr(cfg, "topo_wind", 0), getattr(cfg, "gwd_opt", 0)) if name not in served)
+        from gpuwm.static.orographic import required_static_fields_for, orographic_paths
+        drag = tuple(name for name in required_static_fields_for(cfg) if name not in served)
         if drag:
             paths = orographic_paths(drag, selection.root, selection.resolution_tokens)
             required.update(path.relative_to(selection.root).as_posix() for path in paths.values())
             required.add(selection.landuse)
-    missing = required - set(geog_datasets())
-    if missing:
-        raise GeogFetchError(f"selected datasets {sorted(missing)} have no archive pins; fetching another resolution would change the static fields")
+    required = archive_names_for_paths(required)
     datasets = [a.dataset for a in GEOG_ARCHIVES if a.dataset in required]
     from gpuwm.static.external_source import static_source_row
     return {"datasets": datasets, "static_sources": sorted(statics),
+            **({} if geog_root is None else {"unstaged_recipe": unstaged}),
             "archive_bytes": sum(archive_for(name).archive_bytes for name in datasets),
             "static_bytes": sum(static_source_row(name).bytes for name in statics)}
 
 
+#: The table that marks an ArWen Global experiment (gpuwm-global).
+GLOBAL_CONFIG_TABLE = "arwen_global"
+
+
+def resolve_run_config(value) -> Path:
+    """The configuration ``--config`` names: a path, or a shipped name.
+
+    A path that exists always wins.  Otherwise, when gpuwm-global is
+    installed, a bare name of one of its shipped experiments resolves to
+    that file, as every ``gpuwm-global`` command resolves it
+    (:func:`gpuwm.next_doors.resolve_shipped_config`, which reads the
+    package's shipped folder as data and imports none of its code).  The
+    breakage it prevents: ``gpuwm fetch-geog --config
+    arwen_global_gdas_t255_native_sl_si_24h`` exited 2 with "no such file
+    or folder" (gpuwm 3.0.5).  A name nothing resolves comes back as
+    given, so the read names the missing file as before.
+    """
+
+    path = Path(value).expanduser()
+    if path.exists():
+        return path
+    from gpuwm.next_doors import resolve_shipped_config
+
+    shipped = resolve_shipped_config(value)
+    return path if shipped is None else shipped
+
+
+def is_global_config(raw: dict) -> bool:
+    """Whether a parsed TOML is an ArWen Global experiment."""
+
+    return isinstance(raw.get(GLOBAL_CONFIG_TABLE), dict)
+
+
+def _names_orographic_drag(table) -> bool:
+    """Whether any ``orographic_drag`` in the config is switched on."""
+
+    if isinstance(table, dict):
+        for key, value in table.items():
+            if key == "orographic_drag" and str(value).strip().lower() not in (
+                    "", "none", "off", "false"):
+                return True
+            if _names_orographic_drag(value):
+                return True
+    elif isinstance(table, list):
+        return any(_names_orographic_drag(item) for item in table)
+    return False
+
+
+def geography_for_global_run(config_path: Path, raw: dict) -> dict:
+    """The WPS_GEOG datasets an ArWen Global experiment's statics read.
+
+    The same selection ``gpuwm-global statics`` makes: the nine land
+    roles of :class:`gpuwm.static.build.GeogSelection` at the config's
+    ``[statics] geog_data_res`` (``default`` when unset), plus
+    ``orogwd_10m`` when the config runs orographic drag, which reads the
+    sub-grid orography cache built from it.  A config whose statics are
+    synthetic reads no archive and needs nothing.  Real statics are the
+    default for an analysis start, as in gpuwm-global.
+    """
+
+    from gpuwm.static.build import GeogSelection, _DEFAULT_GEOG_DIRS
+
+    statics = raw.get("statics") if isinstance(raw.get("statics"), dict) else {}
+    initial = raw.get("initial") if isinstance(raw.get("initial"), dict) else {}
+    default_source = "real" if initial.get("mode") == "analysis" else "synthetic"
+    source = str(statics.get("source", default_source)).strip().lower()
+    datasets: list[str] = []
+    if source == "real":
+        # The nine land roles of GeogSelection, the same nine gpuwm-global's
+        # statics read (its GEOG_ROLES, 0.3.0 and 0.4.0).
+        roles = tuple(_DEFAULT_GEOG_DIRS)
+        tokens = str(statics.get("geog_data_res", "default")).strip() or "default"
+        selection = GeogSelection.from_tokens(Path("."), tokens)
+        required = {getattr(selection, role) for role in roles}
+        if _names_orographic_drag(raw):
+            required.add("orogwd_10m")
+        required = archive_names_for_paths(required)
+        datasets = [a.dataset for a in GEOG_ARCHIVES if a.dataset in required]
+    return {"model": "ArWen Global", "statics_source": source,
+            "datasets": datasets, "static_sources": [],
+            "archive_bytes": sum(archive_for(name).archive_bytes
+                                 for name in datasets),
+            "static_bytes": 0}
+
+
+def global_config_geog_root(raw: dict) -> Path:
+    """Where an ArWen Global config's statics look for WPS_GEOG.
+
+    ``[statics] geog_root`` when the config names one (read from the
+    folder the command runs in, as gpuwm-global reads it), otherwise
+    :func:`default_geog_root`, the first place gpuwm-global looks after
+    ``$GPUWM_WPS_GEOG``.
+    """
+
+    statics = raw.get("statics") if isinstance(raw.get("statics"), dict) else {}
+    named = statics.get("geog_root")
+    if named:
+        return Path(str(named)).expanduser()
+    return default_geog_root()
+
+
+def _print_only(args) -> bool:
+    """``--list`` and ``--explain`` print the plan and touch nothing.
+
+    Defect (hex global run, 2026-10-16): ``--explain`` is the CLI-wide
+    "say why" modifier, and fetch-geog ignored it, so ``gpuwm fetch-geog
+    --explain`` started a 13 GB download for a reader who asked what it
+    would do.  On this command both flags mean: print, no network, no
+    writes -- on the --config, --static-source and dataset paths alike.
+    """
+    from gpuwm.explain import explain_enabled
+
+    return bool(getattr(args, "list", False)) or explain_enabled(args)
+
+
 def fetch_geog_main(args) -> int:
+    from gpuwm.explain import explain_enabled
+
+    print_only = _print_only(args)
     config_path = getattr(args, "config", None)
     if config_path is not None:
-        plan = geography_for_run(Path(config_path))
-        root = Path(args.root) if args.root is not None else default_geog_root()
-        root.mkdir(parents=True, exist_ok=True)
-        if getattr(args, "list", False):
+        import tomllib
+
+        config_path = resolve_run_config(config_path)
+        raw = tomllib.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+        if is_global_config(raw):
+            plan = geography_for_global_run(Path(config_path), raw)
+            root = (Path(args.root) if args.root is not None
+                    else global_config_geog_root(raw))
+            print(f"fetch-geog: {config_path} is an ArWen Global experiment; "
+                  f"its statics read {len(plan['datasets'])} dataset(s) "
+                  f"under {root}", file=sys.stderr)
+            if not plan["datasets"]:
+                print("fetch-geog: its statics are synthetic, so it reads no "
+                      "geography and there is nothing to stage",
+                      file=sys.stderr)
+                if print_only:
+                    print(json.dumps(plan, indent=2))
+                return 0
+        else:
+            plan = geography_for_run(Path(config_path))
+            root = Path(args.root) if args.root is not None else config_geog_root(Path(config_path))
+        if print_only:
             print(json.dumps(plan, indent=2))
             return 0
+        root.mkdir(parents=True, exist_ok=True)
         from gpuwm.static.external_source import fetch_static_source
         for source_id in plan["static_sources"]:
             fetch_static_source(source_id, root)
@@ -1537,6 +2454,13 @@ def fetch_geog_main(args) -> int:
         # datasets under <root>/static_sources/<id>/.
         from gpuwm.static.external_source import fetch_static_source
         root = Path(args.root) if args.root is not None else default_geog_root()
+        if print_only:
+            from gpuwm.static.external_source import static_source_row
+            row = static_source_row(static_source)
+            print(f"fetch-geog: would stage static source {row.id} "
+                  f"({row.filename}, {row.bytes:,} B) from {row.url} "
+                  f"into {root / 'static_sources' / row.id}; nothing fetched")
+            return 0
         fetch_static_source(static_source, root)
         return 0
     datasets = parse_datasets(args.datasets)
@@ -1546,10 +2470,13 @@ def fetch_geog_main(args) -> int:
     else:
         root = default_geog_root()
         print(f"fetch-geog: --root not given; staging into {root} "
-              "(the $GPUWM_CASE_DATA_ROOT/WPS_GEOG default every other "
-              "command reads)")
-    if getattr(args, "list", False):
-        _print_listing(datasets, source, root)
+              f"({default_geog_root_reason()})")
+    if print_only:
+        _print_listing(datasets, source, root, explain=explain_enabled(args))
+        if explain_enabled(args):
+            print("fetch-geog: --explain prints the plan only; nothing was "
+                  "downloaded or written.  Run the same command without "
+                  "--explain to stage it")
         return 0
     fetch_geog(root=root, datasets=datasets, source=source,
                bundle=args.bundle, keep_archives=args.keep_archives,
@@ -1558,42 +2485,48 @@ def fetch_geog_main(args) -> int:
 
 
 def register_cli(subparsers) -> None:
-    # Both totals are read off the table.  The unpacked figure used to be
-    # the literal "~16 GiB", which stopped being true the moment a pin was
-    # added and left the command understating its own download by most of
-    # its size.
-    defaults = tuple(a for a in GEOG_ARCHIVES if a.fetch_by_default)
-    total_gib = sum(a.archive_bytes for a in defaults) / (1024 ** 3)
-    unpacked_gib = sum(a.extracted_bytes for a in defaults) / (1024 ** 3)
+    # Every size this help states is size_phrase() over the selection
+    # parse_datasets() gives the fetch itself, in the decimal GB every
+    # other published size uses.  The unpacked figure used to be the
+    # literal "~16 GiB", which stopped being true the moment a pin was
+    # added; then the '--datasets wrf' sentence stated only what that
+    # selection leaves out ("about 5.4 GiB unpacked"), which read as the
+    # size of the selection, where the fetch stages ~28 GB.
+    defaults = parse_datasets("default")
     parser = subparsers.add_parser(
         "fetch-geog",
         help=f"download and stage the {len(defaults)} default WPS_GEOG static "
-             f"datasets (~{total_gib:.1f} GiB download, "
-             f"~{unpacked_gib:.0f} GiB unpacked), SHA-256-verified against "
+             f"datasets ({size_phrase(defaults)}), SHA-256-verified against "
              "the packaged pins, resumable, idempotent when everything is "
              "already staged")
     parser.add_argument(
         "--config", type=Path, default=None, metavar="FILE",
-        help="resolve only the geography this experiment's domains read; includes selected published static sources")
+        help="resolve only the geography this experiment's domains read; includes selected published static sources. "
+             "An ArWen Global experiment works too, by path or, with gpuwm-global installed, by its shipped name")
     parser.add_argument(
         "--root", type=Path, default=None, metavar="DIR",
-        help="geog root to stage into (default: "
-             "$GPUWM_CASE_DATA_ROOT/WPS_GEOG, exactly what gpuwm doctor "
+        help="geog root to stage into (default: $GPUWM_WPS_GEOG when set, "
+             "else $GPUWM_CASE_DATA_ROOT/WPS_GEOG, exactly what gpuwm doctor "
              "checks and wizard configs reference)")
-    wrf_count = len(datasets_required_by(GEOG_CONSUMER_WRF))
-    mesh_gib = sum(archive_for(name).extracted_bytes
-                   for name in datasets_required_by(GEOG_CONSUMER_MESH)
-                   if GEOG_CONSUMER_WRF not in archive_for(name).required_by)
+    wrf_set = parse_datasets(GEOG_CONSUMER_WRF)
+    wrf_count = len(wrf_set)
+    # What '--datasets wrf' stages, and what it leaves out of the default
+    # set: the same rows `fetch-geog --list` sums for the two selections.
+    # It once said "~1.7 GiB" for the part left out, the mesh-only
+    # land-use pins alone (3.0.6 two-account walk, 23 Nov 2026).
+    skipped = tuple(name for name in defaults if name not in wrf_set)
     parser.add_argument(
         "--datasets", default="default", metavar="default|all|CONSUMER|NAME,NAME",
         help="which datasets to stage (default keeps the WRF and mesh set; "
              "chem-dust opts into the three upstream dust datasets; all selects every pin). A consumer name stands for one "
              f"door's whole set: '{GEOG_CONSUMER_WRF}' is the {wrf_count} "
-             f"the WRF static builder opens, '{GEOG_CONSUMER_MESH}' is what "
+             f"a regional forecast reads, HRRR's own soil texture included, '{GEOG_CONSUMER_MESH}' is what "
              "gpuwm mesh needs for the static half of its pair.  Use "
-             f"'--datasets {GEOG_CONSUMER_WRF}' to skip the "
-             f"~{mesh_gib / (1024 ** 3):.0f} GiB Noah-MP soil archive that "
-             "only gpuwm mesh reads")
+             f"'--datasets {GEOG_CONSUMER_WRF}' to stage only those "
+             f"{wrf_count} ({size_phrase(wrf_set)}) and leave out the "
+             f"other {len(skipped)} of the default set "
+             f"({size_phrase(skipped)}); --list prints the plan's own "
+             "total for any selection")
     parser.add_argument(
         "--source", default=None, choices=GEOG_SOURCES,
         help="download host: 'hf' (default) is the ArWen mirror on "
@@ -1603,7 +2536,7 @@ def register_cli(subparsers) -> None:
     parser.add_argument(
         "--bundle", action="store_true",
         help="fetch NCAR's single geog_high_res_mandatory.tar.gz "
-             f"({MANDATORY_BUNDLE_BYTES / (1024 ** 3):.1f} GiB) instead "
+             f"({MANDATORY_BUNDLE_BYTES / 1e9:.1f} GB) instead "
              "of the per-dataset tarballs and extract the requested "
              "datasets from it (fallback; NCAR only)")
     parser.add_argument(
@@ -1626,12 +2559,16 @@ def register_cli(subparsers) -> None:
     parser.add_argument(
         "--list", action="store_true",
         help="print the dataset/size/source table and per-dataset "
-             "staged state, then exit without touching the network")
+             "staged state, then exit without touching the network "
+             "(--explain does the same and adds which door needs each "
+             "dataset and its URL)")
     parser.set_defaults(func=fetch_geog_main)
     return parser
 
 
 __all__ = [
+    "GLOBAL_CONFIG_TABLE", "geography_for_global_run", "global_config_geog_root",
+    "is_global_config", "resolve_run_config",
     "ARCHIVE_SUBDIR", "DRIFT_SIZE_BAND", "GEOG_ARCHIVES",
     "GEOG_CONSUMERS", "GEOG_CONSUMER_MESH", "GEOG_CONSUMER_WRF", "GEOG_CONSUMER_CHEM_DUST",
     "GEOG_FETCH_MANIFEST_NAME", "GEOG_FETCH_MANIFEST_SCHEMA",
@@ -1639,9 +2576,10 @@ __all__ = [
     "HF_MIRROR_BASE_URL", "HF_MIRROR_REPO", "MANDATORY_BUNDLE_BYTES",
     "MANDATORY_BUNDLE_DATASETS", "MANDATORY_BUNDLE_FILENAME",
     "MANDATORY_BUNDLE_SHA256", "NCAR_BASE_URL", "archive_for",
-    "archive_url", "datasets_required_by", "default_geog_root", "default_geog_consumers",
+    "archive_url", "datasets_required_by", "datasets_staged_for", "default_geog_root", "default_geog_consumers",
     "download_archive", "extract_datasets", "fetch_geog", "fetch_geog_main",
-    "geog_datasets", "parse_datasets", "register_cli", "resolve_source",
+    "geog_datasets", "packaged_recipe_datasets", "parse_datasets",
+    "register_cli", "resolve_source",
     "sha256_file", "size_phrase", "validate_dataset_dir",
     "WRF_FETCH_COMMAND",
 ]

@@ -79,6 +79,7 @@ DRIFTED = {
     "ruc_qvg_cold_start": {"ruc_qvg_cold_start": "wrf"},
     "ruc_2m_diagnostic": {"ruc_2m_diagnostic": "flux"},
     "fractional_seaice": {"fractional_seaice": 1},
+    "seaice_threshold": {"seaice_threshold": 271.4},
     "diff_6th_form": {"diff_6th_form": "wrf_461", "diff_6th_factor2": None},
     "upper_wind_limiter_form": {"upper_wind_limiter_form": "wrf_461"},
     "mp_zero_out": {"mp_zero_out": 0},
@@ -99,9 +100,10 @@ def test_a_toml_value_the_recipe_fills_differently_reaches_the_route(
         for key in settings:
             assert getattr(replayed.run, key) == getattr(domain.run, key), key
     # The fill these values defeat is real: without them the route reads
-    # the recipe's value (fractional_seaice has no fill, only a row).
+    # the recipe's value (fractional_seaice and seaice_threshold have no
+    # fill, only a row).
     recipe = recipe_physics_defaults("hrrr")
-    if field != "fractional_seaice":
+    if field not in ("fractional_seaice", "seaice_threshold"):
         assert recipe[field] != settings[field]
 
 
@@ -208,6 +210,35 @@ def test_a_field_the_forecast_reads_from_the_toml_emits(tmp_path):
     assert paths["namelist_input"].is_file()
 
 
+def test_the_mynn_column_water_correction_can_be_turned_off_on_the_hrrr_route(tmp_path):
+    """``mynn_column_mass`` (correct-mode MY2) moves the HRRR recipes' MYNN, so a run that wants
+    the fork's transport, or a 3.0.15 checkpoint continued, has to be able to say so here."""
+
+    exp, paths = _emit(tmp_path, "column-mass", mynn_column_mass=False)
+    assert exp.root.run.mynn_column_mass is False
+    assert paths["namelist_input"].is_file()
+
+
+def _step_time_corrections():
+    """Every correct-mode key but the one a preparation reads (gpuwm/correct_mode.py)."""
+    from gpuwm.correct_mode import CORRECTION_KEYS
+    return sorted(set(CORRECTION_KEYS) - {"hydrometeor_handover_numbers"})
+
+
+@pytest.mark.parametrize("key", _step_time_corrections())
+def test_a_step_time_correction_can_be_turned_off_on_the_hrrr_route(tmp_path, key):
+    """Each correct-mode switch the forecast reads from its TOML can be turned off on this route.
+
+    Breakage: ``mynn_boulac_down_sign = false`` (ML1) in an HRRR config was refused at emission as
+    "config False vs namelist True": WRF has no key for it, so the round trip compared it against the
+    importer's default.  The documented switch could not be used on the HRRR recipes' MYNN."""
+
+    exp, paths = _emit(tmp_path, key, **{key: False})
+    assert getattr(exp.root.run, key) is False
+    assert paths["namelist_input"].is_file()
+    assert key in ROUTE_FORECAST_TOML_FIELDS or key == "thompson_cloud_surface_booking"
+
+
 def test_a_chem_switch_the_forecast_reads_from_the_toml_emits(tmp_path):
     """The chem operator's switches are group (b) too.
 
@@ -266,12 +297,15 @@ def _inert_run_fields():
 
 
 @pytest.mark.parametrize("field", sorted(ROUTE_FORECAST_TOML_FIELDS))
-def test_a_forecast_toml_field_is_inert_unspelled_and_read_where_cited(field):
+def test_a_forecast_toml_field_is_inert_unspelled_and_read_where_cited(
+        field, tmp_path):
     """What makes a group (b) exemption true, held per field.
 
     * preparation-inert: preparing from the pair's default stamps the
       same cache, so the forecast's own cache comparison cannot object;
-    * no importer spelling: the pair cannot carry it at all;
+    * no spelling in the route's pair: the importer has none, or (the chem
+      door's fields, which a WRF &chem group maps onto since 2026-10-12)
+      the route's emitted pair carries no &chem group to spell it in;
     * the cited module names the field, so the reader is real.
     """
 
@@ -291,7 +325,27 @@ def test_a_forecast_toml_field_is_inert_unspelled_and_read_where_cited(field):
             r"\.(take|scalar|col|registry_col|peek)\(\s*[\"']" + field
             + r"[\"']", importer), field
     else:
-        assert field not in importer
+        from gpuwm.namelist_chem import CHEM_DOOR_RUN_FIELDS
+
+        if field in CHEM_DOOR_RUN_FIELDS:
+            import inspect
+
+            from gpuwm.hrrr_route_inputs import render_namelist_input
+
+            emitter = inspect.getsource(render_namelist_input)
+            assert "&chem" not in emitter and field not in emitter, field
+        elif field in importer:
+            # A stock namelist's key the importer reads (do_radar_ref since
+            # 5c995111329, the lightning controls): the route's own native
+            # namelist still never spells it, so the pair cannot carry the
+            # TOML's value.
+            from gpuwm.namelist_import import parse_namelist_text
+
+            _, paths = _emit_config(
+                tmp_path, "configs/recipes/hrrr_configuration_cut.toml")
+            native = parse_namelist_text(
+                paths["namelist_input"].read_text(encoding="utf-8"))
+            assert not any(field in group for group in native.values()), field
     reader = ROUTE_FORECAST_TOML_FIELDS[field].split()[0].rstrip(",")
     assert field in (ROOT / reader).read_text(encoding="utf-8"), reader
 
@@ -311,13 +365,30 @@ def test_every_compared_inert_field_has_a_spelling_in_the_pair():
     from gpuwm.namelist_import import imported_fire_fields
     from gpuwm.physics_source_defaults import PHYSICS_SELECTOR_VALUES
 
-    importer = (ROOT / "gpuwm/namelist_import.py").read_text(encoding="utf-8")
+    # The importer's text is two files since 2026-10-12: the &chem group and
+    # the chem array's &dynamics switches are read in gpuwm/namelist_chem.py.
+    importer = "".join(
+        (ROOT / path).read_text(encoding="utf-8")
+        for path in ("gpuwm/namelist_import.py", "gpuwm/namelist_chem.py"))
     # The &fire group is read by table, not key by key.
     table_read = set(imported_fire_fields())
+    # So are the ocean mixed layer's settings: the importer walks
+    # ocean_namelist_defaults() (gpuwm/surface_ocean.py) and names only
+    # sf_ocean_physics and oml_gamma by their own spelling.
+    from gpuwm.surface_ocean import ocean_namelist_defaults
+    table_read |= set(ocean_namelist_defaults())
+    # A private field (RunConfig._legacy_h_sca) is derived from a public one
+    # in __post_init__ (h_sca_adv_order unset), never written in a TOML, so
+    # the pair spells it through that field; its prepared-cache ruling
+    # (gpuwm/ingest/prepared_cache.py) does not make it a setting.
     unspelled = sorted(
         field for field in _inert_run_fields() - round_trip_exempt_run_fields()
-        if field not in PHYSICS_SELECTOR_VALUES and field not in table_read
-        and f'"{field}' not in importer and f"{field} =" not in importer)
+        if not field.startswith("_")
+        and field not in PHYSICS_SELECTOR_VALUES and field not in table_read
+        # Either quote: the PWP ocean keys (ocean_levels, ocean_z, ocean_t,
+        # ocean_s, omdt) are read under single-quoted spellings.
+        and f'"{field}' not in importer and f"'{field}'" not in importer
+        and f"{field} =" not in importer)
     assert unspelled == []
 
 
@@ -586,9 +657,12 @@ def test_the_operational_pinned_triplet_still_reads_as_the_fixed_step(
     wps = wps.replace("2026-09-29_12:00:00", "2018-08-26_12:00:00")
     wps = wps.replace("2026-09-30_06:00:00", "2018-08-26_18:00:00")
     (tmp_path / "namelist.wps").write_text(wps, encoding="utf-8")
-    text, _ = import_namelists(tmp_path / "namelist.wps",
-                               ROOT / "tests/data/hrrr_wrf_v4_1_21.nl",
-                               request_source="hrrr")
+    from operational_namelist_edits import write_importable
+    text, _ = import_namelists(
+        tmp_path / "namelist.wps",
+        write_importable(ROOT / "tests/data/hrrr_wrf_v4_1_21.nl",
+                         tmp_path / "hrrr_wrf.nl"),
+        request_source="hrrr")
     document = tomllib.loads(text)
     flat = dict(document["shared"])
     for table in document.get("domain", []):
@@ -618,8 +692,11 @@ def test_the_operational_namelist_still_imports_the_analyzed_spelling(
     wps = wps.replace("2026-09-29_12:00:00", "2018-08-26_12:00:00")
     wps = wps.replace("2026-09-30_06:00:00", "2018-08-26_18:00:00")
     (tmp_path / "namelist.wps").write_text(wps, encoding="utf-8")
-    text, _ = import_namelists(tmp_path / "namelist.wps",
-                               ROOT / "tests/data/hrrr_wrf_v4_1_21.nl")
+    from operational_namelist_edits import write_importable
+    text, _ = import_namelists(
+        tmp_path / "namelist.wps",
+        write_importable(ROOT / "tests/data/hrrr_wrf_v4_1_21.nl",
+                         tmp_path / "hrrr_wrf.nl"))
     shared = tomllib.loads(text)["shared"]
     assert shared["use_rap_aero_icbc"] is True
     assert shared["mp28_aerosol_source"] == "analysis"
@@ -650,3 +727,12 @@ def test_a_root_topo_wind_reaches_both_halves(tmp_path):
     assert native["topo_wind"] == stock["topo_wind"] == [1, 0, 0, 0]
     assert [domain.run.topo_wind for domain in _replay(paths).domains] \
         == [1, 0, 0, 0]
+
+
+def test_history_switch_round_trips(tmp_path):
+    exp, paths = _emit(tmp_path, "history-switch",
+                       history_interval2_s=7200.,
+                       history_interval_change_s=10800.)
+    replay = _replay(paths)
+    assert replay.root.run.history_interval2_s == 7200.
+    assert replay.root.run.history_interval_change_s == 10800.

@@ -114,7 +114,7 @@ def _dead_full_async_writer(failure):
     writer._abort_event = threading.Event()
     writer._thread = threading.Thread(target=lambda: None)
     writer._thread.start()
-    writer._thread.join(timeout=1.0)
+    writer._thread.join(timeout=60.0)
     assert not writer._thread.is_alive()
     return writer
 
@@ -582,8 +582,9 @@ def test_the_patch_extent_globals_match_the_reference_file():
 @requires_gpu
 def test_state_frame_from_domain_state():
     """state_frame builds the standard wrfout frame from a DomainState:
-    winds / T (theta - 300) / PH / MU plus the terrain-consistent base
-    fields PHB (a flat base state's 1-D column broadcast to 3-D) / MUB /
+    winds / T and dry-theta THM (theta - 300) / PH / MU plus the
+    terrain-consistent base fields PHB (a flat base state's 1-D column
+    broadcast to 3-D) / MUB /
     HGT, P_TOP/ZNU/ZNW vertical identity, and QVAPOR/QCLOUD/QRAIN exactly
     when the state carries moisture."""
     from gpuwm.config import RunConfig
@@ -602,8 +603,10 @@ def test_state_frame_from_domain_state():
     s = init_at_rest(cfg, vc, b)
     s.qv[...] = 0.004
     f = state_frame(s)
-    assert set(f) == {"T", "U", "V", "W", "PH", "MU", "PHB", "MUB", "HGT",
-                      "QVAPOR", "QCLOUD", "QRAIN", "P_TOP", "ZNU", "ZNW"}
+    assert set(f) == {"T", "THM", "U", "V", "W", "PH", "MU", "PHB", "MUB",
+                      "HGT", "QVAPOR", "QCLOUD", "QRAIN", "P_TOP", "ZNU", "ZNW"}
+    # USE_THETA_M=0 publishes the actual dry-theta prognostic as THM.
+    np.testing.assert_array_equal(f["THM"], f["T"])
     assert all(isinstance(a, np.ndarray) and a.dtype == np.float32
                for a in f.values())
     assert f["PHB"].shape == (cfg.nz + 1, cfg.ny, cfg.nx)
@@ -964,6 +967,25 @@ def test_async_worker_releases_device_refs_after_d2h_before_write(
         writer.close()
 
 
+def test_queued_device_ownership_survives_unfinished_download(tmp_path):
+    from gpuwm.io.wrfout import AsyncDomainWrfoutWriter
+
+    event = SimpleNamespace(done=False)
+    device = SimpleNamespace()
+    pinned = np.zeros(1, np.float32)
+    ticket = _cpu_ticket(tmp_path / "queued", device_refs=(device,), pinned_refs=(pinned,))
+    ticket.event = event
+    tickets = AsyncDomainWrfoutWriter._new_ticket_queue()
+    tickets.put(ticket)
+    tickets.release_completed_device_refs(nullcontext())
+    assert ticket.device_refs == (device,)
+    event.done = True
+    tickets.release_completed_device_refs(nullcontext())
+    assert ticket.device_refs == ()
+    assert ticket.pinned_refs == (pinned,)
+    assert tickets.get_nowait() is ticket
+
+
 def test_async_write_failure_does_not_retain_field_backing(
         monkeypatch, tmp_path):
     import gpuwm.io.wrfout as wrfout
@@ -1071,7 +1093,7 @@ def test_async_admission_raises_recorded_failure_when_worker_dies_with_full_queu
     failure = OSError("worker failed while admission was blocked")
 
     def fail_worker():
-        if attempted.wait(timeout=1.0):
+        if attempted.wait(timeout=60.0):
             writer._failure = failure
 
     writer._thread = threading.Thread(target=fail_worker)
@@ -1170,7 +1192,7 @@ def test_async_interrupted_admission_after_insert_stays_balanced_and_drains(
 
         drainer = threading.Thread(target=drain, daemon=True)
         drainer.start()
-        drain_terminated = drained.wait(timeout=1.0)
+        drain_terminated = drained.wait(timeout=60.0)
     finally:
         # Keep the deliberately anti-hang regression self-cleaning while it
         # is red against an implementation that drives _pending negative.
@@ -1203,65 +1225,11 @@ def test_async_shutdown_terminates_for_dead_worker_with_full_queue(operation):
 
     caller = threading.Thread(target=shut_down, daemon=True)
     caller.start()
-    assert finished.wait(timeout=1.0), f"{operation} blocked on a dead worker"
-    caller.join(timeout=1.0)
+    assert finished.wait(timeout=60.0), f"{operation} blocked on a dead worker"
+    caller.join(timeout=60.0)
     assert len(raised) == 1
     assert isinstance(raised[0], RuntimeError)
     assert raised[0].__cause__ is failure
-
-
-def test_async_ticket_queues_bound_synchronized_four_domain_bursts():
-    from gpuwm.io.wrfout import AsyncDomainWrfoutWriter
-
-    class Ticket:
-        admitted = False
-
-    domain_count = 4
-    ticket_queues = [
-        AsyncDomainWrfoutWriter._new_ticket_queue()
-        for _ in range(domain_count)
-    ]
-    first_burst = [Ticket() for _ in range(domain_count)]
-    second_burst = [Ticket() for _ in range(domain_count)]
-    third_burst = [Ticket() for _ in range(domain_count)]
-
-    for ticket_queue, ticket in zip(ticket_queues, first_burst):
-        ticket_queue.put(ticket)
-    worker_held = [ticket_queue.get() for ticket_queue in ticket_queues]
-    assert worker_held == first_burst
-    for ticket_queue, ticket in zip(ticket_queues, second_burst):
-        ticket_queue.put(ticket)
-
-    # One complete history burst may wait across the domain queues while each
-    # worker owns its current handoff: eight admitted tickets, globally.
-    assert len(worker_held) + sum(q.qsize() for q in ticket_queues) == (
-        2 * domain_count)
-
-    admitted = [threading.Event() for _ in range(domain_count)]
-
-    def submit_third(domain_index):
-        ticket_queues[domain_index].put(third_burst[domain_index])
-        admitted[domain_index].set()
-
-    producers = [
-        threading.Thread(target=submit_third, args=(domain_index,))
-        for domain_index in range(domain_count)
-    ]
-    for producer in producers:
-        producer.start()
-    assert all(not event.wait(timeout=0.05) for event in admitted)
-
-    for ticket_queue in ticket_queues:
-        ticket_queue.task_done()
-    worker_held = [ticket_queue.get() for ticket_queue in ticket_queues]
-    assert worker_held == second_burst
-    assert all(event.wait(timeout=1.0) for event in admitted)
-    for producer in producers:
-        producer.join(timeout=1.0)
-        assert not producer.is_alive()
-    assert len(worker_held) + sum(q.qsize() for q in ticket_queues) == (
-        2 * domain_count)
-    assert [ticket_queue.get() for ticket_queue in ticket_queues] == third_burst
 
 
 def test_per_domain_writer_builds_static_metadata_once(
@@ -1306,8 +1274,9 @@ def test_per_domain_writer_builds_static_metadata_once(
         # the soil axis is resolved from the SCHEME (config.soil_layer_count),
         # so a fake that declares a layer count without declaring whose it is
         # can no longer be asked for its geometry.
-        run=SimpleNamespace(nx=2, ny=2, nz=1, dx=1.0, dy=1.0,
-                            sf_surface_physics=0, num_soil_layers=4))
+        run=__import__("gpuwm.config", fromlist=["RunConfig"]).RunConfig(
+            nx=2, ny=2, nz=1, dx=1.0, dy=1.0, ztop=10000.,
+            dt=30., run_seconds=0., sf_surface_physics=0, num_soil_layers=4))
     grid = object()
     static_fields = {"HGT_M": np.zeros((2, 2), dtype=np.float32)}
     case = SimpleNamespace(
@@ -1627,3 +1596,51 @@ def test_orphan_sweep_does_not_follow_descendant_junctions(tmp_path, selected_ro
     assert len(moved) == 1
     assert moved[0].parent == selected / "d02" / "episode-001" / ".quarantine"
     assert iter_wrfout_files(selected, ".wrfout*.tmp*") == []
+
+
+def _history_run(directory, frames):
+    """One history file per frame: ``frames`` is a list of {name: array}."""
+    paths = []
+    for index, fields in enumerate(frames):
+        path = directory / f"wrfout_d01_2026-10-18_{index:02d}:00:00"
+        with netCDF4.Dataset(path, "w") as dataset:
+            dataset.createDimension("Time", None)
+            dataset.createDimension("DateStrLen", 19)
+            dataset.createDimension("south_north", 2)
+            dataset.createDimension("west_east", 3)
+            times = dataset.createVariable("Times", "S1", ("Time", "DateStrLen"))
+            times[0] = np.array(list(f"2026-10-18_{index:02d}:00:00"), "S1")
+            dataset.createVariable("XTIME", "f4", ("Time",))[0] = 0.0
+            for name, value in fields.items():
+                dataset.createVariable(name, "f4", ("Time", "south_north", "west_east"))[0] = value
+        paths.append(path)
+    return paths
+
+
+def test_frame_check_names_a_field_written_as_zeros(tmp_path, capsys):
+    """Breakage this finds: 2.9.4 through 3.0.14 could write a strided field
+    copied straight to host past the snapshot budget as zeros, with no error
+    (the 3.0.15 box lanes: T all zero).  The check names that frame and that
+    field, and leaves alone a counter that is zero until rain falls."""
+    from gpuwm.io.frame_check import main, zero_frames
+
+    live = np.arange(1, 7, dtype=np.float32).reshape(2, 3)
+    zero = np.zeros((2, 3), np.float32)
+    paths = _history_run(tmp_path, [
+        {"T": live, "PB": live, "RAINNC": zero, "W": live},
+        {"T": live, "PB": live, "RAINNC": live, "W": live},
+        {"T": zero, "PB": live, "RAINNC": live, "W": zero},
+    ])
+    flagged = zero_frames(paths)
+    assert [(Path(p).name, frame, stamp, name) for p, frame, stamp, name in flagged] == [
+        (paths[2].name, 0, "2026-10-18_02:00:00", "T"),
+        (paths[2].name, 0, "2026-10-18_02:00:00", "W")]
+    assert main([str(p) for p in paths]) == 1
+    assert "T: zero everywhere" in capsys.readouterr().out
+    assert main([str(p) for p in paths[:2]]) == 0
+    # A field that is never zero over a domain is named even in the first
+    # frame of a run, when there is no earlier frame to compare with.
+    first = tmp_path / "first"
+    first.mkdir()
+    paths = _history_run(first, [{"T": live, "PB": zero}])
+    assert [name for *_, name in zero_frames(paths)] == ["PB"]

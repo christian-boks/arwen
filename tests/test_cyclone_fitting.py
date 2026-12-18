@@ -139,8 +139,8 @@ def test_reduced_proposal_preserves_intent_and_uses_same_admission(monkeypatch, 
     follow = fitted["domain"][1]["follow"]
     bound = max_parent_cells_for_overlap(
         follow["min_overlap_fraction"], parent_grid_ratio=tc.RATIO,
-        child_nx=fitted["domain"][1]["nx"], child_ny=fitted["domain"][1]["ny"])
-    assert bound == 5      # 136 cells at ratio 4 is 34 parent cells wide
+        child_nx=fitted["domain"][1]["nx"], child_ny=fitted["domain"][1]["ny"], diagonal=False)
+    assert bound == 10     # 136 cells at ratio 4 is 34 parent cells wide
     assert follow["max_shift_cells"] == follow["max_move_parent_cells"] == bound
     # The receipt the desktop reads carries the same table as the toml.
     assert result["follow"] == {key: value for key, value in follow.items()
@@ -193,34 +193,15 @@ def test_identical_inputs_have_stable_proposals_hashes_and_search_order(monkeypa
 
 
 def test_every_rung_has_aligned_containment_and_search_plus_move_clearance():
-    """The ladder reaches two rungs further than it used to.
+    """Each rung reserves its own search margin and full axial move.
 
-    The clearance each rung must keep is the boundary and blend zones
-    plus the tracker's search margin plus its largest movement bound.
-    That last term dropped from 8 parent cells to 6 when the preset's
-    maximum was derived from its own overlap floor rather than written
-    beside it (1 - sqrt(0.7) of a 40-parent-cell-wide nest), and 36 cells
-    of clearance instead of 38 admitted the 0.6 rung, whose narrow axis
-    has exactly 36 to give.  It is now asked of each rung's OWN nest
-    rather than of the preset's, which is the same correction applied
-    once more: the 0.55 rung's 22-parent-cell nest admits a move of 3, so
-    it needs 33 cells and its narrow axis has exactly 33.  Reserving the
-    preset's 6 there reserved three cells no rung of this ladder can use.
-    The clearance check below is the real one and is unchanged: it
-    recomputes the clearance from the configuration each rung actually
-    carries and validates a placement at all four corners of it.
-
-    The rung's own maximums are checked the same way, because the floor
-    that implies them is a fraction of the NEST's width and every rung
-    has a narrower nest than the one the preset was written for.  Copying
-    the preset's 6 onto the 0.6 rung, whose 24-parent-cell nest admits 3,
-    wrote back the unreachable maximum this ladder's own margin was
-    corrected for.
+    Raising axial reach also raises the clearance needed at the parent
+    boundary; smaller layouts must not claim unavailable movement room.
     """
     _, original = tc.configuration_text(**INTENT)
     scales = tc._fit_scales(original)
-    assert scales == (.95, .9, .85, .8, .75, .7, .65, .6, .55)
-    assert tc._fit_dimensions(scales[-1]) == [(110, 88), (88, 88)]
+    assert scales == (.95, .9, .85, .8, .75, .7, .65)
+    assert tc._fit_dimensions(scales[-1]) == [(130, 104), (104, 104)]
     for scale in scales:
         text, exp = tc.configuration_text(**INTENT, dimensions=tc._fit_dimensions(scale))
         parent, child = exp.domains
@@ -233,7 +214,7 @@ def test_every_rung_has_aligned_containment_and_search_plus_move_clearance():
         # that implies them is a fraction of the nest's width.
         bound = max_parent_cells_for_overlap(
             follow.min_overlap_fraction, parent_grid_ratio=tc.RATIO,
-            child_nx=child.run.nx, child_ny=child.run.ny)
+            child_nx=child.run.nx, child_ny=child.run.ny, diagonal=False)
         # The bound itself, not the smaller of it and the requested
         # layout's: one derivation emits this table and it derives the
         # maximum from the nest in hand, downward here and upward for a
@@ -367,12 +348,12 @@ def test_exhaustion_is_bounded_and_not_misreported_as_a_fixed_floor(monkeypatch,
     assert caught.value.memory["reason"] == "bounded-search"
     assert caught.value.memory["resource"] == resource
     assert "resizing cannot help" not in str(caught.value)
-    assert calls == [200, 190, 180, 170, 160, 150, 140, 130, 120, 110]
+    assert calls == [200, 190, 180, 170, 160, 150, 140, 130]
     # The unreduced-coverage probe, then the resident ladder the refusal
     # measures -- every rung of which is refused by this fixture too, so
     # the refusal names no alternative.
     assert probes[0] == 200 and probes[1:] == [190, 180, 170, 160, 150, 140,
-                                               130, 120, 110]
+                                               130]
     assert caught.value.memory["resident_alternative"] is None
 
 
@@ -616,8 +597,17 @@ def test_real_planner_declared_hardware_no_gpu_probe(monkeypatch):
             assert result["streaming"]["road"] == "resident"
             assert result["fitting"]["proposed_dimensions"] == [
                 list(tc.ROOT_DIMS), list(tc.CHILD_DIMS)]
+        else:
+            # A reduction is the RESIDENT tree not fitting, never the
+            # streamed road's fixed floor charged against a card that holds
+            # the tree resident (the defect this sweep was written for).
+            assert "needs" in result["fitting"]["reason"]
+            assert "bytes resident" in result["fitting"]["reason"]
     assert found_reduction, "declared hardware sweep must exercise an actual reduced plan"
-    assert {6., 7.25, 7.5, 8., 12.} <= unreduced
+    # 6 GiB reduces since the resident estimate of the requested tree
+    # passed its admission budget there (6,037,078,783 B against
+    # 5,611,845,284 B at ceeb813561); every rung from 7.25 GiB admits it.
+    assert {7.25, 7.5, 8., 12.} <= unreduced
 
 
 def test_real_fixed_floor_excludes_grid_sized_column_workspaces():
@@ -916,30 +906,57 @@ def test_a_refusal_names_the_resident_layout_it_measured(monkeypatch, hardware):
 #: gigabyte of budget lower, refused a SMALLER pole-reaching rung for
 #: exactly that reason.  Reproduced on the real door at --point=82,-20:
 #: 9 GiB emitted 200x160 (unpreparable), 8.45 GiB proposed 160x128.
+#:
+#: Since 281ce4ce0d the auto projection at 82 N, polar stereographic, is
+#: pole-capable (pole-enclosing regional domains prepare), so the door
+#: authors the requested root there (the first cell below).  The bound is
+#: still the wizard's for a projection that is not, and the cells after it
+#: face it on Lambert, the projection that reproduced the defect.
 POLAR = dict(INTENT, point=(82., -20.))
 
 
-def test_a_polar_request_is_sized_off_the_pole_not_emitted_into_it(
+def test_a_polar_request_is_authored_around_the_pole_on_polar_stereographic(
         monkeypatch, hardware):
     monkeypatch.setattr(dw, "_sizing_phases", lambda exp, **kw: phases(GIB))
     result = tc.plan_cyclone(**POLAR, **hardware)
 
+    assert result["kind"] == "configuration"
+    assert result["fitting"]["changed"] is False
+    projection = tomllib.loads(result["config_text"])["projection"]
+    assert projection["map_proj"] == "polar"
+    assert dw._footprint_contains_pole(projection, *tc.ROOT_DIMS, tc.ROOT_DX_M)
+    assert dw.point_request_bound(projection, *tc.ROOT_DIMS, tc.ROOT_DX_M) is None
+
+
+@pytest.fixture
+def lambert_near_the_pole(monkeypatch):
+    """The 82 N request on a Lambert cone, where the pole is singular."""
+
+    monkeypatch.setattr(dw, "auto_projection", lambda lat: "lambert")
+
+
+def test_a_polar_request_is_sized_off_the_pole_not_emitted_into_it(
+        monkeypatch, hardware, lambert_near_the_pole):
+    monkeypatch.setattr(dw, "_sizing_phases", lambda exp, **kw: phases(GIB))
+    result = tc.plan_cyclone(**POLAR, **hardware)
+
     assert result["kind"] == "proposal"
-    assert result["fitting"]["proposed_dimensions"] == [[160, 128], [128, 128]]
+    # On the Lambert cone at 82 N the largest pole-clear rung is 180x144.
+    assert result["fitting"]["proposed_dimensions"] == [[180, 144], [144, 144]]
     assert "reaches the north pole" in result["fitting"]["reason"]
     # The bound the SEARCH stopped on, carried out of the fitter rather
     # than re-derived from the emitted root.
     assert result["fitting"]["stopped_by"]["scope"] == dw.POINT_FIT_PROJECTION_SCOPE
-    assert "170 x 136" in result["fitting"]["stopped_by"]["reason"]
+    assert "190 x 152" in result["fitting"]["stopped_by"]["reason"]
     assert "The next larger layout was rejected on the PROJECTION" in         result["fitting"]["notice"]
     # The layout it proposes is one the pole guard passes -- which is the
     # whole point of shrinking rather than emitting.
     projection = tomllib.loads(result["config_text"])["projection"]
-    assert not dw._footprint_contains_pole(projection, 160, 128, tc.ROOT_DX_M)
+    assert not dw._footprint_contains_pole(projection, 180, 144, tc.ROOT_DX_M)
 
 
 def test_a_request_bound_reduction_is_never_offered_a_tile_mode(
-        monkeypatch, hardware):
+        monkeypatch, hardware, lambert_near_the_pole):
     """`--tiles off` moves where the bytes land, not where the domain
     sits.  Naming it against a bound no memory mode can fix would send
     the reader after a remedy that cannot help -- and the resident probe
@@ -981,14 +998,16 @@ def test_a_request_bound_reduction_is_never_offered_a_tile_mode(
 #: proposed.  `fitting.keeps_coverage` carried the same false payload to
 #: a machine reader.
 def test_a_polar_request_that_binds_on_memory_too_is_offered_no_tile_mode(
-        monkeypatch, hardware):
+        monkeypatch, hardware, lambert_near_the_pole):
     def price(exp, **kw):
         # The resident route ADMITS the unreduced domain here.  That is
         # the point: nothing about memory suppresses the claim, so what
         # the assertions below see is the request bound doing it.
         if is_resident_probe(exp):
             return phases(4 * GIB)
-        return phases(11 * GIB if exp.domains[0].run.nx > 170 else GIB)
+        # Memory refuses the requested 200x160 (which the pole refuses
+        # too, on the Lambert cone); the pole alone then stops 190x152.
+        return phases(11 * GIB if exp.domains[0].run.nx > 190 else GIB)
 
     monkeypatch.setattr(dw, "_sizing_phases", price)
     polar = tc.plan_cyclone(**POLAR, **hardware)
@@ -997,7 +1016,7 @@ def test_a_polar_request_that_binds_on_memory_too_is_offered_no_tile_mode(
     # And the notice still says what DID stop the fit, so withholding the
     # remedy does not cost the reader the reason.
     assert "reaches the north pole" in polar["fitting"]["notice"]
-    assert polar["fitting"]["proposed_dimensions"] == [[160, 128], [128, 128]]
+    assert polar["fitting"]["proposed_dimensions"] == [[180, 144], [144, 144]]
 
     # CONTROL: the same fixture, the same budget, the same refusal
     # resource -- one thing different, a point the request bound does not

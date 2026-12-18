@@ -76,13 +76,35 @@ _GRIB2_AUTHORITY_KEYS = (
 )
 
 _FORMATS = {"grib1", "grib2", "netcdf"}
-_AXES = {"time", "member", "vertical", "half_level", "y", "x", "soil"}
+_AXES = {"time", "lead", "member", "vertical", "half_level", "y", "x", "soil"}
+
+#: Seconds per unit of a ``coordinates.time.lead`` axis.
+_LEAD_UNIT_SECONDS = {
+    "days": 86400, "day": 86400, "d": 86400,
+    "hours": 3600, "hour": 3600, "h": 3600,
+    "minutes": 60, "minute": 60, "min": 60,
+    "seconds": 1, "second": 1, "s": 1,
+}
+
+
+def _lead_unit_seconds(units: str) -> int:
+    seconds = _LEAD_UNIT_SECONDS.get(str(units).strip().lower())
+    if seconds is None:
+        raise ValueError(
+            f"coordinates.time.lead.units {units!r} is not days, hours, minutes or seconds")
+    return seconds
 _LOCATIONS = {"mass", "u_face", "v_face", "surface", "soil"}
 _STAGGERING = {"none", "x", "y", "z"}
 _VERTICAL_KINDS = {
     "pressure", "hybrid_sigma_pressure", "model_level", "height",
     "soil_depth", "embedded_levels",
 }
+#: ``coordinates.vertical.interface_levels`` spelled as this string: a
+#: NetCDF model-level column whose N levels and N+1 interfaces are the
+#: file's own coordinates, with no declared ladder.  The Rust engine reads
+#: a non-list as "no declared interfaces" and an absent ``levels`` as "the
+#: levels the file offers", which is the same column.
+INTERFACE_LEVELS_FROM_FILE = "from_file"
 _POLICY_FIELDS = {
     "cloud_water_mixing_ratio",
     "rain_water_mixing_ratio",
@@ -97,6 +119,7 @@ _POLICY_FIELDS = {
 _DERIVATION_ARGUMENTS = {
     "copy": ({"source"}, set()),
     "height_from_interfaces": ({"source"}, set()),
+    "mass_from_interfaces": ({"source"}, set()),
     "mass_fraction_rebase": ({"source"}, {"exclude"}),
     "wind_speed": ({"u", "v"}, set()),
     "specific_humidity_from_rh": (
@@ -108,6 +131,22 @@ _DERIVATION_ARGUMENTS = {
     "specific_humidity_from_dewpoint": (
         {"dewpoint", "temperature", "pressure"}, set()
     ),
+    # Air temperature from potential temperature and pressure,
+    # T = theta * (p / p0) ** kappa.  A height-coordinate model (MPAS,
+    # hex) publishes theta, not T.  kappa (R_d / c_p) and p0 are the
+    # PRODUCER's constants, declared by the mapping: WRF's are 2/7 and
+    # 1e5 Pa (the defaults), MPAS's are 287/1003 and 1e5 Pa, and the
+    # temperature a model held is recovered only with its own pair.
+    "air_temperature_from_potential_temperature": (
+        {"potential_temperature", "pressure"},
+        {"reference_pressure_pa", "kappa"},
+    ),
+    # Specific humidity from a water vapour mixing ratio against dry
+    # air, q = r / (1 + r).  Its inverse r = q / (1 - q) is what
+    # initialization applies, so the round trip returns r exactly
+    # (to rounding) and condensate stays on the dry-air basis the
+    # producer's own mixing ratios already use.
+    "specific_humidity_from_mixing_ratio": ({"mixing_ratio"}, set()),
     # Column-integrated soil water (kg m-2 per declared layer) to
     # volumetric soil moisture (m3 m-3): arithmetic over the DECLARED
     # layer bounds, in the closed catalog because a contract must never
@@ -284,6 +323,23 @@ def _snapshot_authority(
 ) -> _AuthoritySnapshot:
     path = Path(path).resolve()
     path_before = path.stat()
+    if not retain_bytes:
+        # Inside a preparation's digest scope: a digest this preparation or
+        # its fetch already holds for these exact bytes, with the full
+        # re-read moved beside the work (gpuwm.authority_digests).
+        from gpuwm import authority_digests
+        held = authority_digests.known_digest(path, path_before)
+        if held is not None:
+            authority_digests.defer_verify(path, path_before, held[0], held[1])
+            return _AuthoritySnapshot(
+                path=path,
+                sha256=held[0],
+                size=int(path_before.st_size),
+                mtime_ns=int(path_before.st_mtime_ns),
+                device=int(path_before.st_dev),
+                inode=int(path_before.st_ino),
+                mode=int(path_before.st_mode),
+            )
     digest = hashlib.sha256()
     retained = bytearray() if retain_bytes else None
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) \
@@ -328,6 +384,8 @@ def _snapshot_authority(
     data = None if retained is None else bytes(retained)
     if data is not None and len(data) != after.st_size:
         raise ValueError(f"authority changed while reading: {path}")
+    from gpuwm import authority_digests
+    authority_digests.remember(path, path_after, digest.hexdigest())
     return _AuthoritySnapshot(
         path=path,
         sha256=digest.hexdigest(),
@@ -341,6 +399,12 @@ def _snapshot_authority(
 
 
 def _require_authority_snapshot(snapshot: _AuthoritySnapshot) -> None:
+    from gpuwm import authority_digests
+    if authority_digests.require_unchanged(
+            snapshot.path, sha256=snapshot.sha256, size=snapshot.size,
+            mtime_ns=snapshot.mtime_ns, device=snapshot.device,
+            inode=snapshot.inode, mode=snapshot.mode):
+        return
     current = _snapshot_authority(snapshot.path)
     if current.identity != snapshot.identity:
         raise ValueError(f"authority changed after validation: {snapshot.path}")
@@ -462,6 +526,8 @@ def _validate_selector(selector: object, expected_format: str, label: str) -> di
         "netcdf": {
             "format", "name", "standard_name", "attributes",
             "layer_dimension", "layer_value", "layer_units",
+            # The level a vertical-stack member variable holds.
+            "level_value",
         },
     }[expected_format]
     incompatible = sorted(set(value) - allowed_by_format)
@@ -839,7 +905,10 @@ def _validate_published_levels(
     """
 
     label = f"fields.{name}.published_levels"
-    if name not in PUBLISHED_LEVELS_ZERO_FIELDS:
+    upper_boundary = field.get("published_levels", {}).get("absent") == "nearest_upper_boundary"
+    if upper_boundary and name != "specific_humidity":
+        raise ValueError(f"{label}: upper boundary extension is restricted to specific_humidity")
+    if name not in PUBLISHED_LEVELS_ZERO_FIELDS and not upper_boundary:
         raise ValueError(
             f"{label} is restricted to the hydrometeor mass mixing ratios "
             f"({', '.join(PUBLISHED_LEVELS_ZERO_FIELDS)}): their zero is "
@@ -876,8 +945,8 @@ def _validate_published_levels(
     value = _object(
         field["published_levels"], label,
         allowed={"levels", "absent"}, required={"levels", "absent"})
-    if value["absent"] != "zero":
-        raise ValueError(f"{label}.absent must be 'zero'")
+    if value["absent"] not in {"zero", "nearest_upper_boundary"}:
+        raise ValueError(f"{label}.absent must be zero or nearest_upper_boundary")
     published = value["levels"]
     if not isinstance(published, list) or not published:
         raise ValueError(f"{label}.levels must be a non-empty numeric list")
@@ -891,6 +960,8 @@ def _validate_published_levels(
         raise ValueError(
             f"{label}.levels names levels {stray} that vertical.levels does "
             "not declare; the decoder admits the declared levels only")
+    if upper_boundary and any(float(level) >= min(values) for level in declared - set(values)):
+        raise ValueError(f"{label}: boundary extension cannot fill interior or lower levels")
     if set(float(level) for level in values) == declared:
         raise ValueError(
             f"{label}.levels names every declared level, so the declaration "
@@ -901,6 +972,8 @@ def _published_levels(field: Mapping[str, object]) -> frozenset[float] | None:
     """The levels ``fields.<name>.published_levels`` names, or ``None``."""
 
     declaration = field.get("published_levels")
+    if declaration and declaration.get("absent") == "nearest_upper_boundary":
+        raise ValueError("nearest_upper_boundary requires the Rust mapped engine")
     if declaration is None:
         return None
     return frozenset(float(level) for level in declaration["levels"])
@@ -1367,10 +1440,24 @@ def load_mapping(
         "mapping",
         allowed={
             "schema", "name", "format", "coordinates", "fields", "derivations",
-            "target", "grid", "record_aliases",
+            "target", "grid", "record_aliases", "producer_attributes",
         },
         required={"schema", "name", "format", "coordinates", "fields", "target"},
     )
+    if mapping.get("producer_attributes") is not None:
+        if mapping["format"] != "netcdf":
+            raise ValueError("producer_attributes is a NetCDF declaration")
+        table = mapping["producer_attributes"]
+        if not isinstance(table, dict) or not table:
+            raise ValueError("mapping.producer_attributes must be a non-empty object")
+        for variable_name, attributes in table.items():
+            _string(variable_name, "producer_attributes variable name")
+            if not isinstance(attributes, dict) or not attributes:
+                raise ValueError(
+                    f"producer_attributes.{variable_name} must be a non-empty object")
+            for key, value in attributes.items():
+                _string(key, f"producer_attributes.{variable_name} attribute name")
+                _string(value, f"producer_attributes.{variable_name}.{key}")
     if mapping["schema"] != MAPPING_SCHEMA:
         raise ValueError(
             f"unsupported mapping schema {mapping['schema']!r}; expected {MAPPING_SCHEMA!r}"
@@ -1392,9 +1479,13 @@ def load_mapping(
     horizontal = _object(
         coordinates["horizontal"],
         "mapping.coordinates.horizontal",
-        allowed={"kind", "latitude", "longitude"},
+        allowed={"kind", "latitude", "longitude", "normalization"},
         required={"kind"},
     )
+    if "normalization" in horizontal and (
+            horizontal["kind"] != "embedded_grid" or source_format != "grib2"
+            or horizontal["normalization"] not in {"coarsest_exact_subset", "largest_common_finite_rectangle"}):
+        raise ValueError("unknown GRIB horizontal normalization")
     if horizontal["kind"] == "embedded_grid":
         if source_format == "netcdf":
             raise ValueError("NetCDF mappings require latitude/longitude selectors")
@@ -1411,7 +1502,7 @@ def load_mapping(
         "mapping.coordinates.vertical",
         allowed={
             "kind", "selector", "units", "positive", "levels", "era_ladders",
-            "hybrid_a", "hybrid_b", "interface_levels",
+            "hybrid_a", "hybrid_b", "interface_levels", "interface_selector",
             "hybrid_a_field", "hybrid_b_field", "surface_pressure_field",
             "model_top_pressure_pa",
         },
@@ -1431,6 +1522,13 @@ def load_mapping(
         _validate_selector(vertical["selector"], source_format, "vertical.selector")
     if source_format == "netcdf" and vertical.get("selector") is None:
         raise ValueError("NetCDF mappings require a vertical coordinate selector")
+    if vertical.get("interface_selector") is not None:
+        if source_format != "netcdf" or vertical.get("interface_levels") is None:
+            raise ValueError(
+                "vertical.interface_selector names a NetCDF interface coordinate and "
+                "requires interface_levels")
+        _validate_selector(
+            vertical["interface_selector"], source_format, "vertical.interface_selector")
     levels = vertical.get("levels", [])
     if not isinstance(levels, list):
         raise ValueError("vertical.levels must be a unique numeric list")
@@ -1449,13 +1547,35 @@ def load_mapping(
             raise ValueError(
                 "era_ladders cannot be combined with interface_levels: an era ladder can shorten "
                 "the mass column while the fixed N+1 interfaces still bound the declared ladder")
-        if source_format not in {"grib1", "grib2"} or vertical["kind"] != "model_level":
-            raise ValueError("interface_levels requires a GRIB model_level coordinate")
-        if not isinstance(interfaces, list) or len(interfaces) != len(levels) + 1:
-            raise ValueError("interface_levels must bound every mass level with N+1 interfaces")
-        values = [_number(value, "vertical.interface_levels") for value in interfaces]
-        if len(set(values)) != len(values) or not all(b > a for a, b in zip(values, values[1:])):
-            raise ValueError("interface_levels must be unique and increasing in column order")
+        if vertical["kind"] != "model_level":
+            raise ValueError("interface_levels requires a model_level coordinate")
+        # GRIB carries each interface as its own record's level value.  A
+        # NetCDF file carries them as a coordinate VARIABLE on their own
+        # dimension (WRF's bottom_top_stag), so the mapping names it, the
+        # same way it names the mass-level coordinate.
+        if source_format == "netcdf" and vertical.get("interface_selector") is None:
+            raise ValueError(
+                "interface_levels on a NetCDF model_level coordinate requires "
+                "vertical.interface_selector naming the interface coordinate variable")
+        if interfaces == INTERFACE_LEVELS_FROM_FILE:
+            # The column is the file's own: every mass level its vertical
+            # coordinate offers and every interface its interface coordinate
+            # offers, N and N+1, checked against each other at decode.  A
+            # model writes the level count its run used (a gpuwm-hex parent:
+            # 55 levels on the default suites, 59 on hrrrv5), so a fixed
+            # ladder either refuses the parent or drops the top of its
+            # column.  No declared levels may sit beside it: a declared mass
+            # ladder would cut the column the interfaces still bound.
+            if source_format != "netcdf" or levels:
+                raise ValueError(
+                    "interface_levels 'from_file' takes the column from a NetCDF file's own "
+                    "coordinates and cannot be combined with declared vertical.levels")
+        else:
+            if not isinstance(interfaces, list) or len(interfaces) != len(levels) + 1:
+                raise ValueError("interface_levels must bound every mass level with N+1 interfaces")
+            values = [_number(value, "vertical.interface_levels") for value in interfaces]
+            if len(set(values)) != len(values) or not all(b > a for a, b in zip(values, values[1:])):
+                raise ValueError("interface_levels must be unique and increasing in column order")
     if vertical["kind"] == "hybrid_sigma_pressure":
         # The coefficient channels are the GRIB pv coordinate octets
         # (primary, read from the bytes at decode) and inline
@@ -1536,7 +1656,7 @@ def load_mapping(
     time = _object(
         coordinates["time"],
         "mapping.coordinates.time",
-        allowed={"kind", "selector", "units", "calendar"},
+        allowed={"kind", "selector", "units", "calendar", "lead"},
         required={"kind"},
     )
     if time["kind"] == "dimension":
@@ -1549,6 +1669,17 @@ def load_mapping(
         _string(time["units"], "time.units")
         if time.get("calendar") is not None:
             _string(time["calendar"], "time.calendar")
+        if time.get("lead") is not None:
+            # A forecast file written as (reference time, lead time): the
+            # time coordinate is the initialization, this axis the offset.
+            lead = _object(
+                time["lead"], "mapping.coordinates.time.lead",
+                allowed={"selector", "units"}, required={"selector", "units"},
+            )
+            _validate_dimension_selector(lead["selector"], "time.lead.selector")
+            _lead_unit_seconds(_string(lead["units"], "time.lead.units"))
+    elif time.get("lead") is not None:
+        raise ValueError("time.lead requires a NetCDF dimension time coordinate")
     elif time["kind"] != "embedded_metadata":
         raise ValueError(f"unsupported time coordinate kind {time['kind']!r}")
     if source_format == "netcdf" and time["kind"] != "dimension":
@@ -1583,7 +1714,7 @@ def load_mapping(
                 "selectors", "derivation", "units", "source_axes", "target_axes",
                 "location", "staggering", "missing", "selector_stack_axis",
                 "time_binding", "provider", "when_absent", "dependency_only",
-                "published_levels", "repeated_record",
+                "published_levels", "repeated_record", "optional",
             },
             required={"units", "source_axes", "target_axes", "location", "missing"},
         )
@@ -1601,6 +1732,10 @@ def load_mapping(
             raise TypeError(f"fields.{name}.selectors must be a list")
         direct = bool(selectors)
         derived = isinstance(field.get("derivation"), str) and bool(field["derivation"])
+        if not isinstance(field.get("optional", False), bool):
+            raise ValueError(f"fields.{name}.optional must be true or false")
+        if field.get("optional") and (source_format != "netcdf" or not direct):
+            raise ValueError(f"fields.{name}.optional requires a directly selected NetCDF field")
         provider = field.get("provider")
         if provider is not None:
             # The third provider shape: the field's canonical contract is
@@ -1672,7 +1807,7 @@ def load_mapping(
             _validate_selector(selector, source_format, f"fields.{name}.selectors[{index}]")
         if "half_level" in field["source_axes"] or "half_level" in field["target_axes"]:
             if interfaces is None or not direct:
-                raise ValueError(f"fields.{name} half_level requires direct GRIB data and interface_levels")
+                raise ValueError(f"fields.{name} half_level requires direct data and interface_levels")
         selector_stack_axis = field.get("selector_stack_axis")
         if selector_stack_axis is not None:
             if source_format != "netcdf" or not direct:
@@ -1682,20 +1817,49 @@ def load_mapping(
             selector_stack_axis = _string(
                 selector_stack_axis, f"fields.{name}.selector_stack_axis"
             )
-            if selector_stack_axis != "soil":
+            if selector_stack_axis not in {"soil", "vertical"}:
                 raise ValueError(
-                    f"fields.{name}.selector_stack_axis currently supports only 'soil'"
+                    f"fields.{name}.selector_stack_axis supports 'soil' and 'vertical'"
                 )
-            if len(selectors) < 2:
+            if len(selectors) < 2 and not (selector_stack_axis == "vertical" and selectors
+                    and field["missing"]["kind"] == "composition_fill"):
                 raise ValueError(
                     f"fields.{name}.selector_stack_axis requires multiple selectors"
                 )
+            if selector_stack_axis == "vertical":
+                # One variable per level (Earth2Studio's ``t50`` .. ``t1000``):
+                # each selector names the level it IS, and the stack is the
+                # declared ladder in the declared order.
+                stacked = [selector.get("level_value") for selector in selectors]
+                if any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       for value in stacked):
+                    raise ValueError(
+                        f"fields.{name} stacks on vertical, and every selector "
+                        "needs a numeric level_value"
+                    )
+                declared = [float(value) for value in vertical.get("levels", [])]
+                sparse = (field["missing"]["kind"] == "composition_fill"
+                          and len(set(stacked)) == len(stacked)
+                          and all(value in declared for value in stacked))
+                if [float(value) for value in stacked] != declared and not sparse:
+                    raise ValueError(
+                        f"fields.{name} stacked level_values {stacked} differ from "
+                        f"coordinates.vertical.levels {vertical.get('levels', [])}"
+                    )
+        elif any("level_value" in selector for selector in selectors) \
+                and source_format == "netcdf":
+            raise ValueError(
+                f"fields.{name} selector level_value is a vertical stack member's "
+                "level; declare selector_stack_axis 'vertical'"
+            )
         unit = _object(
             field["units"], f"fields.{name}.units",
             allowed={"source", "target", "scale", "offset"},
             required={"source", "target"},
         )
-        _string(unit["source"], f"fields.{name}.units.source")
+        if not (isinstance(unit["source"], str) and not unit["source"].strip()
+                and unit["target"] == "1"):
+            _string(unit["source"], f"fields.{name}.units.source")
         _string(unit["target"], f"fields.{name}.units.target")
         _number(unit.get("scale", 1.0), f"fields.{name}.units.scale")
         _number(unit.get("offset", 0.0), f"fields.{name}.units.offset")
@@ -1723,11 +1887,15 @@ def load_mapping(
                 missing.get("value"),
                 f"fields.{name} value missing policy",
             )
+        elif missing["kind"] == "composition_fill":
+            if selector_stack_axis != "vertical" or source_format != "netcdf":
+                raise ValueError(f"fields.{name} composition_fill requires a NetCDF vertical selector stack")
         elif missing["kind"] == "preserve_mask":
             from gpuwm.ingest.analyzed_numbers import CANONICAL_NUMBER_FIELDS
             if (field["location"] != "soil"
                     and name not in MASKED_WATER_STATE_FIELDS
-                    and name not in CANONICAL_NUMBER_FIELDS):
+                    and name not in CANONICAL_NUMBER_FIELDS
+                    and not field.get("dependency_only", False)):
                 raise ValueError(
                     f"fields.{name} preserve_mask is currently restricted to "
                     "soil fields repaired by the land/water-aware initializer "
@@ -1735,6 +1903,9 @@ def load_mapping(
                     "and the water-state fields read over water only ("
                     + ", ".join(sorted(MASKED_WATER_STATE_FIELDS)) + ")"
                 )
+        elif missing["kind"] == "landmask_zero_water":
+            if field["location"] != "surface" or field["target_axes"] != ["y", "x"]:
+                raise ValueError(f"fields.{name} landmask_zero_water requires a surface y,x field")
         elif missing["kind"] == "landmask_water":
             # Some providers publish soil state with WATER CELLS carrying
             # sentinel values instead of an encoded missing mask (DWD-style
@@ -1752,7 +1923,7 @@ def load_mapping(
 
     landmask_masked = sorted(
         name for name, field in fields.items()
-        if field["missing"]["kind"] == "landmask_water"
+        if field["missing"]["kind"] in ("landmask_water", "landmask_zero_water")
     )
     if landmask_masked and "land_fraction" not in fields:
         raise ValueError(
@@ -1807,6 +1978,10 @@ def load_mapping(
             _validate_when_absent(
                 field_name, field, fields, vertical, str(source_format))
         if field.get("published_levels") is not None:
+            if (isinstance(field["published_levels"], dict)
+                    and field["published_levels"].get("absent") == "nearest_upper_boundary"
+                    and vertical["kind"] != "pressure"):
+                raise ValueError("upper boundary extension requires pressure-level specific_humidity")
             _validate_published_levels(
                 field_name, field, numeric_levels, str(source_format))
         if (field.get("repeated_record") is not None
@@ -1845,6 +2020,8 @@ def load_mapping(
                 "layer_mass", "layer_bounds_m", "water_density_kg_m3",
                 "specific_humidity", "surface_geopotential_height", "exclude",
                 "sea_level_pressure", "level_height", "surface_height",
+                "potential_temperature", "reference_pressure_pa", "kappa",
+                "mixing_ratio",
             },
             required={"name", "operation"},
         )
@@ -1910,6 +2087,19 @@ def load_mapping(
                 "half-level ladder, which requires a hybrid_sigma_pressure "
                 "vertical coordinate"
             )
+        if operation == "air_temperature_from_potential_temperature":
+            for key, default, upper in (
+                ("reference_pressure_pa", 100000.0, None),
+                ("kappa", 2.0 / 7.0, 1.0),
+            ):
+                value = _number(
+                    derivation.get(key, default), f"derivations[{index}].{key}"
+                )
+                if value <= 0.0 or (upper is not None and value >= upper):
+                    raise ValueError(
+                        f"derivations[{index}].{key} must be finite and positive"
+                        + ("" if upper is None else f" and below {upper:g}")
+                    )
         if operation == "volumetric_soil_moisture_from_layer_mass":
             bounds = derivation.get("layer_bounds_m")
             if not isinstance(bounds, list) or not bounds:
@@ -2122,6 +2312,8 @@ def load_mapping(
             requirement_axes, str(requirement["location"]), requirement_units
         )
         mapped = fields[field_name]
+        if mapped.get("optional"):
+            raise ValueError(f"required field {field_name} cannot be optional")
         if requirement_axes != tuple(mapped["target_axes"]):
             raise ValueError(f"target axes disagree for {field_name}")
         if requirement["location"] != mapped["location"]:
@@ -2403,14 +2595,6 @@ def _selector_names(selector: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(str(value) for value in configured)
 
 
-def _matching_nc_variables(
-    dataset: netcdf_bridge.Dataset, selector: Mapping[str, object]
-) -> list[object]:
-    """Variables satisfying one selector, by name OR CF standard name."""
-
-    return [variable for variable, _evidence in _match_nc_variables(dataset, selector)]
-
-
 def _match_nc_variables(
     dataset: netcdf_bridge.Dataset, selector: Mapping[str, object]
 ) -> list[tuple[object, str]]:
@@ -2473,6 +2657,31 @@ def _nc_selector_text(selector: Mapping[str, object]) -> str:
             f" {selector['layer_units']}"
         )
     return text
+
+
+def _apply_producer_attributes(dataset, mapping: Mapping[str, object], source) -> None:
+    """Supply the attributes a producer's published vocabulary fixes.
+
+    Earth2Studio's NetCDF writer emits ``t850(time, lead_time, lat, lon)``
+    with no ``units`` on the field and none on ``lat``/``lon``: its lexicon
+    fixes them.  The mapping's ``producer_attributes`` table carries that
+    vocabulary as data, keyed by exact variable name.  An attribute the
+    file lacks is supplied from it; one the file carries must agree.  The
+    Rust engine's ``apply_producer_attributes`` is the same rule.
+    """
+
+    for name, attributes in (mapping.get("producer_attributes") or {}).items():
+        variable = dataset.variables.get(name)
+        if variable is None:
+            continue
+        for key, declared in attributes.items():
+            observed = variable._attributes.get(key)
+            if observed is None:
+                variable._attributes[key] = declared
+            elif observed != declared:
+                raise ValueError(
+                    f"NetCDF {source} variable {name!r} carries {key}={observed!r}, "
+                    f"and the producer vocabulary this mapping declares says {declared!r}")
 
 
 def _nc_vocabulary(dataset: netcdf_bridge.Dataset, limit: int = 40) -> str:
@@ -2774,10 +2983,11 @@ def _require_geographic_horizontal(
         )
         raise ValueError(
             f"{source} declares CF grid mapping(s) {detail}. RW-WPS mapped "
-            f"NetCDF input supports only regular latitude/longitude grids "
+            f"geographic NetCDF path requires regular latitude/longitude grids "
             f"(grid_mapping_name={sorted(_SUPPORTED_GRID_MAPPING_NAMES)[0]!r} or "
-            f"no grid mapping at all). Regrid the source to a regular "
-            f"latitude/longitude grid before mapping it."
+            f"no grid mapping at all). A lambert_conformal_conic source needs "
+            f"a declared Lambert grid in the mapping; other projections need "
+            f"regridding before this geographic path can decode them."
         )
     _require_geographic_coordinate(
         latitude_variable, axis="latitude", label="latitude"
@@ -2966,12 +3176,25 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
     # whole inventory in the message.
     owed_direct_fields = {
         name for name, field in mapping["fields"].items()
-        if field.get("derivation") is None
+        if field.get("derivation") is None and not field.get("optional", False)
     }
     supplied_by: dict[str, Path] = {}
+    # A producer that writes one variable per pressure level (``t50`` ..
+    # ``t1000``) and no level coordinate stacks them on ``vertical``; the
+    # mapping's declared ladder is then the vertical coordinate.
+    stacks_vertical = any(
+        field.get("selector_stack_axis") == "vertical"
+        for field in mapping["fields"].values()
+    )
+    declared_ladder = np.asarray(vertical.get("levels", []), dtype=np.float64)
+    if stacks_vertical and not declared_ladder.size:
+        raise ValueError(
+            "a field stacks per-level variables on vertical, and "
+            "coordinates.vertical declares no levels")
 
     for source in files:
         with netcdf_bridge.open_dataset(source) as dataset:
+            _apply_producer_attributes(dataset, mapping, source)
             resolution: list[dict[str, object]] = []
             latitude_variable = _resolve_nc_variable(
                 dataset, horizontal["latitude"], "latitude", resolution
@@ -3019,6 +3242,43 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
             longitude_dimension = _nc_coordinate_dimension(
                 longitude_variable, "longitude"
             )
+            # Interface (half-level) coordinate, resolved the same lazy way:
+            # only a field with a half_level axis needs it.
+            interface_dimension = None
+            interface_selection: tuple[str, np.ndarray] | None = None
+            interface_error: ValueError | None = None
+            if vertical.get("interface_selector") is not None:
+                try:
+                    interface_variable = _resolve_nc_variable(
+                        dataset, vertical["interface_selector"], "vertical interfaces",
+                        resolution,
+                    )
+                    interface_values = _nc_coordinate_values(
+                        interface_variable,
+                        expected_units=str(vertical["units"]),
+                        label="vertical interfaces",
+                    )
+                    interface_dimension = _nc_coordinate_dimension(
+                        interface_variable, "vertical interfaces"
+                    )
+                    if vertical["interface_levels"] != INTERFACE_LEVELS_FROM_FILE:
+                        declared_interfaces = np.asarray(
+                            vertical["interface_levels"], dtype=np.float64
+                        )
+                        indices = _declared_level_indices(
+                            declared_interfaces, interface_values, source
+                        )
+                        if indices is not None:
+                            interface_selection = (interface_dimension, indices)
+                    elif (vertical_values is not None
+                            and interface_values.size != vertical_values.size + 1):
+                        raise ValueError(
+                            f"{source} offers {vertical_values.size} vertical levels and "
+                            f"{interface_values.size} interfaces; a column taken from the "
+                            "file needs N+1 interfaces for N levels")
+                except ValueError as error:
+                    interface_dimension = None
+                    interface_error = error
             vertical_dimension = None
             vertical_selection: tuple[str, np.ndarray] | None = None
             if vertical_values is not None:
@@ -3042,6 +3302,8 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                     if indices is not None:
                         vertical_selection = (vertical_dimension, indices)
                         vertical_values = explicit_levels
+            if stacks_vertical and vertical_values is None:
+                vertical_values = declared_ladder
 
             time_dimension, time_variable = _resolve_nc_dimension(
                 dataset, time_contract["selector"], "time", resolution
@@ -3065,6 +3327,40 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
             )
             if len(set(times)) != len(times):
                 raise ValueError(f"NetCDF file {source} contains duplicate valid times")
+            # A forecast file written as (reference time, lead time): each
+            # valid time is reference + lead, and its source cycle is the
+            # reference.  One reference per file, so no valid time belongs
+            # to two forecasts.
+            lead_dimension = None
+            valid_times = [(time, time) for time in times]
+            lead_contract = time_contract.get("lead")
+            if lead_contract is not None:
+                lead_dimension, lead_variable = _resolve_nc_dimension(
+                    dataset, lead_contract["selector"], "lead time", resolution
+                )
+                lead_units = str(lead_contract["units"])
+                if getattr(lead_variable, "units", None) != lead_units:
+                    raise ValueError(
+                        f"NetCDF lead time units {getattr(lead_variable, 'units', None)!r} "
+                        f"differ from mapping {lead_units!r}")
+                seconds = _lead_unit_seconds(lead_units)
+                if len(times) != 1:
+                    raise ValueError(
+                        f"NetCDF file {source} holds {len(times)} reference times beside "
+                        "a lead axis; pass one initialization per file so every valid "
+                        "time belongs to one forecast")
+                reference = times[0]
+                valid_times = []
+                for lead_value in np.asarray(lead_variable[:], dtype=np.float64).reshape(-1):
+                    offset = float(lead_value) * seconds
+                    if not math.isfinite(offset) or offset != int(offset):
+                        raise ValueError(
+                            f"NetCDF file {source} lead time {lead_value} {lead_units} "
+                            "is not a whole number of seconds")
+                    valid_times.append(
+                        (reference + timedelta(seconds=int(offset)), reference))
+                if len({valid for valid, _ in valid_times}) != len(valid_times):
+                    raise ValueError(f"NetCDF file {source} contains duplicate lead times")
 
             member_dimension = None
             member_value = None
@@ -3194,11 +3490,28 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                         f"{field_name} declares a vertical axis, and {source} "
                         f"has no readable vertical coordinate: {vertical_error}"
                     )
+                if "half_level" in variable_axes and interface_dimension is None:
+                    raise ValueError(
+                        f"{field_name} declares a half_level axis, and {source} "
+                        f"has no readable interface coordinate: "
+                        f"{interface_error or 'vertical.interface_selector is not declared'}"
+                    )
                 expected_dimensions = {
                     "vertical": vertical_dimension,
+                    "half_level": interface_dimension,
                     "y": latitude_dimension,
                     "x": longitude_dimension,
+                    "lead": lead_dimension,
                 }
+                if lead_dimension is None and "lead" in variable_axes:
+                    raise ValueError(
+                        f"{field_name} declares a lead axis and coordinates.time "
+                        "declares no lead")
+                if lead_dimension is not None \
+                        and ("time" in variable_axes) != ("lead" in variable_axes):
+                    raise ValueError(
+                        f"{field_name} must carry both the time and the lead axis, "
+                        "or neither, in a file whose valid times are reference plus lead")
                 arrays = []
                 reference_dimensions = None
                 reference_shape = None
@@ -3221,6 +3534,12 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                         vertical_take = (
                             dimensions.index(vertical_selection[0]),
                             vertical_selection[1],
+                        )
+                    elif (interface_selection is not None
+                            and interface_selection[0] in dimensions):
+                        vertical_take = (
+                            dimensions.index(interface_selection[0]),
+                            interface_selection[1],
                         )
                     data, _ = _read_nc_values(
                         variable, field["missing"], field_name,
@@ -3246,7 +3565,7 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                             raise ValueError(
                                 f"{field_name} time axis does not use the declared dimension"
                             )
-                    elif len(times) != 1:
+                    elif len(times) != 1 and lead_dimension is None:
                         raise ValueError(
                             f"static field {field_name} is ambiguous across a "
                             "multi-time NetCDF file"
@@ -3270,7 +3589,14 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                             "or dimensions"
                         )
                     arrays.append(data)
-                if stack_axis is not None:
+                if stack_axis == "vertical":
+                    offered = [selector.get("level_value") for _variable, selector in resolved]
+                    if [float(value) for value in offered] != [float(value) for value in declared_ladder]:
+                        raise ValueError(
+                            f"{field_name} stacked level_values {offered} differ from "
+                            f"coordinates.vertical.levels {list(declared_ladder)}")
+                    data = np.stack(arrays, axis=source_axes.index("vertical"))
+                elif stack_axis is not None:
                     expected_soil_count = mapping["target"].get("soil_layer_count")
                     if expected_soil_count is None:
                         raise ValueError(
@@ -3320,10 +3646,19 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                                 "mapped NetCDF soil fields do not share one soil dimension"
                             )
 
-                for time_index, valid_time in enumerate(times):
+                for time_index, (valid_time, source_cycle) in enumerate(valid_times):
                     selected = data
                     selected_axes = list(source_axes)
-                    if "time" in selected_axes:
+                    if lead_dimension is not None:
+                        if "lead" in selected_axes:
+                            axis = selected_axes.index("lead")
+                            selected = np.take(selected, time_index, axis=axis)
+                            selected_axes.pop(axis)
+                        if "time" in selected_axes:
+                            axis = selected_axes.index("time")
+                            selected = np.take(selected, 0, axis=axis)
+                            selected_axes.pop(axis)
+                    elif "time" in selected_axes:
                         axis = selected_axes.index("time")
                         selected = np.take(selected, time_index, axis=axis)
                         selected_axes.pop(axis)
@@ -3342,7 +3677,7 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                         name=field_name,
                         valid_time=valid_time,
                         member=member_value,
-                        source_cycle=valid_time,
+                        source_cycle=source_cycle,
                         axes=target_axes,
                         values=converted,
                         missing_count=missing_count,
@@ -3354,7 +3689,7 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                     if key in direct:
                         raise ValueError(f"duplicate mapped field {field_name} at {valid_time}")
                     direct[key] = value
-                    cycles[(valid_time, member_value)] = valid_time
+                    cycles[(valid_time, member_value)] = source_cycle
                 supplied_by[field_name] = source
         # Emitted once per file, after every selector in it has resolved, so
         # the notice lists the whole drift rather than one line per variable.
@@ -3390,6 +3725,10 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
             int(reference_vertical.size),
             record_pv=(),
         )
+    # The missing policy belongs to the mapping, not to the byte format: a
+    # NetCDF producer that writes soil over water (ERA5 does) declares
+    # landmask_water exactly as a GRIB one does, and gets the same mask.
+    direct = _apply_landmask_water_missing(mapping, direct)
     return _DecodedCollection(
         reference_latitude,
         reference_longitude,
@@ -3400,6 +3739,24 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
         hybrid_a=hybrid_a,
         hybrid_b=hybrid_b,
     )
+
+
+def _record_places(records) -> str:
+    """The messages a refusal is about: "field 12 of A and field 40 of B"."""
+
+    places = [f"field {record.index} of {record.source}" for record in records]
+    if not places:
+        return "no message"
+    if len(places) == 1:
+        return places[0]
+    return ", ".join(places[:-1]) + " and " + places[-1]
+
+
+def _reference_files(references) -> str:
+    """The distinct files ``<path>:<record index>`` references came from."""
+
+    files = sorted({str(reference).rsplit(":", 1)[0] for reference in references})
+    return ", ".join(files) if files else "no file"
 
 
 @dataclass(frozen=True)
@@ -3529,10 +3886,6 @@ def _grib1_records(
                 grid_fingerprint=fingerprint,
             ))
         return tuple(result)
-
-
-def _parse_optional_int(value: str) -> int | None:
-    return None if value == "-" else int(value)
 
 
 def _grib2_tools_crate() -> Path:
@@ -3697,6 +4050,27 @@ def _build_grib2_tools() -> tuple[Path, Path]:
 
 GRID_FAMILY_REGULAR = "regular_latitude_longitude"
 GRID_FAMILY_LAMBERT = "lambert_conformal"
+#: A polar-stereographic grid (GRIB2 GDT 3.20, HRRR Alaska), declared with
+#: the Lambert parameter set: latin1 = latin2 is its true latitude (LaD).
+GRID_FAMILY_POLAR = "polar_stereographic"
+#: A Mercator grid (GRIB2 GDT 3.10, RRFS Hawaii and Puerto Rico), declared
+#: with the Lambert parameter set: latin1 = latin2 is its true latitude
+#: (LaD), dx_m = dy_m its one spacing (Di = Dj) and lov its orientation of
+#: the grid, which is 0 (the i direction along the equator).
+GRID_FAMILY_MERCATOR = "mercator"
+#: GRIB2 GDT 3.1, a regular lattice in a rotated spherical frame (ECCC's
+#: HRDPS and RDPS).  Projected like Lambert: canonical axes are distances
+#: along the lattice in PROJECTED_AXIS_UNIT_M units, never degrees.
+GRID_FAMILY_ROTATED = "rotated_latitude_longitude"
+#: Every declared family whose axes are plane distances.
+PROJECTED_GRID_FAMILIES = (GRID_FAMILY_LAMBERT, GRID_FAMILY_ROTATED,
+                           GRID_FAMILY_POLAR, GRID_FAMILY_MERCATOR)
+
+_ROTATED_PARAMETER_KEYS = frozenset({
+    "lat1", "lon1", "dlat_deg", "dlon_deg", "nx", "ny",
+    "south_pole_lat", "south_pole_lon", "rotation_angle",
+    "earth_radius_m", "shape_of_earth",
+})
 
 #: Axis unit for projected regular grids: one unit = 100 km along the
 #: projection plane.  The whole downstream coordinate machinery
@@ -3728,7 +4102,7 @@ def libm_dependent_fields(mapping: Mapping[str, object]) -> frozenset[str]:
 
     Everything else is integer unpack plus IEEE add/multiply/divide, which
     is bit-reproducible on any conforming machine -- MEASURED 2026-08-20,
-    Windows desktop against weather-node-1: identical to the byte on every
+    Windows desktop against test host A: identical to the byte on every
     array but these.
 
     Read from the mapping's own declarations, so a new model is table
@@ -3790,15 +4164,29 @@ def _validate_grid_declaration(
                 "a rotated basis requires a projected family"
             )
         return {"family": GRID_FAMILY_REGULAR, "wind_basis": "earth_relative"}
-    if family != GRID_FAMILY_LAMBERT:
+    if family == GRID_FAMILY_ROTATED:
+        return _validate_rotated_declaration(grid, source_format)
+    if family not in (GRID_FAMILY_LAMBERT, GRID_FAMILY_POLAR,
+                      GRID_FAMILY_MERCATOR):
         raise ValueError(
             f"unsupported mapping.grid.family {family!r}; supported: "
-            f"{GRID_FAMILY_REGULAR}, {GRID_FAMILY_LAMBERT}"
+            f"{GRID_FAMILY_REGULAR}, {GRID_FAMILY_LAMBERT}, "
+            f"{GRID_FAMILY_ROTATED}, {GRID_FAMILY_POLAR}, "
+            f"{GRID_FAMILY_MERCATOR}"
         )
-    if source_format != "grib2":
+    if family == GRID_FAMILY_POLAR and source_format != "grib2":
         raise ValueError(
-            f"mapping.grid.family {GRID_FAMILY_LAMBERT!r} is currently "
-            "supported for GRIB2 sources only"
+            f"mapping.grid.family {GRID_FAMILY_POLAR!r} requires GRIB2 "
+            "(Grid Definition Template 3.20)")
+    if family == GRID_FAMILY_MERCATOR and source_format != "grib2":
+        raise ValueError(
+            f"mapping.grid.family {GRID_FAMILY_MERCATOR!r} requires GRIB2 "
+            "(Grid Definition Template 3.10)")
+    # GRIB1 joined when the Rust engine learned GRIB1 grid type 3 (NARR,
+    # AWIPS grid 221); it checks each object against this declaration.
+    if source_format not in {"grib1", "grib2", "netcdf"}:
+        raise ValueError(
+            f"mapping.grid.family {GRID_FAMILY_LAMBERT!r} requires GRIB1, GRIB2 or NetCDF"
         )
     wind_basis = grid.get("wind_basis")
     if wind_basis not in {"earth_relative", "grid_relative_with_rotation"}:
@@ -3850,16 +4238,187 @@ def _validate_grid_declaration(
             f"{span_units * PROJECTED_AXIS_UNIT_M / 1000.0:.0f} km; the "
             "projected-axis representation covers grids below 18,000 km"
         )
+    if family == GRID_FAMILY_POLAR and (
+            parameters["latin1"] != parameters["latin2"]
+            or parameters["latin1"] == 0.0):
+        raise ValueError(
+            "a polar_stereographic grid declares its true latitude (GRIB2 "
+            "LaD) as latin1 = latin2, away from the equator")
+    # The Rust engine's model.rs states the same refusal: WPS's Mercator
+    # has one spacing and no grid rotation, so any other declaration would
+    # place points where the bytes are not.
+    if family == GRID_FAMILY_MERCATOR and (
+            parameters["latin1"] != parameters["latin2"]
+            or parameters["dx_m"] != parameters["dy_m"]
+            or parameters["lov"] != 0.0
+            or abs(parameters["latin1"]) >= 90.0):
+        raise ValueError(
+            "a mercator grid declares its true latitude (GRIB2 LaD) as "
+            "latin1 = latin2 off the poles, one spacing dx_m = dy_m and its "
+            "orientation lov = 0")
     published = _validate_published_first_points(
         grid.get("published_first_points"), parameters)
     return {
-        "family": GRID_FAMILY_LAMBERT,
+        "family": family,
         "wind_basis": wind_basis,
         "parameters": parameters,
         **({"same_grid_pairing": same_grid_pairing}
            if same_grid_pairing is not None else {}),
         **({"published_first_points": published} if published else {}),
     }
+
+
+def _validate_rotated_declaration(
+    grid: Mapping[str, object], source_format: str,
+) -> dict[str, object]:
+    """``mapping.grid`` for a rotated latitude/longitude lattice (GDT 3.1).
+
+    The Rust mapped engine is the twin (``model::RotatedParameters``):
+    the same keys, the same bounds, the same span limit.
+    """
+
+    if source_format != "grib2":
+        raise ValueError(
+            f"mapping.grid.family {GRID_FAMILY_ROTATED!r} requires GRIB2")
+    if grid.get("published_first_points") is not None:
+        raise ValueError(
+            "mapping.grid.published_first_points is a Lambert admission; a "
+            f"{GRID_FAMILY_ROTATED} grid declares one first point")
+    wind_basis = grid.get("wind_basis")
+    if wind_basis not in {"earth_relative", "grid_relative_with_rotation"}:
+        raise ValueError(
+            f"a {GRID_FAMILY_ROTATED} grid must declare wind_basis "
+            "'earth_relative' or 'grid_relative_with_rotation'")
+    parameters = _object(
+        grid.get("parameters"),
+        "mapping.grid.parameters",
+        allowed=set(_ROTATED_PARAMETER_KEYS),
+        required=set(_ROTATED_PARAMETER_KEYS),
+    )
+    for key in ("lat1", "lon1", "dlat_deg", "dlon_deg", "south_pole_lat",
+                "south_pole_lon", "rotation_angle", "earth_radius_m"):
+        parameters[key] = _number(parameters[key], f"mapping.grid.parameters.{key}")
+    for key in ("nx", "ny"):
+        parameters[key] = _integer(
+            parameters[key], f"mapping.grid.parameters.{key}",
+            minimum=2, maximum=1_000_000,
+        )
+    parameters["shape_of_earth"] = _integer(
+        parameters["shape_of_earth"], "mapping.grid.parameters.shape_of_earth",
+        minimum=0, maximum=11,
+    )
+    if parameters["dlat_deg"] <= 0.0 or parameters["dlon_deg"] <= 0.0:
+        raise ValueError("mapping.grid.parameters dlat_deg/dlon_deg must be positive")
+    if not 6.2e6 <= parameters["earth_radius_m"] <= 6.5e6:
+        raise ValueError(
+            "mapping.grid.parameters.earth_radius_m must be a plausible "
+            "Earth radius in metres")
+    for key in ("lat1", "south_pole_lat"):
+        if not -90.0 <= parameters[key] <= 90.0:
+            raise ValueError(
+                f"mapping.grid.parameters.{key} must be within [-90, 90] degrees")
+    metres_per_degree = math.pi / 180.0 * parameters["earth_radius_m"]
+    span_units = max(
+        parameters["nx"] * parameters["dlon_deg"],
+        parameters["ny"] * parameters["dlat_deg"],
+    ) * metres_per_degree / PROJECTED_AXIS_UNIT_M
+    if span_units >= 180.0:
+        raise ValueError(
+            "declared projected grid spans "
+            f"{span_units * PROJECTED_AXIS_UNIT_M / 1000.0:.0f} km; the "
+            "projected-axis representation covers grids below 18,000 km")
+    return {
+        "family": GRID_FAMILY_ROTATED,
+        "wind_basis": wind_basis,
+        "parameters": parameters,
+    }
+
+
+def declared_projected_source_grid(projection: Mapping[str, object]):
+    """The source grid a projected frame descriptor declares, by family.
+
+    ``projection`` is ``{"family", "parameters"}`` as a frame header (or a
+    snapshot) states it.  Both answers offer ``latlon_to_ij`` and
+    ``ij_to_latlon`` in one-based grid coordinates whose spacing is the
+    descriptor's ``dx_m``/``dy_m``, so a pairing never names a family.
+    """
+
+    family = str(projection["family"])
+    parameters = projection["parameters"]
+    if family == GRID_FAMILY_LAMBERT:
+        return declared_lambert_source_grid(parameters)
+    if family == GRID_FAMILY_ROTATED:
+        from gpuwm.static.rotated_latlon import RotatedLatLonGrid
+
+        return RotatedLatLonGrid.from_parameters(parameters)
+    if family == GRID_FAMILY_POLAR:
+        return declared_polar_source_grid(parameters)
+    if family == GRID_FAMILY_MERCATOR:
+        return declared_mercator_source_grid(parameters)
+    raise ValueError(f"no declared projected source grid for family {family!r}")
+
+
+def declared_mercator_source_grid(parameters: Mapping[str, object]):
+    """A :class:`gpuwm.static.projection.MercatorGrid` for a DECLARED
+    Mercator source (GRIB2 GDT 3.10), its first point at (1, 1).
+
+    The same reconciliation as :func:`declared_lambert_source_grid`: the
+    declared spacing is scaled by ``R_WPS / earth_radius_m``, which leaves
+    the Mercator geometry (angular) the GRIB sphere's.  ``latin1`` is the
+    true latitude (LaD).  The Rust engine's ``mercator.rs`` is the same
+    transcription.
+    """
+
+    from gpuwm.static.lambert import EARTH_RADIUS_M
+    from gpuwm.static.projection import MercatorGrid
+
+    nx = int(parameters["nx"])
+    ny = int(parameters["ny"])
+    scale = EARTH_RADIUS_M / float(parameters["earth_radius_m"])
+    return MercatorGrid(
+        ref_lat=float(parameters["lat1"]),
+        ref_lon=_wrap180(float(parameters["lon1"])),
+        truelat1=float(parameters["latin1"]),
+        truelat2=float(parameters["latin2"]),
+        stand_lon=_wrap180(float(parameters["lon1"])),
+        dx=float(parameters["dx_m"]) * scale,
+        dy=float(parameters["dy_m"]) * scale,
+        e_we=nx + 1,
+        e_sn=ny + 1,
+        known_x=1.0,
+        known_y=1.0,
+    )
+
+
+def declared_polar_source_grid(parameters: Mapping[str, object]):
+    """A :class:`gpuwm.static.projection.PolarStereoGrid` for a DECLARED
+    polar-stereographic source (GRIB2 GDT 3.20), its first point at (1, 1).
+
+    The same reconciliation as :func:`declared_lambert_source_grid`: the
+    declared spacing is scaled by ``R_WPS / earth_radius_m``.  ``latin1``
+    is the true latitude (LaD), ``lov`` the orientation longitude (LoV).
+    The Rust engine's ``polar.rs`` is the same transcription.
+    """
+
+    from gpuwm.static.lambert import EARTH_RADIUS_M
+    from gpuwm.static.projection import PolarStereoGrid
+
+    nx = int(parameters["nx"])
+    ny = int(parameters["ny"])
+    scale = EARTH_RADIUS_M / float(parameters["earth_radius_m"])
+    return PolarStereoGrid(
+        ref_lat=float(parameters["lat1"]),
+        ref_lon=_wrap180(float(parameters["lon1"])),
+        truelat1=float(parameters["latin1"]),
+        truelat2=float(parameters["latin2"]),
+        stand_lon=_wrap180(float(parameters["lov"])),
+        dx=float(parameters["dx_m"]) * scale,
+        dy=float(parameters["dy_m"]) * scale,
+        e_we=nx + 1,
+        e_sn=ny + 1,
+        known_x=1.0,
+        known_y=1.0,
+    )
 
 
 def _validate_published_first_points(
@@ -4200,7 +4759,8 @@ def _grib2_inventory(source: Path, executable: Path) -> list[dict[str, str]]:
 
 
 def _regular_latlon_frame(
-    row: Mapping[str, str], raw: np.ndarray,
+    row: Mapping[str, str], raw: np.ndarray, *,
+    index: int | None = None, source: object = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One canonical ascending-latitude frame from a regular GDT-0 record.
 
@@ -4225,6 +4785,7 @@ def _regular_latlon_frame(
             "north-to-south, normalized at decode), or a mapping.grid "
             "declaration for a supported projected family; got GDT "
             f"{gdt} scan mode 0x{scan:02x}"
+            + (f" in field {index} of {source}" if source is not None else "")
         )
     nx = int(row["nx"])
     ny = int(row["ny"])
@@ -4332,6 +4893,21 @@ def _grib2_records(
             )
             nx = int(row["nx"])
             ny = int(row["ny"])
+            if declared_family in (GRID_FAMILY_POLAR, GRID_FAMILY_MERCATOR):
+                raise ValueError(
+                    "the Python mapped engine does not decode a "
+                    f"{declared_family} record; decode this source with "
+                    "the default Rust engine (unset GPUWM_MAPPED_ENGINE)")
+            if declared_family == GRID_FAMILY_ROTATED:
+                # The inventory/dump TSV this workaround engine reads has no
+                # GDT 3.1 pole columns, so it cannot prove a record sits on
+                # the declared rotated lattice; the default Rust engine
+                # (gpuwm_mapped_engine) checks every Section 3 number.
+                raise ValueError(
+                    "the Python mapped engine cannot verify a "
+                    f"{GRID_FAMILY_ROTATED} record (its GRIB2 inventory "
+                    "carries no rotation pole); decode this source with the "
+                    "default Rust engine (unset GPUWM_MAPPED_ENGINE)")
             if declared_family == GRID_FAMILY_LAMBERT:
                 if gdt != 30 or scan != 0x40:
                     raise ValueError(
@@ -4346,13 +4922,17 @@ def _grib2_records(
                 values = np.fromfile(dump / detail["filename"], dtype="<f8")
                 if values.size != nx * ny:
                     raise ValueError(
-                        f"GRIB2 field {index} decoded count differs from grid")
+                        f"GRIB2 field {index} in {source} decoded count "
+                        f"{values.size} differs from grid {nx}x{ny}")
                 values = values.reshape(ny, nx).copy()
             else:
                 raw = np.fromfile(dump / detail["filename"], dtype="<f8")
                 if raw.size != nx * ny:
-                    raise ValueError(f"GRIB2 field {index} decoded count differs from grid")
-                latitude, longitude, values = _regular_latlon_frame(row, raw)
+                    raise ValueError(
+                        f"GRIB2 field {index} in {source} decoded count "
+                        f"{raw.size} differs from grid {nx}x{ny}")
+                latitude, longitude, values = _regular_latlon_frame(
+                    row, raw, index=index, source=source)
             second_type = int(row["second_level_type"])
             second_value = float(row["second_level_value"])
             reference = datetime.fromisoformat(row["reference_time"])
@@ -4677,6 +5257,8 @@ def _assemble_grib(
 ) -> _DecodedCollection:
     if not records:
         raise ValueError("no mapped GRIB records were decoded")
+    if mapping["coordinates"]["horizontal"].get("normalization") == "largest_common_finite_rectangle":
+        raise ValueError("finite-rectangle normalization requires the native mapped engine")
     source_format = str(mapping["format"])
     matched: dict[tuple[datetime, str | None, str], list[_GribRecord]] = {}
     for field_name, field in mapping["fields"].items():
@@ -4891,7 +5473,9 @@ def _assemble_grib(
             if len(chosen) > 1 and repeated_last:
                 chosen = chosen[-1:]
             if len(chosen) != 1:
-                raise ValueError(f"duplicate GRIB messages for scalar field {field_name} at {valid_time}")
+                raise ValueError(
+                    f"duplicate GRIB messages for scalar field {field_name} at {valid_time}: "
+                    f"{_record_places(chosen)}")
             used = chosen
             values = scaled(chosen[0], best)
             materialized_axes = source_axes
@@ -4908,7 +5492,8 @@ def _assemble_grib(
                     continue
                 if record.level_value in by_level and not repeated_last:
                     raise ValueError(
-                        f"duplicate {field_name} GRIB level {record.level_value} at {valid_time}"
+                        f"duplicate {field_name} GRIB level {record.level_value} at {valid_time}: "
+                        f"{_record_places([by_level[record.level_value], record])}"
                     )
                 by_level[record.level_value] = record
                 level_rank[record.level_value] = rank
@@ -4937,8 +5522,10 @@ def _assemble_grib(
             # reject policy, whose NaN can mean nothing but "absent".
             completes = field_name in completed and policy["kind"] == "reject"
             if (missing and not completes) or extra:
+                files = ", ".join(sorted({str(record.source) for record in group}))
                 raise ValueError(
-                    f"{field_name} vertical coverage mismatch; missing={missing}, extra={extra}"
+                    f"{field_name} vertical coverage mismatch; missing={missing}, extra={extra}; "
+                    f"its records at {valid_time} come from {files}"
                 )
             absent_levels = len(missing)
             plane = next(iter(by_level.values())).values.shape
@@ -4976,7 +5563,8 @@ def _assemble_grib(
                 if selector_index in by_selector:
                     raise ValueError(
                         f"duplicate {field_name} GRIB soil selector "
-                        f"{selector_index} at {valid_time}"
+                        f"{selector_index} at {valid_time}: "
+                        f"{_record_places([by_selector[selector_index], record])}"
                     )
                 by_selector[selector_index] = record
             missing_selectors = sorted(set(range(len(selectors))) - set(by_selector))
@@ -5141,7 +5729,7 @@ def _apply_landmask_water_missing(
 
     masked_names = sorted(
         name for name, field in mapping["fields"].items()
-        if field["missing"]["kind"] == "landmask_water"
+        if field["missing"]["kind"] in ("landmask_water", "landmask_zero_water")
     )
     if not masked_names:
         return direct
@@ -5171,6 +5759,8 @@ def _apply_landmask_water_missing(
         for name in present:
             value = result[by_name[name]]
             masked = np.asarray(value.values, dtype=np.float64).copy()
+            if mapping["fields"][name]["missing"]["kind"] == "landmask_zero_water":
+                raise ValueError("landmask_zero_water requires the native mapped engine")
             masked[..., water] = np.nan
             result[by_name[name]] = _DirectValue(
                 name=value.name, valid_time=value.valid_time,
@@ -5934,6 +6524,17 @@ def _evaluate_derivation(
             raise ValueError(f"{name} excluded mass fractions leave no positive reference mass")
         raw = source.values / denominator
         axes = source.axes
+    elif kind == "mass_from_interfaces":
+        source = dependency("source")
+        if (source.axes != ("half_level", "y", "x")
+                or source.units != field["units"]["source"]):
+            raise ValueError(f"{name} requires matching units on half_level,y,x")
+        if (source.values.shape[0] != collection.vertical_values.size + 1
+                or not np.isfinite(source.values).all()):
+            raise ValueError(f"{name} requires N+1 finite interface values")
+        raw = 0.5 * (source.values[:-1] + source.values[1:])
+        axes = ("vertical", "y", "x")
+        references = source.source_references
     elif kind == "height_from_interfaces":
         source = dependency("source")
         if source.axes != ("half_level", "y", "x") or source.units != "m":
@@ -6015,6 +6616,31 @@ def _evaluate_derivation(
         raw = _specific_humidity_from_rh(
             relative_humidity, temperature.values, pressure.values
         )
+    elif kind == "air_temperature_from_potential_temperature":
+        theta = dependency("potential_temperature")
+        pressure = dependency("pressure")
+        if theta.axes != pressure.axes or theta.values.shape != pressure.values.shape:
+            raise ValueError(f"{name} potential temperature and pressure disagree in axes or shape")
+        if theta.units != "K" or pressure.units != "Pa":
+            raise ValueError(f"{name} requires potential temperature in K and pressure in Pa")
+        valid = np.isfinite(theta.values) & np.isfinite(pressure.values)
+        if np.any(theta.values[valid] <= 0.0) or np.any(pressure.values[valid] <= 0.0):
+            raise ValueError(f"{name} requires positive potential temperature and pressure")
+        reference = float(operation.get("reference_pressure_pa", 100000.0))
+        kappa = float(operation.get("kappa", 2.0 / 7.0))
+        raw = theta.values * np.power(pressure.values / reference, kappa)
+        axes = theta.axes
+        references = (*theta.source_references, *pressure.source_references)
+    elif kind == "specific_humidity_from_mixing_ratio":
+        ratio = dependency("mixing_ratio")
+        if ratio.units != "kg kg-1":
+            raise ValueError(f"{name} requires a mixing ratio in kg kg-1")
+        valid = np.isfinite(ratio.values)
+        if np.any(ratio.values[valid] <= -1.0):
+            raise ValueError(f"{name} mixing ratio at or below -1 has no specific humidity")
+        raw = ratio.values / (1.0 + ratio.values)
+        axes = ratio.axes
+        references = ratio.source_references
     elif kind == "volumetric_soil_moisture_from_layer_mass":
         layer_mass = dependency("layer_mass")
         axes = layer_mass.axes
@@ -6429,9 +7055,16 @@ def _materialize_frames(
                         progress = True
             if not progress:
                 if pending:
+                    files = _reference_files(
+                        reference
+                        for (time_value, member_value, _), direct
+                        in collection.direct.items()
+                        if time_value == valid_time and member_value == member
+                        for reference in direct.references)
                     raise ValueError(
                         "derived fields have missing dependencies or a cycle: "
                         + ", ".join(sorted(pending))
+                        + f"; the fields read for that time came from {files}"
                     )
                 # What is left is a completion whose operands this source
                 # does not carry: the frame lacks that field, and says so
@@ -6451,7 +7084,14 @@ def _materialize_frames(
         }
         missing = sorted(required_names - set(available))
         if missing:
-            raise ValueError(f"mapped frame at {valid_time} lacks required fields {missing}")
+            files = _reference_files(
+                reference
+                for (time_value, member_value, _), direct in collection.direct.items()
+                if time_value == valid_time and member_value == member
+                for reference in direct.references)
+            raise ValueError(
+                f"mapped frame at {valid_time} lacks required fields {missing}; "
+                f"the fields read for that time came from {files}")
         for name in finite_required:
             if not np.isfinite(available[name].values).all():
                 raise ValueError(f"required mapped field {name} is not finite at {valid_time}")
@@ -7501,54 +8141,205 @@ def warn_regular_join_drops(declared, *, subject: str) -> tuple[str, ...]:
     return dropped
 
 
+#: Canonical mapped field -> the regular-source ABI name it is packed as.
+REGULAR_SNAPSHOT_LEGACY_NAMES = {
+    "air_temperature": "T",
+    "air_pressure": "PRES",
+    "specific_humidity": "SPFH",
+    "eastward_wind": "U",
+    "northward_wind": "V",
+    "geopotential_height": "GHT",
+    "surface_pressure": "PSFC",
+    "terrain_height": "SOURCE_OROGRAPHY",
+    "skin_temperature": "SKINTEMP",
+    "vegetation_fraction": "VEGFRA",
+    "air_temperature_2m": "T2",
+    "specific_humidity_2m": "Q2",
+    "eastward_wind_10m": "U10",
+    "northward_wind_10m": "V10",
+    "land_fraction": "LANDSEA",
+    # SNOW, not SNOW_EC.  ``SNOW_EC`` is bound in exactly one
+    # decode table -- ECMWF GRIB1 (141, 1), metres of water
+    # equivalent (``gpuwm/ingest/grib.py``) -- and the soil
+    # initializer multiplies that name by 1000 to reach kg m-2
+    # (``gpuwm/ingest/soil.py``).  The canonical
+    # ``snow_water_equivalent`` is kg m-2 already, which is what
+    # every other route carrying it calls ``SNOW`` and what
+    # ``preprocess_noah_soil`` consumes unscaled.
+    "snow_water_equivalent": "SNOW",
+    "snow_depth": "SNOWH",
+    "sea_ice_fraction": "SEAICE",
+    # The water state the horizontal mapping assembles the water
+    # temperature from (gpuwm/ingest/water_temperature.py): the
+    # analysis over the sea, and the lake model's own water and ice
+    # (gpuwm/ingest/lake_temperature.py) where the analysis has no
+    # water of a lake's.  Without them a mapped source gave every
+    # lake its coherent skin temperature while a direct route reading
+    # the same file gave it the lake water.
+    "sea_surface_temperature": "SST",
+    "lake_water_temperature": "LAKE_WATER_TEMP",
+    "lake_ice_temperature": "LAKE_ICE_TEMP",
+    "lake_ice_depth": "LAKE_ICE_DEPTH",
+}
+
+
+#: The land/sea/ice code FV3 keeps in ``slmsk`` (0 water, 1 land, 2 water
+#: under ice).  NOAA's post-processor writes that mask into the GRIB2
+#: ``LAND`` record (discipline 2, category 0, parameter 0) as it stands,
+#: so an FV3 product -- RRFS among them -- carries 2.0 there wherever a
+#: lake or the sea has frozen, and nothing in the record says so.
+#: Measured on RRFS 25 Nov 2026: 1-3 cells per lead (Lake Winnipeg, Upper
+#: Red Lake, Mille Lacs, Lac Seul, two Quebec lakes) from f007 of the 12Z
+#: cycle, each a water cell of the lead before, with ICEC 0 at every one.
+#:
+#: The code is one physics step older than the ice field beside it.  FV3
+#: sets ``slmsk`` in GFS_surface_composites_pre, from the ice fraction at
+#: the START of the surface step (2 where a lake's ``cice >= min_lakeice``,
+#: 0.15); the CLM lake model then steps the lake and writes the new
+#: fraction to ``fice`` (clm_lake.f90: ``fice = lake_icefrac``, reset to 0
+#: below ``min_lakeice``), and the post-processor writes ``fice`` as ICEC.
+#: So a cell coded 2 with ICEC 0 lost its ice in the step before output,
+#: and a water cell (0) with ICEC >= 0.15 gained it then; both are lakes at
+#: the freezing point.  ICEC is the newer state and the one read.
+LAND_MASK_ICE_CODE = 2.0
+
+
+def read_land_sea_ice_codes(land, sea_ice=None):
+    """Read a land/sea/ice code mask as land fraction plus sea ice.
+
+    Returns ``(land, sea_ice, ice_cells)``.  When ``land`` is a code mask
+    -- every finite value is 0, 1 or 2 within packing head-room, and it
+    holds both land (1) and ice (2) -- the ice cells become water (0);
+    otherwise ``land`` comes back unchanged and ``ice_cells`` is 0, so a
+    field that is really out of range still meets the land-fraction
+    guard.  The breakage this prevents: the mask code 2 read as a land
+    fraction of 2, refused by that guard, which stopped every RRFS start
+    whose forcing times include a frozen lake anywhere in the CONUS frame,
+    whatever the region (25 Nov 2026).
+
+    ``sea_ice`` comes back as the source gave it.  The code is the ice
+    state at the start of the source model's last physics step and the ice
+    field the state at its end (LAND_MASK_ICE_CODE), so the ice field
+    decides how much ice a coded cell holds; a source with no ice field
+    (``None``) leaves the cell open water, which is all it can say.  (The
+    fix of 25 Nov raised a coded cell to 0.15 ice: RRFS's own ICEC is 0
+    there, and under ``fractional_seaice = 1`` that put ice on water RRFS
+    had just opened.)  A mask with no 1 in it is not read: a 0/1 mask
+    doubled by a wrong unit factor is 0/2, and reading that as ice would
+    turn all land into frozen sea.
+    """
+
+    from gpuwm.ingest.quantization import bound_tolerance
+
+    land = np.asarray(land, dtype=np.float64)
+    finite = np.isfinite(land)
+    tolerance = bound_tolerance(LAND_MASK_ICE_CODE, LAND_MASK_ICE_CODE)
+    ice = finite & (np.abs(land - LAND_MASK_ICE_CODE) <= tolerance)
+    if not ice.any():
+        return land, sea_ice, 0
+    codes = (np.abs(land - 0.0) <= tolerance) | (np.abs(land - 1.0) <= tolerance) | ice
+    has_land = bool((finite & (np.abs(land - 1.0) <= tolerance)).any())
+    if not bool(codes[finite].all()) or not has_land:
+        return land, sea_ice, 0
+    decoded = np.where(ice, 0.0, land)
+    return decoded, sea_ice, int(np.count_nonzero(ice))
+
+
+def _describe_source_cells(frame, cells) -> str:
+    """Where ``cells`` (a y/x mask) sit: count, first cell and its lat/lon."""
+
+    cells = np.asarray(cells, dtype=bool)
+    count = int(np.count_nonzero(cells))
+    if count == 0:
+        return "no cell"
+    y_index, x_index = (int(value[0]) for value in np.nonzero(cells))
+    ny, nx = cells.shape
+    place = f"cell (y={y_index}, x={x_index}) of the {ny} x {nx} source grid"
+    try:
+        grid = frame.header.grid
+        if grid.projection == "regular_latitude_longitude":
+            lat = float(frame.latitude[y_index])
+            lon = float(frame.longitude[x_index])
+        else:
+            parameters = dict(grid.parameters)
+            unit = float(parameters.get("axis_unit_m", PROJECTED_AXIS_UNIT_M))
+            i = float(frame.longitude[x_index]) * unit / float(parameters["dx_m"]) + 1.0
+            j = float(frame.latitude[y_index]) * unit / float(parameters["dy_m"]) + 1.0
+            source = declared_projected_source_grid(
+                {"family": grid.projection, "parameters": parameters})
+            lat, lon = (float(np.asarray(value)) for value in source.ij_to_latlon(i, j))
+        if lon > 180.0:
+            lon -= 360.0
+        place += f", lat {lat:.2f} lon {lon:.2f}"
+    except Exception:  # the location is a courtesy; the refusal stands without it
+        pass
+    return f"{count} cell(s), first at {place}"
+
+
+def _frame_label(frame) -> str:
+    """Source id, cycle and valid time, as far as the frame states them."""
+
+    header = getattr(frame, "header", None)
+    parts = [str(getattr(header, "source_id", "mapped source"))]
+    for label, name in (("cycle", "source_cycle"), ("valid", "valid_time")):
+        value = getattr(frame, name, None)
+        if value is not None:
+            parts.append(f"{label} {value.isoformat()}Z")
+    return ", ".join(parts)
+
+
+def _admit_frame_land_fraction(frame, source_land):
+    """The land-fraction guard, naming the source record and the place."""
+
+    try:
+        return admit_bounded(
+            source_land, name="land fraction", minimum=0.0, maximum=1.0,
+            subject="mapped")
+    except ValueError as exc:
+        field = frame.fields["land_fraction"]
+        records = ", ".join(field.source_references) or "no record named"
+        outside = np.isfinite(source_land) & (
+            (source_land < 0.0) | (source_land > 1.0))
+        raise ValueError(
+            f"{exc}. Source field land_fraction from {records} "
+            f"(source {_frame_label(frame)}): "
+            f"{_describe_source_cells(frame, outside)}"
+        ) from None
+
+
 def _regular_snapshot_field_items(frame, pressure, *, soil_land_repair,
                                   initialize_absent_hydrometeors):
     """Yield unchanged join arithmetic while retaining only its active inputs."""
     canonical = frame.fields
+    # A land/sea/ice code mask is read as what it is before anything packs
+    # LANDSEA or SEAICE from it (read_land_sea_ice_codes).
+    decoded_surface: dict[str, np.ndarray] = {}
+    if "land_fraction" in canonical:
+        # The source's sea ice is packed as it came: the code does not
+        # change how much ice a cell holds (LAND_MASK_ICE_CODE).
+        land_values, _, ice_cells = read_land_sea_ice_codes(
+            canonical["land_fraction"].values)
+        if ice_cells:
+            decoded_surface["land_fraction"] = land_values
+            warn(
+                f"{_frame_label(frame)}: land_fraction carries the "
+                f"land/sea/ice mask code 2 at {ice_cells} cell(s); read as "
+                "water, with the source's own sea ice"
+                + ("" if "sea_ice_fraction" in canonical
+                   else " (the source maps no sea ice, so open water)"),
+                why=("FV3 products write their slmsk code (0 water, 1 land, "
+                     "2 ice-covered water) into the GRIB2 LAND record; it "
+                     "is the ice state one model step before the ice field "
+                     "(ICEC) written beside it."),
+            )
+        del land_values
     pressure_shape = pressure.shape
-    legacy_names = {
-        "air_temperature": "T",
-        "air_pressure": "PRES",
-        "specific_humidity": "SPFH",
-        "eastward_wind": "U",
-        "northward_wind": "V",
-        "geopotential_height": "GHT",
-        "surface_pressure": "PSFC",
-        "terrain_height": "SOURCE_OROGRAPHY",
-        "skin_temperature": "SKINTEMP",
-        "vegetation_fraction": "VEGFRA",
-        "air_temperature_2m": "T2",
-        "specific_humidity_2m": "Q2",
-        "eastward_wind_10m": "U10",
-        "northward_wind_10m": "V10",
-        "land_fraction": "LANDSEA",
-        # SNOW, not SNOW_EC.  ``SNOW_EC`` is bound in exactly one
-        # decode table -- ECMWF GRIB1 (141, 1), metres of water
-        # equivalent (``gpuwm/ingest/grib.py``) -- and the soil
-        # initializer multiplies that name by 1000 to reach kg m-2
-        # (``gpuwm/ingest/soil.py``).  The canonical
-        # ``snow_water_equivalent`` is kg m-2 already, which is what
-        # every other route carrying it calls ``SNOW`` and what
-        # ``preprocess_noah_soil`` consumes unscaled.
-        "snow_water_equivalent": "SNOW",
-        "snow_depth": "SNOWH",
-        "sea_ice_fraction": "SEAICE",
-        # The water state the horizontal mapping assembles the water
-        # temperature from (gpuwm/ingest/water_temperature.py): the
-        # analysis over the sea, and the lake model's own water and ice
-        # (gpuwm/ingest/lake_temperature.py) where the analysis has no
-        # water of a lake's.  Without them a mapped source gave every
-        # lake its coherent skin temperature while a direct route reading
-        # the same file gave it the lake water.
-        "sea_surface_temperature": "SST",
-        "lake_water_temperature": "LAKE_WATER_TEMP",
-        "lake_ice_temperature": "LAKE_ICE_TEMP",
-        "lake_ice_depth": "LAKE_ICE_DEPTH",
-    }
+    legacy_names = REGULAR_SNAPSHOT_LEGACY_NAMES
     for name, legacy in legacy_names.items():
         if name not in canonical:
             continue
         values = (pressure if name == "air_pressure" else
+                  decoded_surface[name] if name in decoded_surface else
                   np.asarray(canonical[name].values, dtype=np.float64))
         if name == "air_pressure":
             pressure = None
@@ -7579,7 +8370,8 @@ def _regular_snapshot_field_items(frame, pressure, *, soil_land_repair,
             "mapped soil temperature/moisture must share soil/y/x shape"
         )
     source_land = np.asarray(
-        canonical["land_fraction"].values, dtype=np.float64,
+        decoded_surface.get("land_fraction", canonical["land_fraction"].values),
+        dtype=np.float64,
     )
     if source_land.shape != soil_t.shape[1:] \
             or not np.isfinite(source_land).all():
@@ -7589,10 +8381,11 @@ def _regular_snapshot_field_items(frame, pressure, *, soil_land_repair,
     # A fraction, and now checked as one.  Finiteness alone let a
     # mis-scaled unit transform deliver 2.0 here, which the >= 0.5
     # threshold below reads as land without complaint; a value that
-    # merely kisses 0 or 1 is decode rounding and clamps.
-    source_land, _ = admit_bounded(
-        source_land, name="land fraction", minimum=0.0, maximum=1.0,
-        subject="mapped")
+    # merely kisses 0 or 1 is decode rounding and clamps.  The mask code
+    # 2 (ice-covered water) was read above and never reaches here; a 2
+    # that is not part of a code mask still does, and is refused with the
+    # record and the place named.
+    source_land, _ = _admit_frame_land_fraction(frame, source_land)
     terrestrial = source_land >= 0.5
     if soil_land_repair is not None:
         if str(soil_land_repair.get("kind")) \

@@ -236,6 +236,11 @@ def publish(name, document):
     os.replace(staged, os.path.join(posting, name))
 
 
+# The fetch names the folder it chose before it schedules anything.
+with open(os.environ["GPUWM_FETCH_FOLDER_NOTE"] + ".tmp", "w", encoding="utf-8") as handle:
+    json.dump({"schema": "gpuwm-fetch-folder-v1", "folder": out, "asked": out,
+               "request": "r", "used": [], "left": {}, "why": None}, handle)
+os.replace(os.environ["GPUWM_FETCH_FOLDER_NOTE"] + ".tmp", os.environ["GPUWM_FETCH_FOLDER_NOTE"])
 publish("schedule.json", {
     "schema": "gpuwm.posting-schedule.v1", "source": "gfs", "cycle": cycle,
     "table_sha256": "7" * 64,
@@ -470,15 +475,15 @@ def test_forecast_validation_failure_precedes_a_later_source_timeout(
 
     data = tmp_path / "data"
     held = threading.Event()
-    hold_for_seal = boundary_stream._hold_for_seal
+    stop_for_failed_forecast = boundary_stream._stop_for_failed_forecast
 
-    def hold(root, worker, observer):
+    def hold(root, worker, error):
         held.set()
         (data / "forecast-failed").touch()
-        return hold_for_seal(root, worker, observer, report_seconds=0.01)
+        return stop_for_failed_forecast(root, worker, error)
 
     monkeypatch.setattr(go_cli, "head_digests", head_digests)
-    monkeypatch.setattr(boundary_stream, "_hold_for_seal", hold)
+    monkeypatch.setattr(boundary_stream, "_stop_for_failed_forecast", hold)
     args = _args(gfs_config, tmp_path / "go")
     args.data_dir = data
     from gpuwm import runplan
@@ -603,6 +608,7 @@ def test_which_chains_prepare_beside_the_fetch(change, beside):
     assert go_cli.posts_beside_preparation(plan) is beside
 
 
+@pytest.mark.usefixtures("_posted_gfs_cycle")
 def test_the_dry_run_shows_the_as_posted_order(tmp_path, capsys, monkeypatch,
                                                 gfs_config):
     monkeypatch.setattr(go_cli, "resolve_bridge", lambda: Path("bridge"))
@@ -866,18 +872,25 @@ def test_only_a_runner_that_waits_on_posted_leads_prepares_as_posted():
 # ---------------------------------------------------------------------------
 
 def _flaky_reads(monkeypatch, path: Path, failures: int):
-    """``path`` fails to read ``failures`` times, as a read meeting a replace does."""
+    """``path`` fails to read ``failures`` times, as a read meeting a replace does.
 
-    real = Path.read_text
+    The reader takes the file through the delete-sharing open
+    (:func:`gpuwm.filesystem_paths.read_shared_bytes`), so that is where a
+    read meets the writer's replace.
+    """
+
+    from gpuwm import filesystem_paths
+
+    real = filesystem_paths.read_shared_bytes
     left = {"count": failures}
 
-    def read_text(self, *args, **kwargs):
-        if Path(self) == path and left["count"] > 0:
+    def read_shared_bytes(target, *args, **kwargs):
+        if Path(target) == path and left["count"] > 0:
             left["count"] -= 1
             raise PermissionError(13, "The process cannot access the file")
-        return real(self, *args, **kwargs)
+        return real(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(filesystem_paths, "read_shared_bytes", read_shared_bytes)
     return left
 
 

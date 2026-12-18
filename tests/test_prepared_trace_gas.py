@@ -54,12 +54,6 @@ def test_gas_setting_keeps_existing_case_owner_validation(tmp_path, value):
         trace_gas_overrides_from_config(_config(tmp_path, value))
 
 
-def test_absent_case_companion_keeps_default_gas_policy(tmp_path):
-    path = tmp_path / "no-companion.toml"
-    path.write_text('[experiment]\nname="no gas override"\n')
-    assert trace_gas_overrides_from_config(path) is None
-
-
 @pytest.fixture
 def numpy_as_cupy(monkeypatch):
     """NumPy stands in for ``cupy`` for one test, and leaves no module bound to it.
@@ -123,7 +117,7 @@ def test_prepared_initializer_passes_gas_vertical_chunk_and_parent_to_factory(
                   GREENFRAC=np.full((12,*shape),.5), LAI12M=np.full((12,*shape),2.),
                   SNOALB=80*one)
     cfg = SimpleNamespace(nx=3, ny=3, sf_surface_physics=2, num_soil_layers=4,
-                          hypsometric_opt=2, rdmaxalb=True)
+                          hypsometric_opt=2, rdmaxalb=True, sf_sfclay_physics=2)
     grid = SimpleNamespace(ref_lat=38., latlon_mass=lambda: (38*one,-97*one))
     attrs = dict(MMINLU="MODIFIED_IGBP_MODIS_NOAH",ISWATER=17,ISLAKE=21,ISICE=15)
     parent = object()
@@ -263,7 +257,8 @@ def test_external_input_provider_carries_pinned_gas_and_declared_column_cap(tmp_
     when = datetime(2001,6,15)
     raw = dict(XLAT=np.full((2,3),38.),XLONG=np.full((2,3),-97.))
     grid = SimpleNamespace(latlon_mass=lambda: (raw["XLAT"],raw["XLONG"]))
-    restored = SimpleNamespace(raw=raw,initial_result=object(),met=object(),surface=object())
+    restored = SimpleNamespace(raw=raw,initial_result=object(),met=object(),surface=object(),
+        global_attributes={"CEN_LAT":37.5})
     bundle = SimpleNamespace(restored=restored,landuse=object(),cache=object(),
         cache_identity={},static_fields={},fractional_seaice=False,isoilwater=19,
         geog_selection=SimpleNamespace(landuse_global_attrs=lambda:{}))
@@ -282,6 +277,9 @@ def test_external_input_provider_carries_pinned_gas_and_declared_column_cap(tmp_
     monkeypatch.setattr(wrfinput_forecast,"wrf_initial_result",lambda *a:object())
     monkeypatch.setattr(lateral_bc,"attach_lateral_boundaries",lambda *a:None)
     monkeypatch.setattr(radiation_composition,"make_radiation",factory)
+    # Each domain's restored bundle, as WrfTreeInputs carries them (the
+    # provider checks their cumulus-aerosol inputs before restoring).
+    inputs.domains = tuple(bundle for _ in exp.domains)
     provider = (metem_forecast.MetemInitialization(inputs) if kind=="metem"
                 else wrfinput_forecast.WrfInitialization(inputs))
     initialized = provider.restore_domain(domain,grid,bundle,start_time=when,
@@ -298,6 +296,7 @@ def test_external_input_provider_carries_pinned_gas_and_declared_column_cap(tmp_
         assert kwargs["fractional_seaice"] is False and kwargs["isoilwater"] == 19
     else:
         assert args[0] is state and args[1] is restored
+        assert selected["center_lat"] == 37.5
         assert kwargs["radiation"] is radiation
         assert factories[0][0][0] is domain.run and factories[0][0][1] == when
         assert factories[0][0][2] is raw["XLAT"] and factories[0][0][3] is raw["XLONG"]

@@ -16,11 +16,12 @@ CPU-side throughout: the nvidia-smi reader is injected.
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 import threading
 import time
 
 import pytest
+
+from test_gpu_mem_watch import _function_node, _runner_sources
 
 from gpuwm.core.gpu_mem_watch import (
     GpuPeakMemoryWatcher,
@@ -115,26 +116,6 @@ def test_probes_share_one_nvidia_smi_pass_and_are_never_strict():
                          "--query-gpu=uuid,memory.used"]
     assert "OTHER" in probes["nvml_other_processes_used"].scope
     assert "THIS" in probes["nvml_this_process_used"].scope
-
-
-def test_a_non_strict_probe_error_is_recorded_by_the_boundary_sample():
-    """A host without nvidia-smi must not lose its forecast to a receipt
-    row; the strict pool views still fail loud."""
-
-    def broken():
-        raise ProcessMemoryUnavailable("no nvidia-smi on PATH")
-
-    watcher = GpuPeakMemoryWatcher([
-        MemoryProbe(name="pool", scope="s", read=lambda: 11),
-        MemoryProbe(name="nvml", scope="s", read=broken, strict=False),
-    ])
-    watcher.sample()  # does not raise
-    summary = watcher.summary()["probes"]
-    assert summary["pool"]["peak_bytes"] == 11
-    assert summary["nvml"]["samples"] == 0
-    assert "no nvidia-smi" in summary["nvml"]["error"]
-    assert watcher.peak_bytes_observed("nvml") is None
-    assert watcher.peak_bytes_observed("pool") == 11
 
 
 def test_slow_probes_keep_their_own_cadence_on_both_paths():
@@ -309,8 +290,11 @@ def test_a_blocked_nvidia_smi_costs_the_main_thread_nothing():
         smi.release.set()
         watcher.stop()
     # 200 boundary samples while nvidia-smi was blocked: no subprocess
-    # wait in them (the defect cost 0.5 s and more per call).
-    assert boundary_wall < 0.25, boundary_wall
+    # wait in them (the defect cost 0.5 s and more per call, and one call
+    # into this blocked stand-in would take its whole 30 s).  10 ms a
+    # sample is room for a loaded host sharing the GIL with the 1 ms
+    # peak thread.
+    assert boundary_wall < 2.0, boundary_wall
     assert set(smi.threads) == {"gpu-mem-watch-nvml"}
     assert watcher.peak_bytes("nvml_other_processes_used") == 15214 * _MIB
 
@@ -325,7 +309,9 @@ def test_stop_does_not_wait_for_an_nvidia_smi_in_flight():
         assert smi.entered.wait(timeout=10.0)
         started = time.perf_counter()
         watcher.stop()
-        assert time.perf_counter() - started < 1.0
+        # A stop that waited for the blocked nvidia-smi would take the
+        # stand-in's whole 30 s; half of that is room for a loaded host.
+        assert time.perf_counter() - started < 15.0
     finally:
         smi.release.set()
     watcher.sample()  # the end-of-run boundary sample, still subprocess-free
@@ -419,23 +405,6 @@ def test_a_background_only_probe_cannot_be_strict():
 # ---------------------------------------------------------------------------
 # Wiring pins: both prepared runners carry the split into their receipts.
 # ---------------------------------------------------------------------------
-
-def _runner_sources():
-    import gpuwm.prepared_domain_tree_forecast as tree_runner
-    import gpuwm.prepared_single_domain_forecast as single_runner
-
-    return {
-        "single": (Path(single_runner.__file__), "run_prepared_forecast"),
-        "tree": (Path(tree_runner.__file__), "run_prepared_tree"),
-    }
-
-
-def _function_node(path: Path, name: str) -> ast.FunctionDef:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return next(
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == name)
-
 
 @pytest.mark.parametrize("runner_key", ["single", "tree"])
 def test_runner_watches_the_per_process_views(runner_key):

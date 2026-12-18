@@ -142,6 +142,11 @@ def main() -> None:
     parser.add_argument("--static-receipt", type=Path)
     parser.add_argument("--lake-depth", action="store_true",
                         help="build WPS lake-depth geography for the CLM lake model")
+    parser.add_argument(
+        "--orographic", default="",
+        help=("comma-separated geo_em orographic statistics the "
+              "configuration's terrain drag reads (topo_wind, gwd_opt; "
+              "gpuwm.static.orographic.required_static_fields)"))
     configuration = parser.add_mutually_exclusive_group()
     configuration.add_argument("--experiment-config", type=Path)
     configuration.add_argument(
@@ -160,6 +165,11 @@ def main() -> None:
     )
     args = parser.parse_args()
     need_lake_depth = args.lake_depth
+    # The terrain-drag statistics this preparation's physics reads.  Without
+    # them a gwd_opt = 3 (GSL drag) or topo_wind configuration on the hrrr
+    # route prepared for minutes and then refused at the forecast seam
+    # (prepared_terrain_drag_missing; QA R4 on the 2.9.0 recipe door).
+    need_orographic = [name for name in args.orographic.split(",") if name]
     experiment_tables = None
     if args.experiment_config is not None:
         import tomllib
@@ -170,6 +180,11 @@ def main() -> None:
             from gpuwm.experiment import load_experiment
             run = load_experiment(args.experiment_config).root.run
             need_lake_depth |= bool(run.sf_lake_physics == 1 and run.use_lakedepth == 1)
+            from gpuwm.static.orographic import required_static_fields
+            need_orographic += [
+                name for name in required_static_fields(
+                    run.topo_wind or 0, run.gwd_opt or 0)
+                if name not in need_orographic]
     if args.output.exists() or args.receipt.exists():
         raise FileExistsError("native static output/receipt already exists")
 
@@ -184,7 +199,7 @@ def main() -> None:
     # cone; a declared source is on the carrier already and still refuses
     # a mismatch by name (gpuwm.static.source_defaults).
     from gpuwm.static.source_defaults import (
-        defaulted_source_fallback, source_static_defaults)
+        defaulted_source_fallback, source_recipe_table, source_static_defaults)
     defaults = source_static_defaults("hrrr")
     if args.static_highres is not None:
         highres = parse_sealed_static_highres(
@@ -194,27 +209,35 @@ def main() -> None:
         highres = load_static_highres(args.experiment_config)
         from dataclasses import replace
         from gpuwm.static.highres_production import parse_static_table
+        # Off the row's cone the file is set aside and the statics build from
+        # WPS_GEOG with the datasets the row names there, if it names any.
+        chosen = (defaults if defaulted_source_fallback(defaults["source"], grid) is None
+                  else source_recipe_table(defaults["source"]))
         if ((experiment_tables is None or "experiment" in experiment_tables)
                 and (highres is None or highres.static_source is None)
-                and defaulted_source_fallback(defaults["source"], grid) is None):
+                and chosen is not None):
             source_carrier = parse_static_table(
-                defaults, source="source metadata", base_dir=Path.cwd())
+                chosen, source="source metadata", base_dir=Path.cwd())
             if highres is None:
                 highres = source_carrier
             else:
                 highres = replace(highres,
                                   static_source=source_carrier.static_source)
-    source_fallback = (None if getattr(highres, "static_source", None) is not None
+    held = getattr(highres, "static_source", None)
+    source_fallback = (None if held is not None and not held.recipe_only
                        else defaulted_source_fallback(defaults["source"], grid))
     if source_fallback is not None:
+        if held is not None:
+            from gpuwm.static.external_source import off_grid_tokens
+            source_fallback["geog_data_res"] = off_grid_tokens(held, grid)
         print(f"static source {source_fallback['id']}: "
               f"{source_fallback['reason']} (projection "
               f"{source_fallback['projection_mismatch']})", flush=True)
     from gpuwm.static.external_source import static_source_for, static_source_receipt
     source_setting = static_source_for(highres)
-    from gpuwm.static.external_source import sampling_window
+    from gpuwm.static.external_source import source_window
     exact_window = (None if source_setting is None
-                    else sampling_window(source_setting.row, grid))
+                    else source_window(source_setting, grid))
     if exact_window is not None:
         source_coverage = {"scope": "static-source-grid", "id": source_setting.id,
                            "window": {"i0": exact_window[0], "j0": exact_window[1],
@@ -245,6 +268,12 @@ def main() -> None:
             raise ValueError(
                 "the static cache has no LAKE_DEPTH required by the selected "
                 "lake model; rebuild from --geog-root to include bathymetry")
+        missing_drag = [name for name in need_orographic if name not in fields]
+        if missing_drag:
+            raise ValueError(
+                "prepared_terrain_drag_missing: the static cache has no "
+                + ", ".join(missing_drag) + " required by the configured "
+                "terrain drag; rebuild from --geog-root to include them")
         # A sealed static keeps the terrain it was built with.  One built
         # under another d01 smoothing than this preparation asks for would
         # integrate terrain the configuration did not ask for (a default
@@ -270,6 +299,8 @@ def main() -> None:
         selection = GeogSelection.fallback(args.geog_root)
         if need_lake_depth:
             selection = replace(selection, lake_depth=True)
+        if need_orographic:
+            selection = selection.with_orographic(need_orographic)
         if smoothing_attestation is not None:
             selection = replace(selection, terrain_smoothing=smoothing)
         selection = replace(selection, static_source=static_source_for(highres))
@@ -277,6 +308,18 @@ def main() -> None:
         fields = build_static(
             grid, args.geog_root, selection=selection,
             source_coverage_report=geog_source_coverage)
+        if "static_source_recipe" in geog_source_coverage:
+            # The build read the recipe's datasets, so the receipt, its index
+            # hashes and the land-use legend below name those, not the
+            # default inventory the selection started from.
+            recipe = geog_source_coverage["static_source_recipe"]
+            selection = selection.with_off_grid_tokens(recipe["geog_data_res"])
+            if source_fallback is not None:
+                # What was built, not what the row asks for: a tree without
+                # the row's datasets built on the default ones.
+                source_fallback["geog_data_res"] = recipe["geog_data_res"]
+                if recipe.get("missing"):
+                    source_fallback["not_staged"] = recipe["missing"]
     fields, overlay_binding = apply_prepared_highres(
         fields, grid, config=highres, domain_id=1, case_date=args.case_date,
         landuse_attrs=(selection.landuse_global_attrs()
@@ -299,7 +342,9 @@ def main() -> None:
 
     geog_tile_hashes: dict[str, str] = {}
     for name, evidence in geog_source_coverage.items():
-        if name == "static_source":
+        if name in ("static_source", "static_source_recipe"):
+            # Neither is a dataset: the file's fields, and the row's choice
+            # of WPS_GEOG datasets (each of which has its own record here).
             continue
         if not isinstance(evidence, dict):
             raise TypeError("GEOG source-coverage evidence must be a mapping")

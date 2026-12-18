@@ -266,6 +266,8 @@ class DomainSetup:
             "ZNW": np.ascontiguousarray(np.asarray(self.znw)),
             "P_TOP": np.asarray(self.p_top, dtype=np.float32),
         }
+        if self.cfg.mp_physics == 55:
+            statics.update(C1H=self.c1h, C2H=self.c2h)
         return statics
 
 
@@ -342,6 +344,26 @@ def domain_physics_setup(state, cfg, *, latitude=None, longitude=None) -> dict:
 # the header
 # --------------------------------------------------------------------------
 
+def strict_mass_header(manifest, scalars: Mapping[str, Any]) -> dict:
+    """The strict mass-carrier keys of a streamed checkpoint header.
+
+    ``manifest`` is the checkpoint's member names.  A checkpoint holding
+    ``scratch/wrf_exact_muts`` records whether those carriers were produced
+    (``strict_mass_carriers``) and, as the resident writer does, marks a
+    store primed but not yet stepped (``wrf_mass_carriers_cold``), which
+    :func:`restart_scalars` reads back: absent means warm.
+    """
+    if "scratch/wrf_exact_muts" not in manifest:
+        return {}
+    header: dict[str, Any] = {"strict_mass_carriers": {
+        "ready": bool(scalars.get("wrf_mass_carriers_ready", True)),
+        "start_diagnostics_carried": bool(scalars.get(
+            "wrf_start_diagnostics_carried", False))}}
+    if scalars.get("wrf_mass_carriers_cold", False):
+        header["wrf_mass_carriers_cold"] = True
+    return header
+
+
 def restart_scalars(header: Mapping[str, Any]) -> dict:
     """``physics_inventory.carrier_scalars`` shape, read out of a header.
 
@@ -354,13 +376,34 @@ def restart_scalars(header: Mapping[str, Any]) -> dict:
     """
     scalars: dict[str, Any] = {
         "elapsed_seconds": float(header["elapsed_seconds"])}
+    if ("wrf_mass_carriers_cold" in header
+            or "scratch/wrf_exact_muts" in header.get("array_manifest", {})):
+        # A checkpoint that carries the strict mass carriers is warm unless
+        # its header says cold, as the resident reader has it
+        # (gpuwm.io.restart: an absent marker restores False).  Set only when
+        # the marker was present, a resumed [tiles] or split run kept the
+        # cold flag its fresh store was primed with (streaming.prime_*), so
+        # its first step re-diagnosed the carried mass instead of reading it:
+        # 209 of 313 checkpoint arrays differed from the uninterrupted strict
+        # run at the next frame.
+        scalars["wrf_mass_carriers_cold"] = _restart.validate_strict_mass_cold(header)
+    if "scratch/wrf_exact_muts" in header.get("array_manifest", {}):
+        mass = header.get("strict_mass_carriers", {})
+        scalars["wrf_mass_carriers_ready"] = bool(mass.get("ready", True))
+        scalars["wrf_start_diagnostics_carried"] = bool(
+            mass.get("start_diagnostics_carried", False))
     driver = header.get("driver")
     if driver is not None:
+        if 'radiation_owned' in driver:
+            scalars['radiation_owned']=driver['radiation_owned']
+        if "wrf_rthraten_coupled" in driver:
+            scalars["wrf_rthraten_coupled"] = bool(driver["wrf_rthraten_coupled"])
         scalars["call_counts"] = {str(key): int(value)
                                   for key, value in
                                   driver["call_counts"].items()}
         scalars["ysu_nan_guard_fires"] = int(driver["ysu_nan_guard_fires"])
         scalars["microphysics_updates"] = int(driver["microphysics_updates"])
+        scalars["swdd_from_scheme"] = bool(driver.get("swdd_from_scheme", False))
         if "fire" in driver:
             from tilestream.sfire import GRID_CLOCKS
             scalars["fire_clocks"] = {key: driver["fire"]["grid"][key] for key in GRID_CLOCKS}
@@ -401,7 +444,12 @@ def driver_restart_header(scalars: Mapping[str, Any]) -> dict | None:
                             for key, value in scalars["call_counts"].items()},
             "ysu_nan_guard_fires": int(scalars["ysu_nan_guard_fires"]),
             "microphysics_updates": int(scalars["microphysics_updates"]),
+            "swdd_from_scheme": bool(scalars.get("swdd_from_scheme", False)),
         }
+        if 'radiation_owned' in scalars:
+            driver_header['radiation_owned']=scalars['radiation_owned']
+        if "wrf_rthraten_coupled" in scalars:
+            driver_header["wrf_rthraten_coupled"] = bool(scalars["wrf_rthraten_coupled"])
         # Key-for-key what restart.write_restart's driver header carries
         # (gpuwm/io/restart.py, "carriers"/"surface_radiation_policy"):
         # the carrier contract is the provenance a checkpoint's arrays
@@ -460,6 +508,9 @@ def store_restart_header(arrays: Mapping[str, np.ndarray],
                   "dtype": str(np.asarray(arrays[key]).dtype)}
             for key in sorted(arrays)},
     }
+    if scalars.get("wrf_mass_carriers_cold", False):
+        header["wrf_mass_carriers_cold"] = True
+        _restart.validate_strict_mass_cold(header)
     lbc_clock = setup.lbc_clock_identity(cfg)
     if lbc_clock is not None:
         header["root_external_lbc_clock"] = lbc_clock
@@ -561,6 +612,7 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
     """
     path = Path(path)
     header, stored = _restart._load_restart(path, with_arrays=True)
+    _restart.validate_strict_mass_cold(header)
 
     missing_header = sorted({
         "format_version", "config", "setup_fingerprint", "physics_setup",
@@ -625,6 +677,12 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
     # Compared against the CHECKPOINTED subset for the same reason the
     # writer emits only that subset; the rest is zeroed below.
     arrays = _physinv.checkpointed_carriers(whole_store)
+    # The checkpoint-only driver carriers are tolerant both ways, as the
+    # resident reader is (physics_inventory.is_absent_tolerant).
+    stored = {key: value for key, value in stored.items()
+              if key in arrays or not _physinv.is_absent_tolerant(key)}
+    arrays = {key: value for key, value in arrays.items()
+              if key in stored or not _physinv.is_absent_tolerant(key)}
     if set(stored) != set(arrays):
         missing = sorted(set(arrays) - set(stored))
         extra = sorted(set(stored) - set(arrays))

@@ -449,6 +449,12 @@ def test_the_cold_start_seed_is_wrfs_epsq2_and_it_decides_the_first_step_pbl():
 def test_the_dropped_terrain_height_cancels_in_float32():
     """The DECLARED divergence, measured instead of asserted.
 
+    Since the MYJPBL oracle campaign it is a divergence of the SURFACE
+    LAYER only: the PBL kernel seeds ZINT(KTE+1)=HT as WRF does and is
+    graded bit-identical (tests/test_myjpbl_wrf461_parity.py).  This test
+    still drives both CPU-authority halves, so it keeps measuring how far
+    the ground-relative column moves the words.
+
     WRF seeds the interface-height column with the terrain height
     (``ZINT(KTE+1)=HT``, module_bl_myjpbl.F:312, module_sf_myjsfc.F:162);
     gpuwm seeds 0 and carries heights above ground
@@ -738,7 +744,9 @@ def test_a_half_myj_suite_is_refused_at_load(sfclay, pbl):
 #: SASE (900) is not here: it states its own moist requirement, for its own
 #: reason (saturated-N2 stability and condensate rows), at plan review and
 #: again at the driver, and it is its own audit item.
-_DRY_PBL_SLOT = ((1, 1), (2, 2), (5, 5), (9, 1), (11, 1))
+#: ACM2 (7) joined the slot with 9dcd39c55be; it is paired with the revised
+#: MM5 layer as WRF's ACM2 runs with sf_sfclay_physics=1 or 7.
+_DRY_PBL_SLOT = ((1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (7, 1), (8, 1), (9, 1), (10, 10), (11, 1), (17, 1), (99, 1))
 
 
 def test_a_dry_pbl_config_is_admitted_by_both_config_doors():
@@ -758,22 +766,29 @@ def test_a_dry_pbl_config_is_admitted_by_both_config_doors():
     because ``initialize_physics`` carried a blanket dry refusal of its
     own.  Both are needed; neither substitutes for the other.
 
-    The property here is symmetry: whatever the PBL slot admits dry, it
-    admits for every scheme in it, so a future scheme cannot quietly
-    acquire a moisture gate of its own.
+    The property here is symmetry for the existing dry-capable PBL slot.
+    CCPP requires moist buoyancy inputs, so its admission gate is outside
+    this dry capability claim.
+    GBM is excluded from dry admission because its WRF F_QC/F_QI contract
+    requires condensate species; tests/test_gbmpbl_door.py checks that refusal.
+    EEPS transports PEK_ADV/PEP_ADV as moist-state scalars; its separate
+    moist requirement is covered by tests/test_eeps_door.py.
     """
-    from gpuwm.config import PBL_SCHEMES, validate_run_config
+    from gpuwm.config import (CCPP_TKE_EDMF_PBL_SCHEME, PBL_SCHEMES,
+                              validate_run_config)
 
     validate_myj_pairing(_cfg(sf_sfclay_physics=2, bl_pbl_physics=2,
                               moist=False))
     for pbl in PBL_SCHEMES:
-        if pbl == 900:
+        # Preserve the existing SASE exclusion and the CCPP moist-input gate.
+        if pbl in (900, 12, 16, CCPP_TKE_EDMF_PBL_SCHEME):
             continue
-        sfclay = 2 if pbl == 2 else 1
+        sfclay = dict(_DRY_PBL_SLOT).get(pbl, 1)
         validate_run_config(_cfg(sf_sfclay_physics=sfclay,
                                  bl_pbl_physics=pbl, moist=False))
     assert {pbl for pbl, _ in _DRY_PBL_SLOT} == {
-        pbl for pbl in PBL_SCHEMES if pbl not in (0, 900)}, (
+        pbl for pbl in PBL_SCHEMES
+        if pbl not in (0, 900, 12, 16, CCPP_TKE_EDMF_PBL_SCHEME)}, (
         "a scheme joined the PBL slot without joining the dry run below")
 
 
@@ -808,8 +823,20 @@ def test_a_dry_pbl_run_reaches_the_driver_and_mixes(pbl, sfclay):
                sf_surface_physics=2, num_soil_layers=4, bldt=0.0, radt=0.0,
                cu_physics=0, mp_physics=0, km_opt=4, c_s=0.25)
     coord = make_vertical_coord(cfg.nz)
+    def theta_profile(z):
+        z = np.asarray(z, np.float64)
+        if pbl == 10:
+            # TEMF requires negative potential-temperature gradients at
+            # both of its first two levels, as well as positive HFX
+            # (module_bl_temf.F:570-579). A warm skin over the old stable
+            # +3 K/km column did not supply the second gradient. Give
+            # this coupling test an unstable layer capped at 2 km; keep
+            # its nonzero heating bar and require active mass flux too.
+            return (300.0 - 0.001 * np.minimum(z, 2000.0)
+                    + 0.003 * np.maximum(z - 2000.0, 0.0))
+        return 300.0 + 0.003 * z
     base = make_base_state(
-        coord, lambda z: 300.0 + 0.003 * np.asarray(z, np.float64),
+        coord, theta_profile,
         p_surf=cfg.p_surf, ztop=cfg.ztop)
     state = init_at_rest(cfg, coord, base)
     assert state.qv is None, "the fixture is not dry"
@@ -832,11 +859,55 @@ def test_a_dry_pbl_run_reaches_the_driver_and_mixes(pbl, sfclay):
     for name in ("exch_h", "pblh", "hfx", "ust"):
         values = cp.asnumpy(driver.fields[name])
         assert np.all(np.isfinite(values)), name
-    # Coupled, not merely called: the diffusivity left the cold state and
-    # the PBL top is a depth rather than the first interface.
-    assert float(np.max(cp.asnumpy(driver.fields["exch_h"]))) > 0.0
+    # Coupled, not merely called.  A scheme whose WRF driver arm publishes
+    # EXCH_H must move it off the cold state.  GFS (3), TEMF (10) and MRF
+    # (99) have no EXCH_H argument in WRF's PBL driver (the registry's
+    # scalar_diffusion_exchange rows say so, citing module_pbl_driver.F), so
+    # their EXCH_H stays WRF's initialized zero; for them the bar is the
+    # scheme's own heating tendency, which a sunlit dry column must carry.
+    from gpuwm.config import scalar_pblmix_exchange
+    exchange = scalar_pblmix_exchange(cfg)
+    exch_h = float(np.max(cp.asnumpy(driver.fields["exch_h"])))
+    if exchange is not None and exchange["writes_exch_h"]:
+        assert exch_h > 0.0
+    else:
+        assert exch_h == 0.0, "a scheme WRF gives no EXCH_H wrote one"
+        heating = cp.asnumpy(driver.pbl_tendencies.rtheta)
+        assert np.all(np.isfinite(heating))
+        assert float(np.max(np.abs(heating))) > 0.0, "the PBL never mixed"
+    if pbl == 10:
+        assert float(cp.max(driver.fields["mf_temf"])) > 0.0, "TEMF mass flux never started"
+    # The PBL top is a depth rather than the first interface.
     assert float(np.max(cp.asnumpy(driver.fields["pblh"]))) > 0.0
     assert np.all(np.isfinite(cp.asnumpy(state.thp)))
+
+
+@requires_gpu
+def test_myj_cold_start_writes_wrfs_initial_ust():
+    """MYJSFCINIT sets USTAR = 0.1 at every point on a cold start, so
+    wrf.exe's t=0 history frame writes UST = 0.1; 2.9.0 wrote the MM5 cold
+    start 1e-4 there (every UST word of NCAR's CONUS benchmark differed from
+    WRF at t=0)."""
+    import cupy as cp
+
+    from gpuwm.core.grid import make_base_state, make_vertical_coord
+    from gpuwm.core.physics import (
+        DECLARED_CONSTANT_GLW_WM2, initialize_physics)
+    from gpuwm.core.state import init_at_rest
+
+    cfg = _cfg(nx=6, ny=5, nz=24, dt=6.0, run_seconds=60.0, moist=False,
+               sf_sfclay_physics=2, bl_pbl_physics=2,
+               sf_surface_physics=2, num_soil_layers=4, bldt=0.0, radt=0.0,
+               cu_physics=0, mp_physics=0, km_opt=4, c_s=0.25)
+    coord = make_vertical_coord(cfg.nz)
+    base = make_base_state(
+        coord, lambda z: 300.0 + 0.003 * np.asarray(z, np.float64),
+        p_surf=cfg.p_surf, ztop=cfg.ztop)
+    state = init_at_rest(cfg, coord, base)
+    driver = initialize_physics(state, cfg, landmask=1.0, tsk=290.0,
+                                glw=DECLARED_CONSTANT_GLW_WM2, swdown=0.0)
+    ust = cp.asnumpy(driver.fields["ust"])
+    assert np.all(ust == np.float32(0.1)), np.unique(ust)
 
 
 def test_the_matched_pair_is_admitted():
@@ -889,13 +960,15 @@ def test_the_registry_rows_are_accurate_about_the_evidence():
         assert option["reachability"] == {"state": "template"}
         assert option["selectors"] == {selector: value}
         assert option["scientific_evidence"] == "none"
-    # The PBL's evidence string must SAY there is no oracle for it.  A
-    # maturity label alone has been read as "probably fine" before.
+    # The PBL's evidence string must name the oracle that grades it bitwise,
+    # and must no longer carry the ground-relative divergence it retired.
     myj_text = " ".join(myj["warnings"])
-    assert "NO ORACLE COMPARISON AGAINST THE WRF FORTRAN" in myj_text
-    assert "tests/test_myj_port.py" in myj_text
-    # The surface layer's must name the oracle that grades it bitwise, and
-    # must no longer carry the ground-relative divergence it retired.
+    assert "BIT-IDENTICAL" in myj_text
+    assert "tests/test_myjpbl_wrf461_parity.py" in myj_text
+    assert "tools/myjpbl_wrf461_oracle" in myj_text
+    assert "NO ORACLE COMPARISON" not in myj_text
+    assert "GROUND-relative" not in myj_text
+    # So must the surface layer's.
     eta_text = " ".join(eta["warnings"])
     assert "BIT-IDENTICAL" in eta_text
     assert "tests/test_myjsfc_wrf461_parity.py" in eta_text
@@ -931,7 +1004,8 @@ def test_the_pair_is_selectable_per_domain_and_only_as_a_pair():
     eta = registry["components"]["surface_layer"]["options"]["eta-similarity"]
     assert myj["constraints"]["requires_components"]["surface_layer"] == [
         "eta-similarity"]
-    assert eta["constraints"]["requires_components"]["pbl"] == ["myj"]
+    assert eta["constraints"]["requires_components"]["pbl"] == [
+        "myj", "eeps", "boulac"]
 
 
 def test_a_namelist_naming_myj_imports_it_natively():
@@ -1220,6 +1294,8 @@ def test_the_pbl_kernel_agrees_with_the_cpu_authority(xland, tsk, tag):
         "elflx": _to_device(cp, np.full(shape, 50.0)),
         "uz0": _to_device(cp, np.full(shape, float(sfc["uz0"]))),
         "vz0": _to_device(cp, np.full(shape, float(sfc["vz0"]))),
+        # ZINT(KTE+1)=HT; the CPU authority below runs its default ht=0.
+        "ht": _to_device(cp, np.zeros(shape)),
     }
     seed = {"thz0": float(sfc["thz0"]), "qz0": float(sfc["qz0"]),
             "qsfc": float(sfc["qsfc"]), "ct": float(sfc["ct"])}
@@ -1313,7 +1389,7 @@ def test_a_myj_forecast_advances_through_the_shipped_seams():
 
     # The scheme's own fields exist under its own selectors, and nothing
     # else's do.
-    for name in ("thz0", "qz0", "uz0", "vz0", "akhs", "akms", "z0base",
+    for name in ("thz0", "qz0", "uz0", "vz0", "akhs", "akms",
                  "tshltr", "qshltr", "pshltr", "u10e", "v10e", "mixht"):
         assert name in driver.fields, name
     assert driver.fields["tke_myj"].shape == (cfg.nz, cfg.ny, cfg.nx)

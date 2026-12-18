@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -20,6 +21,7 @@ from gpuwm.wrf_direct import (
     _canonical,
     _interp_nodes,
     _lbc_to_wrf,
+    _side_to_wrf,
     _load_contract,
     _load_static_geometry_receipt,
     _prepare_output_target,
@@ -64,6 +66,20 @@ class _Cache:
 
     def array(self, name):
         return self.value
+
+
+@pytest.mark.parametrize('surface_layer', [0, 1, 5, 91])
+def test_stock_noah_export_accepts_sms_turbulence_inputs(surface_layer):
+    from dataclasses import replace
+    cfg = RunConfig(nx=30, ny=30, nz=10, dx=3000., dy=3000., ztop=10000.,
+                    dt=6., run_seconds=60., moist=True, mp_physics=8,
+                    km_opt=5, diff_opt=2, bl_pbl_physics=0,
+                    sf_sfclay_physics=surface_layer, sf_surface_physics=2,
+                    use_theta_m=1, do_avgflx_em=1, specified=True,
+                    hybrid_opt=2, hypsometric_opt=2)
+    wrf_direct.validate_stock_wrf_export_config(cfg)
+    with pytest.raises(StockWrfExportUnsupported, match='sf_surface_physics'):
+        wrf_direct.validate_stock_wrf_export_config(replace(cfg, sf_surface_physics=3))
 
 
 def test_stock_wrf_export_rejects_gpuwm_mixed_microphysics_before_output(
@@ -114,34 +130,18 @@ def _minimal_prepared_cache(root: Path, run: dict) -> Path:
     return root
 
 
-def test_the_profile_free_export_gate_keeps_its_exact_v2_stock_slice(tmp_path):
-    """F2 fixes the LAYERING; this pins the gate's CONTENT, unchanged.
-
-    The compatibility branch -- the one the hierarchy root export takes,
-    because it supplies no profile -- still demands bl_pbl_physics=1,
-    sf_sfclay_physics=91 and sf_surface_physics=2, and still writes
-    nothing when it refuses.  The message is the one the probes quoted
-    verbatim.
-    """
-
+def test_profile_free_export_refuses_a_surface_without_the_noah_input_contract(tmp_path):
+    """PBL and surface-layer pins retired; the actual Noah input layout still binds."""
     cache = _minimal_prepared_cache(tmp_path / "prepared", {
         "mp_physics": 6, "hybrid_opt": 2, "hypsometric_opt": 2,
         "specified": True, "nested": False, "spec_bdy_width": 5,
-        # The MYNN tree the probes drove: registry-reachable, and refused.
-        "bl_pbl_physics": 5, "sf_sfclay_physics": 5, "sf_surface_physics": 2,
+        "bl_pbl_physics": 5, "sf_sfclay_physics": 5, "sf_surface_physics": 3,
     })
     output = tmp_path / "wrf-native-input"
-
     with pytest.raises(StockWrfExportUnsupported) as refusal:
-        export_prepared_wrf(
-            cache, tmp_path / "static.npz", tmp_path / "geometry.json",
-            output, valid_time=datetime(2026, 7, 29, 6))
-
-    assert str(refusal.value) == (
-        "unsupported direct-export configuration: "
-        "{'bl_pbl_physics': (5, 1), 'sf_sfclay_physics': (5, 91)}")
-    assert refusal.value.unsupported == {
-        "bl_pbl_physics": (5, 1), "sf_sfclay_physics": (5, 91)}
+        export_prepared_wrf(cache, tmp_path / "static.npz", tmp_path / "geometry.json",
+                            output, valid_time=datetime(2026, 7, 29, 6))
+    assert refusal.value.unsupported == {"sf_surface_physics": (3, 2)}
     assert not output.exists()
     assert not list(tmp_path.glob("wrf-native-input.tmp-*"))
 
@@ -314,6 +314,8 @@ def test_contract_inventory_is_frozen():
         (6, ()),
         (8, ("QNICE", "QNRAIN")),
         (10, ("QNICE", "QNSNOW", "QNRAIN", "QNGRAUPEL")),
+        (55, ("QICE2", "QICE3", "QNRAIN", "QNICE", "QVOLI", "QAOLI",
+              "QNICE2", "QVOLI2", "QAOLI2", "QNICE3", "QVOLI3", "QAOLI3")),
         (
             18,
             (
@@ -418,7 +420,8 @@ def test_number_moment_wrfinput_contract_writes_arbitrary_vertical_shape(
 
 def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
                                   *, boundary_scalars=None,
-                                  replace_start=None, intervals=1,
+                                  replace_start=None, intervals=1, surface_override=None,
+                                  zones=(5, 1, 4), cells=12, runtime_snapshot=None,
                                   **run_overrides):
     """A real CPU cold start through the prepared cache and the export.
 
@@ -434,7 +437,9 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
     ``replace_start`` edits the start state in place AFTER the boundary
     was built from it, which is what a separate initial analysis
     (``--initial-inputs``) does to a prepared cache.  ``intervals`` is
-    the number of hourly boundary intervals.
+    the number of hourly boundary intervals.  ``zones`` is
+    ``(spec_bdy_width, spec_zone, relax_zone)`` and ``cells`` the square
+    domain's mass points per side.
     """
     import dataclasses
 
@@ -445,7 +450,8 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
         attach_lateral_boundaries, build_state_lateral_boundaries)
     from gpuwm.ingest.prepared_cache import write_prepared_cache
 
-    ny, nx = 12, 12
+    ny, nx = cells, cells
+    spec_bdy_width, spec_zone, relax_zone = zones
     valid_time = datetime(2026, 7, 20, 6)
     # A specified mp=28 domain otherwise refuses without WRF's WIF
     # climatology file; the aerosol source is not what is under test.
@@ -454,8 +460,8 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
     run.update(run_overrides)
     result, cfg = _analyzed_hrrr_real_init(
         mp_physics, shape=(ny, nx), map_proj=1, hypsometric_opt=2,
-        specified=True, nested=False, spec_bdy_width=5, spec_zone=1,
-        relax_zone=4, **run, **aerosol)
+        specified=True, nested=False, spec_bdy_width=spec_bdy_width,
+        spec_zone=spec_zone, relax_zone=relax_zone, **run, **aerosol)
     state = result.state
     seeded = {}
     for wrf_name, state_name in (numbers or {}).items():
@@ -477,7 +483,8 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
         [state] * (intervals + 1),
         tuple(valid_time + timedelta(hours=hour)
               for hour in range(intervals + 1)),
-        spec_bdy_width=5, spec_zone=1, relax_zone=4)
+        spec_bdy_width=spec_bdy_width, spec_zone=spec_zone,
+        relax_zone=relax_zone)
     attach_lateral_boundaries(state, boundaries)
     if replace_start is not None:
         replace_start(state)
@@ -510,7 +517,23 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
         "SNOW": np.zeros((ny, nx), dtype=np.float32),
         "SNOWH": np.zeros((ny, nx), dtype=np.float32),
     }
+    if surface_override is not None:
+        surface_override(surface, static)
+        np.savez(static_path, **static)
+        geometry_doc = json.loads(geometry_path.read_text())
+        geometry_doc["cache"]["sha256"] = _sha256(static_path)
+        geometry_doc["cache"]["bytes"] = static_path.stat().st_size
+        geometry_path.write_text(json.dumps(geometry_doc))
     cache_path = tmp_path / "prepared-cache"
+    if runtime_snapshot is not None:
+        soil = SimpleNamespace(**{name: surface[key] for name, key in {
+            'tsk': 'TSK', 'soil_temperature': 'TSLB', 'soil_moisture': 'SMOIS',
+            'liquid_moisture': 'SH2O', 'deep_soil_temperature': 'TMN', 'xice': 'SEAICE',
+            'xland': 'XLAND', 'landmask': 'LANDMASK', 'snow_water': 'SNOW',
+            'snow_depth': 'SNOWH'}.items()})
+        geometry, values = wrf_direct.runtime_wrfinput_fields(
+            result, met, soil, static, grid, cfg, valid_time)
+        runtime_snapshot.update(values)
     write_prepared_cache(
         cache_path,
         identity={"domain_config": {"run": dataclasses.asdict(cfg)},
@@ -524,6 +547,20 @@ def _export_a_real_prepared_cache(tmp_path, mp_physics, numbers=None,
         cache_path, static_path, geometry_path, output,
         valid_time=valid_time, boundary_interval_seconds=3600)
     return output, cfg, seeded
+
+
+def test_live_dfi_input_snapshot_matches_the_complete_prepared_input(tmp_path):
+    snapshot = {}
+    output, cfg, _ = _export_a_real_prepared_cache(tmp_path, 8, runtime_snapshot=snapshot)
+    with netCDF4.Dataset(output / 'wrfinput_d01') as dataset:
+        dataset.set_auto_maskandscale(False)
+        assert {'FNM', 'FNP', 'LANDUSEF', 'TSLB', 'QNRAIN'} <= snapshot.keys()
+        for name, value in snapshot.items():
+            if name not in dataset.variables:
+                continue
+            variable = dataset.variables[name]
+            stored = variable[0] if variable.dimensions[:1] == ('Time',) else variable[:]
+            np.testing.assert_array_equal(stored, np.asarray(value, dtype=variable.dtype), err_msg=name)
 
 
 @pytest.mark.parametrize("mp_physics, numbers", [
@@ -583,6 +620,94 @@ def test_a_profile_free_export_states_the_physics_its_cache_was_prepared_with(
         with netCDF4.Dataset(output / name) as dataset:
             stated = {key: int(dataset.getncattr(key)) for key in expected}
         assert stated == expected, name
+
+
+@pytest.mark.parametrize("categories, islake", [(61, 21), (20, -1), (21, 21)])
+def test_the_export_writes_the_land_categories_its_static_has(
+        tmp_path, categories, islake):
+    """LANDUSEF, land_cat_stag and NUM_LAND_CAT follow the static.
+
+    An urban canopy run prepares WRF's MODIS legend with the built types
+    51-61, 61 planes; the 15 arc-second MODIS set has 20 and no lake
+    class.  The export wrote into the frozen file's 21 and stopped after
+    the forecast had run ("LANDUSEF source shape (61, 170, 170) !=
+    (21, 170, 170)", the SF template with sf_urban_physics = 1 and Annual
+    NLCD on the HRRR route).  real.exe writes num_land_cat planes and
+    states it in both files, as the forecast's own history does.  The
+    manifest's resolved physics contract digest stays the one the
+    preparation recomputes from mp_physics alone: a first version of the
+    fix put the resized contract's digest there and the run stopped one
+    check later ("proof export source hashes differ from preparation").
+    """
+    from gpuwm.prepared_single_domain_forecast import (
+        _resolved_wrf_direct_contract_sha256)
+
+    expected = {}
+
+    def land_use(_surface, static):
+        ny, nx = static["LU_INDEX"].shape
+        planes = np.zeros((categories, ny, nx), dtype=np.float64)
+        planes[9] = 0.4                    # grassland
+        planes[categories - 1] = 0.6       # the last plane: LCZ 11 / lake
+        static["LANDUSEF"] = planes
+        expected["LANDUSEF"] = planes.astype(np.float32)
+
+    output, _cfg, _seeded = _export_a_real_prepared_cache(
+        tmp_path, 8, surface_override=land_use)
+    with netCDF4.Dataset(output / "wrfinput_d01") as dataset:
+        assert len(dataset.dimensions["land_cat_stag"]) == categories
+        np.testing.assert_array_equal(
+            np.asarray(dataset.variables["LANDUSEF"][0], dtype=np.float32),
+            expected["LANDUSEF"])
+    for name in ("wrfinput_d01", "wrfbdy_d01"):
+        with netCDF4.Dataset(output / name) as dataset:
+            assert int(dataset.getncattr("NUM_LAND_CAT")) == categories, name
+            assert int(dataset.getncattr("ISLAKE")) == islake, name
+            assert int(dataset.getncattr("ISURBAN")) == 13, name
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["source"]["resolved_physics_contract_sha256"] == \
+        _resolved_wrf_direct_contract_sha256(8)
+
+
+@pytest.mark.parametrize("gwd_opt", [1, 3])
+def test_a_terrain_drag_export_records_the_digest_the_preflight_recomputes(
+        tmp_path, gwd_opt):
+    """A gwd_opt run's export names the digest its forecast checks.
+
+    The export writes the statistics the drag scheme reads (gwd_opt = 3:
+    the twenty GSL large- and small-scale fields), and it once also took
+    the digest of that drag-extended contract.  The forecast's preflight
+    recomputes the digest from mp_physics alone, so every gwd_opt != 0
+    run -- the hrrr_v4_gsd41 recipe on hrrr-native among them -- finished
+    its forecast and then exited rc=1 at the seal's preflight with
+    "proof export source hashes differ from preparation" (2.9.10).  The
+    files keep the statistics; the digest is the package's.
+    """
+    from gpuwm.prepared_single_domain_forecast import (
+        _resolved_wrf_direct_contract_sha256)
+    from gpuwm.static.orographic import required_static_fields
+
+    names = required_static_fields(0, gwd_opt)
+    written = {}
+
+    def drag_statistics(_surface, static):
+        ny, nx = static["HGT_M"].shape
+        for index, name in enumerate(names):
+            value = np.full((ny, nx), 1.0 + 0.25 * index, dtype=np.float32)
+            static[name] = value
+            written[name] = value
+
+    output, cfg, _seeded = _export_a_real_prepared_cache(
+        tmp_path, 28, surface_override=drag_statistics, gwd_opt=gwd_opt)
+    assert int(cfg.gwd_opt) == gwd_opt
+    with netCDF4.Dataset(output / "wrfinput_d01") as dataset:
+        for name in names:
+            np.testing.assert_array_equal(
+                np.asarray(dataset.variables[name][0], dtype=np.float32),
+                written[name])
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["source"]["resolved_physics_contract_sha256"] == \
+        _resolved_wrf_direct_contract_sha256(28)
 
 
 def test_a_profile_free_export_refuses_a_cache_that_records_no_physics():
@@ -687,6 +812,83 @@ def test_the_export_holds_one_theta_representation_and_says_which(tmp_path):
                         > 1.0e3 * bound), suffix
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["use_theta_m"] == EXPORT_USE_THETA_M
+
+
+def test_export_moist_theta_keeps_prognostic_boundary_and_dry_history(tmp_path):
+    """Run real preparation through export and check the paired thermal words."""
+    from gpuwm.ingest.wrfinput import read_wrfinput, read_wrfbdy
+    from gpuwm.core import constants as c
+    output, cfg, _ = _export_a_real_prepared_cache(tmp_path, 6, use_theta_m=1)
+    with netCDF4.Dataset(output / "wrfinput_d01") as initial:
+        assert int(initial.USE_THETA_M) == 1
+        dry = np.asarray(initial["T"][0], np.float32)
+        moist = np.asarray(initial["THM"][0], np.float32)
+        qv = np.asarray(initial["QVAPOR"][0], np.float32)
+        expected = ((moist + np.float32(300)) /
+                    (np.float32(1) + np.float32(c.RVOVRD) * qv) - np.float32(300))
+        np.testing.assert_array_equal(dry.view(np.uint32), expected.view(np.uint32))
+        assert np.any(dry != moist)
+    dims = dict(west_east=cfg.nx, west_east_stag=cfg.nx + 1,
+                south_north=cfg.ny, south_north_stag=cfg.ny + 1,
+                bottom_top=cfg.nz, bottom_top_stag=cfg.nz + 1,
+                soil_layers_stag=4)
+    restored = read_wrfinput(output / "wrfinput_d01", cfg=cfg,
+                            expected_dimensions=dims, require_complete=False)
+    read_back = read_wrfbdy(output / "wrfbdy_d01", restored=restored,
+                           run_seconds=3600, forcing_interval_seconds=3600,
+                           spec_bdy_width=cfg.spec_bdy_width, cfg=cfg)
+    assert len(read_back.intervals) == 1
+    assert json.loads((output / "manifest.json").read_text())["use_theta_m"] == 1
+
+
+def test_an_hrrr_width_boundary_exports_its_own_ten_row_wrfbdy(tmp_path):
+    """U-E6: spec_bdy_width = 10 (the HRRR recipe's 1 + 9) exports.
+
+    The exporter required spec_bdy_width = 5, the frozen v4.6.1 file's
+    bdy_width, so every HRRR-recipe preparation had its companion
+    wrfinput/wrfbdy refused ("unsupported direct-export configuration:
+    {'spec_bdy_width': (10, 5)}").  The real CPU route here (cold start,
+    prepared cache, export) writes a 10-row wrfbdy whose strips are the
+    prepared tables' and which the real WRF-input reader takes back.
+    """
+    from gpuwm.ingest.wrfinput import read_wrfinput, read_wrfbdy
+
+    output, cfg, _ = _export_a_real_prepared_cache(
+        tmp_path, 6, zones=(10, 1, 9), cells=28)
+    assert cfg.spec_bdy_width == 10
+    with netCDF4.Dataset(output / "wrfbdy_d01") as boundary:
+        assert boundary.dimensions["bdy_width"].size == 10
+        for suffix in ("XS", "XE", "YS", "YE"):
+            assert boundary.variables[f"T_B{suffix}"].shape[1] == 10
+            assert np.isfinite(np.asarray(
+                boundary.variables[f"T_B{suffix}"][0])).all()
+    dims = dict(west_east=cfg.nx, west_east_stag=cfg.nx + 1,
+                south_north=cfg.ny, south_north_stag=cfg.ny + 1,
+                bottom_top=cfg.nz, bottom_top_stag=cfg.nz + 1,
+                soil_layers_stag=4)
+    restored = read_wrfinput(output / "wrfinput_d01", cfg=cfg,
+                             expected_dimensions=dims, require_complete=False)
+    read_back = read_wrfbdy(output / "wrfbdy_d01", restored=restored,
+                            run_seconds=3600, forcing_interval_seconds=3600,
+                            spec_bdy_width=cfg.spec_bdy_width, cfg=cfg)
+    assert len(read_back.intervals) == 1
+
+
+def test_the_export_refuses_a_boundary_narrower_than_its_zones(tmp_path):
+    """The width is free, the zones still have to fit in it."""
+
+    cache = _minimal_prepared_cache(tmp_path / "prepared", {
+        "mp_physics": 6, "hybrid_opt": 2, "hypsometric_opt": 2,
+        "specified": True, "nested": False, "spec_bdy_width": 8,
+        "spec_zone": 1, "relax_zone": 9,
+        "bl_pbl_physics": 1, "sf_sfclay_physics": 91, "sf_surface_physics": 2,
+    })
+    with pytest.raises(StockWrfExportUnsupported) as refusal:
+        export_prepared_wrf(
+            cache, tmp_path / "static.npz", tmp_path / "geometry.json",
+            tmp_path / "wrf-native-input",
+            valid_time=datetime(2026, 7, 29, 6))
+    assert set(refusal.value.unsupported) == {"spec_bdy_width"}
 
 
 def test_dry_export_roundtrips_through_the_real_wrf_input_reader(tmp_path):
@@ -826,6 +1028,76 @@ def test_a_replaced_start_state_exports_a_pair_the_wrf_door_accepts(tmp_path):
                         written, np.asarray(
                             _lbc_to_wrf(cache, 1, name, side, part),
                             np.float32))
+
+
+@pytest.mark.parametrize("envelope_km", [25.0, 0.0])
+def test_the_wrfbdy_hydrometeor_arrays_carry_what_the_ring_is_fed(
+        tmp_path, envelope_km):
+    """Item 10 (an outside runner): the export wrote every hydrometeor
+    array of wrfbdy_d01 as zeros beside a prepared boundary that carried
+    the five masses and their numbers, and its limitations said only
+    "hydrometeor ... LBC arrays are zero", so a reader concluded the run was
+    fed no condensate at its edge.  The arrays now hold what the forecast
+    ring serves, through the ring's own function at the cache's own
+    envelope (held: zero tendency; at 0 the linear table), and the file's
+    GPUWM_LBC_HYDROMETEORS attribute, the manifest and its limitations say
+    so and name WRF's have_bcs_moist."""
+    from gpuwm.ingest.lateral_bc import hold_hydrometeor_ring_envelope
+
+    carried = ("qv", "qc", "qr", "qi", "qs", "qg", "nr", "ni")
+    output, cfg, _ = _export_a_real_prepared_cache(
+        tmp_path, 8, boundary_scalars=carried, intervals=2,
+        lbc_hydrometeor_envelope_km=envelope_km)
+    cache = PreparedCache(tmp_path / "prepared-cache")
+    radius = 0 if envelope_km == 0.0 else max(
+        1, int(np.ceil(0.5 * envelope_km * 1000.0 / cfg.dx)))
+    wrf = {"qc": "QCLOUD", "qr": "QRAIN", "qi": "QICE", "qs": "QSNOW",
+           "qg": "QGRAUP", "nr": "QNRAIN", "ni": "QNICE"}
+    sides = {"XS": "west", "XE": "east", "YS": "south", "YE": "north"}
+    with netCDF4.Dataset(output / "wrfbdy_d01") as dataset:
+        statement = dataset.getncattr("GPUWM_LBC_HYDROMETEORS")
+        for record in (0, 1):
+            tables = {(name, side, item): np.array(
+                          cache.array(f"lbc/{record}/{name}/{side}/{item}"), np.float32)
+                      for name in wrf for side in sides.values()
+                      for item in ("value", "tendency")}
+            if radius:
+                hold_hydrometeor_ring_envelope(
+                    lambda n, s, i: tables[(n, s, i)], tuple(wrf), 3600.0,
+                    radius, np)
+            for name, wrf_name in wrf.items():
+                for suffix, side in sides.items():
+                    for kind, item in (("B", "value"), ("BT", "tendency")):
+                        written = np.asarray(
+                            dataset[f"{wrf_name}_{kind}{suffix}"][record], np.float32)
+                        np.testing.assert_array_equal(
+                            written, _side_to_wrf(tables[(name, side, item)], name, side),
+                            err_msg=f"{wrf_name}_{kind}{suffix}[{record}]")
+            assert np.asarray(dataset["QSNOW_BXS"][record]).max() > 0.0
+            if radius:
+                assert not np.asarray(dataset["QSNOW_BTXS"][record]).any()
+    manifest = json.loads((output / "manifest.json").read_text())
+    block = manifest["lbc_hydrometeors"]
+    assert block["wrfbdy_fields"] == sorted(wrf.values())
+    assert block["envelope_km"] == envelope_km and block["radius_columns"] == radius
+    assert block["statement"] == statement and statement in manifest["limitations"]
+    assert "have_bcs_moist = .true." in statement
+    # The key does not bind the cache: the file names the value it was
+    # written at, and that another value is fed differently (item 10 review).
+    assert f"lbc_hydrometeor_envelope_km = {envelope_km:g} (the value this cache" in statement
+    assert "at another value is fed differently" in statement
+    assert not any("hydrometeor/W" in line for line in manifest["limitations"])
+
+
+def test_a_vapour_only_boundary_says_its_hydrometeors_are_not_carried(tmp_path):
+    output, _cfg, _ = _export_a_real_prepared_cache(tmp_path, 6)
+    with netCDF4.Dataset(output / "wrfbdy_d01") as dataset:
+        statement = dataset.getncattr("GPUWM_LBC_HYDROMETEORS")
+        assert not np.asarray(dataset["QCLOUD_BXS"][0]).any()
+    assert statement.startswith("hydrometeor LBC arrays are not carried")
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert statement in manifest["limitations"]
+    assert manifest["lbc_hydrometeors"]["wrfbdy_fields"] == []
 
 
 def test_the_door_still_refuses_a_first_record_that_is_not_its_wrfinput(
@@ -1526,6 +1798,30 @@ _WSM6_STOCK_PHYSICS = {
 }
 
 
+def _hierarchy_context(domain, physics, static_hash):
+    cfg = {name: getattr(domain.run, name)
+           for name in ("nx", "ny", "nz", "dx", "dy", "dt", *physics)}
+    geometry = {"center_lat": 36.0, "center_lon": -97.0,
+                "ref_lat": 39.7, "ref_lon": -83.9, "truelat1": 30.0,
+                "truelat2": 60.0, "stand_lon": -83.9}
+    return _HierarchyCache(domain.grid_id), cfg, geometry, 5000.0, static_hash
+
+
+def _hierarchy_experiment(domains):
+    return SimpleNamespace(
+        domains=tuple(domains), projection=SimpleNamespace(map_proj="lambert"),
+        start_time=datetime(1999, 5, 3, 12),
+        vertical=SimpleNamespace(
+            eta_levels=(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.2, 0.0),
+            p_top=5000.0, hybrid_opt=2))
+
+
+class _HierarchyCache:
+    def __init__(self, grid_id):
+        self.header_path = Path(f"header-d{grid_id:02d}.json")
+        self.header = {"content_sha256": f"content-d{grid_id:02d}"}
+
+
 @pytest.mark.parametrize("max_dom", range(1, 22))
 def test_hierarchy_export_publishes_every_input_and_root_boundary_atomically(
         tmp_path, monkeypatch, max_dom):
@@ -1552,15 +1848,7 @@ def test_hierarchy_export_publishes_every_input_and_root_boundary_atomically(
             60, 60, 12000.0 / (3 ** ratio_depth),
             60.0 / (3 ** ratio_depth), specified=False, nested=True)
         domains.append(domain)
-    exp = SimpleNamespace(
-        domains=tuple(domains),
-        projection=SimpleNamespace(map_proj="lambert"),
-        start_time=datetime(1999, 5, 3, 12),
-        vertical=SimpleNamespace(
-            eta_levels=(1.0, 0.9, 0.8, 0.7, 0.6,
-                        0.5, 0.4, 0.2, 0.0),
-            p_top=5000.0, hybrid_opt=2),
-    )
+    exp = _hierarchy_experiment(tuple(domains))
     artifacts = tuple(_artifact(grid_id) for grid_id in range(1, max_dom + 1))
 
     def fake_root_export(_prepared, _static, _geometry, output, **_kwargs):
@@ -1577,35 +1865,12 @@ def test_hierarchy_export_publishes_every_input_and_root_boundary_atomically(
             "boundary_times": ["1999-05-03_12:00:00"],
             "next_boundary_times": ["1999-05-03_18:00:00"],
             "forcing_hours": [0, 6],
+            "lbc_hydrometeors": {"statement": "hydrometeor LBC arrays are not carried (zero)"},
         }
-
-    class Cache:
-        def __init__(self, grid_id):
-            self.header_path = Path(f"header-d{grid_id:02d}.json")
-            self.header = {"content_sha256": f"content-d{grid_id:02d}"}
 
     def fake_context(artifact, domain, _exp, _expected_grid, _valid_time):
-        cfg = {
-            "nx": domain.run.nx, "ny": domain.run.ny,
-            "nz": domain.run.nz, "dx": domain.run.dx,
-            "dy": domain.run.dy, "dt": domain.run.dt,
-            **{key: getattr(domain.run, key) for key in _WSM6_STOCK_PHYSICS},
-        }
-        geometry = {
-            "center_lat": 36.0, "center_lon": -97.0,
-            "ref_lat": 39.7, "ref_lon": -83.9,
-            "truelat1": 30.0, "truelat2": 60.0,
-            "stand_lon": -83.9,
-        }
-        return Cache(domain.grid_id), cfg, geometry, 5000.0, \
-            f"static-d{domain.grid_id:02d}"
-
-    class LoadedStatic:
-        def __enter__(self):
-            return {}
-
-        def __exit__(self, *_args):
-            return False
+        return _hierarchy_context(
+            domain, _WSM6_STOCK_PHYSICS, f"static-d{domain.grid_id:02d}")
 
     written_updates = {}
 
@@ -1622,7 +1887,7 @@ def test_hierarchy_export_publishes_every_input_and_root_boundary_atomically(
         wrf_direct, "grids_from_projection_config",
         lambda _exp: tuple(object() for _ in range(max_dom)))
     monkeypatch.setattr(wrf_direct, "_prepared_domain_context", fake_context)
-    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: LoadedStatic())
+    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: nullcontext({}))
     monkeypatch.setattr(wrf_direct, "_wrfinput_fields", lambda *_a, **_k: {})
     monkeypatch.setattr(wrf_direct, "_write_wrfinput", fake_write)
     monkeypatch.setattr(
@@ -1752,12 +2017,7 @@ def test_the_root_export_stages_where_a_door_measures_it(tmp_path, monkeypatch):
     d01.run = run(100, 80, 12000.0, 60.0, specified=True, nested=False)
     d02 = _domain(2, 1, specified=False, nested=True)
     d02.run = run(60, 60, 4000.0, 20.0, specified=False, nested=True)
-    exp = SimpleNamespace(
-        domains=(d01, d02), projection=SimpleNamespace(map_proj="lambert"),
-        start_time=datetime(1999, 5, 3, 12),
-        vertical=SimpleNamespace(
-            eta_levels=(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.2, 0.0),
-            p_top=5000.0, hybrid_opt=2))
+    exp = _hierarchy_experiment((d01, d02))
     monkeypatch.setattr(wrf_direct, "export_prepared_wrf", root_export)
     monkeypatch.setattr(wrf_direct, "grids_from_projection_config",
                         lambda _exp: (object(), object()))
@@ -1803,12 +2063,7 @@ def test_the_tree_export_states_each_domains_recorded_physics(
     d02 = _domain(2, 1, specified=False, nested=True)
     d02.run = run(60, 60, 4000.0, 20.0, specified=False, nested=True,
                   cu_physics=0)
-    exp = SimpleNamespace(
-        domains=(d01, d02), projection=SimpleNamespace(map_proj="lambert"),
-        start_time=datetime(1999, 5, 3, 12),
-        vertical=SimpleNamespace(
-            eta_levels=(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.2, 0.0),
-            p_top=5000.0, hybrid_opt=2))
+    exp = _hierarchy_experiment((d01, d02))
 
     root_kwargs = {}
 
@@ -1825,28 +2080,11 @@ def test_the_tree_export_states_each_domains_recorded_physics(
                 "boundary_record_count": 1,
                 "boundary_times": ["1999-05-03_12:00:00"],
                 "next_boundary_times": ["1999-05-03_18:00:00"],
-                "forcing_hours": [0, 6]}
-
-    class Cache:
-        def __init__(self, grid_id):
-            self.header_path = Path(f"header-d{grid_id:02d}.json")
-            self.header = {"content_sha256": f"content-d{grid_id:02d}"}
+                "forcing_hours": [0, 6],
+                "lbc_hydrometeors": {"statement": "hydrometeor LBC arrays are not carried (zero)"}}
 
     def fake_context(artifact, domain, _exp, _expected_grid, _valid_time):
-        cfg = {"nx": domain.run.nx, "ny": domain.run.ny, "nz": domain.run.nz,
-               "dx": domain.run.dx, "dy": domain.run.dy, "dt": domain.run.dt,
-               **{key: getattr(domain.run, key) for key in thompson}}
-        geometry = {"center_lat": 36.0, "center_lon": -97.0,
-                    "ref_lat": 39.7, "ref_lon": -83.9, "truelat1": 30.0,
-                    "truelat2": 60.0, "stand_lon": -83.9}
-        return Cache(domain.grid_id), cfg, geometry, 5000.0, "static"
-
-    class LoadedStatic:
-        def __enter__(self):
-            return {}
-
-        def __exit__(self, *_args):
-            return False
+        return _hierarchy_context(domain, thompson, "static")
 
     written = {}
     validated = {}
@@ -1864,7 +2102,7 @@ def test_the_tree_export_states_each_domains_recorded_physics(
     monkeypatch.setattr(wrf_direct, "grids_from_projection_config",
                         lambda _exp: (object(), object()))
     monkeypatch.setattr(wrf_direct, "_prepared_domain_context", fake_context)
-    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: LoadedStatic())
+    monkeypatch.setattr(wrf_direct.np, "load", lambda *_a, **_k: nullcontext({}))
     monkeypatch.setattr(wrf_direct, "_wrfinput_fields", lambda *_a, **_k: {})
     monkeypatch.setattr(wrf_direct, "_write_wrfinput", fake_write)
     monkeypatch.setattr(wrf_direct, "_validate_file", fake_validate)
@@ -1948,3 +2186,99 @@ def test_the_export_writes_the_vegetation_the_run_starts_with():
     assert not np.allclose(climatology["VEGFRA"],
                            100.0 * static["GREENFRAC"][4])
     assert not np.allclose(climatology["LAI"], static["LAI12M"][4])
+
+
+def test_stock_export_snow_ice_th2_and_attributes_are_read_back(tmp_path):
+    def surfaces(surface, static):
+        surface["SNOW"][0, :4] = [0.0, 9.999, 10.0, 100.0]
+        surface["SEAICE"][1, :2] = [0.0, 1.0]
+        surface["LANDMASK"][1, :2] = [0.0, 1.0]
+        surface["XLAND"][1, :2] = [2.0, 1.0]
+        static["LU_INDEX"][1, :2] = 21
+        static["SCT_DOM"][1, :2] = 14
+    output, cfg, _ = _export_a_real_prepared_cache(tmp_path, 8,
+        surface_override=surfaces, diff_opt=1, diff_6th_slopeopt=0)
+    with netCDF4.Dataset(output / "wrfinput_d01") as ds:
+        np.testing.assert_array_equal(ds["SNOWC"][0,0,:4], [0,0,1,1])
+        assert ds["IVGTYP"][0,1,1] == 15
+        assert ds["ISLTYP"][0,1,1] == 16
+        assert ds["SNOALB"][0,1,1] == 0.75
+        assert ds["IVGTYP"][0,1,0] == 17
+        pressure = ds["P"][0,0] + ds["PB"][0,0]
+        from gpuwm.wrf_direct import _RCP, _P0
+        expected = ds["T2"][0] * (_P0 / pressure) ** _RCP
+        np.testing.assert_allclose(ds["TH2"][0], expected, rtol=2e-7)
+        assert ds.SURFACE_INPUT_SOURCE == 3
+        assert ds.DIFF_OPT == 1
+        assert ds.DIFF_6TH_SLOPEOPT == 0
+        assert ds.GHG_INPUT == 0
+
+
+@pytest.mark.parametrize('topo,gwd', [(0,0),(1,0),(2,1),(0,3),(1,3)])
+def test_export_preserves_selected_terrain_drag_statistics(tmp_path, topo, gwd):
+    from gpuwm.static.orographic import required_static_fields
+    cfg = {'topo_wind': topo, 'gwd_opt': gwd}
+    names = required_static_fields(topo,gwd)
+    static = {name: np.arange(24,dtype=np.float32).reshape(4,6)+i*.125
+              for i,name in enumerate(names)}
+    fields = wrf_direct._terrain_drag_export_fields(static,cfg,(4,6))
+    contract = _physics_contract_bundle(_load_contract(),6,cfg)['wrfinput']
+    path = tmp_path/'wrfinput'
+    _write_wrfinput(path,contract,_dimensions(contract,nx=6,ny=4,nz=49),{},
+                    fields,'2026-10-28_03:00:00',engine='python')
+    with netCDF4.Dataset(path) as ds:
+        for name in names:
+            assert ds[name].dimensions == ('Time','south_north','west_east')
+            np.testing.assert_array_equal(ds[name][0].data.view('u4'), static[name].view('u4'))
+        if 'VAR_SSO' in names:
+            assert ds['GOT_VAR_SSO'][0] == 1
+
+
+def test_export_refuses_incomplete_terrain_drag_statistics():
+    cfg={'gwd_opt':3}
+    with pytest.raises(ValueError,match='missing required terrain-drag statistic VARLS'):
+        wrf_direct._terrain_drag_export_fields({},cfg,(4,6))
+    with pytest.raises(ValueError,match='invalid terrain-drag statistic VARLS'):
+        wrf_direct._terrain_drag_export_fields({'VARLS':np.ones((6,4))},cfg,(4,6))
+
+
+def test_export_preserves_lake_bathymetry_and_presence(tmp_path):
+    depth = np.arange(24, dtype=np.float32).reshape(4,6) + 10
+    cfg = {"sf_lake_physics": 1, "use_lakedepth": 1}
+    mask = np.ones((4,6), dtype=np.float32)
+    fields = wrf_direct._lake_export_fields({"LAKE_DEPTH": depth}, cfg, mask)
+    contract = _physics_contract_bundle(_load_contract(), 6, cfg)["wrfinput"]
+    path = tmp_path / "wrfinput"
+    _write_wrfinput(path, contract, _dimensions(contract,nx=6,ny=4,nz=49), {},
+                   fields, "2026-10-28_03:00:00", engine="python")
+    with netCDF4.Dataset(path) as ds:
+        np.testing.assert_array_equal(ds["LAKE_DEPTH"][0].data.view("u4"), depth.view("u4"))
+        assert ds["LAKE_DEPTH_FLAG"][0] == 1
+    with pytest.raises(ValueError, match="missing required lake bathymetry"):
+        wrf_direct._lake_export_fields({}, cfg, mask)
+    assert wrf_direct._lake_export_fields({}, cfg, np.zeros_like(mask)) == {}
+
+
+def test_ishmael_stock_export_preserves_every_nonzero_habit_moment(tmp_path):
+    from gpuwm.wrf_physics_inventory import stock_wrf_physics_inventory
+    inventory = stock_wrf_physics_inventory(55)
+    expected = {}
+
+    def seed(state):
+        for index, field in enumerate(inventory.wrfinput_fields):
+            target = getattr(state, field.state_key)
+            scale = 1e-10 if field.registry_name.startswith(("qvol", "qaol")) else 1e-5
+            value = np.full(target.shape, (index + 1) * scale, dtype=np.float32)
+            target[...] = value
+            expected[field.netcdf_name] = value
+
+    output, _, _ = _export_a_real_prepared_cache(tmp_path, 55, replace_start=seed)
+    with netCDF4.Dataset(output / "wrfinput_d01") as dataset:
+        for name, value in expected.items():
+            np.testing.assert_array_equal(
+                np.asarray(dataset.variables[name][0], dtype=np.float32).view(np.uint32),
+                value.view(np.uint32), err_msg=name)
+        assert not ({"QSNOW", "QGRAUP", "QNSNOW", "QNGRAUPEL"} & set(dataset.variables))
+
+# Release census replacements (reviewed against the merged sources).
+# Census: test_the_profile_free_export_gate_keeps_its_exact_v2_stock_slice is covered by test_profile_free_export_refuses_a_surface_without_the_noah_input_contract.

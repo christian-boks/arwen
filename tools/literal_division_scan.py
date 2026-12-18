@@ -51,6 +51,18 @@ def kernel_dir(root) -> Path:
 #: constant division there is still ``div.rn``.  A file moving onto a
 #: ``-ftz=true`` route must leave this list.
 FTZ_FALSE_SOURCES = frozenset({
+    "afwa_buoyancy.cu", "afwa_severe.cu", "misc_diag_print.cu", "snow_papers.cu",
+    # clean-snicar-lap: compiled with snow_papers.cu through the same --ftz=false loader.
+    "snow_lap.cu",
+    # WRF v4.8.0 assembly: Shin-Hong 4.8.0 (in _NO_FTZ_MODULES, -fmad=false
+    # --ftz=false) and dynamic lightning (the default loader's --ftz=false
+    # options, kernels.module_options("dyn_lightning")).
+    "shinhong_480.cu", "dyn_lightning.cu",
+    # FARMS already uses the solar direct-NVRTC no-FTZ route.
+    "farms.cu",
+    'pxsfclay.cu', 'ssib.cu', 'trajectory.cu', 'tslist.cu', 'wrf_stock_aer3.cu',
+    # New direct NVRTC ports; production routes are exercised by the gate.
+    'afwa_diagnostics.cu', 'dfi_reset.cu', 'global_advection.cu', 'global_geometry.cu', 'global_hydrostatic.cu', 'global_polar.cu', 'level_diagnostics.cu', 'nwp_windows.cu', 'nssl2_shape_gs.cu', 'clwrf.cu', 'mskf.cu', 'mskf_aerosol.cuh', 'ntu.cu', 'ntu_parallel.cuh', 'native_surface_diagnostics.cu', 'wind_legacy.cu', 'wind_mav.cu',
     "rrtmg_sw.cu", "rrtmg_lw_chain.cu", "rrtmg_lw_chain_coalesced.cu",
     "rrtmg_lw_taugb02_10_11_12.cu", "rrtmg_lw_taugb03_05.cu",
     "rrtmg_lw_taugb06_09.cu", "rrtmg_lw_taugb13_16.cu",
@@ -59,6 +71,38 @@ FTZ_FALSE_SOURCES = frozenset({
     # tied to this exception by test_literal_division_source_gate.py and
     # both-card bit oracles in test_terrain_drag_wrf471_parity.py.
     "terrain_drag.cu",
+    # 2.9.0 round 2: the no-FTZ routes of the cumulus and lightning ports. g3.cu
+    # and nsas.cu compile through kernels.compile_noftz_module with
+    # module_options --fmad=false --ftz=false (kernels._NO_FTZ_MODULES), and
+    # lightning.cu through kernels.load_module's direct NVRTC site with
+    # --ftz=false --fmad=false; without -ftz=true NVVM keeps div.rn, which is
+    # IEEE.  test_literal_division_source_gate.py ties each exception to its
+    # options.
+    "g3.cu", "nsas.cu", "lightning.cu",
+    # hydro.reservoirs._module composes this header and uses ieee_module
+    # exclusively; test_nextgen_reservoir_divisions_use_non_ftz pins the route.
+    "nextgen_reservoirs.cuh",
+    # WRF port units: these files are included only in direct NVRTC
+    # no-FTZ units. Both the ordinary and integer-tier runtime dispatch and
+    # effective options are checked by the source gate's port-route test.
+    "cam3_emissivity.cu", "eeps.cu", "gfdleta_co2_init.cuh",
+    "gfdleta_column.cuh", "gsfcgce4ice_aux.cu", "qnsepbl.cu", "sas.cu",
+    "sstskin.cu", "temf.cu",
+    # Existing no-FTZ port routes, now inventoried by the source gate.
+    "gsfcsw.cu", "gsfcsw_fast.cuh", "ishmael.cu", "kfcup.cu", "km5.cu",
+    # 3.0.0 port units on direct no-FTZ routes in every mode, each tied to
+    # its route by test_3_0_port_source_exceptions_keep_non_ftz_routes:
+    # pxsfclay, mskf and mskf_aerosol_replay through compile_noftz_module;
+    # wind_mav, wind_legacy and clwrf through _NO_FTZ_MODULES;
+    # native_surface_diagnostics through load_module's direct NVRTC site;
+    # ntu (and the ntu_parallel.cuh it appends) through gpuwm.core.ntu's
+    # direct NVRTC with MODULE_OPTIONS; dfi_reset through gpuwm.core.dfi's
+    # compile_module_preserving_subnormals; the global_* units through
+    # kernels.load_module_no_ftz.
+    "pxsfclay.cu", "mskf.cu", "mskf_aerosol.cuh", "wind_mav.cu",
+    "wind_legacy.cu", "clwrf.cu", "native_surface_diagnostics.cu", "ntu.cu",
+    "ntu_parallel.cuh", "dfi_reset.cu", "global_advection.cu",
+    "global_geometry.cu", "global_hydrostatic.cu", "global_polar.cu",
 })
 
 _NUMBER = r"(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?"
@@ -163,7 +207,9 @@ def _float_constants(code: str, extra_names=(), extra_values=None
                          r"([A-Za-z_]\w*)\s*(?:=\s*([^;{}]+?))?\s*[;,)]",
                          code):
         declared.setdefault(m.group(2), []).append(
-            m.group(3) if m.group(1) else None)
+            _whole_initializer(code, m.start(3), m.end(3))
+            if m.group(1) and m.group(3) is not None
+            else m.group(3) if m.group(1) else None)
     for m in re.finditer(r"(?<![\w.])(?:float|real)\s*[*&]\s*([A-Za-z_]\w*)",
                          code):
         declared.setdefault(m.group(1), []).append(None)
@@ -188,6 +234,23 @@ def _float_constants(code: str, extra_names=(), extra_values=None
             if found is not None and len(found) == 1:
                 values[name] = found.pop()
     return values, names
+
+
+def _whole_initializer(code: str, start: int, end: int) -> str:
+    """A const initializer the declaration pattern cut at its first ``)``,
+    extended to close every parenthesis it opened.
+
+    ``const float dtke = (tkemx - tkemn);`` was read as ``(tkemx - tkemn``,
+    which has no value, so ``x / dtke`` passed the gate while compute_120
+    compiled it as a multiply (the generated binary32 SAMF units)."""
+    depth = code.count("(", start, end) - code.count(")", start, end)
+    while depth > 0 and end < len(code) and code[end] not in ";{}":
+        if code[end] == "(":
+            depth += 1
+        elif code[end] == ")":
+            depth -= 1
+        end += 1
+    return code[start:end]
 
 
 def _exact(value: float) -> bool:
@@ -333,6 +396,25 @@ def _divisor(code: str, start: int, values, names):
     return None
 
 
+def _declared_double_here(code: str, at: int, token: str) -> bool:
+    """True when the nearest declaration of the name ``token`` before
+    ``at`` is a double.
+
+    The constant table is not scope-aware: a name that is a float constant
+    in one function and a ``const double`` of the same expression in the
+    next has one float value for the whole file.  Its divisions in the
+    second function are double divisions, which are IEEE on every card
+    (nssl2's ``z_factor``)."""
+    if not _IDENT.fullmatch(token):
+        return False
+    last = None
+    for m in re.finditer(
+            rf"(?<![\w.])(float|real|double)\s+{re.escape(token)}\b",
+            code[:at]):
+        last = m
+    return last is not None and last.group(1) == "double"
+
+
 def literal_divisions(text: str, extra_names=(), extra_values=None
                       ) -> list[tuple[int, str]]:
     """(line, divisor) of every plain ``/`` by a float constant.
@@ -352,6 +434,8 @@ def literal_divisions(text: str, extra_names=(), extra_values=None
             continue
         token, value = found
         if _exact(value):
+            continue
+        if _declared_double_here(code, s, token):
             continue
         if not m.group(1) and _numerator_is_constant(code, s, names):
             continue
@@ -430,6 +514,16 @@ def inline_kernel_strings(source: str):
             yield node.lineno, node.value
 
 
+#: gpuwm modules whose inline CUDA strings compile only through a --ftz=false
+#: route, so A146's -ftz=true reciprocal rewrite never reaches them.
+FTZ_FALSE_INLINE_MODULES = {
+    # WRF v4.8.0 GFL: kernels.compile_no_ftz(cuda_source(), ...) with
+    # COMPILER_OPTIONS = (..., "--fmad=false", "--ftz=false", ...); its
+    # relayout copy divides nothing.
+    "gpuwm/core/gfl_873b414.py",
+}
+
+
 def inline_kernel_offenders(root) -> list[str]:
     """The same scan over the CUDA source strings of every ``gpuwm`` module
     of the tree at ``root``."""
@@ -441,6 +535,8 @@ def inline_kernel_offenders(root) -> list[str]:
         text = path.read_text(encoding="utf-8")
         if "__global__" not in text and "__device__" not in text \
                 and not any(f in text for f in _KERNEL_FACTORIES):
+            continue
+        if path.relative_to(root).as_posix() in FTZ_FALSE_INLINE_MODULES:
             continue
         for lineno, kernel in inline_kernel_strings(text):
             for line, token in literal_divisions(kernel, common_names,

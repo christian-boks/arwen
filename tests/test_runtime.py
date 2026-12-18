@@ -300,9 +300,11 @@ def test_both_real_routes_release_the_decode_once_preparation_has_it():
 
     from gpuwm.core.model import build_experiment
 
+    # run_experiment is the step-log wrapper (e85ee75988e); the body that
+    # prepares and releases the decode is _run_experiment.
     routes = (
-        ("gpuwm.runtime.run_experiment",
-         inspect.getsource(runtime.run_experiment),
+        ("gpuwm.runtime._run_experiment",
+         inspect.getsource(runtime._run_experiment),
          "prepared = prepare_experiment_case("),
         ("gpuwm.core.model.build_experiment",
          inspect.getsource(build_experiment),
@@ -587,45 +589,6 @@ def test_rrtmgp_trace_gas_policy_hook_is_dated_and_profile_declared(
     assert real74_d01.SOURCE_OROGRAPHY.path.name.startswith("met_em.d01.")
 
 
-def test_experiment_runtime_threads_catalog_providers_when_declarations_omitted(
-        tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from gpuwm.ingest import preflight
-
-    exp, declared = _fixture_pair(tmp_path)
-    data = replace(declared, source_orography=None, co2_vmr=None)
-    times = (exp.start_time, exp.start_time + timedelta(hours=6),
-             exp.start_time + timedelta(hours=12))
-    snapshots = tuple(SimpleNamespace(valid_time=value) for value in times)
-    catalog = SimpleNamespace(
-        snapshots=snapshots, inventory=("SOILGEO",),
-        units={"SOILGEO": "m2 s-2"}, valid_times=times,
-        excluded_valid_times=())
-    monkeypatch.setattr(preflight, "build_input_catalog", lambda value: catalog)
-    monkeypatch.setattr(
-        runtime, "forcing_snapshots",
-        lambda case_data, input_catalog: {
-            snapshot.valid_time: snapshot for snapshot in snapshots})
-    monkeypatch.setattr(runtime, "experiment_grid",
-                        lambda experiment, case_data: object())
-    monkeypatch.setattr(
-        runtime.GeogSelection, "from_case_data",
-        lambda case_data, domain_id: None)
-    sentinel = object()
-    captured = {}
-
-    def fake_prepare(*args, **kwargs):
-        captured.update(kwargs)
-        return sentinel
-
-    monkeypatch.setattr(runtime, "prepare_real_case", fake_prepare)
-    assert runtime.prepare_experiment_case(exp, data) is sentinel
-    assert captured["forcing_catalog"] is catalog
-    assert captured["source_orography_path"] is None
-    assert captured["source_orography_variable"] is None
-    assert captured["trace_gas_overrides"] is None
-
-
 @pytest.mark.parametrize("land_scheme,soil_layers", [(2, 4), (3, 6), (3, 9)])
 def test_single_domain_implicit_trace_gases_keep_experiment_column_chunk(
         tmp_path, monkeypatch, land_scheme, soil_layers):
@@ -885,6 +848,10 @@ def test_run_experiment_threads_experiment_timing_authority(
         trajectory_digest: object = None
         frame_records: tuple | None = None
         moisture_floor_receipts: object = None
+        hydro_receipt: object = None
+        hydro_receipts: object = None
+        # report.json states the completed model time (_write_runtime_report).
+        completed_seconds: float = 0.0
 
     summary = _StubSummary()
 
@@ -898,7 +865,10 @@ def test_run_experiment_threads_experiment_timing_authority(
     # vapour; the stand-in case records that it cannot say.
     floors = result.moisture_floor_receipts["moisture_floors_by_domain"]
     assert set(floors) == {"d01"} and floors["d01"]["recorded"] is False
-    assert (replace(result, moisture_floor_receipts=None)
+    # And the hydro decision this route's capsule states (no hydro ran).
+    assert result.hydro_receipts == runtime._hydro_run_receipts(None)
+    assert "hydro_activation" in result.hydro_receipts
+    assert (replace(result, moisture_floor_receipts=None, hydro_receipts=None)
             == replace(summary, frame_records=()))
     assert captured["run_seconds"] == authoritative.run_seconds
     assert (captured["history_interval_s"]

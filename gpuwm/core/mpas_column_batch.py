@@ -140,6 +140,10 @@ transported species set (:data:`_SPECIES_BY_SCHEME`):
   byte-identical to schema v2 before this arm existed, so stored WSM6
   payloads keep restoring and a cross-scheme restore refuses on the
   identity gate.
+* ``"p3_nc"`` (mp_physics=51, P3 with predicted droplet number): the
+  ``"p3"`` row plus ``nc``, the cloud droplet number WRF's mp=51 driver
+  arm passes as ``nc_3d`` (module_microphysics_driver.F:1631), in WRF's
+  scalar order (qnc first).  Everything else is the ``"p3"`` row's.
 * ``"thompson_aero"`` (mp_physics=28, aerosol-aware Thompson): the
   ELEVEN scalars WRF's own mp=28 driver arm transports
   (module_microphysics_driver.F's THOMPSONAERO arm into
@@ -215,6 +219,7 @@ from datetime import datetime
 
 import numpy as np
 
+from gpuwm.config import is_p3
 from gpuwm.core import constants as _constants
 from gpuwm.core.microphysics import apply as _arw_microphysics_apply
 from gpuwm.core.physics import PhysicsDriver, initialize_physics
@@ -261,6 +266,7 @@ _PHASE1, _PHASE2 = 1, 2
 _SPECIES_BY_SCHEME = {
     "wsm6": ("qv", "qc", "qr", "qi", "qs", "qg"),
     "p3": ("qv", "qc", "qr", "qi", "ni", "nr", "qir", "qib"),
+    "p3_nc": ("qv", "qc", "qr", "qi", "nc", "ni", "nr", "qir", "qib"),
     "thompson_aero": ("qv", "qc", "qr", "qi", "qs", "qg",
                       "ni", "nr", "nc", "nwfa", "nifa"),
     "tempo": ("qv", "qc", "qr", "qi", "qs", "qg",
@@ -271,7 +277,7 @@ _SPECIES = _SPECIES_BY_SCHEME["wsm6"]
 #: gpuwm ``mp_physics`` selector per scheme row.  One table, so the
 #: RunConfig the seam builds and the species row it enforces cannot
 #: drift apart.
-_MP_PHYSICS_BY_SCHEME = {"wsm6": 6, "p3": 50, "thompson_aero": 28, "tempo": 900}
+_MP_PHYSICS_BY_SCHEME = {"wsm6": 6, "p3": 50, "p3_nc": 51, "thompson_aero": 28, "tempo": 900}
 
 #: Scheme rows whose driver arm binds a GRAUPEL accumulator, and so
 #: report ``graupelncv`` in the per-call receipt and ``GRAUPELNC`` in
@@ -290,6 +296,8 @@ _RHO_DRY_REFUSAL_BY_SCHEME = {
     "tempo": "TEMPO derives its density from pressure, temperature and vapour",
     "p3": ("P3's kernels derive density from the EOS pressure where "
            "the authority does (module_mp_p3.F)"),
+    "p3_nc": ("P3's kernels derive density from the EOS pressure where "
+              "the authority does (module_mp_p3.F)"),
     "thompson_aero": ("mp_gt_driver builds its own rho from the EOS "
                       "pressure, temperature and vapour "
                       "(module_mp_thompson.F:1802) and the mp=28 "
@@ -314,6 +322,7 @@ _STATE_RESTART_FIELDS_BY_SCHEME = {
     "tempo": ("effc", "effi", "effs", "h_diabatic", "nwfa2d", "nifa2d"),
     "wsm6": ("effc", "effi", "effs", "h_diabatic"),
     "p3": ("effc", "effi", "h_diabatic", "th_old", "qv_old"),
+    "p3_nc": ("effc", "effi", "h_diabatic", "th_old", "qv_old"),
     "thompson_aero": ("effc", "effi", "effs", "h_diabatic",
                       "nwfa2d", "nifa2d"),
 }
@@ -351,11 +360,24 @@ def _cadence_steps(name: str, seconds: float, dt: float) -> int:
     steps = seconds / dt
     rounded = int(round(steps))
     if rounded < 1 or abs(steps - rounded) > 1.0e-9 * max(steps, 1.0):
-        raise ValueError(
-            f"{name}={seconds} s is not a positive integer multiple of "
-            f"dt={dt} s: the seam owns the sub-cadences and refuses "
-            "incommensurate ones")
+        # Refusal audit, 3 Dec 2026: an incommensurate cadence (MPAS-A's own
+        # dt 720 s with 1800 s radiation) was refused although the engine's
+        # calendar already rounds one: WRF's MAX(NINT(seconds/dt), 1), the
+        # rule gpuwm.core.physics._physics_interval_steps applies to the
+        # RunConfig this seam builds.  It runs at that cadence, said once.
+        rounded = max(int(np.floor(steps + 0.5)), 1)
+        key = (name, float(seconds), float(dt))
+        if key not in _INCOMMENSURATE_NOTED:
+            _INCOMMENSURATE_NOTED.add(key)
+            import sys
+            print(f"gpuwm: {name}={seconds:g} s is not a multiple of dt={dt:g} s; "
+                  f"it runs every {rounded} steps ({rounded * dt:g} s), WRF's "
+                  "NINT rule (native MPAS instead fires at the first step at or "
+                  "past each interval)", file=sys.stderr, flush=True)
     return rounded
+
+
+_INCOMMENSURATE_NOTED: set = set()
 
 
 def resolve_column_batch_cadences(*, dt, radiation_seconds,
@@ -517,8 +539,8 @@ class _ColumnBatchState:
             self.tempo_first_call = True
         for name in species:
             setattr(self, name, zeros(*shape3))
-        if cfg.mp_physics == 50:
-            # Mirror DomainState's mp=50 arm exactly (gpuwm/core/
+        if is_p3(cfg.mp_physics):
+            # Mirror DomainState's P3 arm exactly (gpuwm/core/
             # state.py): qs/qg/effs stay None -- P3's single ice
             # category has no snow or graupel species and WRF's
             # has_reqs=0 override means no snow radius either; every
@@ -649,11 +671,13 @@ class MpasColumnBatchPhysics:
                  start_time, latitude_deg, longitude_deg,
                  terrain_height_m, z_interface_nominal_m,
                  p_top_pa, dx_m, gf_ishallow=None, dx_column_m=None,
+                 cumulus_active_column=None,
                  landmask=1.0, xland=None, ivgtyp=10, isltyp=6,
                  vegfra=50.0, tsk=300.0, tmn=285.0, xice=0.0, snow=0.0,
                  snow_depth=0.0, soil_temperature=285.0,
                  soil_moisture=0.30, xice_threshold=0.5,
-                 wsm6_hail_opt=0):
+                 wsm6_hail_opt=0, physics_mode=None,
+                 physics_correct_skip=(), pbl_scheme="ysu"):
         # ---- pure validation FIRST: every refusal below fires before a
         # single device allocation, so the CPU-hermetic contract tests
         # can exercise the whole refusal surface without touching a GPU.
@@ -672,6 +696,8 @@ class MpasColumnBatchPhysics:
                 f"{microphysics_scheme!r}: each row names the exact "
                 "transported species set, and a scheme without a row "
                 "would run on substituted state")
+        if pbl_scheme not in ("ysu", None):
+            raise ValueError("pbl_scheme must be 'ysu' or None (external LES)")
         cadences = resolve_column_batch_cadences(
             dt=dt, radiation_seconds=radiation_seconds,
             surface_pbl_seconds=surface_pbl_seconds,
@@ -689,6 +715,16 @@ class MpasColumnBatchPhysics:
                 "would be silently ignored, which reads as "
                 "configuration the run does not have.  Leave it 0 (the "
                 "default)")
+        # Correct mode (gpuwm/correct_mode.py; physics.mode).  None is the
+        # engine default: "correct" from 2.9.0, "exact" (forced, recorded)
+        # under GPUWM_WRF_EXACT=1.  The resolution authors every correction
+        # key, so "exact" builds the config -- and the restart identity --
+        # this seam built before the keys existed, whatever their RunConfig
+        # defaults; an identity proof against native MPAS names "exact".
+        from gpuwm import correct_mode
+        correct = correct_mode.resolve(
+            physics_mode, physics_correct_skip,
+            source="MpasColumnBatchPhysics physics_mode")
         threshold = float(xice_threshold)
         if not np.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError(
@@ -736,6 +772,8 @@ class MpasColumnBatchPhysics:
                     dx_column <= 0.0):
                 raise ValueError(
                     "dx_column_m must be finite and positive")
+        from gpuwm.core.gf import cumulus_active_column as _cu_active
+        active_column = _cu_active(cumulus_active_column, ncol, cumulus_scheme)
         top_nominal = float(np.asarray(
             z_interface_nominal_m, dtype=np.float64)[-1])
 
@@ -765,14 +803,16 @@ class MpasColumnBatchPhysics:
             **aerosol_source,
             ra_physics=4, ra_rrtmg_variant=RRTMG_VARIANT_LEGACY,
             sf_sfclay_physics=1, sf_surface_physics=4,
-            bl_pbl_physics=1,
+            bl_pbl_physics=1 if pbl_scheme == "ysu" else 0,
             cu_physics=cadences["cu_physics"],
             ishallow=int(gf_ishallow),
             radt=cadences["radt_minutes"],
             radt_minutes=cadences["radt_minutes"],
             bldt=cadences["bldt_minutes"],
-            cudt_minutes=cadences["cudt_minutes"])
+            cudt_minutes=cadences["cudt_minutes"],
+            **correct.settings)
         self._cfg = cfg
+        self._correct_mode = correct
         self._cadences = cadences
         self._dt = float(cadences["dt"])
         self._nz, self._ncol = nz, ncol
@@ -793,6 +833,10 @@ class MpasColumnBatchPhysics:
             "gf_ishallow": int(gf_ishallow),
             "gf_dx_column": ("per-column" if dx_column is not None
                              else "scalar"),
+            # Present only with a mask, so an unmasked identity is unchanged.
+            **({} if active_column is None else {
+                "gf_active_column": (f"per-column: {int(active_column.sum())}"
+                                     f" of {ncol} active")}),
             "wsm6_hail_opt": int(wsm6_hail_opt),
             # The surface classification identity: the threshold that
             # partitions sea ice from land, and whether XLAND came from
@@ -803,6 +847,8 @@ class MpasColumnBatchPhysics:
             "xland_source": ("native" if xland is not None
                              else "derived-from-landmask"),
         }
+        if pbl_scheme is None:
+            self._identity["pbl_scheme"] = None
         if microphysics_scheme != "wsm6":
             # Scheme-asymmetric ON PURPOSE: the wsm6 identity stays
             # byte-identical to schema v2 before the P3 arm existed, so
@@ -810,6 +856,13 @@ class MpasColumnBatchPhysics:
             # restore refuses on the identity comparison (the key is
             # present on one side only).
             self._identity["microphysics"] = microphysics_scheme
+        if correct.applied:
+            # Present only in correct mode, for the same reason as the
+            # microphysics key above: an exact-mode payload stays
+            # byte-identical, and a restore across modes (or across a
+            # different skip list) refuses on the identity comparison
+            # rather than continuing a trajectory under other arithmetic.
+            self._identity["physics_correct"] = list(correct.applied)
 
         # ---- device construction from here on --------------------------
         import cupy as cp
@@ -877,7 +930,6 @@ class MpasColumnBatchPhysics:
 
         # Persistent input/atmosphere buffers ((nz[+1], 1, ncol)).
         shape3 = (nz, 1, ncol)
-        iface3 = (nz + 1, 1, ncol)
         # GF dynamics forcing lanes: persistent seam-owned buffers the
         # driver's GF adapter reads permanently.  Zero until a caller
         # supplies rates through run_phase1 -- which is also native
@@ -890,11 +942,22 @@ class MpasColumnBatchPhysics:
         if dx_column is not None:
             self._driver.gf_dx_column = cp.asarray(
                 dx_column.reshape(1, ncol))
+        if active_column is not None:
+            self._driver.gf_active_column = cp.asarray(
+                active_column.reshape(1, ncol))
+        # Seam-owned atmosphere buffers.  theta and pressure stay bound to
+        # state.thp/state.p between calls; temperature, dz and rho are
+        # derived here; exner is derived when the caller supplies none
+        # (allocated on that first call).  u, v, p_interface,
+        # z_interface and a caller exner are NOT mirrored: run_phase1
+        # hands the driver read-only views of the caller's arrays for the
+        # duration of the call (memory census 2026-10-14, item 10: the
+        # mirrors were 4 to 5 whole-mesh fields held all run).  No driver
+        # path writes them (test_phase1_leaves_every_input_byte_identical)
+        # and the atmosphere dict is dropped when the call returns.
         self._in = {name: cp.zeros(shape3, dtype=cp.float32)
-                    for name in ("u", "v", "theta", "temperature",
-                                 "pressure", "exner", "dz", "rho")}
-        self._in.update({name: cp.zeros(iface3, dtype=cp.float32)
-                         for name in ("p_interface", "z_interface")})
+                    for name in ("theta", "temperature", "pressure",
+                                 "dz", "rho")}
         self._atmosphere = None
         state.prepared_physics_atmosphere = self._supplied_atmosphere
 
@@ -1043,13 +1106,14 @@ class MpasColumnBatchPhysics:
         def v3(a):
             return a.reshape(a.shape[0], 1, ncol)
 
-        # One copy per input into seam-owned buffers (stated copies).
-        buf["u"][...] = v3(u)
-        buf["v"][...] = v3(v)
+        # theta and pressure are copied into the seam-owned buffers the
+        # state carries between calls; u, v and the interface fields are
+        # read in place for this call only (constructor, census item 10).
+        u3, v3u = v3(u), v3(v)
+        p_interface3 = v3(pressure_interface)
+        z_interface3 = v3(z_interface)
         buf["theta"][...] = v3(theta)
         buf["pressure"][...] = v3(pressure)
-        buf["p_interface"][...] = v3(pressure_interface)
-        buf["z_interface"][...] = v3(z_interface)
         state.w[...] = v3(w)
         # NEGATIVE-QV LAW: clamp in the seam's scratch copy, exactly as
         # MPAS bulk physics applies max(qv, 0) before its schemes.  The
@@ -1062,13 +1126,16 @@ class MpasColumnBatchPhysics:
         # T = theta*exner, physics density (1+qv)*rho_dry for WRF
         # phy_prep's (1+qv)/alt.
         if exner is None:
+            exner3 = buf.get("exner")
+            if exner3 is None:
+                exner3 = buf["exner"] = cp.zeros((nz, 1, ncol),
+                                                 dtype=cp.float32)
             cp.power(buf["pressure"] / cp.float32(_constants.P0),
-                     cp.float32(_constants.RCP), out=buf["exner"])
+                     cp.float32(_constants.RCP), out=exner3)
         else:
-            buf["exner"][...] = v3(exner)
-        cp.multiply(buf["theta"], buf["exner"], out=buf["temperature"])
-        cp.subtract(buf["z_interface"][1:], buf["z_interface"][:-1],
-                    out=buf["dz"])
+            exner3 = v3(exner)
+        cp.multiply(buf["theta"], exner3, out=buf["temperature"])
+        cp.subtract(z_interface3[1:], z_interface3[:-1], out=buf["dz"])
         cp.multiply(cp.float32(1.0) + state.qv, v3(rho_dry),
                     out=buf["rho"])
         # GF dynamics forcing lanes: refresh the seam-owned persistent
@@ -1095,9 +1162,9 @@ class MpasColumnBatchPhysics:
         self._atmosphere = {
             "theta": buf["theta"], "temperature": buf["temperature"],
             "pressure": buf["pressure"],
-            "p_interface": buf["p_interface"], "exner": buf["exner"],
-            "u": buf["u"], "v": buf["v"],
-            "z_interface": buf["z_interface"], "dz": buf["dz"],
+            "p_interface": p_interface3, "exner": exner3,
+            "u": u3, "v": v3u,
+            "z_interface": z_interface3, "dz": buf["dz"],
             "qv": state.qv, "qc": state.qc, "qi": state.qi,
             "qs": atmosphere_qs, "rho": buf["rho"],
         }
@@ -1143,7 +1210,7 @@ class MpasColumnBatchPhysics:
             step_index=self._step_index,
             elapsed_seconds=state.elapsed_seconds,
             radiation_ran=after["radiation"] > before["radiation"],
-            surface_pbl_ran=after["ysu"] > before["ysu"],
+            surface_pbl_ran=after["sfclay"] > before["sfclay"],
             cumulus_ran=after["cumulus"] > before["cumulus"])
         self._pending_phase = _PHASE2
         return result
@@ -1325,8 +1392,10 @@ class MpasColumnBatchPhysics:
         ``MAXVAL`` presence tests, the synthetic CCN/IN profile for
         each absent field, and -- inside the CCN fill -- ``nwfa2d``
         from the lowest level (:509-510).  When the caller brought its
-        own water-friendly aerosol the fill does not run and WRF's
-        ``nwfa2d`` comes from real.exe instead: the climatology branch
+        own water-friendly aerosol the fill does not run. The NOAA 3.9
+        initializer still sets ``nwfa2d`` using grid spacing and the
+        repaired lowest-level number (:587-603). In WRF 4.6.1 with a
+        supplied profile, ``nwfa2d`` comes from real.exe. The climatology branch
         derives it from the lowest level with the SAME expression
         (dyn_em/module_initialize_real.F:4518-4519, ``z1`` the lowest
         layer's geopotential depth), which is what runs here.
@@ -1338,7 +1407,7 @@ class MpasColumnBatchPhysics:
         state = self._state
         filled = thompson_aerosol_init_fill(state, self._cfg)
         ccn_filled, in_filled = bool(filled["ccn"]), bool(filled["in"])
-        if ccn_filled:
+        if ccn_filled or getattr(self._cfg, "thompson_version", "wrf_461") == "wrf_39_noaa":
             nwfa2d_source = "thompson_init"
         else:
             # module_initialize_real.F:4518-4519, in WRF's own
@@ -1358,6 +1427,12 @@ class MpasColumnBatchPhysics:
                 "nwfa2d_source": nwfa2d_source}
 
     @property
+    def correct_mode_receipt(self) -> dict:
+        """``physics.mode`` as this seam resolved it, and the findings the
+        switch changed (MODE-KEY.md rule 3; gpuwm/correct_mode.py)."""
+        return self._correct_mode.receipt()
+
+    @property
     def aerosol_init_receipt(self):
         """The seam's ``thompson_init`` receipt, or None.
 
@@ -1366,7 +1441,8 @@ class MpasColumnBatchPhysics:
         ``ccn_filled``/``in_filled`` (which of WRF's two synthetic
         profile fills ran -- False means the caller brought that
         field) and ``nwfa2d_source`` (``"thompson_init"`` when the CCN
-        fill derived the surface emission at :509-510,
+        fill derived the surface emission at :509-510 or the NOAA 3.9
+        initializer set it at :587-603,
         ``"caller-aerosol"`` when real.exe's climatology-branch form
         derived it from the caller's lowest level).  Rides the restart
         payload.
@@ -1402,6 +1478,38 @@ class MpasColumnBatchPhysics:
                         if rainc is None else rainc.reshape(ncol).copy())
         return out
 
+    def settled_cloud(self):
+        """Host-visible copies of correct mode's settled-cloud pair, or None.
+
+        Finding WB1 (gpuwm/core/thompson_cloud_booking.py): aerosol-aware
+        Thompson's cloud fallout drops the water it takes out of the lowest
+        level, and correct mode books it in ``CLOUDNC`` (mm, accumulated)
+        with the last call's amount in ``CLOUDNCV``.  The pair exists exactly
+        when this seam books it (a Thompson row in correct mode); exact mode
+        and the other rows return None.  Kept apart from
+        :meth:`accumulated_precipitation` because settled cloud is not
+        precipitation (WRF, UFS and MPAS keep it out of their totals).
+        """
+        existing = self._state.existing_scratch
+        cloudnc = existing("mp_cloudnc")
+        cloudncv = existing("mp_cloudncv")
+        if cloudnc is None or cloudncv is None:
+            return None
+        ncol = self._ncol
+        return {"CLOUDNC": cloudnc.reshape(ncol).copy(),
+                "CLOUDNCV": cloudncv.reshape(ncol).copy()}
+
+    def surface_fluxes_device(self) -> dict:
+        """Resident surface-layer fluxes for an external turbulence closure.
+
+        No host export: ust is m/s, hfx W/m2 and qfx kg/m2/s. Held
+        surface steps expose the same persistent fields as due steps.
+        """
+        if self._pending_phase != _PHASE2:
+            raise RuntimeError("surface fluxes require completed phase one")
+        return {name: self._driver.fields[name].reshape(self._ncol)
+                for name in ("ust", "hfx", "qfx")}
+
     @property
     def call_counts(self) -> dict:
         """Copy of the driver's per-scheme call counters."""
@@ -1421,8 +1529,9 @@ class MpasColumnBatchPhysics:
         """The most recent Noah-MP step census (or None before one):
         per-class column counts plus ``glacier_path``, the execution
         provenance of the glacier dispatch when glacier columns ran."""
-        census = getattr(self._driver, "last_noahmp_census", None)
-        return None if census is None else dict(census)
+        from gpuwm.core.noahmp_runtime import published_noahmp_census
+        return published_noahmp_census(
+            getattr(self._driver, "last_noahmp_census", None))
 
     @property
     def step_index(self) -> int:
@@ -1531,6 +1640,17 @@ class MpasColumnBatchPhysics:
                     f"restart payload lacks {key!r} but this seam "
                     "already carries live state for it; restore into a "
                     "freshly constructed seam")
+        # Correct mode WB1's settled-cloud pair joined aerosol-aware
+        # Thompson seams after their payloads existed.  It is output only
+        # (no prognostic word reads it), so a payload written before it
+        # restores with the total counting from the resume, as the mainline
+        # restart does (gpuwm/io/restart.py), instead of being refused.
+        for key in ("scratch/mp_cloudnc", "scratch/mp_cloudncv"):
+            if key in live and key not in stored:
+                print(f"note: restart payload predates the settled-cloud "
+                      f"total {key.split('/', 1)[1]!r}; it counts from "
+                      "this resume")
+                stored[key] = np.zeros(live[key].shape, np.float32)
         missing = sorted(set(live) - set(stored))
         extra = sorted(set(stored) - set(live))
         if missing or extra:

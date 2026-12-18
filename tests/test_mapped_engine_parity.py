@@ -80,6 +80,7 @@ from gpuwm.mapped_source import (_array_sha256, _decode_mapped_source_python,
                                  libm_dependent_fields)
 from gpuwm.source_frame import (PORTABLE_HEADER_RULE,
                                 portable_frame_header_sha256)
+from _reserved_drives import gauntlet_staging_root
 
 
 ROOT = Path(__file__).parents[1]
@@ -87,10 +88,9 @@ AUTHORITIES = ROOT / "gpuwm" / "authorities"
 CONFIGS = ROOT / "configs"
 FIXTURES = ROOT / "tests" / "fixtures"
 GOLDENS = ROOT / "tests" / "data" / "mapped_engine_goldens"
-STAGING = Path(os.environ.get(
-    "GPUWM_MODEL_GAUNTLET_STAGING",
-    str(Path.home() / "gpuwm-model-gauntlet-staging"),
-))
+#: The staging root, never one on or linked onto a reserved drive
+#: (tests/_reserved_drives.py names the breakage).
+STAGING = gauntlet_staging_root()
 #: The 1974 reference bundle (ERA5 GRIB1 + the CDO NetCDF oracle), the
 #: same environment contract the rest of the suite uses for it.
 BUNDLE = Path(os.environ.get(
@@ -124,7 +124,7 @@ DIGEST_SCHEMA = "gpuwm-mapped-parity-digest-v2"
 # Platform scope: which box's C runtime measured a committed golden.
 # --------------------------------------------------------------------
 #
-# MEASURED on node-1 (Linux) 2026-08-18 at 7f0db8ab2, field by field on
+# MEASURED on test host 1 (Linux) 2026-08-18 at 7f0db8ab2, field by field on
 # `rap-awip32` -- 22 leaf diffs against the committed golden, and every
 # one of them in the DERIVED layer: `eastward_wind`, `northward_wind`,
 # `eastward_wind_10m`, `northward_wind_10m` (the grid-relative wind
@@ -1042,6 +1042,11 @@ COMPOSED_SOURCES: dict[str, dict[str, object]] = {
         "primary": _files("hrrr", "hrrr.t00z.wrfprsf00.grib2",
                           "hrrr.t00z.wrfprsf01.grib2"),
         "supplement": _SUPPLEMENT_EVERY,
+        # The analysed vegetation fraction the composition has bound since
+        # 6a69b356f0 (data role vegetation_surface_data): the cycle's wrfsfcf00.
+        "field_source_files": {
+            "vegetation_surface_data": _files("hrrr", "hrrr.t00z.wrfsfcf00.grib2"),
+        },
     },
     # The same shape on a 32 km Lambert whose winds are grid-relative and
     # whose packing is JPEG2000 (DRT 5.40).
@@ -1067,6 +1072,9 @@ COMPOSED_SOURCES: dict[str, dict[str, object]] = {
         "primary": _files("hrrr", "hrrr.t00z.wrfnatf00.grib2"),
         "supplement": _SUPPLEMENT_DONOR,
         "donor_files": _files("hrrr", "hrrr.t00z.wrfprsf00.grib2"),
+        "field_source_files": {
+            "vegetation_surface_data": _files("hrrr", "hrrr.t00z.wrfsfcf00.grib2"),
+        },
     },
     # Two products per valid time on one Lambert grid.
     "rrfs": {
@@ -1099,6 +1107,11 @@ COMPOSED_SOURCES: dict[str, dict[str, object]] = {
         "primary": _files("ifs", "20260816000000-0h-oper-fc.grib2",
                           "20260816000000-3h-oper-fc.grib2"),
         "supplement": _SUPPLEMENT_EVERY,
+        # The sea-ice binding's donor: the same cycle's GFS analysis (ECMWF
+        # open data publishes sea-ice thickness only), from the AWS archive.
+        "field_source_files": {
+            "seaice_data": _files("crosssource", "gfs.20260816.t00z.pgrb2.0p25.f000"),
+        },
     },
     # An AI model whose DECODE refuses: its land mask and terrain ride
     # the step-0 object alone, so compose binds both from the cycle's
@@ -1110,6 +1123,11 @@ COMPOSED_SOURCES: dict[str, dict[str, object]] = {
                           "20260817000000-6h-oper-fc.grib2"),
         "supplement": _SUPPLEMENT_DONOR,
         "donor_files": _files("aifs", "20260817000000-0h-oper-fc.grib2"),
+        # The sea-ice binding's donor: the same cycle's GFS analysis (AIFS
+        # publishes no sea-ice field), from the AWS archive.
+        "field_source_files": {
+            "seaice_data": _files("crosssource", "gfs.20260817.t00z.pgrb2.0p25.f000"),
+        },
     },
     # A 0.15-degree global grid published one field per file, terrain in
     # its own invariant object.
@@ -1251,7 +1269,8 @@ def composed_recipe(source: str) -> dict[str, object]:
     from gpuwm.source_adapters import get_source_adapter
     from gpuwm.source_authorities import (packaged_authorities,
                                           packaged_contributing_mappings,
-                                          packaged_profile)
+                                          packaged_profile,
+                                          packaged_provenance_files)
 
     adapter = get_source_adapter(source)
     assert adapter.runner == "mapped_composition_v1", source
@@ -1259,15 +1278,21 @@ def composed_recipe(source: str) -> dict[str, object]:
     profile = packaged_profile(name)
     authorities = packaged_authorities(name)
     primary, supplement = _composed_files(source)
+    # A binding whose donor is not the profile's own supplement role (the
+    # ecmwf-open-data sea-ice donor beside its in-band terrain) names its
+    # files by data role; every provenance role takes its packaged document.
+    supplements = {str(profile["data_role"]): supplement}
+    supplements.update({str(role): tuple(files) for role, files in
+                        COMPOSED_SOURCES[source].get("field_source_files", {}).items()})
     return {
         "source": source,
         "format": str(profile["source_format"]),
         "mapping": Path(authorities["mapping"]),
         "composition": Path(authorities["composition"]),
         "primary": primary,
-        "supplements": {str(profile["data_role"]): supplement},
-        "provenance": {str(profile["provenance_role"]):
-                       Path(authorities["provenance"])},
+        "supplements": supplements,
+        "provenance": {str(role): Path(path) for role, path
+                       in packaged_provenance_files(name).items()},
         "contributing": {str(role): Path(path) for role, path
                          in packaged_contributing_mappings(name).items()},
     }
@@ -2064,6 +2089,40 @@ def test_the_rust_engine_reproduces_the_golden(source, monkeypatch):
         source, entry, _mapping_of(entry), expected, note)
 
 
+def test_the_rust_engine_refuses_a_composition_bound_mapping_before_host_memory(
+        tmp_path, monkeypatch):
+    """A mapping that cannot decode alone earns its format refusal first.
+
+    hrrr-prs declares ``vegetation_fraction`` as ``composition_bound``, so a
+    decode of it alone is refused (ValueError) by both engines.  The Rust
+    engine used to price the inventory's host memory first, so on a loaded
+    host it answered InitializationMemoryRefused instead (red in 2 of 3 gate
+    runs on one node), and a caller catching one did not catch the other.
+    The budget is pinned tiny here so the old order refuses every time.
+    """
+
+    import tempfile
+
+    entry = STAGED_SOURCES["hrrr-prs"]
+    available, reason = engine_available_for("hrrr-prs", "decode", monkeypatch)
+    if not available:
+        pytest.skip(f"hrrr-prs: {reason}")
+    mapping = _mapping_of(entry)
+    document = json.loads(mapping.read_text(encoding="utf-8"))
+    bound = sorted(name for name, field in document["fields"].items()
+                   if isinstance(field, dict) and field.get("provider") == "composition_bound")
+    assert bound, "hrrr-prs no longer declares a composition_bound field; pick another mapping"
+    staged = tmp_path / "staged.grib2"
+    staged.write_bytes(b"GRIB" + bytes(60))
+    monkeypatch.setenv("GPUWM_MAPPED_ENGINE_MEMORY_BUDGET_BYTES", "4")
+    with pytest.raises(Exception) as caught:      # noqa: PT011 - typed below
+        with tempfile.TemporaryDirectory() as work:
+            engine_bridge.run_engine("decode", mapping=mapping, files=(staged,),
+                                     output=Path(work) / "frameset")
+    assert type(caught.value).__name__ == "ValueError", repr(caught.value)
+    assert "composition_bound" in str(caught.value)
+
+
 @pytest.mark.parametrize("source", sorted(STAGED_SOURCES))
 def test_the_rust_engine_reproduces_the_inspection_golden(source, monkeypatch):
     """Every decoded array, on every source, including the refusing ones.
@@ -2567,6 +2626,14 @@ def test_the_compose_registry_covers_every_registered_composition_source():
         # be permanently skipped rather than covered.  It is reported by
         # `--kind compose --list` the moment the bytes appear.
         "20crv3-cf": "no staged NetCDF-CF corpus",
+        # Historical GEFS products have distinct member/surface archives.
+        # This battery's current GEFS corpus contains operational products,
+        # not these retained historical pairs. Route tests cover their
+        # metadata; no dual-engine historical-array comparison is claimed.
+        "gefs-reforecast": "no staged GEFSv12 reforecast member/surface pair",
+        "gefs-reforecast-weekly": "no staged extended-lead GEFSv12 reforecast pair",
+        "gefs-v11": "no staged GEFSv11 historical member/surface pair",
+        "gefs-v11-flat": "no staged flattened GEFSv11 member/surface pair",
         # One perturbed member, cut out of ECMWF's enfo-ef object by its
         # JSON index ranges.  The staging tree holds the oper product only
         # (ifs/*-oper-fc.grib2): no member has been cut and staged on any
@@ -2574,6 +2641,11 @@ def test_the_compose_registry_covers_every_registered_composition_source():
         # skipped rather than covered.  A row belongs here the moment a
         # member's two steps are staged.
         "ecmwf-ens": "no staged ENS member bytes",
+        # The 0.1-degree pl+sfc pair decodes through the ecmwf-open-data
+        # row's own packaged profile (composed above on the 0.25-degree
+        # bytes); no 0.1-degree pair is staged on any box this battery has
+        # run on, so a row of its own would be permanently skipped.
+        "ecmwf-open-data-0p1": "same packaged profile as ecmwf-open-data; no staged 0.1-degree pair",
         # The one source whose compose inputs are not published bytes: a
         # GDT-101 mesh reaches compose only through the normalization
         # stage, so this row's primary files would be the 350 regional
@@ -2587,7 +2659,71 @@ def test_the_compose_registry_covers_every_registered_composition_source():
         # The same GDT-101 normalization, on DWD's regional mesh.
         "icon-d2": "compose inputs are produced by the normalization "
                    "stage, not published",
+        # One RRFS ensemble member composed with its declared companion
+        # (the same cycle's deterministic prslev+2dfld pair).  No member or
+        # companion bytes are retained in the gauntlet corpus, and
+        # the row recipe above hands ONE supplement role, while this
+        # composition binds two (the member's terrain and the companion's
+        # data), so a row would be permanently skipped rather than covered.
+        # Its archived dual-engine evidence is the 2026-10-05 12Z m001 prep on
+        # both engines (lane pi-c11b): every composed array identical except
+        # the declared libm-dependent 2 m humidity.
+        "rrfs-ens": "no staged member+companion bytes; the row recipe "
+                    "hands one supplement role and this composition binds "
+                    "two",
+        # 3.0.13: the same member+companion contract on the Alaska (polar stereographic),
+        # Hawaii and Puerto Rico (Mercator) grids. Their check compared the Rust compose with
+        # an independent ecCodes+pyproj decode at points (check-engine-refs-domains); the
+        # Python engine does not decode either grid family, so there is no two-engine golden.
+        "rrfs-ens-ak": "no staged member+companion bytes; polar stereographic, "
+                       "read by the Rust engine only",
+        "rrfs-ens-hi": "no staged member+companion bytes; Mercator, read by the "
+                       "Rust engine only",
+        "rrfs-ens-pr": "no staged member+companion bytes; Mercator, read by the "
+                       "Rust engine only",
+        # Registered for 3.0.0 (27daec6b33 and the hurricane line's
+        # ba5f12d375) with no compose golden: the staging tree holds no
+        # bytes of theirs (no gem-*, gfs or hafs directory beside the ones
+        # the rows above read), so a row would be permanently skipped.  Each
+        # becomes a row, with its golden, once its pair is staged and
+        # measured with `tools/extract_mapped_engine_goldens.py --kind
+        # compose`.
+        "gem-hrdps": "no staged MSC Datamart HRDPS rotated-lat-lon pair",
+        "gem-rdps": "no staged MSC Datamart RDPS rotated-lat-lon pair",
+        "gfs-pressure": "no staged GFS pgrb2.0p25 pair (the staged 0.25-degree "
+                        "pair is GDAS, a different profile)",
+        "hafs-a": "no staged HAFS-A atm.grb2 parent/storm-nest pair with its "
+                  "same-cycle GDAS soil donor",
+        "hafs-b": "no staged HAFS-B atm.grb2 parent/storm-nest pair with its "
+                  "same-cycle GDAS soil donor",
+        # Historical research starts (3.0.10).  Their bytes are NCAR
+        # archive objects not in the staging tree; NARR is also GRIB1 on a
+        # Lambert grid, which only the Rust engine reads (grib1.rs tests,
+        # and the 2012-03-02 Kentucky run in the research-ready record).
+        "nam218": "no staged NAM 218 analysis pair",
+        # 3.0.16: RAP's own grid is rotated lat-lon (NCEP GDT 3.32769), which
+        # the Python engine refuses to decode, so there is no two-engine
+        # comparison; grib-core and the mapped engine hold the placement and
+        # the wind turn in their own tests.
+        "rap13": "no staged RAP wrfprs pair; rotated lat-lon is read by the "
+                 "Rust engine only",
+        "rap-native-na": "no staged RAP wrfnat pair; rotated lat-lon is read "
+                         "by the Rust engine only",
+        "nam": "no staged NAM awphys forecast pair; it reads the nam218 profile",
+        "rrfs-public": "no staged RRFS retrospective file; it reads the rrfs "
+                       "profile with one file in both roles",
+        "hrrr-ak": "no staged HRRR Alaska wrfprs; the Python engine does not "
+                   "decode a polar_stereographic grid, so there is no "
+                   "two-engine comparison to make",
+        "narr": "no staged NARR day archive; Lambert GRIB1 is read by the "
+                "Rust engine only",
     }
+    # Inference products are generated with a same-cycle donor, rather than
+    # published objects in this battery's agency staging corpus. Whole-job
+    # receipts cover their composition; no agency golden is claimed here.
+    exempt.update({adapter.source_id: "no staged generated forecast and donor corpus"
+                   for adapter in source_adapters() if adapter.acquisition_owner})
+    exempt["hex-global"] = "no staged exported global forecast history corpus"
     registered = {
         adapter.source_id for adapter in source_adapters()
         if adapter.runner == "mapped_composition_v1" and adapter.runnable

@@ -224,7 +224,7 @@ def test_a_still_nest_emits_exactly_what_it_always_did(
     """
     # The two arms are two separate drives, so each allocates its own
     # run stamp off the wall clock.  Left to the clock, this row failed
-    # whenever the pair straddled a second -- observed on node-1 as
+    # whenever the pair straddled a second -- observed on test host 1 as
     # run-20260818-185602Z against run-20260818-185603Z on the authority
     # stage -- which is a red that says nothing about corridors.  The
     # boundary is FORCED here rather than avoided, so the masking below
@@ -594,7 +594,8 @@ def test_the_retained_refusal_still_says_something_useful():
     """
     from gpuwm.runplan import _follow_unsupported_refusal
 
-    message = _follow_unsupported_refusal("prepared:someday", 3)
+    message = _follow_unsupported_refusal("prepared:someday",
+                                          relocation_grid_id=3)
     assert "[relocation] follow source on d03" in message
     assert "'prepared:someday' chain cannot supply the statics" in message
     assert "seals no child-resolution statics corridor" in message
@@ -723,12 +724,13 @@ def test_the_same_predicate_feeds_both_hrrr_doors(tmp_path):
     assert "--statics-corridor" not in domain_wizard.hrrr_route_commands(
         base, still, profile=None, data_dir=str(tmp_path / "data"))
 
-    # And both HRRR doors reach the predicate itself rather than
+    # And both HRRR doors reach the corridor module's own selection, which
+    # reads that predicate and adds the dormant nests, rather than
     # re-deriving it: neither source mentions `relocation.follow`.
     for function in (domain_wizard.hrrr_route_commands,
                      runplan_module._hrrr_chain):
         source = inspect.getsource(function)
-        assert "config_declares_follow_source" in source
+        assert "configured_statics_corridor" in source
         assert "relocation.follow" not in source
 
 

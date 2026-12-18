@@ -40,6 +40,7 @@ import pytest
 import gpuwm.cli as cli
 import gpuwm.fetch as fetch
 from gpuwm import runplan, rustwx_fetch
+from gpuwm.preparation_assets import HRRR_START_EXTRAS
 from tools import download_gfs_native_subset as gfs_transport
 from tools import download_hrrr_native_subset as hrrr_transport
 
@@ -98,10 +99,10 @@ def _dated_gfs_download(downloads: list):
 
 
 def _dated_hrrr_product(downloads: list):
-    def product(request, *, workers, retries, expected_count=-1):
+    def product(request, *, workers, retries, expected_count=-1, extras=()):
         downloads.append(request.url)
         count = (hrrr_transport.SOIL_RECORD_COUNT if request.kind == "soil"
-                 else hrrr_transport.ATMOSPHERE_RECORD_COUNT)
+                 else hrrr_transport.atmosphere_record_count(extras=extras))
         request.destination.write_bytes(_stream(count, _stamp(request.url)))
         request.index_path.write_text("1:0:fixture\n", encoding="ascii")
         return {"kind": request.kind}
@@ -228,7 +229,7 @@ def test_fetch_gfs_fullfile_refuses_a_folder_of_grib_filter_crops(
 
 
 def test_fetch_hrrr_never_publishes_the_previous_days_files_under_a_new_date(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, python_engine):
     downloads: list[str] = []
     monkeypatch.setattr(hrrr_transport, "_download_product",
                         _dated_hrrr_product(downloads))
@@ -298,57 +299,6 @@ def test_a_named_hrrr_cycle_with_wait_for_waits_instead_of_refusing(
     assert _manifest(out)["forecast_hours"] == [0, 1, 2]
     assert sorted(path.name for path in (out / "posting").glob("f*.json")) == [
         "f000.json", "f001.json", "f002.json"]
-
-
-def test_a_complete_gfs_folder_is_reused_when_no_provider_answers(
-        tmp_path, monkeypatch, capsys, offline_index):
-    downloads: list[str] = []
-    monkeypatch.setattr(gfs_transport, "_download",
-                        _dated_gfs_download(downloads))
-    out = tmp_path / "gfs"
-    fetch.fetch_gfs(cycle=datetime(2026, 1, 31, 6), hours=(0, 3),
-                    area=fetch.parse_area(AREA), out=out,
-                    progress=lambda line: None)
-    before = _files(out)
-
-    def unreachable(*args, **kwargs):
-        raise AssertionError("a complete folder asked the provider for bytes")
-
-    monkeypatch.setattr(gfs_transport, "_download", unreachable)
-    monkeypatch.setattr(fetch, "_head_ok", lambda url: False)
-    _with_probe(monkeypatch, "require_published_cycle", lambda url: False)
-    rc = cli.main(["fetch", "--source", "gfs", "--cycle", "2026-01-31T06",
-                   "--hours", "3", "--area", AREA, "--out", str(out)])
-    captured = capsys.readouterr()
-    assert rc == 0, captured.err
-    assert "already in" in captured.out
-    payload = {name: body for name, body in _files(out).items()
-               if name.endswith(".grib2")}
-    assert payload == {name: body for name, body in before.items()
-                       if name.endswith(".grib2")}
-    assert _manifest(out)["mode"] == "nomads-cgi-subset"
-
-
-def test_a_complete_hrrr_folder_is_reused_when_no_provider_answers(
-        tmp_path, monkeypatch, capsys, python_engine):
-    downloads: list[str] = []
-    monkeypatch.setattr(hrrr_transport, "_download_product",
-                        _dated_hrrr_product(downloads))
-    out = tmp_path / "hrrr"
-    fetch.fetch_hrrr(cycle=datetime(2026, 1, 31, 6), hours=(0, 1),
-                     area=None, out=out, progress=lambda line: None)
-    downloads.clear()
-    monkeypatch.setattr(fetch, "_head_ok", lambda url: False)
-    _with_probe(monkeypatch, "require_published_cycle", lambda url: False)
-    rc = cli.main(["fetch", "--source", "hrrr", "--cycle", "2026-01-31T06",
-                   "--hours", "1", "--out", str(out)])
-    captured = capsys.readouterr()
-    assert rc == 0, captured.err
-    assert downloads == []
-    assert "already in" in captured.out
-    assert _manifest(out)["forecast_hours"] == [0, 1]
-    assert {entry["transport"] for entry in _manifest(out)["files"]
-            if entry["role"] in ("atmosphere", "soil")} == {"s3"}
 
 
 def test_a_partial_folder_still_asks_whether_the_cycle_is_published(
@@ -698,26 +648,30 @@ def test_latest_hrrr_wait_for_with_transport_auto_waits_on_both_hosts(
     assert handed[0][1] in ("nomads", "s3") and handed[0][2] is False
 
 
+@pytest.mark.parametrize("pinned, option", [("s3", []), ("nomads", ["--transport", "auto"])], ids=["default", "auto"])
 def test_a_complete_hrrr_folder_with_transport_auto_keeps_its_host(
-        tmp_path, monkeypatch, capsys, python_engine):
+        tmp_path, monkeypatch, capsys, python_engine, pinned, option):
     downloads: list[str] = []
     monkeypatch.setattr(hrrr_transport, "_download_product",
                         _dated_hrrr_product(downloads))
     out = tmp_path / "hrrr"
     fetch.fetch_hrrr(cycle=datetime(2026, 1, 31, 6), hours=(0, 1),
-                     area=None, out=out, transport="nomads",
-                     progress=lambda line: None)
+                     area=None, out=out, transport=pinned,
+                     progress=lambda line: None,
+                     extras=HRRR_START_EXTRAS)
     downloads.clear()
     monkeypatch.setattr(fetch, "_head_ok", lambda url: False)
     _with_probe(monkeypatch, "require_published_cycle", lambda url: False)
     rc = cli.main(["fetch", "--source", "hrrr", "--cycle", "2026-01-31T06",
-                   "--hours", "1", "--transport", "auto",
+                   "--hours", "1", *option,
                    "--out", str(out)])
     captured = capsys.readouterr()
     assert rc == 0, captured.err
     assert downloads == []
     assert {entry["transport"] for entry in _manifest(out)["files"]
-            if entry["role"] in ("atmosphere", "soil")} == {"nomads"}
+            if entry["role"] in ("atmosphere", "soil")} == {pinned}
+    assert "already in" in captured.out
+    assert _manifest(out)["forecast_hours"] == [0, 1]
 
 
 def test_run_plan_resolves_latest_with_transport_auto(tmp_path, monkeypatch):
@@ -825,6 +779,7 @@ def test_a_complete_recent_gfs_folder_is_reused_without_asking_anyone(
         if name.endswith(".grib2")}
     assert _manifest(out)["record_bars"][0]["expected"] == \
         fetch.GFS_SUBSET_RECORD_COUNT
+    assert _manifest(out)["mode"] == "nomads-cgi-subset"
 
 
 def test_a_fullfile_rerun_reads_no_index_and_keeps_the_serving_host(
@@ -906,13 +861,13 @@ def _retiring_hrrr_hosts(downloads: list, retired: set):
 
     serve = _dated_hrrr_product(downloads)
 
-    def product(request, *, workers, retries, expected_count=-1):
+    def product(request, *, workers, retries, expected_count=-1, extras=()):
         host = ("nomads" if "nomads.ncep.noaa.gov" in request.url
                 else "s3")
         if host in retired:
             raise HTTPError(request.url + ".idx", 404, "Not Found", {}, None)
         return serve(request, workers=workers, retries=retries,
-                     expected_count=expected_count)
+                     expected_count=expected_count, extras=extras)
 
     return product
 
@@ -942,7 +897,8 @@ def test_a_damaged_file_is_fetched_again_from_a_host_that_still_has_it(
     cycle = datetime(2026, 1, 31, 18)
     out = tmp_path / "hrrr"
     fetch.fetch_hrrr(cycle=cycle, hours=(0, 1), area=None, out=out,
-                     transport="nomads", progress=lambda line: None)
+                     transport="nomads", progress=lambda line: None,
+                     extras=HRRR_START_EXTRAS)
     first = _manifest(out)
     damaged = out / "hrrr.t18z.wrfnatf01.grib2"
     _damage_in_place(damaged)
@@ -988,7 +944,8 @@ def test_an_intact_folder_still_keeps_its_host_after_the_host_lets_go(
     out = tmp_path / "hrrr"
     fetch.fetch_hrrr(cycle=datetime(2026, 1, 31, 18), hours=(0, 1),
                      area=None, out=out, transport="nomads",
-                     progress=lambda line: None)
+                     progress=lambda line: None,
+                     extras=HRRR_START_EXTRAS)
     downloads.clear()
     retired.update(("nomads", "s3"))
 
@@ -1023,7 +980,7 @@ def test_an_hrrr_host_that_does_not_serve_a_product_is_refused_in_words(
     assert "s3 answered HTTP 404" in err
     # Both hours 404 on s3 here and the pool fetches f00 and f01 at once,
     # so the sentence names whichever failed first: f00 alone, f01 under
-    # load (seen on node-4's full CPU leg).  Either names this cycle.
+    # load (seen on test host 4's full CPU leg).  Either names this cycle.
     assert re.search(r"HRRR cycle 2026-02-01T06Z f0[01] ", err), err
 
 
@@ -1233,7 +1190,8 @@ def test_an_offline_hrrr_rerun_names_no_host_for_files_it_only_checks(
                         _dated_hrrr_product(downloads))
     out = tmp_path / "hrrr"
     fetch.fetch_hrrr(cycle=datetime(2026, 1, 31, 18), hours=(0, 1),
-                     area=None, out=out, progress=lambda line: None)
+                     area=None, out=out, progress=lambda line: None,
+                     extras=HRRR_START_EXTRAS)
     capsys.readouterr()
     monkeypatch.setattr(fetch, "_head_ok", lambda url: False)
     _with_probe(monkeypatch, "require_published_cycle", lambda url: False)

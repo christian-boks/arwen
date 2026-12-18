@@ -59,15 +59,24 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
     nz,ny,nx=state.p.shape
     thb=state.thb if state.thb.ndim==3 else state.thb[:,None,None]
     phb=state.phb if state.phb.ndim==3 else state.phb[:,None,None]
-    th=state.scratch((nz,ny,nx),"mp_th"); th[:]=thb+state.thp
+    th=state.scratch((nz,ny,nx),"mp_th"); th[:]=state.total_theta() if getattr(state,"use_theta_m",0) else thb+state.thp
     rho=state.scratch((nz,ny,nx),"mp_rho"); rho[:]=1./state.alt
     pii=state.scratch((nz,ny,nx),"mp_pii"); pii[:]=cp.power(state.p/np.float32(c.P0),np.float32(c.RCP))
     dz=state.scratch((nz,ny,nx),"mp_dz8w")
     z=state.scratch((nz+1,ny,nx),"mp_z8w"); z[:]=(phb+state.php)/np.float32(c.G)
     dz[:]=z[1:]-z[:-1]
+    # A state already on the physics grid (gpuwm/core/mpas_column_suite.py)
+    # hands over its A-grid winds; an ARW state's are destaggered here.
+    mass_winds=getattr(state,"mass_point_winds",None)
+    if mass_winds is not None: u_mass,v_mass=mass_winds()
+    else:
+        u_mass=np.float32(.5)*(state.u[:,:,:-1]+state.u[:,:,1:])
+        v_mass=np.float32(.5)*(state.v[:,:-1,:]+state.v[:,1:,:])
+    if getattr(state, "_moving_frame_velocity", None):
+        from gpuwm.moving_frame import ground_relative_components
+        u_mass,v_mass=ground_relative_components(state,u_mass,v_mass)
     source={"th":th,"rho":rho,"pii":pii,"dz8w":dz,"p":state.p,
-            "w":state.w,"u":np.float32(.5)*(state.u[:,:,:-1]+state.u[:,:,1:]),
-            "v":np.float32(.5)*(state.v[:,:-1,:]+state.v[:,1:,:]),
+            "w":state.w,"u":u_mass,"v":v_mass,
             "th_old":state.th_old,"qv_old":state.qv_old,"xland":driver.fields["xland"]}
     for name in ("qv","qc","qr","qi","qs","qg"):
         source[name]=getattr(state,name)

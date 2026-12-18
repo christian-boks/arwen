@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import email
 import fnmatch
@@ -31,8 +32,16 @@ import venv
 import zipfile
 
 MANIFEST = "PUBLICATION-ASSETS.json"
+#: PyPI's per-file upload cap as Warehouse enforces it: ``MAX_FILESIZE = 100 * ONE_MIB`` with ``ONE_MIB = 1024 * 1024``
+#: (warehouse/constants.py), a project's limit is the larger of that and its own (warehouse/packaging/models.py,
+#: ``upload_limit_size``), and an upload is refused only when ``file_size > file_size_limit``
+#: (warehouse/forklift/legacy.py). The same number as tools/verify_release_artifacts.PYPI_FILE_CAP_BYTES; this file
+#: runs alone as publish.yml's controller, so it cannot import it. Breakage it prevents: a distribution PyPI would
+#: refuse, found only after the GitHub release is public. 3.0.11: this gate read the cap as 100,000,000 B and refused
+#: the packet's 100,344,077 B Linux wheel, which PyPI accepts.
+PYPI_FILE_CAP_BYTES = 104_857_600
 BRIDGE_MANIFEST = "bridge-bundle-manifest.json"
-PROJECTS = ("gpuwm-data", "gpuwm")
+PROJECTS = ("gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup", "gpuwm")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -131,10 +140,15 @@ def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dic
         f"gpuwm-{version}.tar.gz",
         f"gpuwm_data-{version}-py3-none-any.whl",
         f"gpuwm_data-{version}.tar.gz",
+        f"gpuwm_kernels-{version}-py3-none-any.whl",
+        f"gpuwm_kernels-{version}.tar.gz",
+        f"gpuwm_kernels_startup-{version}-py3-none-any.whl",
+        f"gpuwm_kernels_startup-{version}.tar.gz",
     }
-    require(set(pypi_rows) == expected, "PyPI manifest must declare exactly the three engine wheels, engine sdist and data wheel/sdist")
+    require(set(pypi_rows) == expected, "PyPI manifest must declare exactly the three engine wheels, engine sdist and all three companion wheel/sdist pairs")
     for row in pypi_rows.values():
-        require(row["bytes"] < 100_000_000, f"distribution exceeds the release size gate: {row['filename']}")
+        require(row["bytes"] <= PYPI_FILE_CAP_BYTES,
+                f"distribution exceeds PyPI's per-file cap of {PYPI_FILE_CAP_BYTES:,} B: {row['filename']} is {row['bytes']:,} B")
     native = {BRIDGE_MANIFEST, f"gpuwm-bridges-{tag}-linux-x86_64.zip", f"gpuwm-bridges-{tag}-win-x86_64.zip"}
     require(native <= set(github_rows), "GitHub manifest is missing the native bundles or bridge-bundle-manifest.json")
     carried = document.get("carried_physics")
@@ -162,7 +176,7 @@ def load_manifest(document: dict, tag: str, commit: str, repository: str) -> dic
         "carried_physics": carried,
         "rows": combined, "pypi": {
             project: [row for name, row in sorted(pypi_rows.items())
-                      if name.startswith("gpuwm_data-" if project == "gpuwm-data" else "gpuwm-")]
+                      if name.startswith(project.replace("-", "_") + "-")]
             for project in PROJECTS},
         "expected_names": sorted(set(combined) | set(auxiliary) | {MANIFEST}),
     }
@@ -383,13 +397,20 @@ def capture(args) -> None:
         print("::warning::publishing non-stable version " + plan["version"])
     if not args.immutable_releases_enabled:
         print("::warning::release immutability not confirmed; continuing under the declared optional policy")
-    records = []
-    for name, asset in sorted(inventory.items()):
+    sorted_items = sorted(inventory.items())
+    for name, asset in sorted_items:
         expected = plan["rows"].get(name)
         if expected:
             require(asset["size"] == expected["bytes"], f"GitHub size differs from manifest: {name}")
+
+    def _fetch_one(item):
+        name, asset = item
+        expected = plan["rows"].get(name)
         actual = pin if name == MANIFEST else client.download(asset, assets / name, expected["sha256"] if expected else None)
-        records.append({"filename": name, "bytes": asset["size"], "sha256": actual, "asset_id": asset["id"]})
+        return {"filename": name, "bytes": asset["size"], "sha256": actual, "asset_id": asset["id"]}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        records = list(pool.map(_fetch_one, sorted_items))
     check_download_checksums(assets, plan, pin)
     record = {"schema": "gpuwm.prepared-release-capture.v1", "tag": args.tag, "version": plan["version"],
               "commit": args.commit, "repository": args.repository, "release_id": release["id"],
@@ -482,15 +503,19 @@ def _metadata(path: Path) -> tuple[email.message.Message, dict[str, bytes]]:
 def expected_python_files(repo: Path, project: str = "gpuwm") -> set[str]:
     from setuptools import find_namespace_packages
     from setuptools.command.egg_info import FileList
-    root = repo / "gpuwm-data" if project == "gpuwm-data" else repo
+    require(project in PROJECTS, "unknown package project")
+    root = repo if project == "gpuwm" else repo / project
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     finder = config["tool"]["setuptools"]["packages"]["find"]
     require(finder.get("where", ["."]) == ["."], "unsupported package source root")
     filters = {}
+    declaration_only: tuple[str, ...] = ()
     if project == "gpuwm":
         for node in ast.parse((root / "setup.py").read_text(encoding="utf-8")).body:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "DEVELOPMENT_MODULE_GLOBS":
                 filters = ast.literal_eval(node.value)
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "DECLARATION_ONLY_DATA_PACKAGES":
+                declaration_only = tuple(ast.literal_eval(node.value))
     packages = find_namespace_packages(str(root), include=finder.get("include", ["*"]), exclude=finder.get("exclude", []))
     data = config["tool"]["setuptools"].get("package-data", {})
     excluded = config["tool"]["setuptools"].get("exclude-package-data", {})
@@ -520,8 +545,19 @@ def expected_python_files(repo: Path, project: str = "gpuwm") -> set[str]:
             if content and (".py" in content or content.split()[0] in {"graft", "prune"}):
                 selected.process_template_line(content)
         roots = tuple(package.replace(".", "/") + "/" for package in packages)
+        # setup.py's build_py hands no manifest member to a declaration-only
+        # package (the wheel's `docs` payload is its package-data, the sdist
+        # keeps its pages and examples), so for those packages the census is
+        # the declaration alone.  Measured on the 2.9.2 cut: the packet
+        # verifier expected docs/integration-kit/examples/*.py from
+        # MANIFEST.in's recursive-include while the wheel, built by that
+        # build_py, carried docs/mpas-seam.md only.
+        declared = {name for name in result
+                    if name.startswith(tuple(package + "/" for package in declaration_only))}
         result = {Path(name).as_posix() for name in selected.files
-                  if name.endswith(".py") and Path(name).as_posix().startswith(roots)}
+                  if name.endswith(".py") and Path(name).as_posix().startswith(roots)
+                  and not Path(name).as_posix().startswith(
+                      tuple(package + "/" for package in declaration_only))} | declared
     require(bool(result), "declared wheel Python inventory is empty")
     return result
 
@@ -537,9 +573,9 @@ def on_demand_artifacts(repo: Path) -> set[str]:
     """Names the tagged gpuwm/bridge_assets.py declares ``on_demand=True``.
 
     They are in each platform bundle and its pins and are not in the platform
-    wheel; ``gpuwm fetch-bridges`` installs them. Read from the tagged source
-    rather than from the wheel under test, so a wheel cannot excuse its own
-    missing file.
+    wheel; the first door that needs one stages it from the bundle. Read from
+    the tagged source rather than from the wheel under test, so a wheel cannot
+    excuse its own missing file.
     """
     path = repo / "gpuwm/bridge_assets.py"
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
@@ -569,7 +605,7 @@ def check_embedded_natives(path: Path, pins: dict, platform: str | None, on_dema
         pinned = pins["platforms"][platform]["binaries"]
         _rows(pinned, "native bundle pins")
         require(on_demand <= {row.get("artifact") for row in pinned},
-                "an on-demand native artifact is not pinned in the bundle, so gpuwm fetch-bridges cannot install it")
+                "an on-demand native artifact is not pinned in the bundle, so no install can stage it")
         rows = [row for row in pinned if row.get("artifact") not in on_demand]
         expected = _rows(rows, "native bundle pins")
         require(held == set(expected) | {"BUNDLE.json"},
@@ -592,7 +628,8 @@ def check_metadata(path: Path, project: str, version: str, repo: Path) -> dict:
     metadata, sources = _metadata(path)
     require(re.sub(r"[-_.]+", "-", metadata.get("Name", "")).lower() == project, f"wrong distribution name: {path.name}")
     require(metadata.get("Version") == version and Version(version).local is None, f"wrong or non-publishable version: {path.name}")
-    project_root = repo / "gpuwm-data" if project == "gpuwm-data" else repo
+    require(project in PROJECTS, "unknown package project")
+    project_root = repo if project == "gpuwm" else repo / project
     pyproject = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))
     config = pyproject["project"]
     declared = config.get("version")
@@ -667,18 +704,25 @@ def verify(args) -> None:
                                            on_demand_artifacts(repo))
     files = [assets / row["filename"] for project in PROJECTS for row in plan["pypi"][project]]
     checked_run([sys.executable, "-m", "twine", "check", "--strict", *map(str, files)], log=args.out / "twine-check.log")
-    for row in plan["pypi"]["gpuwm"]:
-        if row["filename"].endswith(".whl"):
-            checked_run([sys.executable, "-m", "tools.verify_release_artifacts", "--dry-run",
-                "--wheel", str(assets / row["filename"]), "--sdist", str(assets / f"gpuwm-{plan['version']}.tar.gz"),
-                "--pins", str(pins), "--manifest", str(generated), "--bundles", str(assets),
-                "--release", plan["tag"], "--source-rev", plan["commit"],
-                "--receipt", str(args.out / (row["filename"] + ".proof.json"))], cwd=repo)
-    collision_checks = {}
-    for project in PROJECTS:
+    engine_wheels = [row for row in plan["pypi"]["gpuwm"] if row["filename"].endswith(".whl")]
+
+    def _verify_wheel(row):
+        checked_run([sys.executable, "-m", "tools.verify_release_artifacts", "--dry-run",
+            "--wheel", str(assets / row["filename"]), "--sdist", str(assets / f"gpuwm-{plan['version']}.tar.gz"),
+            "--pins", str(pins), "--manifest", str(generated), "--bundles", str(assets),
+            "--release", plan["tag"], "--source-rev", plan["commit"],
+            "--receipt", str(args.out / (row["filename"] + ".proof.json"))], cwd=repo)
+
+    with ThreadPoolExecutor(max_workers=max(1, len(engine_wheels))) as pool:
+        list(pool.map(_verify_wheel, engine_wheels))
+
+    def _collision_check(project):
         status, payload = fetch_index(project, plan["version"])
         missing = reconcile_index(plan["pypi"][project], status, payload, project, plan["version"])
-        collision_checks[project] = {"http_status": status, "missing": [r["filename"] for r in missing]}
+        return project, {"http_status": status, "missing": [r["filename"] for r in missing]}
+
+    with ThreadPoolExecutor(max_workers=len(PROJECTS)) as pool:
+        collision_checks = dict(pool.map(_collision_check, PROJECTS))
     dists = args.out / "dists"
     dists.mkdir(exist_ok=True)
     for path in files:
@@ -717,7 +761,10 @@ def smoke(args) -> None:
     runtime = args.out / "venv"
     venv.EnvBuilder(with_pip=True).create(runtime)
     python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    checked_run([str(python), "-m", "pip", "install", str(wheel) + "[render]", str(assets / f"gpuwm_data-{version}-py3-none-any.whl")], log=args.out / "install.log")
+    companions = [assets / f"{project.replace('-', '_')}-{version}-py3-none-any.whl"
+                  for project in PROJECTS if project != "gpuwm"]
+    checked_run([str(python), "-m", "pip", "install", str(wheel) + "[render]",
+                 *map(str, companions)], log=args.out / "install.log")
     outside = args.out / "outside"
     outside.mkdir(exist_ok=True)
     home = args.out / "home"
@@ -736,10 +783,13 @@ def smoke(args) -> None:
                  "--snapshot-screen", "home", "--output", str(args.out / "runs")], cwd=outside, env=env)
     write_json(args.out / "SMOKE.json", {"schema": "gpuwm.prepared-platform-smoke.v1", "status": "PASS",
         "platform": args.platform, "commit": plan["commit"], "manifest_sha256": captured["manifest_sha256"],
-        "wheel_sha256": digest(wheel), "native_proof_sha256": digest(receipt), "forecast_started": False})
+        "wheel_sha256": digest(wheel), "companion_sha256": {p.name: digest(p) for p in companions},
+        "native_proof_sha256": digest(receipt), "forecast_started": False})
 
 
 def check_indexes(proven: dict) -> None:
+    # Serial on purpose: four small reads, and the order is pinned by
+    # tests/test_publish_workflow_state_machine.py, which publish.yml's test job runs.
     plan = proven["plan"]
     for project in PROJECTS:
         status, payload = fetch_index(project, plan["version"])
@@ -753,7 +803,7 @@ def promote(args) -> None:
     require(len(smoke_rows) == 2 and {row.get("platform") for row in smoke_rows} == {"linux-x86_64", "win-x86_64"}, "both exact platform smoke proofs are required")
     for row in smoke_rows:
         require(row.get("status") == "PASS" and row.get("commit") == captured["commit"] and row.get("manifest_sha256") == captured["manifest_sha256"], "platform qualification does not match the prepared release")
-    # Both projects are read again before the first public mutation.
+    # All projects are read again before the first public mutation.
     check_indexes(proven)
     client = GitHub(captured["repository"])
     release = verify_remote(client, captured, require_public=False)
@@ -769,7 +819,7 @@ def stage_missing(args) -> None:
     proven = proof(args.proof)
     plan = proven["plan"]
     rows = plan["pypi"][args.project]
-    # Reconcile both projects before each project's upload, not only the first.
+    # Reconcile all projects before each project's upload, not only the first.
     check_indexes(proven)
     check_files(args.dists, [row for project in PROJECTS for row in plan["pypi"][project]])
     status, payload = fetch_index(args.project, plan["version"])
@@ -805,7 +855,11 @@ def finish(args) -> None:
     proven = proof(args.proof)
     plan = proven["plan"]
     release = verify_remote(GitHub(plan["repository"]), proven["captured"], require_public=True)
-    indexes = [wait_for_index(project, plan["version"], plan["pypi"][project], fetch_index, timeout=args.timeout) for project in PROJECTS]
+    with ThreadPoolExecutor(max_workers=len(PROJECTS)) as pool:
+        indexes = list(pool.map(
+            lambda project: wait_for_index(project, plan["version"], plan["pypi"][project], fetch_index, timeout=args.timeout),
+            PROJECTS,
+        ))
     write_json(args.out, {"schema": "gpuwm.prepared-publication-result.v1", "status": "PASS", "tag": plan["tag"],
         "commit": plan["commit"], "release_id": release["id"], "manifest_sha256": proven["captured"]["manifest_sha256"],
         "github_assets": proven["captured"]["assets"], "pypi": plan["pypi"], "index_proofs": indexes,
@@ -817,6 +871,19 @@ CI_WORKFLOW = "ci.yml"
 #: These events check out head_sha itself. A pull-request run checks out a
 #: synthetic merge commit, so its success cannot qualify the release commit.
 CI_CHECKOUT_EVENTS = frozenset({"push", "workflow_dispatch"})
+#: The ci.yml jobs that gate publication, by job name prefix and the number of
+#: matrix legs each must show (Owner, 2026-10-20: "if we have to wait more than
+#: 10 minutes then ... every update is days long"). These finish in about four
+#: minutes on hosted runners (run 39451218267: syntax 1 min, imports 1-3 min,
+#: static qualification 2-4 min) and keep Windows in the gate: the imports leg
+#: and the exact static qualification run on windows-2025. The cpu batteries
+#: (72 and 112 min), native (32 and 57 min) and oracles (28 and 53 min) keep
+#: running on every push and nightly but do not gate: the same batteries run
+#: locally before every push (Stage 1 on a Linux host, the local ci emulation
+#: with the Windows cpu job on the desktop, the win_amd64 wheel smoke), so
+#: GitHub's repeat of them gated nothing new and made each release wait hours.
+#: A red there is a defect for the next release.
+CI_GATE_JOBS = {"syntax": 1, "imports (": 2, "Static qualification (": 2}
 
 
 def _release_ci_runs(runs: list[dict], commit: str) -> list[dict]:
@@ -865,11 +932,38 @@ def judge_ci_runs(runs: list[dict], commit: str) -> tuple[str, str]:
     # check. The API returns the current attempt of each run id.
     latest = max(runs, key=_ci_attempt_order)
     identity = f"{CI_WORKFLOW} run {latest['id']} on {commit}"
+    if latest.get("status") == "completed" and latest.get("conclusion") == "success":
+        return "passed", f"{identity} succeeded"
+    jobs = latest.get("jobs")
+    if isinstance(jobs, list):
+        return _judge_gate_jobs(jobs, identity, latest.get("status") == "completed")
     if latest.get("status") != "completed":
         return "pending", f"{identity} has not finished"
-    if latest.get("conclusion") != "success":
-        return "refused", f"{identity} did not pass: {latest['id']}={latest.get('conclusion')}"
-    return "passed", f"{identity} succeeded"
+    return "refused", f"{identity} did not pass: {latest['id']}={latest.get('conclusion')}"
+
+
+def _judge_gate_jobs(jobs: list[dict], identity: str, completed: bool) -> tuple[str, str]:
+    """Judge one run attempt on its CI_GATE_JOBS alone; the other jobs report but do not gate.
+
+    A finished run that lacks a gate leg can never supply it, so it is refused, not waited on.
+    """
+    failed, waiting, missing = [], [], []
+    for prefix, legs in CI_GATE_JOBS.items():
+        rows = [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(prefix)]
+        if len(rows) < legs:
+            missing.append(f"{prefix.strip(' (')} ({len(rows)} of {legs} legs)")
+        for job in rows:
+            if job.get("status") != "completed":
+                waiting.append(str(job.get("name")))
+            elif job.get("conclusion") != "success":
+                failed.append(f"{job.get('name')}={job.get('conclusion')}")
+    if failed:
+        return "refused", f"{identity}: gate jobs did not pass: {', '.join(failed)}"
+    if missing and completed:
+        return "refused", f"{identity} finished without gate jobs: {', '.join(missing)}"
+    if waiting or missing:
+        return "pending", f"{identity}: gate jobs not finished: {', '.join(waiting + missing)}"
+    return "passed", f"{identity}: every gate job passed ({', '.join(CI_GATE_JOBS)}); other jobs do not gate"
 
 
 def _ci_workflow_runs(client: GitHub, commit: str) -> list[dict]:
@@ -881,12 +975,26 @@ def _ci_workflow_runs(client: GitHub, commit: str) -> list[dict]:
         require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows),
                 "GitHub workflow runs response has no valid run list")
         result.extend(rows)
-        if len(rows) < 100:
-            return result
         total = payload.get("total_count")
-        if type(total) is int and total <= len(result):
-            return result
+        if len(rows) < 100 or (type(total) is int and total <= len(result)):
+            return _with_gate_jobs(client, result, commit)
     raise PublicationError("CI run inventory exceeds the bounded pagination limit; cannot prove its latest release check")
+
+
+def _with_gate_jobs(client: GitHub, runs: list[dict], commit: str) -> list[dict]:
+    """Attach the latest release run's current-attempt jobs, so it can be judged on CI_GATE_JOBS before it ends."""
+    selected = _release_ci_runs(runs, commit)
+    if not selected:
+        return runs
+    latest = max(selected, key=_ci_attempt_order)
+    if latest.get("status") == "completed" and latest.get("conclusion") == "success":
+        return runs
+    payload = client.json(f"/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}/jobs?per_page=100")
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    require(isinstance(jobs, list) and all(isinstance(job, dict) for job in jobs),
+            "GitHub jobs response for the latest CI run has no valid job list")
+    latest["jobs"] = jobs
+    return runs
 
 
 def ci_passed(args, *, sleep: Callable[[float], None] = time.sleep,

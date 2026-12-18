@@ -122,6 +122,45 @@ class NoahSoilState:
     #: EMPTY whenever no land column needed it, the ``moisture_floor``
     #: discipline.
     soil_temperature_repair: Mapping[str, object] = field(default_factory=dict)
+    #: The cells real.exe's adjust_for_seaice_post made sea ice: water
+    #: (not terrestrial on the decision surface) with ``XICE >=`` the
+    #: XICE threshold OR an input skin below ``seaice_threshold``.  Land
+    #: use reads it (:func:`gpuwm.core.landuse.initialize_landuse`
+    #: ``sea_ice_cells``) so the ice category and soil class 16 land on
+    #: exactly the cells this state built an ice column for, including a
+    #: threshold cell whose XICE stays below 0.02 under fractional sea ice.
+    #: ``None`` from a constructor that predates the field.
+    sea_ice_cells: np.ndarray | None = None
+    #: :mod:`gpuwm.ingest.land_state`'s receipt: the source and target soil
+    #: models, whether the moisture was index-remapped or copied, and the
+    #: same-model donor used (if any).  Set by the land-surface router.
+    land_state: Mapping[str, object] = field(default_factory=dict)
+
+
+def seaice_threshold_cells(skin, water, seaice_threshold, *, fallback=None):
+    """real.exe's ``seaice_threshold`` rule: the water cells it makes ice.
+
+    ``share/module_soil_pre.F`` adjust_for_seaice_post (HRRR v4.1.21 fork
+    :245-246 Noah/Noah-MP, :341-342 RUC) converts a cell where
+    ``LANDMASK < 0.5 .AND. TSK < SEAICE_THRESHOLD``, TSK being the input
+    skin temperature real.exe saved before its SST fill (``tsk_save``,
+    module_initialize_real.F:2749, passed as the routine's ``tsk``).  A
+    saved skin outside 170..400 K is first replaced by the SST-filled skin
+    (:240-243), which is ``fallback`` here.  REAL arithmetic: both sides
+    compare in float32.  A threshold at or below 170 K can never trigger
+    (no admitted skin is that cold) and returns an all-false mask.
+    """
+    water = np.asarray(water, dtype=bool)
+    threshold = np.float32(seaice_threshold)
+    if not np.isfinite(threshold) or threshold <= np.float32(170.0):
+        return np.zeros(water.shape, dtype=bool)
+    test = np.asarray(skin, dtype=np.float32)
+    if fallback is not None:
+        valid = (np.isfinite(test) & (test >= np.float32(170.0))
+                 & (test <= np.float32(400.0)))
+        test = np.where(valid, test,
+                        np.asarray(fallback, dtype=np.float32))
+    return water & np.isfinite(test) & (test < threshold)
 
 
 _TEMP_NAMES = ("ST000007", "ST007028", "ST028100", "ST100289")
@@ -376,12 +415,78 @@ def _require_same_shape(fields: Mapping[str, object], names) -> tuple[int, int]:
     return shape
 
 
-def _interp_nodes(nodes, zsource, ztarget):
+def _wrf_source_depths(zsource) -> np.ndarray:
+    """The REAL depths real.exe holds for the input soil levels.
+
+    ``init_soil_2_real`` sets ``zhave = st_levels_input / 100.`` from whole
+    centimetres (module_soil_pre.F), one float32 division per level.
+    """
+    f32 = np.float32
     out = []
-    for z in ztarget:
-        lower = int(np.searchsorted(zsource, z) - 1)
-        weight = (z - zsource[lower]) / (zsource[lower + 1] - zsource[lower])
-        out.append(nodes[lower] + weight * (nodes[lower + 1] - nodes[lower]))
+    for z in np.asarray(zsource, dtype=np.float64):
+        cm = z * 100.0
+        if abs(cm - round(cm)) < 1.0e-6:
+            out.append(f32(round(cm)) / f32(100.0))
+        else:
+            out.append(f32(z))
+    return np.asarray(out, dtype=f32)
+
+
+def _wrf_target_depths(ztarget) -> np.ndarray:
+    """The REAL layer-centre depths ``ZS`` real.exe holds for the target layers.
+
+    WRF builds ``zs(1) = 0.5*dzs(1)`` and ``zs(l) = zs(l-1) + 0.5*dzs(l-1) +
+    0.5*dzs(l)`` in float32 from the layer thicknesses, so the third Noah
+    centre is 0.70000005, not float32(0.7).  Centres that do not tile from
+    the surface keep their own float32 value.
+    """
+    f32 = np.float32
+    if np.asarray(ztarget).dtype == f32:
+        return np.asarray(ztarget)
+    centres = np.asarray(ztarget, dtype=np.float64)
+    top = 0.0
+    thickness = []
+    for centre in centres:
+        dz = 2.0 * (centre - top)
+        if dz <= 0.0:
+            return centres.astype(f32)
+        thickness.append(f32(dz))
+        top += dz
+    zs = np.empty(len(thickness), dtype=f32)
+    zs[0] = f32(0.5) * thickness[0]
+    for level in range(1, len(thickness)):
+        zs[level] = (zs[level - 1] + f32(0.5) * thickness[level - 1]
+                     + f32(0.5) * thickness[level])
+    return zs
+
+
+def _interp_nodes(nodes, zsource, ztarget):
+    """``init_soil_2_real``'s linear blend in real.exe's own REAL arithmetic.
+
+    module_soil_pre.F takes the FIRST bracket with ``zhave(l) <= zs <=
+    zhave(l+1)`` and forms ``(v(l)*(zhave(l+1)-zs) + v(l+1)*(zs-zhave(l)))
+    / (zhave(l+1)-zhave(l))``, each operation rounded to float32.  The old
+    float64 blend rounded once at the end and left 1,270 of 9,404 land SMOIS
+    words one unit off native WRF on the January 2000 tutorial case.
+    """
+    f32 = np.float32
+    zh = _wrf_source_depths(zsource)
+    zs = _wrf_target_depths(ztarget)
+    values = np.asarray(nodes, dtype=f32)
+    out = []
+    for z in zs:
+        lower = None
+        for level in range(len(zh) - 1):
+            if zh[level] <= z <= zh[level + 1]:
+                lower = level
+                break
+        if lower is None:
+            lower = int(min(max(np.searchsorted(zh, z) - 1, 0), len(zh) - 2))
+        upper_gap = zh[lower + 1] - z
+        lower_gap = z - zh[lower]
+        span = zh[lower + 1] - zh[lower]
+        out.append(((values[lower] * upper_gap
+                     + values[lower + 1] * lower_gap) / span).astype(f32))
     return np.stack(out)
 
 
@@ -542,17 +647,32 @@ def _snow_undershoot_fraction() -> float:
 #: The two ceilings are one column stated twice, related by the same
 #: 5:1 liquid-to-depth ratio (200 kg m-3) the SNOW/SNOWH reconciliation
 #: below uses, so a field derived from its partner cannot land outside
-#: its own bound.  100 m is a bit over twice the deepest real field this
-#: preprocessor has been handed (the 44.5 m maximum recorded below) and
-#: well past the deepest snow ever measured; 20 000 kg m-2 is that
-#: column's water equivalent, itself twice the ECMWF land scheme's cap
-#: on permanent snow (10 m of water equivalent).  A ceiling catches a
-#: factor of 1000 -- metres of water equivalent read as kg m-2, or the
-#: reverse -- and it cannot catch a factor of two.  It is a plausibility
-#: bound, not a substitute for the field arriving under the name that
-#: states its unit.
-_SNOW_WATER_CEILING_KG_M2 = 2.0e4
-_SNOW_DEPTH_CEILING_M = 1.0e2
+#: its own bound.  The snow water bound is one past the largest value the
+#: observed snow analysis that replaces the forcing's snow can store
+#: (gpuwm/ingest/snow_analysis.py: SNODAS keeps snow water in a signed
+#: 2-byte raster of millimetres, header "Maximum data value: 32767").
+#: SNODAS stores exactly that on permanent ice: 15 pixels on the summit
+#: glaciers of Mount Rainier and Mount Baker hold 32 767 mm on 2026-09-15,
+#: at the end of the melt season, as on 2026-11-27 and 2026-11-29, so it
+#: is the analysis's multi-year store on a glacier, not a decode error.
+#: The bound that sat here (20 000 kg m-2, twice the ECMWF land scheme's
+#: 10 m cap on permanent snow) was below it: the 3 km footprint mean over
+#: Rainier's summit is 25 358 kg m-2, and that one cell refused every GFS
+#: start of the HRRR recipe's US region.  real.exe bounds SNOW nowhere,
+#: glacier or not (module_initialize_real.F v4.6.1 :517-543 reconciles
+#: SNOW/SNOWH as given; :3660-3667 gives an ISICE point SNOALB 0.75 and
+#: nothing else).  The raw forcings stay far below it (GFS 0.25 degree
+#: WEASD holds nothing above 10 000 kg m-2 anywhere on 2026-11-27 12Z;
+#: ERA5 caps permanent snow at 10 000).  What the ceiling still prevents
+#: is a factor of 1000 -- metres of water equivalent read as kg m-2 by a
+#: route that believed the name meant metres -- which takes any snowpack
+#: over 33 kg m-2 past it; it cannot catch a factor of two.  It is a
+#: plausibility bound, not a substitute for the field arriving under the
+#: name that states its unit.  The depth bound is the same column at
+#: 200 kg m-3: 163.84 m, past the 44.5 m deepest real depth field this
+#: preprocessor has been handed (recorded below).
+_SNOW_WATER_CEILING_KG_M2 = 32768.0
+_SNOW_DEPTH_CEILING_M = _SNOW_WATER_CEILING_KG_M2 / 1000.0 * 5.0
 
 #: A route that declares no source mesh is announced once per process, not
 #: once per forcing time and per domain, on the same reasoning as
@@ -1212,7 +1332,9 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
                          water_temperature=None,
                          water_temperature_policy=None,
                          soil_mesh=None,
-                         route=None, fractional_seaice: bool = False) -> NoahSoilState:
+                         route=None, fractional_seaice: bool = False,
+                         seaice_threshold: float = 100.0, target_geometry=None,
+                         inactive_soil_layers: int | None = None) -> NoahSoilState:
     """Map ERA5 layers, GFS Noah layers, or native HRRR depth nodes to Noah.
 
     This is ``module_soil_pre.F:init_soil_2_real`` with layer input:
@@ -1285,6 +1407,20 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     soil_texture_downscale = false`` -- is the deliberate WRF-comparison
     path and is byte-identical to the historical behaviour.
     """
+    target_depths = NOAH_LAYER_MIDPOINTS_M
+    target_thickness = NOAH_LAYER_THICKNESS_M
+    if target_geometry is not None:
+        target_depths = np.asarray(target_geometry["depths_m"], dtype=np.float64)
+        target_thickness = np.asarray(target_geometry["thickness_m"], dtype=np.float64)
+        if target_depths.ndim != 1 or len(target_depths) < 2 or target_thickness.shape != target_depths.shape:
+            raise ValueError("registered soil depths and thicknesses must be matching vectors")
+        if not np.isfinite(target_depths).all() or np.any(np.diff(target_depths) <= 0) or not np.isfinite(target_thickness).all() or np.any(target_thickness < 0):
+            raise ValueError("registered soil geometry must have ordered depths and nonnegative thickness")
+        if soil_mesh is not None and not target_geometry.get("texture_downscale", True):
+            from dataclasses import replace
+            # The selected geometry is a node state, not Noah's four slabs.
+            # In particular a zero-thickness carried boundary is not a bucket.
+            soil_mesh = replace(soil_mesh, enabled=False)
     mapped_markers = (MAPPED_SOIL_TEMPERATURE, MAPPED_SOIL_MOISTURE)
     mapped_marker_count = sum(name in fields for name in mapped_markers)
     if soil_layer_contract is None:
@@ -1423,6 +1559,10 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     # must be XLAND=1; otherwise the driver's earlier open-water return masks
     # the xice branch.
     xice[terrestrial] = 0.0
+    # The analysed fraction a seaice_threshold cell keeps under fractional
+    # sea ice: adjust_for_seaice_post never reaches its XICE < 0.02 reset
+    # for a cell it converted (:392-393 is the ELSE arm).
+    analysed_xice = xice.copy()
     if not isinstance(fractional_seaice, (bool, np.bool_)):
         raise TypeError("fractional_seaice must be boolean")
     # module_soil_pre.F uses REAL fractions and a REAL 0.02 threshold.
@@ -1464,6 +1604,24 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             raise ValueError(
                 "assembled water_temperature is non-finite or outside "
                 "170..400 K on open water")
+    # The seaice_threshold arm of the same IF (module_soil_pre.F:245-246,
+    # :341-342): open water whose input skin is below the threshold becomes
+    # ice whatever its XICE says.  Default 100 K converts nothing.
+    cold_water = seaice_threshold_cells(
+        skin, (~terrestrial) & (~sea_ice), seaice_threshold,
+        fallback=water_temperature)
+    if cold_water.any():
+        sea_ice = sea_ice | cold_water
+        # Binary: XICE = 1 (:247-249, :343-344).  Fractional: as analysed.
+        xice[cold_water] = (1.0 if not fractional_seaice
+                            else analysed_xice[cold_water])
+        effective_land = terrestrial | sea_ice
+        landmask = effective_land.astype(np.float64)
+        # :240-243: an out-of-band saved skin is replaced by the SST-filled
+        # skin before the cell takes it.
+        skin = np.where(
+            cold_water & ~(np.isfinite(skin) & (skin >= 170.0)
+                           & (skin <= 400.0)), water_temperature, skin)
     tsk = np.where(terrestrial | sea_ice, skin, water_temperature)
     if not np.isfinite(tsk).all() or np.any((tsk < 170.0) | (tsk > 400.0)):
         raise ValueError(_nonphysical_tsk_message(tsk, terrestrial | sea_ice))
@@ -1529,6 +1687,20 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         snow = snowh * (1000.0 / 5.0)
     elif snow_present and not snowh_present:
         snowh = snow / 1000.0 * 5.0
+    if inactive_soil_layers is not None:
+        if inactive_soil_layers < 1:
+            raise ValueError("inactive soil axis must have a positive extent")
+        # No LSM reads these arrays. WRF supplies no depth geometry or
+        # soil initialization for selector zero. Deterministic zero words
+        # carry its unused I/O axis without inventing a Noah soil state.
+        inactive = np.zeros((inactive_soil_layers,) + shape, np.float64)
+        return NoahSoilState(
+            soil_temperature=inactive, soil_moisture=inactive.copy(),
+            liquid_moisture=inactive.copy(), deep_soil_temperature=deep,
+            tsk=tsk, landmask=landmask,
+            xland=np.where(effective_land, 1.0, 2.0), xice=xice,
+            snow_water=snow, snow_depth=snowh,
+            deep_soil_repair=deep_repair, sea_ice_cells=sea_ice)
     # real.exe's TSLB reasonableness rebuild, on every soil source alike:
     # a land column carrying a source soil temperature outside 170..400 K
     # is held at TSK through the vertical mapping below and rebuilt
@@ -1561,8 +1733,36 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     if hrrr_nodes and np.any((soil_temperature_nodes < 170.0)
                              | (soil_temperature_nodes > 400.0)):
         raise ValueError("HRRR SOILT nodes are outside 170..400 K")
-    if mapped_layers:
-        # The horizontal mapping hands every target land cell a value: a
+    if target_geometry is not None:
+        from gpuwm.ingest.soil_points import sample_points
+        if mapped_layers:
+            source_t, source_m = declared_temperature, declared_moisture
+            remap = declared_contract["remap"]["kind"]
+            if remap == "linear_node_samples":
+                source_depths = np.asarray(soil_node_depths(declared_contract))
+            else:
+                bounds = soil_layer_bounds(declared_contract, "source_layers")
+                # module_optional_input.F:char2int2 uses integer-centimetre
+                # layer midpoints before init_soil_2_real samples them.
+                source_depths = np.asarray([int((100*top+100*bottom)/2)/100 for top,bottom in bounds])
+        elif hrrr_nodes:
+            source_t, source_m = soil_temperature_nodes, soil_moisture_nodes
+            source_depths = HRRR_SOIL_NODE_DEPTHS_M
+        else:
+            source_t, source_m = np.stack(temperatures), np.stack(moistures)
+            source_depths = NOAH_LAYER_MIDPOINTS_M if gfs_layers else ERA5_LAYER_MIDPOINTS_M
+        if source_depths[0] > 0:
+            source_depths = np.concatenate(([0.0], source_depths))
+            source_t = np.concatenate((tsk[None], source_t),axis=0)
+            source_m = np.concatenate((source_m[:1], source_m),axis=0)
+        if source_depths[-1] < 3:
+            source_depths = np.concatenate((source_depths,[3.0]))
+            source_t = np.concatenate((source_t,deep[None]),axis=0)
+            source_m = np.concatenate((source_m,source_m[-1:]),axis=0)
+        soil_t = sample_points(source_t,source_depths,target_depths)
+        soil_m = sample_points(source_m,source_depths,target_depths)
+    elif mapped_layers:
+        # The horizontal mapping hands every target land cell a value:
         # source land cell with none is not a donor, and a target land cell
         # with no source land near it takes the WPS search's nearest one
         # (gpuwm/ingest/horiz.py).  Only target-ocean values may be absent
@@ -1605,10 +1805,10 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         # for ERA5 layers cannot affect these interior target depths.
         soil_t = _interp_nodes(
             soil_temperature_nodes, HRRR_SOIL_NODE_DEPTHS_M,
-            NOAH_LAYER_MIDPOINTS_M)
+            target_depths)
         soil_m = _interp_nodes(
             soil_moisture_nodes, HRRR_SOIL_NODE_DEPTHS_M,
-            NOAH_LAYER_MIDPOINTS_M)
+            target_depths)
     elif gfs_layers:
         # GFS supplies the exact four Noah slabs (0-10, 10-40, 40-100,
         # 100-200 cm).  They are layer values, not depth nodes, so copying is
@@ -1622,12 +1822,12 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         zsource = np.concatenate(([0.0], ERA5_LAYER_MIDPOINTS_M, [3.0]))
         temp_nodes = np.stack([tsk, *temperatures, deep])
         moist_nodes = np.stack([moistures[0], *moistures, moistures[-1]])
-        soil_t = _interp_nodes(temp_nodes, zsource, NOAH_LAYER_MIDPOINTS_M)
-        soil_m = _interp_nodes(moist_nodes, zsource, NOAH_LAYER_MIDPOINTS_M)
+        soil_t = _interp_nodes(temp_nodes, zsource, target_depths)
+        soil_m = _interp_nodes(moist_nodes, zsource, target_depths)
     if temperature_repair:
         soil_t = np.array(soil_t, copy=True)
         soil_t[:, rebuilt_columns] = tsk_tmn_soil_profile(
-            NOAH_LAYER_MIDPOINTS_M, tsk, deep)[:, rebuilt_columns]
+            target_depths, tsk, deep)[:, rebuilt_columns]
     non_terrestrial = ~terrestrial
     soil_t[:, non_terrestrial] = tsk[non_terrestrial]
     soil_m[:, non_terrestrial] = 1.0
@@ -1635,7 +1835,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     # a 3 m ice column (module_soil_pre.F:289-300).
     tmn = np.array(deep, dtype=np.float64, copy=True)
     tmn[sea_ice] = 271.4
-    ice_midpoints = (np.arange(4, dtype=np.float64) + 0.5) * (3.0 / 4.0)
+    ice_midpoints = (np.arange(len(target_depths), dtype=np.float64) + 0.5) * (3.0 / len(target_depths))
     for layer, midpoint in enumerate(ice_midpoints):
         soil_t[layer, sea_ice] = (
             (3.0 - midpoint) * tsk[sea_ice] + midpoint * tmn[sea_ice]
@@ -1651,7 +1851,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
 
         soil_t, deep_downscale_receipt = downscale_deep_soil_temperature(
             soil_t, deep_soil_temperature=tmn, terrestrial=terrestrial,
-            plan=soil_mesh, layer_midpoints_m=NOAH_LAYER_MIDPOINTS_M)
+            plan=soil_mesh, layer_midpoints_m=target_depths)
     else:
         deep_downscale_receipt = {}
     if (not np.isfinite(soil_t).all() or np.any((soil_t < 170.0) | (soil_t > 400.0))):
@@ -1706,7 +1906,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         soil_m, downscale_receipt = downscale_soil_moisture(
             soil_m, soil_type=soil_type, terrestrial=terrestrial,
             params=noah_params, plan=soil_mesh,
-            layer_thickness_m=NOAH_LAYER_THICKNESS_M)
+            layer_thickness_m=target_thickness)
         downscale_receipt = dict(downscale_receipt)
         downscale_receipt["deep_soil_temperature"] = deep_downscale_receipt
     elif not _REPORTED_MISSING_SOIL_MESH:
@@ -1720,6 +1920,11 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
             file=sys.stderr)
     else:
         downscale_receipt = {}
+    if target_geometry is not None and downscale_receipt:
+        downscale_receipt = dict(downscale_receipt)
+        downscale_receipt["selected_geometry_policy"] = (
+            "Noah texture buckets are not applied to the registered node state; "
+            + target_geometry["wrf_reference"])
     liquid_m = sh2o_init(soil_m, soil_t, soil_type, noah_params)
     liquid_m[:, sea_ice] = 0.0
 
@@ -1738,6 +1943,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
         deep_soil_repair=deep_repair,
         soil_texture_downscale=downscale_receipt,
         soil_temperature_repair=temperature_repair,
+        sea_ice_cells=sea_ice,
     )
 
 
@@ -1746,4 +1952,4 @@ __all__ = ["ERA5_LAYER_BOTTOMS_M", "HRRR_SOIL_NODE_DEPTHS_M",
            "NOAH_LAYER_THICKNESS_M", "NoahSoilState",
            "SOIL_TEMPERATURE_RECONCILER_NAMES", "SST_RECONCILER_NAMES",
            "island_soil_columns", "preprocess_noah_soil", "reconciler_soil_temperature",
-           "reconciler_sst", "soil_source_orography"]
+           "reconciler_sst", "seaice_threshold_cells", "soil_source_orography"]

@@ -32,7 +32,7 @@ def test_bnu_soil_selection_is_independent_per_domain(tmp_path):
                    " geog_data_res='bnu_soil_30s+default',\n/\n")
     data = SimpleNamespace(geog_root=tmp_path, wps_namelist=wps)
     assert GeogSelection.from_case_data(data, 1).soil_top == "bnu_soiltype_top"
-    assert GeogSelection.from_case_data(data, 2).soil_top == "soiltype_top_30s"
+    assert GeogSelection.from_case_data(data, 2).soil_top == "soilgrids/texture_top"
 
 
 def test_bnu_soil_archives_are_optional_pinned_upstream_rows():
@@ -51,7 +51,12 @@ def test_bnu_soil_archives_are_optional_pinned_upstream_rows():
         assert row.optional_for == (geog_assets.GEOG_CONSUMER_WRF,)
         assert row.available_sources == ("ncar",)
         assert not row.in_mandatory_bundle
+        # No one states the pair's licence: its name is the only way to fetch it.
+        assert row.staged_for == () and not row.fetch_by_default
+        assert "licence UNCLEAR" in row.licence_hold
         assert name not in geog_assets.parse_datasets("wrf")
+        assert name not in geog_assets.parse_datasets("default")
+        assert name not in geog_assets.datasets_required_by("wrf")
         assert name not in geog_assets.MANDATORY_BUNDLE_DATASETS
 
 

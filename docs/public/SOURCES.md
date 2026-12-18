@@ -22,24 +22,41 @@ List the whole registry with `gpuwm prep --list-sources`, or one row with
 | `hrrr-prs` | `hrrr-pressure`, `hrrr-wrfprs` | 1 h | f048 | 1799x1059 Lambert at 3 km (CONUS) |
 | `hrrr-native` | `hrrr-mapped-native` | 1 h | f048 | 1799x1059 Lambert at 3 km, native hybrid levels; same-cycle pressure product supplies analysis soil |
 | `gem-gdps` | `gem`, `gdps`, `gem-global` | 3 h | f240 | global |
+| `gem-hrdps` | `hrdps`, `gem-hrdps-continental`, `hrdps-continental` | 1 h | f048 | rotated lat-lon at 2.5 km (Canada and the northern United States) |
+| `gem-rdps` | `rdps`, `gem-regional` | 1 h | f084 | rotated lat-lon at 10 km (North America) |
 | `icon-global` | `icon`, `icon-13km`, `dwd-icon`, `dwd-icon-global` | 3 h | f180 (00/12Z), f120 (06/18Z) | global, 2,949,120-cell icosahedral mesh at nominally 13 km |
 | `icon-eu` | `dwd-icon-eu`, `icon-eu-regular` | 1 h | f120 | lat 29.5..70.5, lon -23.5..62.5 |
 | `icon-d2` | `icon-2km`, `dwd-icon-d2` | 1 h | f048 | lat 44.0..57.3, lon 0.0..17.3, 542,040-cell icosahedral mesh at nominally 2.2 km |
 | `gfs` | `gfs-0p25`, `gfs-0.25` | 3 h | f384 | global |
 | `gdas` | `gdas-0p25`, `gdas-0.25` | 1 h | f009 | global |
 | `gefs` | `gefs-ensemble` | 3 h | f384 | global |
+| `gefs-v11` | `gefs-legacy` | 6 h | f384 | global, 1 degree; cycles from 2018-07-27 00Z to 2020-09-23 06Z (`--source gefs` on those cycles selects it) |
+| `gefs-v11-flat` | -- | 6 h | f384 | global, 1 degree; cycles from 2017-01-01 00Z to 2018-07-26 18Z (`--source gefs` on those cycles selects it) |
+| `gefs-reforecast` | -- | 3 h | f003 to f384 (no f000: `--forecast-start-hour 3`) | global, the GEFSv12 reforecast's five daily 00Z members; land and sea ice from its two surface donors |
+| `gefs-reforecast-weekly` | -- | 3 h | f003 to f840 (no f000: `--forecast-start-hour 3`) | as `gefs-reforecast`, the eleven Wednesday members (`--source gefs-reforecast` on a Wednesday selects it) |
+| `gfs-pressure` | -- | 3 h | f120 | global, GFS's whole 0.25-degree pressure product |
+| `hafs-a` | `hfsa` | 3 h | f126 | the storm's parent grid, or its storm-following grid with `DOMAIN=storm`; name the storm with `--source-parameters STORM=09l` |
+| `hafs-b` | `hfsb` | 3 h | f126 | as `hafs-a`, from HAFS-B |
 | `aigfs` | `ai-gfs` | 6 h | f384 | global |
 | `aigefs` | `ai-gefs` | 6 h | f384 | global |
 | `ecmwf-open-data` | `ecmwf`, `ifs` | 3 h | f360 | global |
+| `ecmwf-open-data-0p1` | `ifs-0p1`, `ifs-hres`, `ecmwf-hres`, `ecmwf-0p1` | 3 h | f360 (00/12Z), f144 (06/18Z) | global, 0.1 degree; cycles from 2026-10-20 12Z |
 | `ecmwf-ens` | `ifs-ens`, `ecmwf-ensemble` | 3 h | f360 | global, one perturbed member (`p01`..`p50`) |
 | `aifs` | `aifs-v2`, `aifs-single` | 6 h | f360 | global |
 | `rap` | `rap-awip32` | 1 h | f051 | AWIPS 221, 349x277 Lambert at 32 km (North America) |
+| `rap13` | `rap-wrfprs` | 1 h | f051 (03/09/15/21Z), f021 otherwise | RAP's own 13 km grid, 953x834 rotated lat-lon (all of North America), 39 pressure levels; from 2021-04-26, and the 00 to 09Z runs from 2021-02-22 (experimental) |
+| `rap-native-na` | `rap-wrfnat` | 1 h | f051 (03/09/15/21Z), f021 otherwise | the same 13 km grid, 50 native hybrid levels; the same dates (experimental) |
 | `rap-native` | `rap-awp130bgrb` | 1 h | f051 | AWIPS 130, 451x337 Lambert at 13.545 km, 50 native hybrid levels (CONUS) |
 | `rrfs` | `rrfs-ops` | 1 h | f084 | 1799x1059 Lambert at 3 km (CONUS; HRRR's grid, measured identical) |
+| `rrfs-public` | `rrfs-retro`, `rrfs-retrospective` | 1 h | f084 | `rrfs`'s 3 km CONUS grid; NOAA's public RRFS v1 retrospectives only: 00/06/12/18Z cycles from 2023-07-01 to 2023-07-31, 2024-01-08 to 2024-02-08 and 2024-05-02 to 2024-05-31 (experimental) |
+| `hrrr-ak` | `hrrrak`, `hrrr-alaska` | 1 h | f048 (00/06/12/18Z), f018 otherwise | 1299x919 polar stereographic at 3 km (Alaska); cycles every 3 h from 2018-07-11 (experimental) |
+| `nam` | `nam-12km`, `nam12`, `nam-awphys` | 3 h | f084 | AWIPS 218, 614x428 Lambert at 12.19 km (CONUS); NOAA's AWS archive from 2021-09-16 00Z to the last NAM cycle, 2026-11-03 06Z (experimental) |
+| `nam218` | `nam-218`, `namanl` | 6 h | analysis only | AWIPS 218 analyses from 2012-01-01 to NAM's last run, 2026-11-03 06Z, from NCAR's archive, with NCEI as the second door from 2017-04-01; a series of analyses drives the boundaries (experimental). A window may not cross 2013-07-25 12Z, 2017-03-21 12Z or 2019-08-21 12Z, where the model's terrain changed |
 | `era5` | -- | 6 h | analysis only | global |
 | `era5-l137` | `era5-model-level`, `era5-ml` | 1 h | analysis only | global |
 | `20crv3` | `20cr`, `twentycrv3`, `20crv3-member` | 3 h | analysis only | global |
 | `20crv3-cf` | `20crv3-netcdf`, `20cr-netcdf`, `20cr-cf` | 3 h | analysis only | global |
+| `earth2` | `earth2studio` | 6 h | as far as the model was run (f8784) | 0.25-degree global, or the crop the file carries |
 
 `rap-native` preserves RAP's 50 hybrid levels and their explicit pressure
 fields. The producer interpolates those levels horizontally onto AWIPS grid
@@ -48,10 +65,35 @@ profiles carry analyzed cloud, ice, rain and aerosol number concentrations.
 The older `rap` pressure product remains a separate 32 km source with a
 50 hPa uppermost pressure level.
 
+`rap13` and `rap-native-na` read RAP on the grid the model runs on, which
+reaches Alaska, all of Canada, Mexico and the Caribbean, so a domain outside
+the CONUS can start from RAP at 13 km. `rap13` has the 39 pressure levels of
+`rap` (top 50 hPa) with the published specific humidity, and its start also
+reads the file's cloud, ice, rain, snow and graupel; its boundary rows carry
+water vapour. `rap-native-na` has the 50 hybrid levels of `rap-native`, with
+vertical velocity, the five condensates and the droplet, ice, rain and aerosol
+numbers. Each hour is about 90 MB (`rap13`) or 255 MB (`rap-native-na`): the
+fetch takes only the records the preparation reads, by the index beside each
+file. NOAA's archive holds no index beside `wrfnat` before April 2024, and
+those files (about 310 MB) are downloaded whole.
+
+### Experimental dry ERA5 preparation
+
+For a standalone specified-boundary dynamics test, set
+`GPUWM_EXPERIMENTAL_DRY_ERA5=1` when running `gpuwm prep --source era5`
+with `--preprocess-backend cpu`. Set `moist=false`, `moist_cq=false`
+and `use_theta_m=0`, and disable microphysics, cumulus, radiation,
+the boundary layer and the surface schemes. The analysis supplies
+temperature, pressure and winds for the initial and boundary states.
+Preparation uses zero water loading and the dry equation of state.
+The seal carries the opt-in into `gpuwm sim`, which advances dynamics
+without a physics driver. This route records the
+companion stock-WRF export refusal for `mp_physics=0` in its proof.
+
 The boundary cadence column is the default. `--cadence N` writes another
 spacing when the publisher posts every lead of the window at it and the
 source's preparation takes it: `gdas`, `icon-eu`, `icon-d2`, `icon-global`,
-`gefs`, `ecmwf-open-data`, `gem-gdps`, `hrrr-prs`, `rap`, `rrfs`, `aigfs`,
+`gefs`, `ecmwf-open-data`, `gem-gdps`, `hrrr-prs`, `rap`, `rap13`, `rrfs`, `aigfs`,
 `aigefs` and `aifs` take any whole multiple of the spacing their publisher
 posts (`icon-global` posts hourly to f078, then every 3 h), so
 `gpuwm domain --source gdas --hours 9 --cadence 3` writes
@@ -105,21 +147,42 @@ bare grid rectangle would accept.
 ## Which sources `gpuwm fetch` downloads
 
 Every row in the table above except `era5-l137` and `20crv3` (see
-"Sources with no fetch door" below). Fifteen of them are rows in the
+"Sources with no fetch door" below). Most of them are rows in the
 packaged acquisition-route document
 (`gpuwm/authorities/rw-wps-fetch-routes.v1.json`), read by the one engine
 in `gpuwm/fetch_routes.py`; four keep the hand-written transports that
 predate it, and `20crv3-cf` reads the NOAA PSL annual CF archive through
 the native CF subset contract (`gpuwm/authorities/native-cf-fetch.v1.json`,
-1836 to 2015, 3-hourly). The route document has a sixteenth row,
-`rrfs-ens`: `gpuwm fetch` downloads its public member subset, and the
-wizard does not plan it, because that column stops at 250 hPa and carries
-no land state (its registry row is `explicit_composition_required`).
+1836 to 2015, 3-hourly). The route document also has rows the wizard does
+not plan. `rrfs-ens`: `gpuwm fetch` downloads its public member subset,
+and the wizard does not plan it, because that column stops at 250 hPa and
+carries no land state (its registry row is `explicit_composition_required`).
+A preparation that composes a member with its deterministic companion
+(`gpuwm go`, `gpuwm prep`) composes one valid time per engine process, as
+`gpuwm source-intermediate` does, with as many engine workers as the host's
+available memory holds beside one valid time (`--preprocess-workers` names
+the count). A start from a member (`rrfs-ens`, its own or inside the
+`refs-gfs` blended start) also takes the companion's cloud water, ice, rain,
+snow and graupel, level for level, because the member publishes none
+(`rrfs-ens-member-companion-condensate-grib2-v1`, since 3.0.17); its boundary
+times are read without them. A roster row's `rrfs-ens` edges come from the
+row's own start member.
+`rrfs-ens-ak`, `rrfs-ens-hi` and `rrfs-ens-pr` are the same member subset on
+NOAA's other RRFS v1 domains, each with the deterministic RRFS run of the same
+domain as its companion: Alaska 1649x1105 polar stereographic at 2976 m,
+Hawaii 321x225 and Puerto Rico 544x310 Mercator at 2.5 km (true at 20N),
+cycles from 2026-09-09 12Z to f060 (experimental); the wizard does not plan
+them, for the same reason.
+`gefs-reforecast-land` (the reforecast's static land-surface file) and
+`ncep-r1-seaice` (the NCEP reanalysis' yearly sea-ice file): one time each,
+the surface donors a `gefs-reforecast` fetch downloads beside its members;
+neither can start an atmosphere alone (`adapter_mapping_required`), so the
+wizard refuses them by that state.
 `docs/public/DATA.md` publishes the working command for each.
 
 | how the bytes arrive | sources |
 |---|---|
-| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `rap`, `rap-native`, `rrfs`, `rrfs-ens`, `gefs`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps` |
+| table route (whole published objects, in parallel) | `hrrr-prs`, `hrrr-native`, `hrrr-ak`, `rap`, `rap13`, `rap-native`, `rap-native-na`, `rrfs`, `rrfs-public`, `rrfs-ens`, `rrfs-ens-ak`, `rrfs-ens-hi`, `rrfs-ens-pr`, `nam`, `nam218`, `narr`, `gefs`, `gefs-v11`, `gefs-v11-flat`, `gefs-reforecast`, `gefs-reforecast-weekly`, `gefs-reforecast-land`, `ncep-r1-seaice`, `gfs-pressure`, `hafs-a`, `hafs-b`, `aigfs`, `aigefs`, `ecmwf-open-data`, `ecmwf-open-data-0p1`, `ecmwf-ens`, `aifs`, `icon-global`, `icon-eu`, `icon-d2`, `gem-gdps`, `gem-hrdps`, `gem-rdps` |
 | native CF subset (the publisher's own subsetting service) | `20crv3-cf` (NOAA PSL THREDDS, annual per-variable files) |
 | hand-written transport (publisher-side subsetting) | `gfs`, `gdas` (NOMADS grib-filter or the S3 archive), `hrrr` (`.idx` byte ranges, live-cycle wait), `era5` (the public ARCO Zarr store with no key, or a Copernicus CDS retrieval under your own key) |
 
@@ -177,20 +240,29 @@ CONFIG.toml --data-dir DIR`, binds that folder by the same row and runs
 the whole chain. Everything else in the file is complete: geometry,
 levels, physics, time step, radiation cadence and the boundary interval.
 
-Fourteen further registry rows are registered but **not runnable**
-(`hgefs`, `hiresw`, `href`, `hrrr-ak`, `nam`, `nbm`, `refs`, `rrfs-a`,
-`rrfs-firewx`, `rrfs-public`, `rtma`, `sref`, `urma`, `wrf`). They are not
+Eleven further registry rows are registered but **not runnable**
+(`hgefs`, `hiresw`, `href`, `nbm`, `refs`, `rrfs-a`, `rrfs-firewx`,
+`rtma`, `sref`, `urma`, `wrf`). They are not
 planned by `gpuwm domain` and not downloaded by `gpuwm fetch`, and both
 doors say which of the four states the row is in -- `adapter_mapping_required`,
 `explicit_composition_required`, `member_selection_and_mapping_required`
 or `wrf_archive_mapping_required` -- rather than "invalid choice":
 
 ```
-gpuwm fetch: error: argument --source: --source nam: no fetch route.
-  why: the registry row is not runnable (adapter_mapping_required);
-  nothing in this ArWen could read the bytes a download produced.
-  see: `gpuwm sources` for what each registered source can do today.
+gpuwm fetch: error: argument --source: --source nbm: no fetch route.
+  why: the registry row is not runnable (explicit_composition_required); nothing in this ArWen could read the bytes a download produced.
+  see: `gpuwm sources` for what each registered source can do today, or `gpuwm sources nbm` for this row in full.
 ```
+
+`narr` (NCEP's North American Regional Reanalysis, 32 km, 3-hourly from
+1979) is downloaded by `gpuwm fetch --source narr` but builds no start:
+NARR's fixed-file terrain is not the surface its analyses' surface pressure
+sits on (61.7 m RMS apart at 400-800 m terrain in the Kentucky window on
+2 March 2012 12Z), so a start's surface pressure came out 10 to 15 hPa
+wrong at 134 mountain points of a 12 km Kentucky start where `nam218` and
+ERA5 agree within 0.5 hPa. `gpuwm domain` and `gpuwm prep` refuse it with
+that reason and name `--source era5 --era5-provider arco` (1940 on) and
+`--source nam218` (2012-01-01 to 2026-11-03 06Z).
 
 Adding a download route for one of them is a row in the route document
 plus the profile work its status names. It is not a new code path.
@@ -233,6 +305,85 @@ Data: Deutscher Wetterdienst, https://opendata.dwd.de, CC BY 4.0. Anything
 you publish from it carries the attribution "Source: Deutscher
 Wetterdienst".
 
+## NVIDIA Earth-2 models
+
+`--source earth2` starts a forecast from an NVIDIA Earth-2 model run through
+Earth2Studio: FourCastNet 3, SFNO, Pangu, Aurora, FengWu, GraphCast or AIFS.
+It reads the NetCDF file Earth2Studio's own `NetCDF4Backend` writes, as
+written: one variable per field and level (`t850`, `z500`, `q700`, `u10m`,
+`msl`), dimensions `(time, lead_time, lat, lon)`, no units in the file
+(Earth2Studio's lexicon fixes them, and the packaged mapping carries that
+lexicon). A domain may start at any lead of the file: valid times are the
+initialization plus `lead_time`.
+
+These models publish no soil, land mask, orography, skin temperature, SST,
+sea ice, snow, surface pressure or 2 m humidity. The land surface comes from
+the ERA5 analysis at the model's initialization (the same rule the `aigfs`
+row applies with GDAS), and surface pressure is derived at every lead from
+the model's own mean-sea-level pressure at the analysis terrain.
+
+One command runs the model and fetches that analysis:
+
+```
+GPUWM_EARTH2_PYTHON=/path/to/earth2studio-env/bin/python \
+gpuwm fetch --source earth2 --model fcn3 --cycle 2015-09-27T00 --hours 96 \
+      --area 0,-105,55,-15 --out data/fcn3
+gpuwm domain --source earth2 --polygon box.geojson --root-dx 2.5 --hours 48 \
+      --cycle 2015-09-27T00 --forecast-start-hour 48 --out storm.toml
+gpuwm prep --source earth2 --input data/fcn3/earth2-fcn3-20150927T00.nc \
+      --geog-root ~/.local/share/gpuwm/WPS_GEOG \
+      --supplement physical_analysis_surface_data=data/fcn3/analysis/era5-combined.nc \
+      --author-input-manifest data/fcn3/inputs.json \
+      --experiment-config storm.toml --wps-namelist storm.namelist.wps \
+      --output-root prepared
+gpuwm sim prepared --experiment-config storm.toml \
+      --wps-namelist storm.namelist.wps --outdir forecast --render-products all
+```
+
+A file you produced with Earth2Studio yourself goes straight to `gpuwm prep`
+with the ERA5 analysis at its initialization
+(`gpuwm fetch --source era5 --era5-provider arco --retrieve --cycle INIT
+--hours 0 --area AREA`, over an area that contains the file's crop).
+`GPUWM_EARTH2_PYTHON` names an environment with `earth2studio` and the
+model's extra installed; nothing is installed and no account is created.
+Which models qualify, where their weights live and what the others need is
+the table `gpuwm/authorities/earth2-models.v1.json`; adding a model whose
+output carries the same vocabulary is a row there.
+
+`gpuwm earth2` combines acquisition, track-based storm placement, preparation,
+simulation and native map rendering. Its `--dry-run --spec-out spec.json`
+writes the canonical job contract; `gpuwm earth2 --spec spec.json --out DIR`
+runs that saved job. Runtime help lists the installed table rows.
+
+Completed fetch directories can be supplied with `--earth2-input DIR`, including
+with `--spec spec.json`. This runtime input does not change canonical JobSpec
+bytes. Model, cycle, initial data, member, horizon and artifact hashes must match;
+longer forecasts and spatial supersets are accepted. A bounded explicit input
+defines automatic search reach, and the authored parent and moving corridor
+must fit inside it before preparation starts. An incompatible explicit input
+refuses instead of launching replacement inference. Omitting it retains normal
+model acquisition when no matching cache exists.
+
+Completed fetch-v2 receipts can also be shared through
+`GPUWM_EARTH2_FETCH_RECEIPTS=/path/to/earth2-run.json` (a path-separated list
+also works). Reuse checks the complete model row, cycle, initial data
+source, member, area, complete lead ladder and forecast file hashes. A longer
+forecast may supply the requested leads; automatic cache discovery does not
+replace a global storm search with a cropped forecast. The door reads shared arrays in place and
+writes its own preparation handoff. A copied acquisition directory may resolve
+retired producer paths relative to the original request output directory;
+forecast hashes remain mandatory and the original paths stay in relocation
+lineage. Original producer timings stay in the
+parent receipt; the current job records verification time and zero model time.
+The producer table digest is retained as lineage; an unrelated row added to
+the installed table does not invalidate an identical model row. Original
+single-member fetch-v1 receipts also require a checked installed default public
+weight revision, native seed policy, runtime version and native NetCDF clock
+and global extent. Nondefault loader settings without evidence are refused.
+The local index defaults to `fetch-receipts` inside the model weight cache;
+`GPUWM_EARTH2_FETCH_CACHE` overrides that index directory. Retired arrays make
+an ordinary cache miss; changed retained bytes cause a named refusal.
+
 ## Adding a source
 
 Nothing in `gpuwm/domain_wizard.py` names a model. A new row reaches this
@@ -261,3 +412,150 @@ it installs a synthetic registry row and drives the real CLI, checking
 that the emitted `namelist.wps` carries the cadence the row declared and
 that a regional variant refuses outside the window the row declared, with
 no code added anywhere.
+
+## Parameterized model sources
+
+A registry row can declare a model table. Its concrete source keys use
+`<row>-<model>` and model aliases use the same prefix. `earth2` reads
+`gpuwm/authorities/earth2-models.v1.json`; bare model names are not source
+aliases. Each row retains its own output cadence and weight licence.
+Rows without a preparation profile refuse initialization with their declared
+missing inputs. Restricted or unresolved weight terms require an explicit
+`--accept-licence` naming those terms, before acquisition or planning.
+The shared decoder accepts whole multiples of its minimum cadence.
+
+| source | default output spacing | preparation profile | weight licence class |
+|---|---|---|---|
+| `earth2-fcn3` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-sfno` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-pangu` | 6 h | earth2-pl13-q-netcdf-v1 | research_only |
+| `earth2-aurora` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-fengwu` | 6 h | earth2-pl13-q-netcdf-v1 | unresolved |
+| `earth2-aifs` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-fuxi` | 6 h | earth2-pl13-rh-netcdf-v1 | unresolved |
+| `earth2-fcn` | 6 h | unavailable, see model table needs | unresolved |
+| `earth2-stormcast` | 1 h | unavailable, see model table needs | unresolved |
+| `earth2-corrdiff` | unspecified h | unavailable, see model table needs | unresolved |
+| `earth2-dlwp` | 6 h | unavailable, see model table needs | unresolved |
+| `earth2-atlas` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-atlas-si` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aifs2` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aifs-ens` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aifs2-ens` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aurora15` | 1 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aurora15-6h` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aurora15-ensemble` | 1 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-aurora15-ensemble-6h` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-gencast-mini` | 12 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext2` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-weathernext2-mini` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-dlesym` | 6 h | unavailable, see model table needs | permissive |
+| `earth2-ace2` | 6 h | unavailable, see model table needs | permissive |
+| `earth2-ucast` | 12 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-graphcast-operational` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-graphcast-small` | 6 h | earth2-pl13-q-netcdf-v1 | permissive |
+| `earth2-interpmodafno` | 1 h | unavailable, see model table needs | research_only |
+| `earth2-fuxi-s2s` | 24 h | unavailable, see model table needs | research_only |
+
+Hugging Face packages can be fetched independently of a forecast:
+
+```console
+gpuwm hf-fetch fcn3
+gpuwm hf-fetch hf://owner/model@revision
+gpuwm hf-fetch hf://datasets/owner/dataset@revision/path
+```
+
+The Earth-2 table's `weights` object supplies `host: "huggingface"`,
+`repository`, `revision`, and `files` records containing `path`, `size`, and
+`sha256`. A null `sha256` denotes a small Git-stored file; its size and Git
+blob ID from the pinned API response are verified. LFS files are checked
+against both the table digest and the API digest. Dataset
+rows additionally set `repo_type: "dataset"`. With no file list the command
+fetches the repository, or the URL's file/directory prefix. Branches and tags
+resolve to a commit before transfers start. The cache is
+`GPUWM_HF_CACHE` (default `~/.cache/gpuwm/hf`), with a JSON receipt beside
+each commit directory. Dataset packages live under its `datasets/` prefix.
+Repeated fetches verify sizes and checksums before reusing files.
+
+Only `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` from the environment supplies
+credentials. Public packages work anonymously; denied packages raise an error
+with the repository name and HTTP status. The command reads no token files.
+`--connections` or `GPUWM_HF_CONNECTIONS` sets the HTTP pool size (default and
+maximum 30). Large files need at least two connections and download in
+parallel resumable ranges. Fetches share a host admission lock, including across different cache roots.
+`GPUWM_HF_GOVERNOR` can relocate the lock file for an isolated environment. Interrupted `.part` files resume on the next invocation.
+
+For Earth-2 rows whose `weights.host` is `huggingface`, the forecast door
+fetches the pinned package and passes its local directory to the runtime.
+The runtime uses `Package(local_directory, cache=False)` and `load_model`,
+so it does not ask Earth2Studio to fetch a second package.
+
+The ensemble door accepts registry keys and aliases, including RAP's hourly
+cycles. Mixed families use `--source earth2-fcn3:18,gefs:18`, or `[ensemble]`
+`sources = [{source = "earth2-fcn3", members = 18}, {source = "gefs", members = 18}]`.
+Counts must sum to `--members` when it is supplied. A single uncounted source
+takes `--members`, with 36 as its default. Each family fills its own source,
+lagged-cycle and perturbation rungs. Member indices and seeds span all families.
+The first family supplies the geometry; every other family must cover it.
+
+Explicit storm names and ATCF ids also work with unlabelled model tracks.
+The generic cyclone selector looks up the NHC catalogue entry active at the
+cycle, then requires exactly one model track within 300 km of its cycle fix.
+The catalogue covers the Atlantic and eastern/central North Pacific. Ambiguous
+or absent matches refuse with the requested id and cycle. The receipt seals the
+catalogue and best-track references; model fixes drive the forecast and moving
+nest. `--storm auto` uses only model strength at the cycle and never consults
+this identity catalogue.
+
+Local schedulers may set `GPUWM_EARTH2_STAGE_PREFIX` to a JSON object of stage names
+and argv prefixes. Each prefix wraps the public stage command; unspecified
+stages run normally. For example, a pool can admit `setup`, `prep` and `sim`
+while tracking and Rust rendering run on the CPU. Receipts separate admission
+wait from stage wall time and retain both the scheduler and underlying argv.
+This execution setting does not change the canonical JobSpec.
+
+<!-- model-sources:begin -->
+## Model source IDs
+
+Generated by `python tools/source_registry_doc.py` from the source registry.
+
+Rows share acquisition and preparation routes. Runtime availability and weight
+licence checks still apply; a listed ID does not imply a measured forecast.
+
+| Source | Model | Packaged profile |
+|---|---|---|
+| `earth2-fcn3` | FCN3 | `earth2-pl13-q-netcdf-v1` |
+| `earth2-sfno` | SFNO | `earth2-pl13-q-netcdf-v1` |
+| `earth2-pangu` | Pangu6 | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aurora` | Aurora | `earth2-pl13-q-netcdf-v1` |
+| `earth2-fengwu` | FengWu | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aifs` | AIFS | `earth2-pl13-q-netcdf-v1` |
+| `earth2-fuxi` | FuXi | `earth2-pl13-rh-netcdf-v1` |
+| `earth2-fcn` | FCN | Not declared |
+| `earth2-stormcast` | StormCast | `earth2-stormcast-hrrr-netcdf-v1` |
+| `earth2-corrdiff` | CorrDiff (km-scale diffusion downscaling) | Not declared |
+| `earth2-dlwp` | DLWP | Not declared |
+| `earth2-atlas` | Atlas CRPS, selected member | `earth2-pl13-q-netcdf-v1` |
+| `earth2-atlas-si` | Atlas stochastic interpolant | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aifs2` | AIFS2 | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aifs-ens` | AIFSENS | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aifs2-ens` | AIFS2ENS | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aurora15` | Aurora1p5 | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aurora15-6h` | Aurora1p5_6h | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aurora15-ensemble` | Aurora1p5Ensemble | `earth2-pl13-q-netcdf-v1` |
+| `earth2-aurora15-ensemble-6h` | Aurora1p5Ensemble_6h | `earth2-pl13-q-netcdf-v1` |
+| `earth2-gencast-mini` | GenCastMini | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2` | WeatherNext2Cyclones | `earth2-pl13-q-netcdf-v1` |
+| `earth2-weathernext2-mini` | WeatherNext2CyclonesMini | `earth2-pl13-q-netcdf-v1` |
+| `earth2-dlesym` | DLESyMLatLon | Not declared |
+| `earth2-ace2` | ACE2ERA5 | Not declared |
+| `earth2-ucast` | UCast | `earth2-pl13-q-netcdf-v1` |
+| `earth2-graphcast-operational` | GraphCastOperational | `earth2-pl13-q-netcdf-v1` |
+| `earth2-graphcast-small` | GraphCastSmall | `earth2-pl13-q-netcdf-v1` |
+| `earth2-interpmodafno` | InterpModAFNO | Not declared |
+| `earth2-fuxi-s2s` | FuXiS2S | Not declared |
+| `earth2-stormcast-conus` | StormCastCONUS | `earth2-stormcast-conus-hrrr-netcdf-v1` |
+| `earth2-atlas-crps` | Atlas CRPS | `earth2-pl13-q-netcdf-v1` |
+| `earth2-derived-ws10m` | Derived 10 m wind speed | Not declared |
+| `earth2-windgust` | Wind Gust AFNO | Not declared |
+<!-- model-sources:end -->

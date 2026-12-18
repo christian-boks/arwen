@@ -1,24 +1,5 @@
-"""Three artifacts are fetched on demand instead of riding in the platform wheel.
-
-Breakage these pin (2.8.9 cut r1): with every declared artifact staged, both
-platform wheels were over the 100,000,000-byte per-file limit (Linux
-107,777,663 bytes, Windows 102,503,274), so neither could be published. The
-simulated radar, the ML dataset exporter and the global globe packer now stay
-in the roster, the bundle and the pins, and are left out of the wheel.
-
-What must hold for that to be a packaging change and nothing else:
-
-* exactly those three are on demand, and no default path is among them;
-* staging into the package leaves exactly them out, of the directory and of
-  the ``BUNDLE.json`` beside it, while every other destination and the release
-  bundle and its pins still carry the whole roster;
-* every reader of the declaration that does not import gpuwm agrees with it;
-* ``gpuwm doctor`` reads their absence as opt-in, with the command that
-  installs them, and reads a stale or mis-pointed one as it always did;
-* the two doors refuse by name with that command.
-
-CPU-only and fast: no binary is built or run.
-"""
+"""Platform wheels carry every native tool but the on-demand observation-stream
+doors, which stay in the bundle and its pins and are staged on first use."""
 
 from __future__ import annotations
 
@@ -37,7 +18,46 @@ from gpuwm import bridge_assets, bridges
 stage_wheel_bridges = pytest.importorskip("tools.stage_wheel_bridges")
 
 REPO = Path(__file__).resolve().parents[1]
-ON_DEMAND = {"rw_simradar", "rw_mlexport", "rw_globe_pack"}
+#: The three doors 2.8.9 took out of the wheel and 3ce594640e restored.  2.9.11
+#: (PyPI per-file limit) puts simulated radar and ML export back on demand, now
+#: staged by their own first door; the global worker's packer stays carried.
+THREE = {"rw_simradar", "rw_mlexport", "rw_globe_pack"}
+RESTORED = {"rw_globe_pack"}
+DOORS = THREE - RESTORED
+#: 2.9.1: the six observation-stream doors are on demand (PyPI per-file limit);
+#: 2.9.2 adds rw_madis and the radar feed listings (rw_radar_feeds), also on demand.
+STREAM_DOORS = {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_prepbufr", "rw_madis",
+                "rw_radar_feeds",
+                # 2.9.3 (PyPI per-file limit): the five front doors, the sounding renderer, the gauge verifier.
+                "rw_mrms", "rw_stage4", "rw_asos", "rw_goes", "rw_opera", "rw_soundings", "rw_nextgen_verify",
+                # 2.9.3 improve-1: the default-on hydro door's five provider tools.
+                "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric", "nextgen-reservoir-prepare", "rw_hydro_init",
+                # 2.9.4 capability lanes: ocean preparation (cap-waves-couple), ocean SST
+                # verification (cap-slab-ocean), ice observation binding (cap-fzra).
+                "rw_ocean", "rw_ocean_verify", "rw_ice_verify",
+                # cap-surge: storm-surge bathymetry ingest and products.
+                "rw_bathy",
+                # 2.9.4 (PyPI per-file limit): verification and post-run doors no forecast reaches.
+                "rw_hail", "rw_airnow", "rw_scoreboard", "rw_tc_fields", "rw_fire_indices",
+                # Post-2.9.4: native Rust coupled hydro output, fetched on first use.
+                "rw_nextgen_output",
+                # 2.9.9 (PyPI per-file limit): the fixed-ladder probability renderer, which no forecast reaches.
+                "rw_probgrid",
+                # 2.9.10 (PyPI per-file limit): the opt-in Icechunk writer and the gpuwm-hex RRFS init binaries.
+                "rw_icechunk", "rw_mpas_init_v831", "rw_mpas_gsl_oro",
+                # 2.9.11 (PyPI per-file limit): opt-in simulated radar, ML export, the wind-farm
+                # table decoder and the opt-in hydro door's payload library, each staged by its first use.
+                "rw_simradar", "rw_mlexport", "rw-wind-table", "nextgen_hydrofabric",
+                # 3.0 opt-in doors (FDDA, waves, TC verification) and, for the PyPI per-file
+                # limit (SIZE-01), the opt-in history GRIB2, ODIM, TC and aerosol tools and the
+                # gpuwm-hex-side MPAS tools, each fetched on first use.
+                "rw_fddaobs", "rw_waves_data", "rw_waves_coupled_prepare", "rw_tc_rmw_score", "tc-verify",
+                "rw_history_grib2", "rw_odim", "rw_mpas_static", "rw_mpas_lbc",
+                "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh",
+                "rw_storm_merge", "rw_tc_vitals", "public-aerosol-build",
+                "aerosol-grid",
+                # 3.0.10: the opt-in NCEP suite doors (HiresW, HREF/SREF products, the field-set writer).
+                "rw_rrfs_upp", "rw_ncep_products", "rw_href"}
 PLATFORMS = ("linux-x86_64", "win-x86_64")
 REVISION = "a" * 40
 FETCH = "gpuwm fetch-bridges"
@@ -47,26 +67,29 @@ FETCH = "gpuwm fetch-bridges"
 # The declaration
 # ---------------------------------------------------------------------------
 
-def test_exactly_three_artifacts_are_on_demand():
-    assert {a.name for a in bridge_assets.BUNDLED_ARTIFACTS if a.on_demand} == ON_DEMAND
-    assert {a.name for a in bridge_assets.on_demand_artifacts()} == ON_DEMAND
+def test_the_globe_packer_stays_restored_and_the_two_doors_are_on_demand():
+    assert RESTORED <= {a.name for a in bridge_assets.wheel_artifacts()}
+    assert DOORS <= {a.name for a in bridge_assets.on_demand_artifacts()}
+    assert {a.name for a in bridge_assets.on_demand_artifacts()} == STREAM_DOORS
 
 
 def test_the_wheel_carries_every_other_artifact_in_roster_order():
     carried = bridge_assets.wheel_artifacts()
     assert [a.name for a in carried] == [
-        a.name for a in bridge_assets.BUNDLED_ARTIFACTS if a.name not in ON_DEMAND]
-    assert len(carried) + len(ON_DEMAND) == len(bridge_assets.BUNDLED_ARTIFACTS)
-    assert not ON_DEMAND & {a.name for a in carried}
+        a.name for a in bridge_assets.BUNDLED_ARTIFACTS if a.name not in STREAM_DOORS]
+    assert len(carried) == len(bridge_assets.BUNDLED_ARTIFACTS) - len(STREAM_DOORS)
+    assert RESTORED <= {a.name for a in carried}
 
 
-def test_no_library_and_no_default_path_is_on_demand():
+def test_restored_tools_and_default_paths_are_carried():
     """A decoder, a writer or the renderer left out would make a bare install
     refuse its own forecast; every library is behind a default path."""
-    for artifact in bridge_assets.on_demand_artifacts():
+    for artifact in restored_artifacts():
         assert artifact.kind == "executable", artifact.name
         assert not artifact.vendored, artifact.name
         assert artifact.name not in bridges.BRIDGE_ENV, artifact.name
+    # arwen-tui stays: the publish workflow's platform smoke draws `gpuwm tui
+    # --snapshot` from the installed wheel before the release's bundle is public.
     for default in ("rw_wrfbatch", "rw_netcdf", "netcdf_writer", "gpuwm_mapped_engine",
                     "rw_fetch", "static_fields", "rw_nexrad", "arwen-tui"):
         assert default in {a.name for a in bridge_assets.wheel_artifacts()}, default
@@ -95,11 +118,8 @@ def _assert_wheel_inventory(directory: Path, platform: str) -> None:
     manifest = json.loads((directory / stage_wheel_bridges.MANIFEST_NAME).read_text("utf-8"))
     carried = {a.name: bridge_assets.artifact_filename(a, platform)
                for a in bridge_assets.wheel_artifacts()}
-    left_out = {bridge_assets.artifact_filename(a, platform)
-                for a in bridge_assets.on_demand_artifacts()}
     files = {path.name for path in directory.iterdir()}
     assert files == set(carried.values()) | {stage_wheel_bridges.MANIFEST_NAME}
-    assert not files & left_out
     assert manifest["platform"] == platform
     assert {row["artifact"]: row["filename"] for row in manifest["artifacts"]} == carried
     assert len(manifest["artifacts"]) == len(carried)
@@ -110,20 +130,19 @@ def _assert_wheel_inventory(directory: Path, platform: str) -> None:
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_staging_into_the_package_leaves_exactly_the_three_out(tmp_path, monkeypatch, platform, capsys):
+def test_staging_into_the_package_carries_the_restored_tools(tmp_path, monkeypatch, platform, capsys):
     packaged = _packaged(tmp_path, monkeypatch)
     _fake_build_tree(tmp_path, platform)
     assert stage_wheel_bridges.main(["--platform", platform]) == 0
     _assert_wheel_inventory(packaged, platform)
     said = capsys.readouterr().out
     carried, declared = len(bridge_assets.wheel_artifacts()), len(bridge_assets.BUNDLED_ARTIFACTS)
-    assert f"staged {carried} of {declared} artifacts" in said and FETCH in said
-    for name in ON_DEMAND:
-        assert name in said
+    assert carried == declared - len(STREAM_DOORS)
+    assert f"staged {carried} of {declared} artifacts" in said
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_staging_the_package_from_a_bundle_leaves_exactly_the_three_out(tmp_path, monkeypatch, platform):
+def test_staging_the_package_from_a_bundle_carries_the_restored_tools(tmp_path, monkeypatch, platform):
     packaged = _packaged(tmp_path, monkeypatch)
     archive = tmp_path / "bundle.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
@@ -135,14 +154,12 @@ def test_staging_the_package_from_a_bundle_leaves_exactly_the_three_out(tmp_path
     _assert_wheel_inventory(packaged, platform)
 
 
-def test_a_package_wheel_does_not_need_the_three_built(tmp_path, monkeypatch):
+def test_a_package_wheel_requires_every_artifact_built(tmp_path, monkeypatch):
     """They are not staged, so a build tree without them still stages a wheel;
     any other missing artifact is still refused by name."""
     packaged = _packaged(tmp_path, monkeypatch)
     platform = "linux-x86_64"
     _fake_build_tree(tmp_path, platform)
-    for artifact in bridge_assets.on_demand_artifacts():
-        stage_wheel_bridges.source_path(artifact, platform).unlink()
     stage_wheel_bridges.stage(platform)
     _assert_wheel_inventory(packaged, platform)
     stage_wheel_bridges.source_path(bridge_assets.wheel_artifacts()[0], platform).unlink()
@@ -150,6 +167,13 @@ def test_a_package_wheel_does_not_need_the_three_built(tmp_path, monkeypatch):
         stage_wheel_bridges.stage(platform)
     assert bridge_assets.wheel_artifacts()[0].name in str(refusal.value)
     assert f"1 of {len(bridge_assets.wheel_artifacts())} declared" in str(refusal.value)
+    _fake_build_tree(tmp_path, platform)
+    for artifact in restored_artifacts():
+        stage_wheel_bridges.source_path(artifact, platform).unlink()
+    with pytest.raises(SystemExit) as refusal:
+        stage_wheel_bridges.stage(platform)
+    for name in RESTORED:
+        assert name in str(refusal.value)
 
 
 def test_any_other_destination_still_gets_the_whole_roster(tmp_path, monkeypatch, capsys):
@@ -162,7 +186,7 @@ def test_any_other_destination_still_gets_the_whole_roster(tmp_path, monkeypatch
     manifest = json.loads((home / stage_wheel_bridges.MANIFEST_NAME).read_text("utf-8"))
     assert {row["artifact"] for row in manifest["artifacts"]} == {
         a.name for a in bridge_assets.BUNDLED_ARTIFACTS}
-    for artifact in bridge_assets.on_demand_artifacts():
+    for artifact in restored_artifacts():
         assert (home / bridge_assets.artifact_filename(artifact, platform)).is_file()
     assert f"staged {len(bridge_assets.BUNDLED_ARTIFACTS)} artifacts for" in capsys.readouterr().out
 
@@ -198,12 +222,12 @@ def test_the_bundle_and_its_pins_still_carry_every_artifact(tmp_path, monkeypatc
     assert pinned_platform == platform
     assert [row["artifact"] for row in record["binaries"]] == [
         a.name for a in bridge_assets.BUNDLED_ARTIFACTS]
-    assert ON_DEMAND <= {row["artifact"] for row in record["binaries"]}
+    assert THREE <= {row["artifact"] for row in record["binaries"]}
 
     # A bundle without one of the three is still refused: fetch-bridges could not deliver it.
     slim = tmp_path / archive.name
     with zipfile.ZipFile(archive) as source, zipfile.ZipFile(slim, "w") as target:
-        dropped = bridge_assets.artifact_filename(bridge_assets.on_demand_artifacts()[0], platform)
+        dropped = bridge_assets.artifact_filename(restored_artifacts()[0], platform)
         for info in source.infolist():
             if info.filename != dropped:
                 target.writestr(info, source.read(info.filename))
@@ -245,43 +269,12 @@ def _driver(relative: str, *values):
     return pytest.param(relative, *values, marks=private_input(relative), id=relative)
 
 
-@pytest.mark.parametrize("relative", [
-    _driver(STAGE_PUBLIC_DESKTOP),
-    _driver("tools/release/cut/drivers/linux-drivers/common.py"),
-])
-def test_the_desktop_drivers_read_the_same_declaration(relative):
-    rows = _function(relative, "declared_artifacts")(DECLARATION)
-    assert rows == [(a.name, a.vendored, a.on_demand) for a in bridge_assets.BUNDLED_ARTIFACTS]
 
 
-@private_input(STAGE_PUBLIC_DESKTOP)
-def test_the_desktop_staging_counts_what_the_wheel_carries():
-    relative = STAGE_PUBLIC_DESKTOP
-    rows = _function(relative, "declared_artifacts")(DECLARATION)
-    carried = _function(relative, "wheel_carried")(rows)
-    assert [name for name, _, _ in carried] == [a.name for a in bridge_assets.wheel_artifacts()]
 
 
-@private_input(BUILD_ACCEPTANCE)
-def test_the_acceptance_driver_reads_the_same_on_demand_set():
-    reader = _function(BUILD_ACCEPTANCE, "on_demand_artifacts")
-    assert reader(REPO) == ON_DEMAND
 
 
-@pytest.mark.parametrize("relative, needle", [
-    _driver("tools/release/cut/drivers/package_sdk_final.py", "bridge_assets.wheel_artifacts()"),
-    _driver("tools/release/cut/drivers/verify_installed_bytes.py", "bridge_assets.wheel_artifacts()"),
-    _driver("tools/release/cut/drivers/linux-drivers/qualify_public_runtime.py",
-            "bridge_assets.wheel_artifacts()"),
-    _driver("tools/build_desktop_runtime.py", "bridge_assets.wheel_artifacts()"),
-])
-def test_installed_inventory_checks_compare_against_what_the_wheel_carries(relative, needle):
-    """An installed wheel's BUNDLE.json compared against the whole roster
-    refuses every correct 2.8.9 wheel as incomplete."""
-    text = (REPO / relative).read_text(encoding="utf-8")
-    assert needle in text
-    assert "in bridge_assets.BUNDLED_ARTIFACTS}" not in text.replace(
-        "{a.name for a in bridge_assets.BUNDLED_ARTIFACTS}", "")
 
 
 def test_the_release_verifier_still_holds_the_bundle_to_the_whole_roster():
@@ -297,6 +290,8 @@ def test_the_release_verifier_still_holds_the_bundle_to_the_whole_roster():
 
 @pytest.fixture
 def pip_install(tmp_path, monkeypatch):
+    from gpuwm import rustwx
+
     platform = "linux-x86_64"
     binaries = tuple(
         bridge_assets.BinaryPin(a.name, bridge_assets.artifact_filename(a, platform), 8,
@@ -308,9 +303,17 @@ def pip_install(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_assets, "load_pins", lambda path=None: pins)
     monkeypatch.setattr(bridge_assets, "host_platform", lambda: platform)
     monkeypatch.setattr(bridges, "_package_parent", lambda: tmp_path / "site-packages")
+    # A local install.sh build must not satisfy this simulated pip install.
+    monkeypatch.setattr(rustwx, "crate_dir",
+                        lambda: tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE)
     for name in ("GPUWM_RW_SIMRADAR", "GPUWM_RW_MLEXPORT", "GPUWM_RW_GLOBE_PACK"):
         monkeypatch.delenv(name, raising=False)
-    return pins
+    # No test here downloads: a door's first-use fetch is recorded and refused.
+    fetched = []
+    monkeypatch.setattr(bridges, "fetch_on_demand", lambda name: fetched.append(name) or False)
+    from gpuwm import ml_export
+    monkeypatch.setattr(ml_export, "fetch_on_demand", lambda name: fetched.append(name) or False)
+    return fetched
 
 
 def _first_command(remedy: str) -> str:
@@ -318,21 +321,31 @@ def _first_command(remedy: str) -> str:
                 if line.strip() and not line.lstrip().startswith("#"))
 
 
-@pytest.mark.parametrize("artifact", sorted(ON_DEMAND))
-def test_the_remedy_for_an_on_demand_artifact_is_the_fetch(pip_install, artifact):
-    assert bridges.fetched_on_demand(artifact)
+def _door_fetch(artifact: str) -> str:
+    """The remedy's command for an on-demand door: the one pinned member."""
+    return f"{FETCH} --partial --artifact {artifact}"
+
+
+@pytest.mark.parametrize("artifact", sorted(DOORS))
+def test_an_absent_on_demand_door_names_its_partial_fetch(pip_install, artifact):
+    remedy = bridges.artifact_remedy(
+        env_var="GPUWM_X", filename=artifact, subject="the thing",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE, artifact=artifact)
+    assert _first_command(remedy) == _door_fetch(artifact)
+
+
+@pytest.mark.parametrize("artifact", sorted(RESTORED))
+def test_missing_restored_artifact_still_has_the_fetch_remedy(pip_install, artifact):
     remedy = bridges.artifact_remedy(
         env_var="GPUWM_X", filename=artifact, subject="the thing",
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE, artifact=artifact)
     assert _first_command(remedy) == FETCH
-    assert "fetched on demand" in remedy and "does not" in remedy
+    assert "fetched on demand" not in remedy
     for line in remedy.splitlines():
         assert line.lstrip().startswith("#") or line.strip() == FETCH, line
 
 
 def test_the_remedy_for_any_other_artifact_is_unchanged(pip_install):
-    assert not bridges.fetched_on_demand("rw_nexrad")
-    assert not bridges.fetched_on_demand(None)
     remedy = bridges.artifact_remedy(
         env_var="GPUWM_RW_NEXRAD", filename="rw_nexrad", subject="the radar front door",
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE, artifact="rw_nexrad")
@@ -355,30 +368,32 @@ def _absent_checks(monkeypatch):
             "rw_globe_pack": doctor._globe_pack_check()}
 
 
-def test_doctor_reads_an_absent_on_demand_artifact_as_opt_in(pip_install, monkeypatch):
+def test_doctor_reports_the_absent_doors_as_on_demand_and_the_packer_as_degraded(pip_install, monkeypatch):
     from gpuwm import doctor
 
     for name, check in _absent_checks(monkeypatch).items():
         assert check.status == "missing", name
-        assert check.severity == doctor.SEVERITY_OPT_IN, (name, check.severity)
         assert check.blocking is False, name
-        assert check.action == FETCH, (name, check.action)
-        assert _first_command(check.remedy) == FETCH, name
-        assert "fetched on demand" in check.detail and FETCH in check.detail, (name, check.detail)
         assert not doctor.blocking_gaps([check]), name
+        if name in RESTORED:
+            assert check.severity == doctor.SEVERITY_DEGRADED, (name, check.severity)
+            assert check.action == FETCH, (name, check.action)
+            assert _first_command(check.remedy) == FETCH, name
+            assert "fetched on demand" not in check.detail, (name, check.detail)
+        else:
+            assert check.severity == doctor.SEVERITY_OPT_IN, (name, check.severity)
+            assert check.action == f"{FETCH} --partial --artifact {name}", (name, check.action)
+            assert "fetched on demand" in check.detail, (name, check.detail)
+    # Doctor inspects; it never stages.
+    assert pip_install == []
 
 
 def test_doctor_keeps_the_old_severity_for_an_artifact_that_is_not_on_demand(pip_install, monkeypatch):
     from gpuwm import doctor
 
-    monkeypatch.setattr(bridge_assets, "on_demand_artifacts", lambda: ())
     checks = _absent_checks(monkeypatch)
-    assert checks["rw_simradar"].severity == doctor.SEVERITY_UNREACHABLE
-    assert checks["rw_mlexport"].severity == doctor.SEVERITY_UNREACHABLE
     assert checks["rw_globe_pack"].severity == doctor.SEVERITY_DEGRADED
-    for check in checks.values():
-        assert "fetched on demand" not in check.detail
-    assert doctor._absent_severity("rw_nexrad", doctor.SEVERITY_UNREACHABLE) == doctor.SEVERITY_UNREACHABLE
+    assert "fetched on demand" not in checks["rw_globe_pack"].detail
 
 
 def _no_bundle_for_this_platform(monkeypatch, tmp_path):
@@ -387,7 +402,10 @@ def _no_bundle_for_this_platform(monkeypatch, tmp_path):
 
 
 def _a_source_checkout(monkeypatch, tmp_path):
-    (tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE).mkdir(parents=True)
+    # The crate's Cargo.toml is a checkout's evidence (bridges.sources_present).
+    crate = tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE
+    crate.mkdir(parents=True)
+    (crate / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
 
 
 def _a_bundle_without_the_three(monkeypatch, tmp_path):
@@ -397,7 +415,7 @@ def _a_bundle_without_the_three(monkeypatch, tmp_path):
     slim = bridge_assets.BundlePin(
         platform=bundle.platform, filename=bundle.filename, bytes=bundle.bytes,
         sha256=bundle.sha256,
-        binaries=tuple(pin for pin in bundle.binaries if pin.artifact not in ON_DEMAND))
+        binaries=tuple(pin for pin in bundle.binaries if pin.artifact not in THREE))
     monkeypatch.setattr(bridge_assets, "load_pins", lambda path=None: bridge_assets.BridgePins(
         release=pins.release, platforms={platform: slim}))
 
@@ -414,9 +432,6 @@ def test_doctor_does_not_name_the_fetch_where_it_cannot_install_the_artifact(
     from gpuwm import doctor
 
     install(monkeypatch, tmp_path)
-    for name in ON_DEMAND:
-        assert bridges.fetched_on_demand(name)
-        assert not bridges.on_demand_fetch_offered(name)
     checks = _absent_checks(monkeypatch)
     assert checks["rw_simradar"].severity == doctor.SEVERITY_UNREACHABLE
     assert checks["rw_mlexport"].severity == doctor.SEVERITY_UNREACHABLE
@@ -452,7 +467,7 @@ def test_every_on_demand_artifact_has_a_doctor_line_of_its_own():
     which is why each of the three is covered by name."""
     from gpuwm import doctor
 
-    assert ON_DEMAND <= set(doctor._CHECKED_ARTIFACTS)
+    assert THREE <= set(doctor._CHECKED_ARTIFACTS)
 
 
 # ---------------------------------------------------------------------------
@@ -466,8 +481,9 @@ def test_the_simulated_radar_door_refuses_with_the_fetch(pip_install, monkeypatc
     with pytest.raises(rustwx.SimulatedRadarRefusal) as refusal:
         rustwx.require_simulated_radar_binary()
     said = str(refusal.value)
+    assert pip_install == ["rw_simradar"]
     assert "rw_simradar is not installed" in said
-    assert _first_command(said.split("\n", 1)[1]) == FETCH
+    assert _first_command(said.split("\n", 1)[1]) == _door_fetch("rw_simradar")
     assert "fetched on demand" in said
 
 
@@ -481,6 +497,7 @@ def test_a_forecast_asking_for_radar_refuses_with_the_fetch_before_it_starts(pip
     (label, sentence), = simulated_radar_config.door_refusals(experiment)
     assert label == simulated_radar_config.REFUSAL_LABEL
     assert FETCH in sentence and "fetched on demand" in sentence
+    assert pip_install == ["rw_simradar"]
 
 
 def test_the_ml_export_door_refuses_with_the_fetch(pip_install, monkeypatch, tmp_path, capsys):
@@ -495,5 +512,25 @@ def test_the_ml_export_door_refuses_with_the_fetch(pip_install, monkeypatch, tmp
         finalize=False, list=False, json=False)
     assert ml_export.main(args) == ml_export.EXIT_NOT_STAGED
     said = capsys.readouterr().err
+    assert pip_install == ["rw_mlexport"]
     assert "rw_mlexport" in said and "fetched on demand" in said
-    assert _first_command(said.split("\n", 1)[1]) == FETCH
+    assert _first_command(said.split("\n", 1)[1]) == _door_fetch("rw_mlexport")
+
+
+def test_the_radar_door_runs_what_its_first_use_staged(pip_install, monkeypatch, tmp_path):
+    """The resolve after a successful first-use fetch is what the door runs."""
+    from gpuwm import rustwx
+
+    staged = tmp_path / "rw_simradar"
+    found = iter([None, staged])
+    monkeypatch.setattr(rustwx, "simulated_radar_binary", lambda: next(found))
+    monkeypatch.setattr(bridges, "fetch_on_demand", lambda name: name == "rw_simradar")
+
+    class Probe:
+        returncode, stdout = 0, rustwx.SIMULATED_RADAR_ABI + "\n"
+    monkeypatch.setattr(rustwx.subprocess, "run", lambda *a, **k: Probe())
+    assert rustwx.require_simulated_radar_binary() == staged
+
+
+def restored_artifacts():
+    return tuple(a for a in bridge_assets.BUNDLED_ARTIFACTS if a.name in RESTORED)

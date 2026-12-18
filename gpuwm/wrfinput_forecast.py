@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import Mapping
 
@@ -15,13 +16,37 @@ from gpuwm.forecast_initialization import DomainInitialization
 from gpuwm.progress_log import ProgressOptions, add_progress_arguments
 
 
+#: WRF ``&time_control`` entries a ``--restart`` may change in namelist.input:
+#: the history and restart cadence and each domain's history window, in
+#: every unit form WRF reads.  With the output-only diagnostic switches
+#: (``gpuwm.checkpoint_identity.CONFIG_DIAGNOSTIC_FIELDS``, which a namelist
+#: names the same way) they are what
+#: :meth:`WrfInitialization.preparation_receipt_sha256` leaves out of a
+#: checkpoint's identity, as ``gpuwm.core.model.restart_identity_payload``
+#: leaves them out of the experiment's.  The forecast length is not here:
+#: the import receipt also derives other entries from the namelist window
+#: (the eclipse check names it), and this door changes the length of a
+#: resumed run with ``--run-seconds``, which leaves the namelist alone.
+_RESTART_ADJUSTABLE_NAMELIST_KEY = re.compile(
+    r"(history_interval|history_interval2|history_interval_change|history_begin"
+    r"|history_end|restart_interval)(_[ydhms])?")
+
+
+def restart_adjustable_namelist_key(key: str) -> bool:
+    """Whether a namelist entry is one a ``--restart`` may change."""
+    from gpuwm.checkpoint_identity import CONFIG_DIAGNOSTIC_FIELDS
+    key = str(key).strip().lower()
+    return (key in CONFIG_DIAGNOSTIC_FIELDS
+            or _RESTART_ADJUSTABLE_NAMELIST_KEY.fullmatch(key) is not None)
+
+
 def _sha(path: Path) -> str:
+    # Once per process for an unchanged file (gpuwm.file_digest): the leg
+    # hashes each input before and after its read, for the receipt and at
+    # the end of the run, and a changed file is still hashed again.
+    from gpuwm.file_digest import sha256_file
     from gpuwm.filesystem_paths import io_path
-    digest = hashlib.sha256()
-    with io_path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(8*1024*1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_file(io_path(path))
 
 
 @dataclass(frozen=True)
@@ -43,6 +68,12 @@ class WrfDomainBundle:
     #: &physics fractional_seaice the land use above was initialised with;
     #: the Noah mosaic tile door must split sea ice the same way.
     fractional_seaice: bool = False
+    #: A nest's WRF start (:class:`gpuwm.ingest.wrfinput_nest_initial
+    #: .NestInputStart`): ``restored`` above already carries its blended
+    #: HGT and adjusted T/QVAPOR; :meth:`WrfInitialization.finish_nest_start`
+    #: applies its press_adj after the initial feedback.  ``None`` for the
+    #: root and for a warm start.
+    nest_start: object | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +106,15 @@ class WrfTreeInputs:
     #: The tree runner's long-step derivation, filled in beside the
     #: substep one (``gpuwm.terrain_clock.clock_receipt``).
     terrain_clock: Mapping[str, object] | None = None
+    #: ``mp_tend_radar = 1``: each forced domain's radar tendency, read
+    #: from its state file (:mod:`gpuwm.ingest.wrfinput_radar`).  Empty
+    #: when no domain is forced.
+    # A factory, not a shared MappingProxyType default: Python 3.11 and 3.12
+    # refuse an unhashable dataclass default, so the module did not import
+    # there (found by the 2.9.1 CI rehearsal; 3.13 accepts it).
+    radar_tendencies: Mapping[int, object] = field(
+        default_factory=lambda: MappingProxyType({}))
+    surface_analyses: Mapping[int, Path] | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +135,12 @@ class WrfInitialization:
     def __init__(self, inputs: WrfTreeInputs):
         self.inputs = inputs
         self.lateral_boundaries = inputs.boundaries
+        # Resolve a potentially large first-use public-data build before
+        # restore_domain allocates resident forecast state on the card.
+        for domain, bundle in zip(inputs.experiment.domains, inputs.domains):
+            if domain.run.aercu_opt > 0 and not all(name in bundle.restored.raw for name in ('AEROMCU', 'AEROPCU')):
+                from gpuwm.public_cumulus_aerosol import public_asset
+                public_asset(bundle.restored.path.parent)
         from gpuwm.case_data import trace_gas_overrides_from_config
         self.trace_gas_overrides = trace_gas_overrides_from_config(
             inputs.experiment_config,
@@ -108,10 +154,15 @@ class WrfInitialization:
         state = restore_domain_state(bundle.restored, domain.run,
                                      scratch_arena=scratch_arena,
                                      dycore_state_workspace=dycore_state_workspace)
+        if domain.run.dfi_opt:
+            state._dfi_remember_physics = True
         if domain.parent_id == 0:
             attach_lateral_boundaries(state, self.inputs.boundaries)
         from gpuwm.runtime import declared_constant_glw
         def initialize():
+            cfg = domain.run
+            if cfg.sst_update and self.inputs.surface_analyses:
+                cfg = replace(cfg, surface_analysis=str(self.inputs.surface_analyses[domain.grid_id]))
             from gpuwm.core.cam_ozone import cam_ozone_setup, ozone_parent_for
             cam = cam_ozone_setup(exp=self.inputs.experiment, dc=domain, grid=grid)
             from gpuwm.core.radiation_composition import make_radiation
@@ -120,23 +171,114 @@ class WrfInitialization:
                 bundle.restored.raw["XLONG"], p_top=self.inputs.experiment.vertical.p_top,
                 column_chunk=self.inputs.experiment.column_chunk,
                 trace_gas_overrides=self.trace_gas_overrides,
-                ozone_parent=ozone_parent_for(cam))
-            return initialize_wrfinput_physics(
-                state, bundle.restored, domain.run, radiation=radiation,
+                ozone_parent=ozone_parent_for(cam),
+                center_lat=bundle.restored.global_attributes.get("CEN_LAT"))
+            driver = initialize_wrfinput_physics(
+                state, bundle.restored, cfg, radiation=radiation,
                 radiation_start_time=start_time,
                 radiation_latitude=bundle.restored.raw['XLAT'],
                 radiation_longitude=bundle.restored.raw['XLONG'],
                 landuse=bundle.landuse,
                 constant_glw_wm2=declared_constant_glw(self.inputs.experiment),
                 fractional_seaice=bundle.fractional_seaice,
+                hydro_parent_geometry=grid,
                 **({"cam_ozone": cam} if cam is not None else {}))
+            return driver
         return DomainInitialization(wrf_initial_result(bundle.restored, state), initialize)
+
+    def finish_nest_start(self, node, bundle):
+        """The rest of med_nest_initial once the tree holds this nest.
+
+        WRF feeds the nest back into its parent BEFORE the nest's own
+        start_domain (share/mediation_integrate.F:774-794), so the
+        restriction reads the file's MU and press_adj moves the nest's MU
+        only after it.  The tree runner calls this after the nest's
+        initial feedback (none at feedback = 0).
+        """
+        start = getattr(bundle, 'nest_start', None)
+        if start is None:
+            return
+        from gpuwm.ingest.wrfinput_nest_initial import (
+            apply_press_adj, restart_parent_domain)
+        apply_press_adj(node.state, start)
+        parent_bundle = next(b for b in self.inputs.domains
+                             if b.grid_id == node.cfg.parent_id)
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact:
+            from gpuwm.ingest.wrfinput_nest_initial import finish_strict_nest_start
+            finish_strict_nest_start(node, start, parent_bundle.restored)
+        if int(self.inputs.experiment.feedback) == 1:
+            restart_parent_domain(node.parent, parent_bundle.restored)
+
+    def attach_step_forcings(self, nodes, steppers):
+        """Attach ``mp_tend_radar = 1``'s radar tendency once the run's
+        steppers are known; ``None`` when no domain is forced.  The caller
+        detaches the returned handle when the integration ends."""
+        if not self.inputs.radar_tendencies:
+            return None
+        from gpuwm.wrfinput_radar_forcing import WrfinputRadarTendency
+        handle = WrfinputRadarTendency(self.inputs.radar_tendencies)
+        try:
+            handle.attach(nodes, steppers)
+        except BaseException:
+            handle.detach()
+            raise
+        return handle
 
     def verify_inputs(self, inputs):
         current = {name: _sha(path) for name, path in inputs.artifact_paths.items()}
         if current != dict(inputs.authority_sha256):
             changed = sorted(name for name in current if current[name] != inputs.authority_sha256.get(name))
             raise RuntimeError(f'WRF input artifacts changed during execution: {changed}')
+
+    def preparation_receipt_sha256(self):
+        """The import receipt as a checkpoint binds it: every entry, except
+        the namelist entries a ``--restart`` may change.
+
+        The receipt binds the namelist.input bytes (``source_files``) and
+        lists every translated key, so writing a restart-adjustable switch
+        into the namelist moved it.  Named breakage (V2W WoFS, 2026-10-29):
+        resuming an nwp_diagnostics = 0 checkpoint with nwp_diagnostics = 1
+        in namelist.input refused "tree restart d01 was written for a
+        different run: experiment_identity, preparation_receipt_sha256
+        differ(s)" while the same message lists nwp_diagnostics as a change a
+        restart may make.  The experiment side already leaves these keys out
+        (``restart_identity_payload`` and the diagnostic-switch normalisation
+        in ``gpuwm.io.restart``); this is the same exemption for the receipt.
+        The namelist binds by its parsed values without those entries; every
+        other input file and receipt entry binds exactly as before.  The run
+        length of a resumed run is ``--run-seconds``, not a namelist edit.
+        """
+        from gpuwm.namelist_import import parse_namelist
+
+        content = self.inputs.artifact_paths['preparation_receipt'].read_bytes()
+        if hashlib.sha256(content).hexdigest() != self.inputs.authority_sha256['preparation_receipt']:
+            raise RuntimeError('WRF import receipt changed before checkpoint identity was bound')
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or payload.get('schema') != 'gpuwm-wrf-input-import-v1':
+            raise ValueError('WRF-input checkpoint identity requires the verified WRF import receipt')
+        namelist = Path(self.inputs.artifact_paths['namelist_input'])
+        files = payload.get('source_files') or {}
+        if _sha(namelist) != files.get('namelist_input'):
+            raise RuntimeError(f'{namelist}: changed after its import receipt was written')
+        kept = {group.lower(): {key.lower(): values for key, values in entries.items()
+                                if not restart_adjustable_namelist_key(key)}
+                for group, entries in parse_namelist(namelist).items()}
+        files['namelist_input'] = {'restart_identity': hashlib.sha256(json.dumps(
+            kept, sort_keys=True, separators=(',', ':'), default=str).encode('utf-8')).hexdigest()}
+        translation = payload.get('namelist_translation')
+        if isinstance(translation, dict):
+            for name, entries in list(translation.items()):
+                if isinstance(entries, list):
+                    translation[name] = [
+                        entry for entry in entries
+                        if not (isinstance(entry, dict)
+                                and restart_adjustable_namelist_key(entry.get('key', '')))]
+        # The formatted rendering of the translation above, counts included.
+        payload.pop('namelist_translation_text', None)
+        authority = {'schema': 'gpuwm-wrf-input-restart-authority-v1', 'preparation': payload}
+        return hashlib.sha256(json.dumps(authority, sort_keys=True, separators=(',', ':'),
+                                         allow_nan=False).encode('utf-8')).hexdigest()
 
     def domain_content_sha256(self, bundle):
         recovery = getattr(bundle.restored, 'soil_recovery', {})
@@ -199,6 +341,10 @@ class WrfRestartInitialization(WrfInitialization):
 
         def initialize():
             driver = cold()
+            from gpuwm.spectral_nudging.prepared import selected, allocate_held_tendencies
+            controls = selected(self.inputs.experiment, domain.grid_id)
+            if controls is not None and controls.grid_sfdda:
+                allocate_held_tendencies(state, domain.run, controls)
             report = apply_warm_start_physics(state, driver, bundle.restored,
                                               domain.run)
             self.overlay_reports[int(domain.grid_id)] = report
@@ -264,11 +410,16 @@ def wrfinput_urban_columns(run) -> dict[int, int] | None:
 
 
 def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
-                    soil_source=None) -> WrfTreeInputs:
-    """Validate the complete CPU handoff and bind the exact input bytes."""
+                    soil_source=None, boundary_pair_file=None) -> WrfTreeInputs:
+    """Validate the complete CPU handoff and bind the exact input bytes.
+
+    ``boundary_pair_file`` (the analysis door's IAU start) is the WRF-form state the boundary's
+    first record is the coupling of, when it is not the run's wrfinput: the analysis the IAU
+    window forces the background toward.  It is read, held to the first record by the same
+    pair check, and bound into the input hashes like every other input file."""
     import re
     import tomllib
-    from gpuwm.config import soil_layer_count
+    from gpuwm.config import ConfigurationRefused, soil_layer_count
     from gpuwm.core.landuse import initialize_landuse
     from gpuwm.namelist_import import parse_namelist
     from gpuwm.experiment import build_experiment
@@ -288,13 +439,14 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
             raise ValueError('resolved experiment does not carry exactly one run_seconds')
     exp = build_experiment(tomllib.loads(config), source=str(run.namelist_input))
     if config_declares_follow_source(exp):
-        raise ValueError('moving nests require terrain and land-surface coverage for their future positions; this WRF directory contains only the initial footprints. Supply a prepared statics corridor through native preparation')
+        raise ConfigurationRefused('moving nests require terrain and land-surface coverage for their future positions; this WRF directory contains only the initial footprints. Supply a prepared statics corridor through native preparation')
     grids = tuple(grids_from_projection_config(exp))
     warm = getattr(run, 'restart_paths', None) is not None
     paths = {'adapter_code': Path(__file__).resolve(),
              'state_adapter_code': Path(__file__).with_name('ingest') / 'wrfinput.py',
              'surface_adapter_code': Path(__file__).with_name('ingest') / 'wrfinput_noahmp.py',
              'soil_recovery_code': Path(__file__).with_name('ingest') / 'wrf_soil_recovery.py',
+             'nest_initial_code': Path(__file__).with_name('ingest') / 'wrfinput_nest_initial.py',
              'namelist_input': run.namelist_input, 'wrfbdy': run.wrfbdy_path}
     if warm:
         paths['warm_start_code'] = Path(__file__).with_name('ingest') / 'wrfrst.py'
@@ -303,12 +455,63 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     else:
         paths.update({f'wrfinput_d{gid:02d}': path
                       for gid, path in run.wrfinput_paths.items()})
+    from gpuwm.spectral_nudging.prepared import selected as selected_nudging
+    for domain in exp.domains:
+        controls = selected_nudging(exp, domain.grid_id)
+        if controls is not None and controls.grid_sfdda or domain.run.sf_surface_physics == 7 and domain.run.pxlsm_soil_nudge:
+            stream_controls = controls if controls is not None and controls.grid_sfdda else domain.run
+            name = stream_controls.sgfdda_inname.replace('<domain>', f'{domain.grid_id:02d}')
+            name = name.replace('<date>', exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+            paths[f'wrfsfdda_d{domain.grid_id:02d}'] = Path(run.namelist_input).parent / name
+            from gpuwm.spectral_nudging.surface_forecast import upper_enabled
+            if controls is not None and upper_enabled(controls):
+                name = controls.gfdda_inname.replace('<domain>', f'{domain.grid_id:02d}')
+                name = name.replace('<date>', exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+                paths[f'wrffdda_d{domain.grid_id:02d}'] = Path(run.namelist_input).parent / name
     original_hashes = {name: _sha(path) for name, path in paths.items()}
+    # WRF's standard auxinput4 stream is required when its selector is on.
+    # Discover it by domain metadata, never by a model or case identifier.
+    surface_sources = {}
+    surface_intervals = {}
+    time_control = parse_namelist(run.namelist_input).get('time_control', {})
+    for domain in exp.domains:
+        if domain.run.sst_update:
+            io_forms = time_control.get('io_form_auxinput4', [0])
+            if not int(io_forms[min(domain.grid_id-1, len(io_forms)-1)]):
+                raise ValueError('sst_update=1 requires io_form_auxinput4 != 0, as in WRF module_check_a_mundo.F')
+            declared = time_control.get('auxinput4_inname', ['wrflowinp_d<domain>'])
+            pattern = str(declared[min(domain.grid_id-1, len(declared)-1)])
+            pattern = pattern.replace('<domain>', f'{domain.grid_id:02d}').replace('<date>', '*')
+            requested = Path(pattern)
+            parent = requested.parent if requested.is_absolute() else run.namelist_input.parent/requested.parent
+            sources = tuple(sorted(parent.glob(requested.name)))
+            if not sources or any(not source.is_file() for source in sources):
+                raise ValueError(f'sst_update=1 needs auxinput4 files matching {pattern}; without the stream the forecast would hold its initial SST')
+            surface_sources[domain.grid_id] = sources
+            def interval_value(key):
+                values = time_control.get(key, [0])
+                return int(values[min(domain.grid_id-1, len(values)-1)])
+            interval = sum(interval_value(key)*factor for key, factor in (
+                ('auxinput4_interval', 60), ('auxinput4_interval_d', 86400),
+                ('auxinput4_interval_h', 3600), ('auxinput4_interval_m', 60),
+                ('auxinput4_interval_s', 1)))
+            if interval_value('auxinput4_interval_y') or interval <= 0:
+                raise ValueError('sst_update=1 requires a positive auxinput4 interval in days, hours, minutes or seconds')
+            surface_intervals[domain.grid_id] = interval
+            for index, source in enumerate(sources):
+                key = f'surface_input_d{domain.grid_id:02d}_{index:04d}'
+                paths[key] = source
+                original_hashes[key] = _sha(source)
+    if surface_sources:
+        from gpuwm.surface_analysis import SOURCE_TABLE
+        paths['surface_source_table'] = SOURCE_TABLE
+        original_hashes['surface_source_table'] = _sha(SOURCE_TABLE)
     from gpuwm.prepared_documents import preparation_directory, json_bytes, write_document
 
     fractional_values = parse_namelist(run.namelist_input).get('physics', {}).get('fractional_seaice', [0])
     fractional_seaice = bool(fractional_values[0])
     bundles = []
+    restored_by_id, nest_starts = {}, {}
     for domain in exp.domains:
         cfg = domain.run
         dimensions = {'west_east':cfg.nx,'west_east_stag':cfg.nx+1,
@@ -318,19 +521,57 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         if warm:
             from gpuwm.ingest.wrfrst import read_wrfrst
             restored = read_wrfrst(run.restart_paths[domain.grid_id],
-                                   expected_dimensions=dimensions, cfg=cfg)
+                                   expected_dimensions=dimensions, cfg=cfg,
+                                   nudging_controls=selected_nudging(exp,domain.grid_id))
         else:
             restored = read_wrfinput(run.wrfinput_paths[domain.grid_id], expected_dimensions=dimensions, cfg=cfg,
                                     **({} if soil_source is None else {'soil_source': soil_source}))
+        if domain.parent_id != 0 and not warm:
+            # wrf.exe starts an input-file nest by med_nest_initial, not
+            # from the file's words: blended terrain, T/QVAPOR at the
+            # blended mass, press_adj (gpuwm/ingest/wrfinput_nest_initial.py).
+            # The parent is read as WRF holds it when the nest opens, so a
+            # nest of a nest blends against its parent's blended HGT; with
+            # feedback the parent's own file words then take the nest's
+            # (terrain, land and surface fields), as med_nest_feedback
+            # leaves them before the parent's second start_domain.
+            from gpuwm.ingest.wrfinput_nest_initial import (
+                feed_back_file_fields, nest_input_start)
+            if domain.parent_id not in restored_by_id:
+                raise ConfigurationRefused(
+                    f'd{domain.grid_id:02d}: its parent d{domain.parent_id:02d} is not '
+                    'read before it; WRF opens a nest from its live parent')
+            parent_cfg = next(d for d in exp.domains if d.grid_id == domain.parent_id).run
+            nest_start = nest_input_start(
+                restored, restored_by_id[domain.parent_id],
+                i_parent_start=domain.i_parent_start, j_parent_start=domain.j_parent_start,
+                ratio=domain.parent_grid_ratio, spec_bdy_width=exp.spec_bdy_width,
+                blend_width=exp.blend_width, hypsometric_opt=int(cfg.hypsometric_opt),
+                use_theta_m=int(getattr(cfg, "use_theta_m", 0)))
+            nest_starts[domain.grid_id] = nest_start
+            restored = nest_start.restored
+            if int(exp.feedback) == 1:
+                restored_by_id[domain.parent_id] = feed_back_file_fields(
+                    restored_by_id[domain.parent_id], restored,
+                    i_parent_start=domain.i_parent_start,
+                    j_parent_start=domain.j_parent_start,
+                    ratio=domain.parent_grid_ratio,
+                    spec_zone=int(parent_cfg.spec_zone),
+                    smooth_option=int(exp.smooth_option))
         for role, source in getattr(restored, 'soil_recovery', {}).get('input_files', {}).items():
             key = f'soil_recovery_d{domain.grid_id:02d}_{role}'
             paths[key] = Path(source['path'])
             original_hashes[key] = source['sha256']
+        restored_by_id[domain.grid_id] = restored
+    for domain in exp.domains:
+        cfg = domain.run
+        restored = restored_by_id[domain.grid_id]
+        nest_start = nest_starts.get(domain.grid_id)
         attrs = restored.global_attributes
         names = ('MMINLU', 'NUM_LAND_CAT', 'ISWATER', 'ISLAKE', 'ISICE', 'ISURBAN', 'ISOILWATER')
         missing = sorted(set(names) - set(attrs))
         if missing:
-            raise ValueError(f'{restored.path}: missing land-use identity {missing}')
+            raise ConfigurationRefused(f'{restored.path}: missing land-use identity {missing}')
         land_attrs = {name: attrs[name] for name in names}
         landuse = initialize_landuse(
             restored.raw['LU_INDEX'], soil_type=restored.raw['ISLTYP'],
@@ -356,12 +597,51 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         bundles.append(WrfDomainBundle(domain.grid_id, restored, MappingProxyType(static),
                        MappingProxyType({state_key: original_hashes[f'{state_key}_d{domain.grid_id:02d}']}),
                        landuse, WrfLanduseIdentity(MappingProxyType(land_attrs)),
-                       fractional_seaice))
+                       fractional_seaice, nest_start))
+    pair_restored = None
+    if boundary_pair_file is not None:
+        root_cfg = exp.root.run
+        paths['boundary_pair'] = Path(boundary_pair_file)
+        original_hashes['boundary_pair'] = _sha(paths['boundary_pair'])
+        pair_restored = read_wrfinput(
+            paths['boundary_pair'], cfg=root_cfg,
+            expected_dimensions={'west_east': root_cfg.nx, 'west_east_stag': root_cfg.nx + 1,
+                                 'south_north': root_cfg.ny, 'south_north_stag': root_cfg.ny + 1,
+                                 'bottom_top': root_cfg.nz, 'bottom_top_stag': root_cfg.nz + 1,
+                                 'soil_layers_stag': soil_layer_count(root_cfg)},
+            **({} if soil_source is None else {'soil_source': soil_source}))
+    derived_numbers = set()
     boundaries = read_wrfbdy(run.wrfbdy_path, run_seconds=exp.run_seconds,
                             restored=bundles[0].restored,
+                            derived_numbers=derived_numbers,
                             forcing_interval_seconds=run.coverage.forcing_interval_seconds,
                             spec_bdy_width=exp.root.run.spec_bdy_width,
-                            cfg=exp.root.run)
+                            cfg=exp.root.run, pair_restored=pair_restored,
+                            use_linear_export=getattr(run, "edge_hold", None) is not None)
+    forcing_hours = tuple((t-exp.start_time).total_seconds()/3600
+                          for t in (*run.coverage.times, run.coverage.end))
+    cadence = int(run.coverage.forcing_interval_seconds)
+    advection = {}
+    if getattr(run, "edge_advect_minutes", None) is not None:
+        from gpuwm.ingest.wrfinput import advect_wrf_boundaries
+        from gpuwm.wrfinput_door import edge_advection_step
+        step = edge_advection_step(run.coverage, run.edge_advect_minutes)
+        restored = bundles[0].restored
+        attributes = restored.global_attributes
+        boundaries = advect_wrf_boundaries(
+            boundaries, restored.raw, dx=float(attributes["DX"]),
+            dy=float(attributes["DY"]), seconds=step)
+        forcing_hours = tuple(iv.start_seconds/3600 for iv in boundaries.intervals)
+        forcing_hours += (boundaries.intervals[-1].end_seconds/3600,)
+        advection["edge_advection"] = dict(
+            experimental=True, method="bidirectional_tangential_wind",
+            fields=["qv", "theta", "u", "v"], source_seconds=cadence,
+            interval_seconds=step)
+        print(f"Experimental WRF edge advection along each side for qv, theta, "
+              f"u and v every {step} s from {cadence} s records", flush=True)
+        cadence = step
+    from gpuwm.ingest.wrfinput_radar import prepare as prepare_radar_tendency
+    radar_tendencies = prepare_radar_tendency(run, exp)
     for name, path in paths.items():
         if _sha(path) != original_hashes[name]:
             raise ValueError(f'{path}: changed while its input fields were read')
@@ -369,12 +649,27 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         directory, receipt='wrf-import.json', source_files=original_hashes,
         documents={'experiment.toml': config.encode('utf-8')})
     directory.mkdir(parents=True, exist_ok=reused)
+    surface_analyses = {}
+    for gid, sources in surface_sources.items():
+        from gpuwm.surface_analysis import prepare_analysis
+        output = directory / f'surface-d{gid:02d}'
+        manifest = output / 'manifest.json'
+        if not reused:
+            manifest = prepare_analysis(run.wrfinput_paths[gid], [('wrf-lower-boundary', source) for source in sources], output, interval_seconds=surface_intervals[gid])
+        surface_analyses[gid] = manifest
+        for artifact in sorted(output.iterdir()):
+            if artifact.is_file():
+                paths[f'surface_d{gid:02d}_{artifact.name}'] = artifact
     config_path = directory/'experiment.toml'
     write_document(config_path, config.encode('utf-8'), reused=reused)
     receipt_path = directory/'wrf-import.json'
-    receipt = {'schema':'gpuwm-wrf-input-import-v1', 'source_files':original_hashes,
-               'initial_temperature':'T is dry perturbation potential temperature',
+    receipt = {'schema':'gpuwm-wrf-input-import-v1', 'source_files':original_hashes, **advection,
+               'initial_temperature': ('THM is the moist prognostic; T is dry history'
+                   if int(getattr(exp.domains[0].run, 'use_theta_m', 0))
+                   else 'T is dry perturbation potential temperature'),
                'boundary_temperature':(
+                   'moist coupled theta retained in the selected prognostic variable'
+                   if int(getattr(exp.domains[0].run, 'use_theta_m', 0)) else
                    'moist coupled THM converted to dry theta at each forcing time'
                    if int(bundles[0].restored.global_attributes['USE_THETA_M']) == 1
                    else 'dry perturbation potential temperature'),
@@ -389,11 +684,30 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                'soil_source_recovery': {
                    f'd{bundle.grid_id:02d}': dict(bundle.restored.soil_recovery)
                    for bundle in bundles if getattr(bundle.restored, 'soil_recovery', {})},
+               **({'nest_initialization': {
+                   f'd{bundle.grid_id:02d}': dict(bundle.nest_start.receipt)
+                   for bundle in bundles if bundle.nest_start is not None}}
+                  if any(bundle.nest_start is not None for bundle in bundles) else {}),
+               **({'radar_tendency': {
+                   f'd{gid:02d}': tendency.receipt()
+                   for gid, tendency in sorted(radar_tendencies.items())}}
+                  if radar_tendencies else {}),
                'namelist_translation':asdict(run.substitution_report),
                'namelist_translation_text':run.substitution_report.format()}
+    if getattr(run, "edge_hold", None) is not None:
+        from gpuwm.ingest.lateral_bc import _HYDROMETEOR_RING_FIELDS
+        fields = sorted(_HYDROMETEOR_RING_FIELDS.intersection(boundaries.intervals[0].fields))
+        receipt["edge_hold"] = {"envelope_km": run.edge_hold, "fields": fields}
+        status = " ".join(fields) if fields else "inactive, no linear condensate supplied"
+        if derived_numbers:
+            receipt["edge_hold"]["experimental_morrison_numbers"] = sorted(derived_numbers)
+            status += ", experimental number closure for " + " ".join(sorted(derived_numbers))
+        print(f"WRF edge hold {run.edge_hold:g} km, {status}", flush=True)
     if warm:
         clock = run.restart_clock
         receipt['initial_temperature'] = (
+            'THM_2 retained as moist prognostic theta (USE_THETA_M = 1)'
+            if int(getattr(exp.domains[0].run, 'use_theta_m', 0)) else
             'THM_2 converted to dry theta with QVAPOR (USE_THETA_M = 1)'
             if bundles[0].restored.warm_start.use_theta_m == 1
             else 'THM_2 is dry perturbation potential temperature')
@@ -416,12 +730,49 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     paths.update(experiment_config=config_path, preparation_receipt=receipt_path)
     hashes = {name:_sha(path) for name,path in paths.items()}
     return WrfTreeInputs(directory, config_path, exp, grids, tuple(bundles),
-                         tuple((t-exp.start_time).total_seconds()/3600 for t in (*run.coverage.times, run.coverage.end)),
-                         int(run.coverage.forcing_interval_seconds),
+                         forcing_hours, cadence,
                          MappingProxyType({'handoff': 'WRF restart' if warm else 'WRF real.exe',
-                                           'forcing_origin':'not declared by input files'}),
+                                           'forcing_origin':'not declared by input files',
+                                           **advection,
+                                           **({'edge_hold': receipt['edge_hold']}
+                                              if 'edge_hold' in receipt else {})}),
                          resolve_execution_plan(exp), MappingProxyType(hashes),
-                         MappingProxyType(paths), boundaries)
+                         MappingProxyType(paths), boundaries,
+                         radar_tendencies=MappingProxyType(radar_tendencies),
+surface_analyses=MappingProxyType(surface_analyses))
+
+
+def lake_plan_lines(run, *, restart=None):
+    """What each domain's lakes will start from, for plan review and the dry run.
+
+    The wrfinput files hold the lake mask the run starts on: the file's
+    own ``LAKEMASK`` for a domain that runs the lake model
+    (``sf_lake_physics = 1``, ``wrfinput_lake_physics_inputs``), and
+    otherwise ``LU_INDEX == ISLAKE``, what ``initialize_landuse`` below
+    makes the run's ``lakemask``.  So with ``lake_state_source = "auto"``
+    each line is the run's own decision on that domain's lake cells
+    (:func:`gpuwm.ingest.lake_state.input_plan_sentences`).  A WRF warm
+    start restores its lakes from the wrfrst files, as a checkpoint resume
+    does from its checkpoint (``skips_analysis_on_resume``), and either
+    is one line that names no request.
+
+    The resolved run is read as the door reads ``lake_state_note``: a
+    stand-in that carries no domains or no input files (the launcher's
+    unit tests hand the door one) has nothing to plan and gets no line.
+    A :class:`gpuwm.wrfinput_door.WrfinputRun` always carries both.
+    """
+    from gpuwm.ingest.lake_state import input_plan_sentences
+    experiment = getattr(run, 'experiment', None)
+    if not getattr(experiment, 'domains', None):
+        return []
+    if restart is None and getattr(run, 'restart_paths', None):
+        return input_plan_sentences(experiment, {}, latitude='XLAT', longitude='XLONG',
+                                    restart=True, resume_source='the WRF restart files (wrfrst)')
+    paths = getattr(run, 'wrfinput_paths', None)
+    if restart is None and not paths:
+        return []
+    return input_plan_sentences(experiment, paths or {}, latitude='XLAT', longitude='XLONG',
+                                lake_mask_record='LAKEMASK', restart=restart)
 
 
 def announce_wrf_substitutions(run, receipt_path):
@@ -431,6 +782,9 @@ def announce_wrf_substitutions(run, receipt_path):
     handing over a WRF run and must read, at the terminal, that ArWen will
     integrate a different variable and why.
     """
+    for notice in getattr(run.substitution_report, "notices", ()):
+        if notice.startswith("Thermal prognostic:"):
+            print(f"WRF import: {notice}", flush=True)
     for item in run.substitution_report.substitutions:
         print(f'WRF import: {item.wrf_name} ({item.key}={item.wrf_value}) '
               f'→ {item.gpuwm_name} ({item.gpuwm_key}={item.gpuwm_value}).'
@@ -507,7 +861,7 @@ def announce_render_readiness(door: str, *, announce: bool = True) -> str | None
 
 
 def door_render_plan(outdir, *, render_products=None, render_dir=None,
-                     init=None, can_draw=True) -> dict:
+                     init=None, can_draw=True, restart=None) -> dict:
     """The plan dict this run's pictures are drawn from, claimed once.
 
     The very dict :func:`gpuwm.go_cli.render_command` and
@@ -531,6 +885,17 @@ def door_render_plan(outdir, *, render_products=None, render_dir=None,
     without the render engine draws nothing, and a stamped run folder
     per run that never receives a picture is a directory a reader opens
     for nothing.
+
+    ``restart`` is the checkpoint a resumed run continues, carried as the
+    staged chain's plan carries it (``runplan._chain_render_plan``): the
+    resumed run's maps take the colour scales the run held before it
+    (:func:`gpuwm.colour_scales.run_hold`), and its first whole hour is
+    drawn with the frames saved before the checkpoint
+    (:mod:`gpuwm.restart_render`).  THE BREAKAGE: this plan carried no
+    checkpoint, so ``gpuwm run --restart`` drew into
+    ``segment-NNN/png/run-...`` with an empty ``colour-scales``, and its
+    2 m temperature fell back to the standard -60..120 F scale where the
+    run held 35..105 F (gpuwm 3.0.15 real-case run c3).
     """
 
     from gpuwm import run_stamp
@@ -540,6 +905,8 @@ def door_render_plan(outdir, *, render_products=None, render_dir=None,
             else Path(render_dir))
     plan = {'run': outdir, 'wrfout_dir': outdir / 'wrfout',
             'render': root, 'render_products': render_products}
+    if restart is not None:
+        plan['restart'] = restart
     if not can_draw or str(render_products or '').strip().lower() == 'none':
         return plan
     plan['render'] = run_stamp.resolve(root, init=init, create=True,
@@ -564,7 +931,8 @@ def arm_door_first_products(plan: dict, *, outdir, started):
 
     return prepared_single._route_owned_first_products(
         SimpleNamespace(render_products=plan['render_products'],
-                        render_dir=plan['render']),
+                        render_dir=plan['render'],
+                        restart=plan.get('restart')),
         outdir=Path(outdir), observer=None, started=started)
 
 
@@ -617,19 +985,55 @@ def draw_door_products(plan: dict, *, first_products=None, door: str) -> bool:
     return drawn
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_scheme_selectors(items):
+    """``--scheme KEY=VALUE`` items as a dict (None when absent)."""
+    if not items:
+        return None
+    from gpuwm.wrfinput_door import check_scheme_selectors
+    selectors = {}
+    for item in items:
+        key, sep, value = str(item).partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise SystemExit(f"--scheme {item!r}: write KEY=VALUE, e.g. bl_mynn_version=wrf_480")
+        selectors[key.strip()] = value.strip()
+    check_scheme_selectors(selectors)
+    return selectors
+
+
+def build_parser(*, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--wrfinput', type=Path, required=True, help='real.exe directory with wrfinput, wrfbdy and namelist.input')
     parser.add_argument('--soil-source', type=Path, default=None, metavar='DIR',
                         help='original met_em and producing Vtable directory for automatic soil recovery; defaults to the WRF input directory')
     parser.add_argument('--rrtmg-variant', choices=('rrtmg_legacy','rte-rrtmgp'), default=None, help='preserve WRF RRTMG by default; choose rte-rrtmgp explicitly to change radiation')
+    from gpuwm.ingest.lake_state import add_lake_state_arguments
+    add_lake_state_arguments(parser)
+    from gpuwm.wrfinput_door import add_edge_advection_argument, add_edge_hold_argument
+    add_edge_hold_argument(parser)
+    add_edge_advection_argument(parser)
     parser.add_argument('--thompson-version', choices=('wrf_461','wrf_44'), default=None)
+    parser.add_argument('--cu-gf-version', choices=('gfl_873b414','wrf_461'), default=None,
+                        help="cu_physics=3: the previous pin GFDRV (default) or WRF v4.8.0 Grell-Freitas-Li")
+    parser.add_argument('--scheme', action='append', default=None, metavar='KEY=VALUE',
+                        help="name one scheme generation selector the run uses (repeatable), e.g. "
+                             "bl_mynn_version=wrf_480; it wins over the release the files' TITLE "
+                             "names. Only the generation selectors in "
+                             "gpuwm.wrfinput_door.SCHEME_SELECTORS are accepted")
+    parser.add_argument('--urban-ucm-generation', choices=('wrf_471','wrf_480'), default=None)
+    parser.add_argument('--urban-treeoption', type=int, choices=(0,1), default=None)
+    parser.add_argument('--urban-ttscheme', type=int, choices=(0,1), default=None)
+    parser.add_argument('--urban-fvg', type=float, default=None)
+    parser.add_argument('--urban-table-dir', default=None)
     parser.add_argument('--outdir', type=Path, required=True)
     parser.add_argument('--run-seconds', type=float, help='shorten the run inside the supplied boundary coverage')
     parser.add_argument('--io-mode', choices=('history','none'), default='history')
     parser.add_argument('--restart', type=Path)
     parser.add_argument('--restart-from', type=Path, default=None, metavar='WRFRST',
                         help='continue a WRF run from its wrfrst_d01 restart file (warm start)')
+    parser.add_argument('--checkpoint-at', default=None, metavar='TIMES',
+                        help='write only these scheduled checkpoints: comma-separated WRF valid times '
+                             '(2022-06-13_22:00:00) or `end`; each must be a restart_interval instant of '
+                             'the run.  Absent writes every scheduled checkpoint')
     parser.add_argument('--health-debug', action='store_true')
     from gpuwm.ensemble.door import add_arguments
     add_arguments(parser)
@@ -643,9 +1047,22 @@ def build_parser():
     add_progress_arguments(parser)
     parser.add_argument('--allow-shared-gpu', action='store_true',
                         help='proceed when another CUDA compute process holds the selected GPU. The requested configuration is retained')
+    # THE BREAKAGE IT PREVENTS: this module is a door of its own (a leg
+    # executor leg's argv, `python -m gpuwm.wrfinput_forecast`), and without
+    # the flag a leg could not skip the priced envelope that `gpuwm run
+    # --wrfinput --no-memory-gate` skips, so a briefly busy card refused it
+    # resident and the whole leg streamed through host memory.
+    parser.add_argument('--no-memory-gate', action='store_true', dest='no_memory_gate',
+                        help='run a case whose priced peak envelope exceeds this card\'s free memory '
+                             'anyway, as `gpuwm run --no-memory-gate` does: the envelope is an upper '
+                             'bound and the card\'s own allocation then decides')
+    parser.add_argument('--no-supervise', action='store_true',
+                        help='integrate in this process without reserving an exclusive GPU')
     parser.add_argument('--benchmark', action='store_true',
                         help='time the forecast as a benchmark: no products, no post-run '
                              'verification, then a read, init, first step, steps and write summary')
+    from gpuwm.da.analysis_door import add_analysis_arguments
+    add_analysis_arguments(parser, worker=True)
     parser.add_argument('--_worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--_output-owner', help=argparse.SUPPRESS)
     return parser
@@ -654,21 +1071,40 @@ def build_parser():
 DOOR = 'gpuwm run --wrfinput'
 
 
+def _door_initialization(initialization, plan_path, outdir):
+    """``initialization``, or the analysis door's wrapper of it when a plan was resolved."""
+    if plan_path is None:
+        return initialization
+    from gpuwm.da.analysis_door import AnalysisInitialization, load_plan
+    return AnalysisInitialization(initialization, load_plan(plan_path), outdir=outdir)
+
+
 def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                      io_mode="history", health_debug=False, gpu_uuid=None,
                      exclusive_gpu=True, rrtmg_variant=None,
-                     thompson_version=None,
+                     thompson_version=None, urban_ucm_generation=None, cu_gf_version=None,
+                     urban_controls=None, scheme_selectors=None,
                      render_products=None, render_dir=None,
                      progress_options=None, relaunched=False, allow_shared_gpu=False,
                      output_owner=None, soil_source=None, ensemble_request=None,
-                     restart_from=None, benchmark=False):
+                     restart_from=None, benchmark=False, analysis=None,
+                     checkpoint_at=None, lake_state=None, lake_state_path=None, edge_hold=None,
+                     edge_advect_minutes=None):
     import os
     import subprocess
     import sys
     import time
+    from gpuwm.go_cli import admit_render_products
+    # WRF-directory go/run launches share the same catalog admission as
+    # configured go launches: an invalid name must fail before integration.
+    admit_render_products(render_products)
     from gpuwm.stage_reuse import claim_run_output
     from gpuwm.wrfinput_door import resolve_wrfinput_run
     started = time.perf_counter()
+    from gpuwm import checkpoint_schedule
+    # Parsed here, at plan review, so a malformed value is refused before
+    # a card is reserved; resolved against the run's clock in the worker.
+    checkpoint_instants = checkpoint_schedule.parse(checkpoint_at)
     marks = None
     if benchmark:
         # NV recipe dry run, D6: a timed run draws nothing and verifies
@@ -682,13 +1118,70 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         marks.mark('read_start')
     from gpuwm.ensemble.door import request_for_inputs, production_run_scope
     request = request_for_inputs(override=ensemble_request)
+    # THE ANALYSIS DOOR (gpuwm.da.analysis_door).  The parent checks the
+    # bundle against the run and writes the plan, rewriting the run's inputs
+    # (the analysis or its background as the wrfinput, the boundary rebased
+    # onto it); the worker reads the plan and applies or forces the
+    # increment once the tree is restored.  Resolved before anything else
+    # reads the directory, so every check below is the rewritten run's.
+    analysis_plan = None
+    fresh_analysis_work = None
+    if analysis is not None and analysis.get('plan') is not None:
+        from gpuwm.da.analysis_door import load_plan
+        analysis_plan = Path(analysis['plan'])
+        load_plan(analysis_plan)
+    elif analysis is not None:
+        from gpuwm.da.analysis_door import resolve as resolve_analysis
+        if request is not None:
+            raise ValueError('--analysis starts one forecast from one analysis; a member roster runs one '
+                             'process per member, each with its own bundle (the cycle driver does)')
+        resolved = resolve_analysis(analysis, directory=Path(directory), outdir=Path(outdir),
+                                    run_seconds=run_seconds, restart=restart,
+                                    restart_from=restart_from, soil_source=soil_source)
+        if resolved['plan'] is not None:
+            if restart is None:
+                fresh_analysis_work = Path(resolved['plan']).parent
+            directory = resolved['directory']
+            soil_source = resolved['soil_source']
+            analysis_plan = Path(resolved['plan'])
+            defaults = resolved['forecast_defaults']
+            if rrtmg_variant is None and 'rrtmg_variant' in defaults:
+                rrtmg_variant = defaults['rrtmg_variant']
+            if thompson_version is None and 'thompson_version' in defaults:
+                thompson_version = defaults['thompson_version']
+            if urban_ucm_generation is None and 'urban_ucm_generation' in defaults:
+                urban_ucm_generation = defaults['urban_ucm_generation']
+            for key in ('urban_treeoption', 'urban_ttscheme', 'urban_fvg'):
+                if key in defaults and key not in (urban_controls or {}):
+                    urban_controls = dict(urban_controls or {})
+                    urban_controls[key] = defaults[key]
     from gpuwm.ensemble.calibration_admission import refuse_native_random
     refuse_native_random(directory)
     run = resolve_wrfinput_run(directory, rrtmg_variant=rrtmg_variant,
                                restart_from=restart_from,
+                               urban_ucm_generation=urban_ucm_generation, urban_controls=urban_controls,
+                               cu_gf_version=cu_gf_version,
+                               scheme_selectors=scheme_selectors,
+                               lake_state=lake_state, lake_state_path=lake_state_path,
+                               **({} if edge_advect_minutes is None else
+                                  {"edge_advect_minutes": edge_advect_minutes}),
+                               **({} if edge_hold is None else {"edge_hold": edge_hold}),
                                **({} if thompson_version is None else {"thompson_version":thompson_version}))
+    lake_state_note = getattr(run, 'lake_state_note', None)
+    if lake_state_note is not None and not relaunched:
+        print(f'{DOOR}: {lake_state_note}.', flush=True)
+    # What the lakes will start from, at plan review, as the met_em door
+    # says it.  This door printed a lake line only when --lake-state was
+    # given, so a plain run (lake_state_source = "auto") learned whether
+    # GLSEA was asked only from the forecast's own line.  A --lake-state
+    # forcing or ROW choice printed its own line above and gets no second.
+    if not relaunched and (lake_state_note is None or lake_state == 'auto'):
+        for line in lake_plan_lines(run, restart=restart):
+            print(f'{DOOR}: {line}', flush=True)
     if run_seconds is not None:
         wrfinput_window_seconds(run, run_seconds)
+    from gpuwm.tables import _ensure_for_load as ensure
+    ensure(run.experiment)
     # PLAN REVIEW, and it happens here rather than in the worker child
     # for one reason: everything below this in the supervised branch
     # takes a card.  A bad --outdir used to reach the reader as
@@ -701,6 +1194,9 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                   resume=restart, owner_token=output_owner)
     except (ValueError, FileExistsError) as error:
         print(f'{DOOR}: --outdir refused: {error}', file=sys.stderr)
+        if fresh_analysis_work is not None:
+            import shutil
+            shutil.rmtree(fresh_analysis_work, ignore_errors=True)
         return 2
     outdir = output_claim.path
     try:
@@ -719,8 +1215,24 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                        '--_output-owner', output_claim.token]
             if rrtmg_variant is not None:
                 command += ['--rrtmg-variant', rrtmg_variant]
+            if edge_hold is not None:
+                command += ['--edge-hold', str(edge_hold)]
+            if edge_advect_minutes is not None:
+                command += ['--edge-advect-minutes', str(edge_advect_minutes)]
+            if lake_state is not None:
+                command += ['--lake-state', lake_state]
+            if lake_state_path is not None:
+                command += ['--lake-state-path', str(Path(lake_state_path).resolve())]
             if thompson_version is not None:
                 command += ['--thompson-version', thompson_version]
+            if cu_gf_version is not None:
+                command += ['--cu-gf-version', cu_gf_version]
+            for key, value in (scheme_selectors or {}).items():
+                command += ['--scheme', f'{key}={value}']
+            if urban_ucm_generation is not None:
+                command += ['--urban-ucm-generation', urban_ucm_generation]
+            for key,value in (urban_controls or {}).items():
+                command += ['--'+key.replace('_','-'), str(value)]
             if soil_source is not None:
                 from gpuwm.filesystem_paths import canonical_path
                 command += ['--soil-source', str(canonical_path(soil_source))]
@@ -743,19 +1255,40 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                 command += ['--render-dir', str(Path(render_dir).resolve())]
             if benchmark:
                 command += ['--benchmark']
+            if checkpoint_instants is not None:
+                command += ['--checkpoint-at', ','.join(checkpoint_instants)]
+            if analysis_plan is not None:
+                command += ['--analysis-plan', str(analysis_plan)]
             command += ProgressOptions.worker_flags(progress_options)
             urban_columns = wrfinput_urban_columns(run)
             pricing = ({} if urban_columns is None else
                        {'urban_columns': urban_columns})
-            with input_device_lease(request, gpu_uuid=gpu_uuid,
-                    run_id=f'wrf-input-{os.getpid()}', allow_shared_gpu=allow_shared_gpu,
-                    reservation_bytes=priced_reservation_bytes(run.experiment, **pricing)) as cuda_mask:
+            if edge_hold is not None:
+                # The worker will validate the producer's inventory. Reserve
+                # for all five possible masses and their scheme's moments.
+                from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+                pricing['source'] = BOUNDARY_HYDROMETEOR_MASSES
+            # An explicit hidden-device mask is a process constraint. Do
+            # not select/reserve a physical card or reveal it on relaunch.
+            from contextlib import nullcontext
+            inherited_mask = os.environ.get('CUDA_VISIBLE_DEVICES')
+            hidden = inherited_mask is not None and inherited_mask.strip() in ('', '-1')
+            lease = (nullcontext(inherited_mask) if hidden else input_device_lease(
+                request, gpu_uuid=gpu_uuid, run_id=f'wrf-input-{os.getpid()}',
+                allow_shared_gpu=allow_shared_gpu,
+                reservation_bytes=priced_reservation_bytes(run.experiment, **pricing)))
+            with lease as cuda_mask:
                 # Priced against THIS run's reservation through the same
                 # function `gpuwm run` prices from, so a co-tenant admitted
                 # at one door is admitted at the other.
+                env = dict(os.environ, CUDA_VISIBLE_DEVICES=cuda_mask)
+                if marks is not None:
+                    # The door's own share of the start-up, for the worker's
+                    # summary (benchmark_timing.DOOR_MARKS_ENV).
+                    env[benchmark_timing.DOOR_MARKS_ENV] = benchmark_timing.door_marks(
+                        marks, spawn=time.time())
                 status = worker_exit_status(subprocess.run(
-                    command, env=dict(os.environ, CUDA_VISIBLE_DEVICES=cuda_mask),
-                    check=False).returncode)
+                    command, env=env, check=False).returncode)
             if benchmark and status == 0:
                 benchmark_timing.report(
                     outdir, process_start=benchmark_timing.process_start_unix())
@@ -770,9 +1303,28 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         # units (32 s of a 33.5 s first step on a warm kernel cache);
         # they now compile on a background thread while the input is read.
         from gpuwm import kernel_prewarm
+        # Prebuilt kernel images under a mounted cache (gpuwm.kernel_cache_seed);
+        # nothing when GPUWM_KERNEL_CACHE_SEED is unset.
+        from gpuwm import kernel_cache_seed, kernel_prebuild
+        kernel_cache_seed.seed()
+        # GPUWM_KERNEL_RECORD: what this run compiles, for a prebuild on
+        # other cards (gpuwm.kernel_prebuild); nothing when unset.
+        kernel_prebuild.install_recorder()
+        # The configuration's whole kernel set compiles on every core while
+        # the input is read (gpuwm.kernel_plan), not one module at a time
+        # inside step 1.
+        kernel_prewarm.start_plan(getattr(run, 'experiment', None))
         prewarm = kernel_prewarm.start_for(getattr(run, 'experiment', None))
+        plan_document = None
+        if analysis_plan is not None:
+            from gpuwm.da.analysis_door import load_plan
+            plan_document = load_plan(analysis_plan)
+        if marks is not None:
+            marks.mark('prepare_start')
         inputs = prepare_wrf_run(run, worker_output/'input', run_seconds=run_seconds,
-                                 **({} if soil_source is None else {'soil_source': soil_source}))
+                                 **({} if soil_source is None else {'soil_source': soil_source}),
+                                 **({} if plan_document is None or not plan_document.get('boundary_pair_file')
+                                    else {'boundary_pair_file': plan_document['boundary_pair_file']}))
         if marks is not None:
             marks.mark('read_end')
         announce_wrf_substitutions(run, inputs.prepared_root/'wrf-import.json')
@@ -780,25 +1332,31 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         plan = door_render_plan(worker_output, render_products=render_products,
                                 render_dir=None if render_dir is None else io_path(render_dir),
                                 init=inputs.experiment.start_time,
-                                can_draw=missing is None)
-        with production_run_scope(request, output_directory=worker_output):
+                                can_draw=missing is None,
+                                restart=None if restart is None else io_path(restart))
+        with production_run_scope(request, output_directory=worker_output, render_products=render_products):
             first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
             try:
-                run_prepared_tree(inputs, output_directory=worker_output, io_mode=io_mode,
-                                  restart=None if restart is None else io_path(restart),
-                                  health_debug=health_debug,
-                                  progress_options=progress_options,
-                                  initialization=(WrfRestartInitialization(inputs)
-                                                  if getattr(run, 'restart_paths', None) is not None
-                                                  else WrfInitialization(inputs)),
-                                  **({} if first_products is None
-                                     else {'first_products': first_products}))
+                with checkpoint_schedule.selected(checkpoint_instants):
+                    run_prepared_tree(inputs, output_directory=worker_output, io_mode=io_mode,
+                                    restart=None if restart is None else io_path(restart),
+                                    health_debug=health_debug,
+                                    progress_options=progress_options,
+                                    initialization=_door_initialization(
+                                        (WrfRestartInitialization(inputs)
+                                         if getattr(run, 'restart_paths', None) is not None
+                                         else WrfInitialization(inputs)),
+                                        analysis_plan, worker_output),
+                                    **({} if first_products is None
+                                       else {'first_products': first_products}))
             except BaseException as error:
                 stop_door_renders(first_products, error)
                 raise
             if marks is not None:
                 if prewarm is not None:
                     marks.values['kernel_prewarm'] = prewarm.receipt()
+                from gpuwm import kernel_plan
+                marks.values['kernel_plan'] = kernel_plan.receipt()
                 marks.write(worker_output)
                 if not relaunched:
                     benchmark_timing.report(
@@ -816,8 +1374,17 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         output_claim.close()
 
 
-def main(argv=None):
-    args = build_parser().parse_args(argv)
+def analysis_request(args):
+    from gpuwm.da.analysis_door import request_from_args
+    return request_from_args(args)
+
+
+def main(argv=None, *, in_process=False, prog=None):
+    """The door.  ``in_process=True`` runs the forecast in this process (the
+    worker's body, as ``gpuwm run --no-supervise`` does) instead of a fresh
+    supervised worker: the warm leg executor (:mod:`gpuwm.leg_executor`)
+    runs successive legs this way on the card it was started on."""
+    args = build_parser(prog=prog).parse_args(argv)
     try:
         from gpuwm.ensemble.calibration_admission import refuse_public_arguments
         refuse_public_arguments(args)
@@ -828,23 +1395,41 @@ def main(argv=None):
         request = request_for_inputs(
             override=None if args.ensemble_request is None else json.loads(args.ensemble_request),
             members=args.members, keep_member_files=args.keep_member_files)
-        return run_wrf_forecast(args.wrfinput, args.outdir, run_seconds=args.run_seconds,
-                               restart=args.restart, io_mode=args.io_mode,
-                               health_debug=args.health_debug, exclusive_gpu=not args._worker,
-                               rrtmg_variant=args.rrtmg_variant,
-                               thompson_version=args.thompson_version,
-                               render_products=args.render_products,
-                               render_dir=args.render_dir,
-                               progress_options=ProgressOptions.from_args(args),
-                               relaunched=args._worker,
-                               allow_shared_gpu=args.allow_shared_gpu,
-                               output_owner=args._output_owner, soil_source=args.soil_source,
-                               restart_from=args.restart_from, benchmark=args.benchmark,
-                               **({} if request is None else {"ensemble_request": request.receipt()}))
+        # The flags reach the resident admission in this process and in the
+        # worker it starts (gpuwm.core.resident_admission), as from `gpuwm run`.
+        from gpuwm.core.resident_admission import memory_gate_override, shared_gpu_scope
+        with memory_gate_override(args.no_memory_gate), shared_gpu_scope(args.allow_shared_gpu):
+            return _run_from_args(args, request, in_process=in_process)
     except (ValueError, OSError) as error:
         import sys
         print(f'{DOOR}: {error}', file=sys.stderr)
         return 2
+
+
+def _run_from_args(args, request, *, in_process):
+    return run_wrf_forecast(args.wrfinput, args.outdir, run_seconds=args.run_seconds,
+                           restart=args.restart, io_mode=args.io_mode,
+                           health_debug=args.health_debug,
+                           exclusive_gpu=not (args._worker or in_process or args.no_supervise),
+                           rrtmg_variant=args.rrtmg_variant,
+                           thompson_version=args.thompson_version,
+                           cu_gf_version=args.cu_gf_version,
+                           scheme_selectors=parse_scheme_selectors(args.scheme),
+                           urban_ucm_generation=args.urban_ucm_generation,
+                           urban_controls={key:getattr(args,key) for key in ("urban_treeoption","urban_ttscheme","urban_fvg","urban_table_dir") if getattr(args,key) is not None},
+                           render_products=args.render_products,
+                           render_dir=args.render_dir,
+                           progress_options=ProgressOptions.from_args(args),
+                           relaunched=args._worker,
+                           allow_shared_gpu=args.allow_shared_gpu,
+                           output_owner=args._output_owner, soil_source=args.soil_source,
+                           restart_from=args.restart_from, benchmark=args.benchmark,
+                           analysis=analysis_request(args),
+                           checkpoint_at=args.checkpoint_at,
+                           lake_state=args.lake_state, lake_state_path=args.lake_state_path,
+                           edge_hold=args.edge_hold,
+                           edge_advect_minutes=args.edge_advect_minutes,
+                           **({} if request is None else {"ensemble_request": request.receipt()}))
 
 
 if __name__ == '__main__':

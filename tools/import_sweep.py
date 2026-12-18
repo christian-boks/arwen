@@ -43,18 +43,17 @@ what `python -m tools.import_sweep` did -- exit 2, no verdict -- because
 `tilestream/attack_real12gb.py` refuses at import scope when the card is not
 idle.  A gate a module can terminate says nothing about the modules after it.
 
-WHY NOT `tools`, AND WHY NOT THE FIVE PROGRAMS UNDER `tilestream`
------------------------------------------------------------------
+WHY NOT `tools`
+---------------
 `tools/` ships, but several of its top-level modules print a report at import
 (`tools/perf_survey.py` and neighbours write their tables to stdout) and some
 open files beside them.  Importing them is a side effect, not a check, so the
 sweep covers the two packages whose modules are libraries.
 
-`tilestream/` carries five modules of the same shape -- the four `attack_*`
-one-off structural attacks and `digest_dump`, whose module bodies ARE the
-program: they read the device, spawn `tilestream.vram_probe` subprocesses,
-print their tables and, in `digest_dump`'s case, open `sys.argv[1]`.  They are
-named in `SCRIPT_MODULES`, walked, reported, and not imported.
+The former tilestream attack and digest programs have been retired.
+`SCRIPT_MODULES` is an explicit inventory of the shipped modules that are not
+libraries (today `tilestream.conftest`, which needs a checkout): the sweep
+reports each exclusion and tests forbid library imports from depending on it.
 """
 
 from __future__ import annotations
@@ -82,31 +81,24 @@ OPTIONAL_MODULES: dict[str, str] = {
     "mcp": "gpuwm[mcp]",
     "huggingface_hub": "gpuwm[publish]",
     "h5py": "gpuwm[publish]",
+    # The PyTorch front for the native adjoints (gpuwm.ad.torch): an extra per CUDA major.
+    "torch": "gpuwm[gpu-cu13,torch] / gpuwm[gpu-cu12,torch-cu12]",
     # The Rust extension modules, which are built rather than pip-installed.
     "rw_odim": "cargo build --release (tools/rustwx)",
     "rw_wps": "cargo build --release (tools/rw_wps)",
 }
 
-#: Modules the sweep ENUMERATES BUT DOES NOT IMPORT, each with what its
-#: module body does instead of defining names.  These are programs: importing
-#: `tilestream.attack_real12gb` spawns four `tilestream.vram_probe` trials on
-#: the device, `tilestream.attack_timing` runs a two-arm benchmark, and
-#: `tilestream.digest_dump` opens `sys.argv[1]` after a full physics reference
-#: run.  That is the objection the WHY NOT `tools` paragraph above makes,
-#: inside a package the sweep does cover, so it is answered the same way it is
-#: there and the way `OPTIONAL_MODULES` answers a missing extra: by name, with
-#: the reason, in a table -- never by widening an `except`.
-#:
-#: The exclusion costs no transitive coverage, because nothing else the two
-#: packages ship imports any of them; that is gated by
-#: tests/test_import_sweep.py::test_no_shipped_module_imports_a_declared_script.
-#: The `syntax` lane's `compileall` still parses every one of them.
+#: Modules that are not libraries are enumerated and reported without
+#: importing their bodies. tests/test_import_sweep.py exercises this contract
+#: with a synthetic program, checks that every exclusion exists and has no
+#: library callers, and runs the sweep over an installed layout.
 SCRIPT_MODULES: dict[str, str] = {
-    "tilestream.attack_instrument": "runs the overlap-instrument attack",
-    "tilestream.attack_intersect": "walks the carrier/arena intersection",
-    "tilestream.attack_real12gb": "spawns vram_probe trials on the device",
-    "tilestream.attack_timing": "runs the two-arm timing benchmark",
-    "tilestream.digest_dump": "writes sys.argv[1] after a reference run",
+    # The wheel carries tilestream/ whole, so it carries this conftest; it
+    # loads the checkout's tests/conftest.py and raises ImportError by design
+    # where there is none, which is every installed wheel.  Importing it made
+    # the sweep fail on every install.
+    "tilestream.conftest": "pytest's conftest for the tilestream suites; it needs the "
+                           "repository checkout's tests/conftest.py",
 }
 
 #: The packages the wheel ships that are libraries rather than scripts.
@@ -136,9 +128,28 @@ def tolerated(error: BaseException) -> str | None:
     exception class.
     """
 
-    if not isinstance(error, ModuleNotFoundError) or not error.name:
-        return None
-    return OPTIONAL_MODULES.get(error.name)
+    name = missing_module(error)
+    return OPTIONAL_MODULES.get(name) if name else None
+
+
+def missing_module(error: BaseException) -> str | None:
+    """The module whose absence raised ``error``, or ``None``.
+
+    A `ModuleNotFoundError` names it.  A module that refuses with its own
+    ImportError raised FROM the missing module (gpuwm.ad.torch: "needs
+    PyTorch ...") names it on its cause; that ImportError's own ``name`` is
+    None.  Anything else names no absence.  :func:`tolerated` and the report
+    in :func:`sweep` both read the name here: the report once read
+    ``error.name`` and crashed (AttributeError on None) on every install
+    without PyTorch, after the refusal had been tolerated.
+    """
+
+    if isinstance(error, ModuleNotFoundError):
+        return error.name or None
+    cause = error.__cause__
+    if type(error) is ImportError and isinstance(cause, ModuleNotFoundError):
+        return cause.name or None
+    return None
 
 
 #: What one module's import is allowed to do to the sweep.  `SystemExit` is
@@ -194,7 +205,7 @@ def sweep(packages=PACKAGES):
                 if extra is None:
                     failures.append(Failure(info.name, error))
                 else:
-                    absences.setdefault(error.name.split(".")[0],
+                    absences.setdefault(missing_module(error).split(".")[0],
                                         []).append(info.name)
     return walked, absences, failures
 
@@ -212,7 +223,7 @@ def main(argv=None) -> int:
         print(f"  absent, declared optional: {name} "
               f"({len(absences[name])} modules; {OPTIONAL_MODULES[name]})")
     for name in sorted(set(walked) & set(SCRIPT_MODULES)):
-        print(f"  not imported, the module body is the program: {name} "
+        print(f"  not imported, not a library module: {name} "
               f"({SCRIPT_MODULES[name]})")
     if not failures:
         print("import sweep: OK")

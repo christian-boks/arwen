@@ -27,7 +27,7 @@ host is for.  Promotion reorders the ladder and never shortens it, so
 fall-through is unchanged.  ``--transport`` pins one rung, disables
 fall-through and skips the probe.
 
-* ``gfs`` -- two first-class byte transports.  The default is the NOMADS
+* ``gfs`` -- three byte transports.  The default is the NOMADS
   ``filter_gfs_0p25.pl`` subsetter (spatial subregion + the exact
   variable/level selection): rate-governed, bandwidth-frugal, re-encoded
   by NOMADS to south-to-north simple packing.  ``--mode full-file``
@@ -36,8 +36,13 @@ fall-through and skips the probe.
   grids, both certified in ``gfs_grib2_bridge`` by committed matched
   pairs (the scan-order flip and the SOILW missing-value proof; see
   ``tests/fixtures/gfs-scan-order/README.md``) -- through either the
-  Rust backbone's parallel range GETs or the stdlib transport.  ``.idx``
-  byte-range subsetting of the raw objects is NOT a certified GFS route.
+  Rust backbone's parallel range GETs or the stdlib transport.
+  ``--mode idx-subset`` takes from those same objects only the records
+  the grib-filter asks for, by the byte ranges of the ``.idx`` beside
+  each one (:data:`GFS_RECORDS_MODE`): the records are copied unchanged,
+  so the decode reads the bytes it reads from the whole object, about a
+  sixth of them.  It is what the hosted AWS policy and a cycle only the
+  archive keeps take; an object whose host keeps no index moves whole.
   ``--cycle latest`` walks the same ladder with anonymous HEAD probes
   (no HTML scraping), so it resolves the newest cycle that EXISTS
   rather than the newest one the archive has caught up with.
@@ -58,9 +63,10 @@ fall-through and skips the probe.
   has no grib-filter route for these products -- its HRRR filter
   scripts cover the 2-D ``wrfsfc`` file only -- so subsetting stays
   ``.idx`` byte ranges on both hosts and the exact 561/18 record
-  contracts are unchanged.  The bytes move whole by default
-  (:data:`HRRR_DEFAULT_MODE`, through the Rust backbone's parallel
-  range GETs); ``--mode idx-subset`` is the opt-in bandwidth saver.  ``--wait-for`` polls (at most every 30 s)
+  contracts are unchanged.  By default (:data:`HRRR_DEFAULT_MODE`,
+  ``auto``) only the selected records move, through the Rust
+  backbone's parallel range GETs, and an object whose index is absent
+  or short moves whole; ``--mode full-file`` takes every object whole.  ``--wait-for`` polls (at most every 30 s)
   and downloads each forecast hour as it publishes, so preparation can
   start before a live cycle finishes publishing.  HRRR objects are
   CONUS-wide; ``.idx`` subsetting selects records, not areas, so
@@ -82,6 +88,7 @@ not cases.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -92,6 +99,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -198,12 +206,13 @@ HRRR_TRANSPORTS = ("auto", "nomads", "s3")
 #: table teaches the front door its host without a code edit.
 FETCH_TRANSPORTS = tuple(sorted(
     set(HRRR_TRANSPORTS)
+    | {row["transport"] for row in fetch_endpoints.archive_document()["layouts"]}
     | {host.name
        for source_id in fetch_routes.route_ids()
        for host in fetch_routes.route_for(source_id).hosts}))
 
 #: Which downloader moves the bytes.  ``rust`` is the vendored
-#: ``rw_fetch`` backbone (16 MiB parallel range GETs, ``.idx``
+#: ``rw_fetch`` backbone (parallel range GETs, ``.idx``
 #: coalescing, the cross-process NOMADS rate governor, a disk cache);
 #: ``python`` is the stdlib ``urllib`` transport in :mod:`tools`, which
 #: stays as the always-available fallback.  ``auto`` uses the backbone
@@ -287,22 +296,27 @@ def archive_only_cycle(source: str, cycle: datetime, now: datetime | None = None
 
 #: What ``gpuwm fetch --source hrrr`` does when nobody says otherwise.
 #:
-#: The whole file, in parallel range GETs.  This was ``auto``, whose
-#: probe rule -- take the whole object only when the ``.idx`` cannot
-#: carry the selection -- resolves to ``idx-subset`` against every
-#: healthy host, because a healthy host publishes a complete index.  So
-#: the default was hundreds of small serial range requests: a field
-#: report timed one 419 MB HRRR file at **560 s** on a 2 Gbps host,
-#: against **27-35 s** for the same class of file taken whole through
-#: the Rust backbone.  Roughly a 16x tax, paid by default, to save
-#: bandwidth nobody had asked to save.
+#: ``auto``: the backbone's probe rule takes the ``.idx`` record subset
+#: whenever the host publishes a complete index, and the whole object
+#: when the index is absent, malformed or shorter than the object, and
+#: each file's line says which it took and why.  A whole ``wrfnat`` is
+#: 66-70 % read and a whole ``wrfprs`` 7 % (18 soil records of 708), so
+#: the whole-file default moved 2.5x the bytes the preparation reads.
+#: Measured over AWS, 2026-10-29 12Z f00-f03: whole files
+#: 4,601 MB in 176 s, the subset 1,823 MB in 137 s.  A 12 h hourly start
+#: is about 15.1 GB whole and 5.6 GB subset, on the start WOOF and the
+#: DA cycles make most.
 #:
-#: The project ruling this restores is older than the probe rule: full
-#: files are the pipeline, and record subsetting is an opt-in bandwidth
-#: saver.  ``--mode idx-subset`` still does exactly what it always did
-#: and says so in one line when it is chosen; ``--mode auto`` still
-#: exists for a caller that genuinely wants the probe to decide.
-HRRR_DEFAULT_MODE = "full-file"
+#: The 2026-07-31 reason for the whole-file default was the PYTHON
+#: transport's serial range requests (560 s for one 419 MB file); that
+#: transport only ever subsets and is unchanged.  The Rust backbone
+#: coalesces a selection into about 108 ranges per wrfnat and pulls them
+#: in parallel, and the subset carries every record the bridge reads
+#: from a whole file (``OPTIONAL_SURFACE_FIELDS`` in
+#: :mod:`tools.download_hrrr_native_subset`), so the prepared start is
+#: byte-identical either way.  ``--mode full-file`` and ``--mode
+#: idx-subset`` still force one byte mode.
+HRRR_DEFAULT_MODE = "auto"
 
 #: ``gpuwm fetch --transport`` host names to ``rw_fetch --source``
 #: registry names.  Same two hosts, different vocabularies: ArWen has
@@ -419,6 +433,286 @@ GFS_CONTAINER_PREFIX = {"gfs": "gfs", "gdas": "gdas"}
 #: a disagreement with this constant is a loud, explicitly acknowledged
 #: re-certification event.  See :mod:`gpuwm.fetch_bars`.
 GFS_SUBSET_RECORD_COUNT = fetch_bars.CERTIFIED_RECORD_BARS["gfs"]
+
+#: What a GFS-container fetch takes from the whole-object hosts (the AWS
+#: archive, and the operational server's own directory) when no mode is
+#: named: the records the grib-filter crop asks for, copied unchanged by
+#: the byte ranges of the ``.idx`` published beside each object.  The
+#: hosted AWS policy and a cycle only the archive still keeps take it.
+#: Measured 2026-10-29 12Z f000/f003/f006: 1,556 MB of whole
+#: objects against 266.5 MB of selected records (124 per lead, 17 %).
+#: An object whose host keeps no index is moved whole, and the log says
+#: so; ``--mode full-file`` still asks for the whole objects.
+GFS_RECORDS_MODE = "idx-subset"
+
+
+#: wgrib2's ``.idx`` names for the GRIB2 (discipline, category, parameter)
+#: codes a packaged NCEP mapping binds.  A mapping selector with a code
+#: outside this table cannot be named in an index, so its source moves
+#: whole objects rather than risk a selection that leaves a bound record
+#: out.
+NCEP_IDX_NAMES = {
+    (0, 0, 0): "TMP", (0, 1, 0): "SPFH", (0, 1, 1): "RH",
+    (0, 1, 22): "CLMR", (0, 1, 23): "ICMR", (0, 1, 24): "RWMR",
+    (0, 1, 13): "WEASD", (0, 1, 11): "SNOD",
+    (0, 1, 25): "SNMR", (0, 1, 32): "GRLE", (0, 2, 2): "UGRD",
+    (0, 2, 3): "VGRD", (0, 3, 0): "PRES", (0, 3, 1): "PRMSL",
+    (0, 3, 5): "HGT", (2, 0, 0): "LAND", (2, 0, 2): "TSOIL",
+    (2, 0, 192): "SOILW", (10, 2, 0): "ICEC",
+}
+
+
+def mapped_record_levels(source: str, *, profile: str | None = None,
+                         names: Mapping[tuple, str] = NCEP_IDX_NAMES) -> dict[str, set[str]] | None:
+    """``{VAR: {LEVEL, ...}}`` a source's packaged mapping binds, by ``.idx`` name.
+
+    Empty for a source with no packaged mapping (GFS decodes through
+    ``gfs_grib2_bridge``, which reads the grib-filter's records).  None
+    when a selector cannot be named (see :data:`NCEP_IDX_NAMES`).
+    """
+
+    adapter = source_adapters.get_source_adapter(source)
+    if adapter.packaged_profile is None and profile is None:
+        return {}
+    from gpuwm.source_authorities import packaged_authorities
+
+    mapping = json.loads(packaged_authorities(
+        profile or adapter.packaged_profile)["mapping"].read_bytes())
+    vertical = (mapping.get("coordinates") or {}).get("vertical") or {}
+    ladder = (vertical.get("levels") or ()
+              if vertical.get("kind") == "pressure" and vertical.get("units") == "Pa"
+              else ())
+    wanted: dict[str, set[str]] = {}
+    for field in (mapping.get("fields") or {}).values():
+        for selector in field.get("selectors") or ():
+            if selector.get("format") != "grib2":
+                return None
+            name = names.get((selector.get("discipline"),
+                              selector.get("category"),
+                              selector.get("parameter")))
+            kind = selector.get("level_type")
+            if name is None:
+                return None
+            if kind == 100:
+                published = (field.get("published_levels") or {}).get("levels")
+                pressures = published or ladder
+                if not pressures:
+                    return None
+                levels = {f"{float(value) / 100.0:g} mb" for value in pressures}
+            elif kind == 1:
+                levels = {"surface"}
+            elif kind == 101:
+                levels = {"mean sea level"}
+            elif kind == 103:
+                levels = {f"{float(selector['level_value']):g} m above ground"}
+            elif kind == 106 and selector.get("second_level_type") == 106:
+                levels = {f"{float(selector['level_value']):g}-"
+                          f"{float(selector['second_level_value']):g} m below ground"}
+            else:
+                return None
+            wanted.setdefault(name, set()).update(levels)
+    return wanted
+
+
+#: Index names a record profile may also bind (DPT: the RRFS member's 2 m
+#: dewpoint; CIMIXR: RAP's cloud ice).  Kept apart from
+#: :data:`NCEP_IDX_NAMES` so no other source's record selection changes with it.
+PROFILE_IDX_NAMES = {**NCEP_IDX_NAMES, (0, 0, 6): "DPT", (0, 1, 82): "CIMIXR"}
+
+#: The second name an older index gives one of those records.  NCEP's cloud
+#: water is CLWMR in the 2021 RAP indexes and CLMR since.  Breakage it
+#: prevents: a 2021 RAP start asked the index for CLMR alone, found none and
+#: moved the whole 236 MB object for 100 MB of records.
+IDX_SECOND_NAMES = {"CLMR": "CLWMR"}
+
+
+def _idx_name_pattern(name: str) -> str:
+    """NAME as a full-match regex that also takes its second index name."""
+
+    import re
+
+    other = IDX_SECOND_NAMES.get(name)
+    return re.escape(name) + (f"|{re.escape(other)}" if other else "")
+
+
+def _mapping_record_levels(mapping: Mapping[str, object], fields=None,
+                           names: Mapping[tuple, str] = PROFILE_IDX_NAMES) -> dict[str, set[str]] | None:
+    """``{VAR: {LEVEL, ...}}`` one mapping binds for ``fields`` (every field when None), by ``.idx`` name."""
+
+    vertical = (mapping.get("coordinates") or {}).get("vertical") or {}
+    ladder = (vertical.get("levels") or ()
+              if vertical.get("kind") == "pressure" and vertical.get("units") == "Pa"
+              else ())
+    wanted: dict[str, set[str]] = {}
+    for field_name, field in (mapping.get("fields") or {}).items():
+        if fields is not None and field_name not in fields:
+            continue
+        for selector in field.get("selectors") or ():
+            if selector.get("format") != "grib2":
+                return None
+            name = names.get((selector.get("discipline"), selector.get("category"), selector.get("parameter")))
+            kind = selector.get("level_type")
+            if name is None:
+                return None
+            if kind == 100:
+                pressures = (field.get("published_levels") or {}).get("levels") or ladder
+                if not pressures:
+                    return None
+                levels = {f"{float(value) / 100.0:g} mb" for value in pressures}
+            elif kind == 1:
+                levels = {"surface"}
+            elif kind == 101:
+                levels = {"mean sea level"}
+            elif kind == 103:
+                levels = {f"{float(selector['level_value']):g} m above ground"}
+            elif kind == 106 and selector.get("second_level_type") == 106:
+                levels = {f"{float(selector['level_value']):g}-"
+                          f"{float(selector['second_level_value']):g} m below ground"}
+            else:
+                return None
+            wanted.setdefault(name, set()).update(levels)
+    return wanted
+
+
+def profile_role_record_levels(plan, profile: str) -> dict[str, dict[str, set[str]]] | None:
+    """``{file role: {VAR: {LEVEL}}}`` a packaged profile reads from each file of a route with further supplements.
+
+    A route whose prep declares ``extra_supplements`` (an RRFS member and its
+    deterministic companion) reads two sources through two mappings: each
+    primary file through the profile's own mapping, each further supplement
+    through the contributing mapping its composition binding pins, for that
+    binding's fields alone (its own, the companion levels it stacks and the
+    columns it lends).  None for every other route, which keeps the one-mapping
+    selection.  Breakage it prevents: ``--record-profile
+    rrfs-ens-member-companion-grib2-v1`` refused ("cannot be named by the NCEP
+    index"), and the one-mapping rule would have cut the companion's 45 levels
+    to the member's 14.
+    """
+
+    extra = tuple(plan.route.prep.get("extra_supplements") or ())
+    if not extra:
+        return None
+    from gpuwm.source_authorities import packaged_authorities, packaged_contributing_mappings
+
+    authorities = packaged_authorities(profile)
+    composition = json.loads(Path(authorities["composition"]).read_bytes())
+    contributors = packaged_contributing_mappings(profile)
+    by_data_role = {str(binding.get("data_role")): binding
+                    for binding in (composition.get("field_sources") or {}).values()}
+    supplement_role = {str(spec["from"]).split(":", 1)[1]: str(spec["role"])
+                       for spec in extra if str(spec.get("from", "")).startswith("role:")}
+    primary = json.loads(Path(authorities["mapping"]).read_bytes())
+    chosen: dict[str, dict[str, set[str]]] = {}
+    for row in plan.route.files:
+        data_role = supplement_role.get(row.role)
+        if data_role is None:
+            pairs = _mapping_record_levels(primary)
+        else:
+            binding = by_data_role.get(data_role)
+            if binding is None or binding.get("mapping_role") not in contributors:
+                raise ValueError(
+                    f"--record-profile {profile}: its composition binds no contributing source to the route's "
+                    f"{data_role} files ({row.role}); choose the profile written for this route")
+            companion = binding.get("companion") or {}
+            fields = set(binding.get("fields") or ()) | set(companion.get("fields") or ()) \
+                | set(companion.get("lent_columns") or ())
+            pairs = _mapping_record_levels(
+                json.loads(Path(contributors[binding["mapping_role"]]).read_bytes()), fields)
+        if not pairs:
+            raise ValueError(f"--record-profile {profile}: the records of file role {row.role} cannot be named "
+                             "by the NCEP index")
+        chosen[row.role] = pairs
+    return chosen
+
+
+def record_profile_plan(plan, profile: str):
+    """PLAN with each table object's ``.idx`` selection replaced by the records PROFILE binds.
+
+    What ``gpuwm fetch --record-profile`` fetches; a separate RRFS start
+    fetches its state profile this way (gpuwm.initial_source.initial_state_profile)
+    while the boundary fetch keeps the route row's own selection.
+    """
+
+    import re
+    from dataclasses import replace
+
+    role_pairs = profile_role_record_levels(plan, profile)
+    pairs = (mapped_record_levels(plan.source_id, profile=profile, names=PROFILE_IDX_NAMES)
+             if role_pairs is None else None)
+    if role_pairs is None and not pairs:
+        raise ValueError("the requested --record-profile cannot be named by the NCEP index")
+
+    def selected_object(obj):
+        if not obj.record_index or obj.record_index.get("format") != "ncep-idx":
+            raise ValueError("--record-profile requires a table object's NCEP record index")
+        wanted = pairs if role_pairs is None else role_pairs[obj.role]
+        # The file row declares its vertical domain (pressure, surface,
+        # height or soil). Keep mapped selectors in that domain only:
+        # the pressure half of a pair cannot carry the surface clauses.
+        domains = [clause[1] for clause in obj.record_index["select"]]
+        selected = [[_idx_name_pattern(var), "|".join(re.escape(v) for v in sorted(levels)
+                     if any(re.fullmatch(pattern, v) for pattern in domains))]
+                    for var, levels in sorted(wanted.items())]
+        selected = [clause for clause in selected if clause[1]]
+        selection = {"format": "ncep-idx", "select": selected,
+                     "why": f"packaged profile {profile}, file role {obj.role}"}
+        return replace(obj, record_index=selection)
+
+    return replace(plan, record_profile=profile, objects=tuple(
+        selected_object(obj) for obj in plan.objects))
+
+
+def gfs_record_selection(source: str,
+                         levels_hpa: tuple[float, ...]) -> dict | None:
+    """The records a preparation reads, as an ``.idx`` record declaration.
+
+    The first ``[VAR, LEVEL]`` pair of full-match alternations is exactly
+    the grib-filter's variable-by-level cross product: a record is kept
+    when its variable is one the filter asks for AND its level is one the
+    filter asks for.  Both alternations come from the declaration the
+    crop request and its record bar already read
+    (:func:`gpuwm.fetch_bars.nomads_selector_pairs` over
+    :mod:`tools.download_gfs_native_subset`), so the two transports take
+    the same records.  A source that prepares through a packaged mapping
+    (GDAS) also keeps every record its mapping binds, one pair per
+    variable: GDAS's mapping reads the five hydrometeor mixing ratios,
+    and a GDAS start without them is refused at prepare ("lacks required
+    fields ['cloud_ice_mixing_ratio', ...]", 2026-10-29).  The
+    grib-filter asks for the same variables
+    (:func:`tools.download_gfs_native_subset.nomads_variables` reads the
+    same mapping), so the crop and the archive's records agree.  None
+    when the mapping binds a record this table cannot name in an index.
+    """
+
+    import re
+
+    from gpuwm.record_index import validate_declaration
+    from tools import download_gfs_native_subset as transport
+
+    pairs = fetch_bars.nomads_selector_pairs(
+        transport.nomads_variables(source), transport.NOMADS_LEVELS,
+        tuple(levels_hpa))
+    mapped = mapped_record_levels(source)
+    if mapped is None:
+        return None
+    variables = sorted({variable for variable, _level in pairs})
+    levels = sorted({level for _variable, level in pairs})
+    select = [["|".join(re.escape(name) for name in variables),
+               "|".join(re.escape(level) for level in levels)]]
+    select += [[re.escape(name), "|".join(re.escape(level)
+                                          for level in sorted(wanted))]
+               for name, wanted in sorted(mapped.items())]
+    return validate_declaration({
+        "format": "ncep-idx",
+        "select": select,
+        "why": (f"the {source} grib-filter selection (every requested "
+                "variable on every requested level, "
+                f"{len(levels_hpa)} isobaric levels)"
+                + (" and every record its packaged mapping binds"
+                   if mapped else "")
+                + ", by the .idx beside each pgrb2.0p25 object; the bytes "
+                "are copied unchanged"),
+    }, f"{source} records")
 
 # HRRR CONUS coverage is NOT a constant here.  It is derived from the
 # native Lambert grid definition -- the single source of truth in
@@ -748,7 +1042,8 @@ def fetch_front_door_sources() -> tuple[str, ...]:
     with the row, which is the whole point of the route table being data.
     """
 
-    return fetch_routes.all_fetchable_sources()
+    owners = {row.source_id for row in source_adapters.source_adapters() if row.acquisition_owner}
+    return tuple(sorted(set(fetch_routes.all_fetchable_sources()) | owners))
 
 
 def native_cf_fetch_contract(source: str) -> str | None:
@@ -772,6 +1067,10 @@ def fetch_accepts_area(source: str) -> bool:
     """
 
     from gpuwm.cf_archive_fetch import sources
+    adapter = source_adapters.get_source_adapter(source)
+    if adapter.acquisition_owner:
+        from importlib import import_module
+        return bool(getattr(import_module(adapter.acquisition_owner), "FETCH_ACCEPTS_AREA", False))
     return fetch_routes.canonical_source(source) in (
         fetch_routes.LEGACY_ROUTE_SOURCES + sources())
 
@@ -1325,6 +1624,33 @@ def objects_published(urls, probe=_head_ok, *, workers: int | None = None) -> bo
     return _rung_answer(urls, probe, workers=workers)[0] is True
 
 
+#: The publication probes' worker threads, kept once their pool is shut
+#: down without waiting (an early answer leaves HEADs in flight) and joined
+#: once they have finished: by the next rung, or by concurrent.futures at
+#: exit.  Dropped instead, a worker's last reference could go on another
+#: thread as it exits (a free-threaded CPython releases objects on whichever
+#: thread merges their counts); CPython then detaches it there, and glibc
+#: before 2.40 (BZ #19951; the live image has 2.39) can read freed memory in
+#: that pthread_detach.  Measured on the 6 Dec 2026 request on free-threaded
+#: 3.14.7: 3 of a run's 156 probe workers were detached by another thread.
+_PROBE_THREADS: list[threading.Thread] = []
+_PROBE_THREADS_LOCK = threading.Lock()
+
+
+def _keep_probe_threads(threads) -> None:
+    """Keep ``threads`` until they are joined; join every kept one that has finished."""
+
+    with _PROBE_THREADS_LOCK:
+        _PROBE_THREADS.extend(threads)
+        running = []
+        for thread in _PROBE_THREADS:
+            if thread.is_alive():
+                running.append(thread)
+            else:
+                thread.join()
+        _PROBE_THREADS[:] = running
+
+
 def _rung_answer(urls, probe, *, workers: int | None = None
                  ) -> tuple[bool | None, str | None]:
     """One rung's answer for ``urls``, and the URL that decided it.
@@ -1391,6 +1717,7 @@ def _rung_answer(urls, probe, *, workers: int | None = None
         return True, None
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+        _keep_probe_threads(tuple(pool._threads))
 
 
 def _probe_object_ladders(ladder, *, keys, source: str,
@@ -1490,9 +1817,40 @@ def _hrrr_transport_base(transport: str) -> str:
         f"unknown HRRR transport {transport!r}; expected 'nomads' or 's3'")
 
 
+#: The HRRR file each rw_fetch product name stands for.
+HRRR_PRODUCT_FILES = {"nat": "wrfnat", "prs": "wrfprs", "sfc": "wrfsfc"}
+
+
+def hrrr_lead_products() -> tuple[str, ...]:
+    """Every HRRR file one lead's fetch reads, so all its probe must ask.
+
+    ``wrfnat`` (atmosphere) and ``wrfprs`` (soil), plus the file of each
+    runtime surface field the hrrr adapter declares (VEGFRA is cut from
+    ``wrfsfc``).  The breakage this prevents: NOAA posts a lead's
+    ``wrfsfc`` up to ~10 min after its ``wrfnat``/``wrfprs`` (07Z f07 on
+    2026-10-20: wrfprs 08:03:26, wrfsfc 08:13:00), so a probe of the pair
+    alone called the lead posted and the VEGFRA transfer was refused with
+    "the GRIB object is not present at this source", failing the run.
+    """
+
+    from gpuwm.source_adapters import get_source_adapter
+
+    extra = tuple(HRRR_PRODUCT_FILES[row[1]] for row in
+                  get_source_adapter("hrrr").runtime_surface_fields)
+    return tuple(dict.fromkeys(("wrfnat", "wrfprs", *extra)))
+
+
+def hrrr_lead_urls(cycle: datetime, hour: int,
+                   transport: str = "s3") -> tuple[str, ...]:
+    """The URLs of :func:`hrrr_lead_products` for one lead on one host."""
+
+    return tuple(hrrr_object_url(cycle, hour, product, transport=transport)
+                 for product in hrrr_lead_products())
+
+
 def hrrr_object_url(cycle: datetime, hour: int, product: str,
                     transport: str = "s3") -> str:
-    if product not in ("wrfnat", "wrfprs"):
+    if product not in HRRR_PRODUCT_FILES.values():
         raise ValueError(f"unknown HRRR product {product!r}")
     return (f"{_hrrr_transport_base(transport)}/hrrr.{cycle:%Y%m%d}/conus/"
             f"hrrr.t{cycle:%H}z.{product}f{hour:02d}.grib2")
@@ -1552,7 +1910,8 @@ def cycle_is_probeable(source: str) -> bool:
 
 def _route_probe_urls(source: str, cycle: datetime, last_hour: int,
                       transport: str | None, *, cadence: int | None = None,
-                      start_hour: int = 0, member: str | None = None) -> tuple[str, ...]:
+                      start_hour: int = 0, source_parameters: str | None = None,
+                         member: str | None = None) -> tuple[str, ...]:
     """The selected member's final objects on ONE endpoint.
 
     The caller walks endpoints. Flattening all mirror URLs here would require
@@ -1560,9 +1919,15 @@ def _route_probe_urls(source: str, cycle: datetime, last_hour: int,
     """
     plan = fetch_routes.resolve_request(
         source, cycle=cycle, hours=last_hour - start_hour, host=transport,
-        cadence=cadence, start_hour=start_hour, member=member)
+        cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
     final = plan.leads[-1]
     urls = tuple(obj.url for obj in plan.objects if obj.lead == final or obj.lead is None)
+    if not urls:
+        # A final valid time read from an archive an earlier lead already
+        # planned (NARR: one tar per day) is proven by that archive.
+        shared = {part.relpath for step in plan.compose if step.lead == final
+                  for part in step.parts if part.member is not None}
+        urls = tuple(obj.url for obj in plan.objects if obj.relpath in shared)
     if not urls:
         raise ValueError(f"{source}: no publication objects declared for f{final:03d}")
     return urls
@@ -1571,7 +1936,8 @@ def _route_probe_urls(source: str, cycle: datetime, last_hour: int,
 def cycle_probe_urls(source: str, cycle: datetime, last_hour: int,
                      transport: str | None = None, *,
                      cadence: int | None = None, start_hour: int = 0,
-                     member: str | None = None) -> tuple[str, ...]:
+                     source_parameters: str | None = None,
+                         member: str | None = None) -> tuple[str, ...]:
     """The objects whose existence proves one cycle covers ``last_hour``.
 
     ``transport`` names the endpoint to ask.  It defaults to the head of
@@ -1598,13 +1964,10 @@ def cycle_probe_urls(source: str, cycle: datetime, last_hour: int,
         if transport is None:
             transport = fetch_endpoints.serving_ladder(
                 source, cycle=cycle)[0].name
-        return (hrrr_object_url(cycle, last_hour, "wrfnat",
-                                transport=transport),
-                hrrr_object_url(cycle, last_hour, "wrfprs",
-                                transport=transport))
+        return hrrr_lead_urls(cycle, last_hour, transport=transport)
     if cycle_is_probeable(source):
         return _route_probe_urls(source, cycle, last_hour, transport,
-                                 cadence=cadence, start_hour=start_hour, member=member)
+                                 cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
     raise ValueError(layered(
         f"{source!r} publishes no object a completeness probe can ask "
         "for, so this cycle's publication cannot be settled by probing.",
@@ -1619,7 +1982,8 @@ def cycle_probe_urls(source: str, cycle: datetime, last_hour: int,
 def probe_cycle_window(source: str, cycle: datetime, leads, *,
                        now: datetime | None = None, probe=None,
                        transport: str | None = None, cadence: int | None = None,
-                       member: str | None = None) -> dict:
+                       source_parameters: str | None = None,
+                         member: str | None = None) -> dict:
     """Check the exact requested lead set through the declared URL owners.
 
     One endpoint must contain the complete requested set. The final lead is
@@ -1642,12 +2006,25 @@ def probe_cycle_window(source: str, cycle: datetime, leads, *,
     probe = _head_answer if probe is None else probe
     checks = []
     unheard = False
+    addressed = False
+    unaddressable = None
     for endpoint in fetch_endpoints.serving_ladder(source, cycle=cycle, now=now, pinned=transport):
         seen = set()
         complete = True
         for lead in (values[-1], *values[:-1]):
-            urls = cycle_probe_urls(source, cycle, lead, transport=endpoint.name,
-                                    cadence=cadence, start_hour=values[0], member=member)
+            try:
+                urls = cycle_probe_urls(source, cycle, lead, transport=endpoint.name,
+                                        cadence=cadence, start_hour=values[0], member=member, source_parameters=source_parameters)
+            except ValueError as error:
+                # A rung whose declared grammar cannot name this lead (an
+                # archive whose ladder is 3-hourly, asked for f001) cannot
+                # hold the set; the next rung is asked.  Raised out of the
+                # walk, it refused a cycle whose operational hosts were only
+                # not heard (the local-DA background review, GS-05).
+                unaddressable = error
+                complete = False
+                break
+            addressed = True
             for url in urls:
                 if url in seen:
                     continue
@@ -1663,6 +2040,9 @@ def probe_cycle_window(source: str, cycle: datetime, leads, *,
                 break
         if complete and seen:
             return dict(probeable=True, available=True, endpoint=endpoint.name, checks=checks)
+    if unaddressable is not None and not addressed:
+        # No rung could name the leads at all: the request, not a host.
+        raise unaddressable
     return dict(probeable=True, available=None if unheard else False, checks=checks)
 
 
@@ -1688,7 +2068,8 @@ def cycle_publication_check(source: str, cycle: datetime, last_hour: int, *,
                             probe=_head_answer,
                             transport: str | None = None,
                             cadence: int | None = None, start_hour: int = 0,
-                            member: str | None = None) -> PublicationCheck:
+                            source_parameters: str | None = None,
+                         member: str | None = None) -> PublicationCheck:
     """Whether a named cycle is published through ``last_hour``, as a :class:`PublicationCheck`.
 
     THE question a fetch asks before it moves a byte: does one endpoint
@@ -1709,7 +2090,10 @@ def cycle_publication_check(source: str, cycle: datetime, last_hour: int, *,
     """
     if not cycle_is_probeable(source):
         return PublicationCheck("unprobeable")  # A keyed job API has no public object to HEAD.
-    options = dict(cadence=cadence, start_hour=start_hour, member=member)
+    options = dict(cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
+    gap = fetch_endpoints.layout_refusal(source, cycle, now=now, pinned=transport)
+    if gap is not None:
+        return PublicationCheck("not-published", gap)
     ladder = fetch_endpoints.serving_ladder(source, cycle=cycle, now=now, pinned=transport)
     unheard: list[str] = []
     for endpoint in ladder:
@@ -1802,7 +2186,8 @@ def cycle_publication_refusal(source: str, cycle: datetime, last_hour: int, *,
                               probe=_head_answer,
                               transport: str | None = None,
                               cadence: int | None = None, start_hour: int = 0,
-                              member: str | None = None) -> str | None:
+                              source_parameters: str | None = None,
+                         member: str | None = None) -> str | None:
     """Why a named cycle cannot be fetched yet, or None when it can.
 
     :func:`cycle_publication_check`'s refusal: its sentence when the
@@ -1812,7 +2197,7 @@ def cycle_publication_refusal(source: str, cycle: datetime, last_hour: int, *,
     """
     check = cycle_publication_check(
         source, cycle, last_hour, now=now, probe=probe, transport=transport,
-        cadence=cadence, start_hour=start_hour, member=member)
+        cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
     return check.why if check.state == "not-published" else None
 
 
@@ -1858,7 +2243,8 @@ def require_published_cycle(source: str, cycle: datetime, last_hour: int, *,
                             probe=_head_answer, progress=print,
                             transport: str | None = None,
                             cadence: int | None = None, start_hour: int = 0,
-                            member: str | None = None) -> None:
+                            source_parameters: str | None = None,
+                         member: str | None = None) -> None:
     """Check a named cycle's requested member/end before moving payload bytes.
 
     One complete endpoint is sufficient. An explicitly pinned endpoint is the
@@ -1870,7 +2256,7 @@ def require_published_cycle(source: str, cycle: datetime, last_hour: int, *,
     """
     check = cycle_publication_check(
         source, cycle, last_hour, now=now, probe=probe, transport=transport,
-        cadence=cadence, start_hour=start_hour, member=member)
+        cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
     if check.state == "not-published":
         raise RuntimeError(check.why)
     if check.state == "unchecked":
@@ -1966,6 +2352,7 @@ def resolve_latest_cycle(source: str, last_hour: int, *,
                          now: datetime | None = None,
                          probe=_head_ok, transport: str | None = None,
                          cadence: int | None = None, start_hour: int = 0,
+                         source_parameters: str | None = None,
                          member: str | None = None,
                          provider: str | None = None,
                          as_posted: bool | None = None) -> datetime:
@@ -2020,7 +2407,7 @@ def resolve_latest_cycle(source: str, last_hour: int, *,
 
         return resolve_startable_cycle(
             source, start_hour=start_hour, hours=last_hour - start_hour,
-            cadence=cadence, member=member, transport=transport, now=now,
+            cadence=cadence, member=member, source_parameters=source_parameters, transport=transport, now=now,
             probe=probe)
     route = None
     if source in fetch_routes.route_ids():
@@ -2114,7 +2501,7 @@ def resolve_latest_cycle(source: str, last_hour: int, *,
         for cycle in candidates:
             urls = cycle_probe_urls(source, cycle, last_hour,
                                     transport=endpoint.name, cadence=cadence,
-                                    start_hour=start_hour, member=member)
+                                    start_hour=start_hour, member=member, source_parameters=source_parameters)
             if objects_published(urls, probe) and request_complete(cycle):
                 return cycle
     tried = " or ".join(endpoint.name for endpoint in ladder)
@@ -2130,7 +2517,8 @@ def resolve_latest_cycle(source: str, last_hour: int, *,
 def resolve_cycle_for_valid_start(source: str, valid_start: datetime, hours: int,
                                   cadence: int, *, now: datetime | None = None,
                                   probe=_head_ok, transport: str | None = None,
-                                  as_posted: bool = True) -> tuple[datetime, int]:
+                                  as_posted: bool = True,
+                                  source_parameters: str | None = None) -> tuple[datetime, int]:
     """Newest startable cycle preserving a fixed valid start and duration."""
 
     from gpuwm import source_readiness
@@ -2158,7 +2546,7 @@ def resolve_cycle_for_valid_start(source: str, valid_start: datetime, hours: int
             try:
                 window = source_readiness.resolve_window(
                     source, cycle, hours, cadence=cadence, start_hour=start,
-                    transport=transport, now=now)
+                    source_parameters=source_parameters, transport=transport, now=now)
             except ValueError:
                 cycle = grid.snap(cycle - timedelta(hours=1))
                 continue
@@ -2252,10 +2640,25 @@ def _posting_loop(source: str, cycle: datetime, args, *, leads,
         member=(plan.member if plan is not None
                 else getattr(args, "member", None)),
         transport=transport, plan=plan, hours=int(args.hours))
-    return fetch_as_posted.PostingLoop(
+    # A cycle no declared layout serves is refused before any wait
+    # (fetch_endpoints.layout_refusal names the breakage: door item 11).
+    gap = readiness.layout_refusal(window, now=None)
+    if gap is not None:
+        raise ValueError(gap)
+    loop = fetch_as_posted.PostingLoop(
         window, args.out,
         late_after_minutes=getattr(args, "late_after_minutes", None),
-        wait_timeout_minutes=getattr(args, "wait_timeout_minutes", None))
+        wait_timeout_minutes=getattr(args, "wait_timeout_minutes", None),
+        native_extras=_native_extras_argument(args) if source == "hrrr" else ())
+    # A cycle whose start is days ahead is refused before any wait, naming
+    # its date (readiness.MAX_START_WAIT names the breakage).
+    if not getattr(args, "wait_for_cycle", False):
+        ahead = readiness.future_start_refusal(
+            source, cycle, readiness.start_due(loop.needs),
+            now=fetch_as_posted.now_utc())
+        if ahead is not None:
+            raise ValueError(ahead)
+    return loop
 
 
 def readiness_for_fetch(args, *, no_probe: bool | None = None,
@@ -2278,6 +2681,7 @@ def readiness_for_fetch(args, *, no_probe: bool | None = None,
                  else pinned_host(getattr(args, "transport", None)))
     return readiness.readiness(
         source, args.cycle, args.hours, cadence=args.cadence,
+        source_parameters=getattr(args, "source_parameters", None),
         start_hour=args.forecast_start_hour,
         member=getattr(args, "member", None), transport=transport,
         provider=provider, as_posted=requested_as_posted(args),
@@ -2358,7 +2762,8 @@ def resolve_hrrr_transport(cycle: datetime, requested: str, *,
 
     Without ``required_leads`` this keeps the historical final-hour
     selection. Native as-posted transfers supply their complete prefix:
-    every wrfnat, wrfprs and index must be available on one endpoint,
+    every wrfnat, wrfprs, runtime surface file and index must be available
+    on one endpoint,
     because a later mirrored lead can arrive before an earlier soil pair.
     An endpoint that said one of them is missing (404 or 410) is never
     taken.  When none holds the whole prefix but one could not be heard
@@ -2413,7 +2818,7 @@ def resolve_hrrr_transport(cycle: datetime, requested: str, *,
                      "none is missing; its transfer's own checks decide")
             return unheard[0]
         raise _HrrrPrefixNotPosted(
-            f"every HRRR endpoint said a wrfnat, wrfprs or index of "
+            f"every HRRR endpoint said a {', '.join(hrrr_lead_products())} or index of "
             f"f{leads[0]:03d}..f{leads[-1]:03d} is missing; a final lead "
             "alone cannot authorize downloading a missing intermediate object")
     if requested == "s3":
@@ -2428,10 +2833,7 @@ def resolve_hrrr_transport(cycle: datetime, requested: str, *,
         now = datetime.now(timezone.utc).replace(tzinfo=None)
     age_hours = fetch_endpoints.cycle_age_hours(cycle, now)
     if requested == "nomads":
-        urls = (hrrr_object_url(cycle, last_hour, "wrfnat",
-                                transport="nomads"),
-                hrrr_object_url(cycle, last_hour, "wrfprs",
-                                transport="nomads"))
+        urls = hrrr_lead_urls(cycle, last_hour, transport="nomads")
         if all(probe(url) for url in urls):
             return "nomads"
         detail = (
@@ -2448,12 +2850,11 @@ def resolve_hrrr_transport(cycle: datetime, requested: str, *,
     ladder = fetch_endpoints.serving_ladder("hrrr", cycle=cycle, now=now)
 
     def window_urls(name: str) -> tuple[str, ...]:
-        return (hrrr_object_url(cycle, last_hour, "wrfnat", transport=name),
-                hrrr_object_url(cycle, last_hour, "wrfprs", transport=name))
+        return hrrr_lead_urls(cycle, last_hour, transport=name)
 
     # The throughput rung first: an hour the archive already mirrors has
-    # nothing left to gain from the slower host.  Both final-hour
-    # objects must answer, because a fetch needs the pair.
+    # nothing left to gain from the slower host.  Every final-hour
+    # object must answer, because a fetch needs them all.
     for endpoint in fetch_endpoints.transfer_probes(ladder):
         if all(probe(url) for url in window_urls(endpoint.name)):
             progress(
@@ -2528,13 +2929,13 @@ def _hrrr_pacing_advice(*, pinned: str | None, mode: str, cached: bool,
     said = []
 
     def advise(host: str | None) -> None:
-        if (said or pinned is not None or cached or mode != "full-file"
-                or host != "nomads"):
+        if (said or pinned is not None or cached
+                or mode not in ("full-file", "auto") or host != "nomads"):
             return
         said.append(host)
         say("fetch hrrr: the operational server paces whole-file "
             "transfers -- expect several times the wall clock of "
-            "the S3 archive for --mode full-file.  It is serving "
+            "the S3 archive.  It is serving "
             "this fetch because it is the only host that has "
             "this window yet; once the archive catches up, a "
             "re-run takes it from there without being asked.")
@@ -2594,6 +2995,13 @@ def _fetch_out(out, **options):
     file and stays.
     """
     global _FETCH_OUT_HOLDS
+    # A folder this account cannot write is refused before the lock and
+    # the download (fetch_guard.OutputFolderRefused names the breakage).
+    fetch_guard.refuse_unwritable_output(out)
+    # A second writer of this folder waits as long as the holder's bytes
+    # keep arriving and refuses only a holder that stalls for the budget
+    # (fetch_guard.DirectoryProgress names the breakage).
+    options.setdefault("holder_progress", fetch_guard.DirectoryProgress(out))
     with fetch_guard.hold("fetch-out", out, **options):
         with _STREAM_FACTS_LOCK:
             _FETCH_OUT_HOLDS += 1
@@ -2822,7 +3230,8 @@ def fetch_throughput(out: Path) -> dict | None:
 
     payload = _load_fetch_manifest(Path(out))
     if payload is None:
-        return None
+        from gpuwm.fetch_adoption import route_throughput
+        return route_throughput(Path(out))
     files = payload.get("files")
     if not isinstance(files, list):
         return None
@@ -2862,6 +3271,8 @@ def fetch_throughput(out: Path) -> dict | None:
         "seconds": round(seconds, 6) if timed else None,
         "files_timed": timed,
         "downloaded_files": downloaded,
+        "adopted_files": 0,
+        "reused_files": len(files) - downloaded,
         "downloaded_bytes": downloaded_bytes,
         "downloaded_seconds": (round(downloaded_seconds, 6)
                                if downloaded else None),
@@ -3052,6 +3463,15 @@ def cached_request_complete(out: Path, *, source: str, cycle: datetime,
                if isinstance(entry, dict)
                and entry.get("forecast_hour") in wanted]
     if {entry.get("forecast_hour") for entry in payload} != wanted:
+        return False
+    if source == "hrrr" and _hrrr_receipt_has_old_subsets(prior, payload):
+        # Every file is here, but a subset predates the optional surface
+        # records, so the fetch takes it again; it goes the way a fresh
+        # one does.
+        if progress is not None:
+            progress(f"fetch {source}: {out} holds .idx subsets fetched "
+                     "before subsets took PBLH/LCDC/MCDC/HCDC; the fetch "
+                     "takes them again")
         return False
     vouched: list[tuple[Path, str]] = []
     for entry in payload:
@@ -3381,6 +3801,44 @@ def _manifest_payload(*, source: str, cycle: datetime,
 # GFS
 # ---------------------------------------------------------------------------
 
+def _gfs_file_levels(path: Path, source: str) -> tuple[tuple[float, ...], dict]:
+    """Read the archived object's complete pressure levels without decoding fields.
+
+    An unavailable live index cannot establish an old archive's upper ladder.
+    In particular, a 2020 object carries temperature at 40 hPa but no humidity
+    or wind there. The modern fallback table used to declare that partial level.
+    """
+    import csv
+    import io
+    import subprocess
+    from gpuwm.bridges import find_bridge, bridge_remedy
+
+    executable = find_bridge("grib2_inventory")
+    if executable is None:
+        raise RuntimeError(bridge_remedy("grib2_inventory"))
+    started = time.perf_counter()
+    result = subprocess.run([str(executable), str(path)], capture_output=True,
+                            text=True, check=True)
+    # GRIB2 discipline/category/parameter codes, not display-name aliases.
+    required = {(0, 3, 5), (0, 0, 0), (0, 1, 0 if source == "gdas" else 1),
+                (0, 2, 2), (0, 2, 3)}
+    fields = {key: set() for key in required}
+    rows = csv.DictReader(io.StringIO("\n".join(
+        line for line in result.stdout.splitlines() if not line.startswith("#"))), delimiter="\t")
+    for row in rows:
+        key = tuple(int(row[name]) for name in ("discipline", "category", "parameter"))
+        if key in fields and int(row["level_type"]) == 100:
+            level = float(row["level_value"]) / 100
+            if math.isfinite(level) and level > 0:
+                fields[key].add(level)
+    levels = tuple(sorted(set.intersection(*fields.values())))
+    if not levels:
+        raise ValueError(f"{path}: no complete {source} pressure level in native inventory")
+    return levels, dict(method="native-file-inventory", file=path.name,
+        inventory_sha256=hashlib.sha256(result.stdout.encode()).hexdigest(),
+        wall_seconds=round(time.perf_counter() - started, 6))
+
+
 def gfs_live_index(cycle: datetime, *, progress=print, opener=None,
                    source: str = "gfs") -> str | None:
     """The live ``.idx`` behind one GFS/GDAS cycle, or None.
@@ -3398,7 +3856,12 @@ def gfs_live_index(cycle: datetime, *, progress=print, opener=None,
     whose own record count is checked anyway.
     """
 
-    url = f"{gfs_object_url(cycle, 0, source)}.idx"
+    try:
+        url = f"{gfs_object_url(cycle, 0, source)}.idx"
+    except ValueError as error:
+        progress(f"fetch {source}: no index layout for this cycle ({error}); "
+                 "the declared pressure ladder stands in; Rust validates the fields")
+        return None
     request = Request(url, headers={"User-Agent": _USER_AGENT})
     try:
         with (opener or paced_urlopen)(request, timeout=120) as response:
@@ -3436,6 +3899,59 @@ def gfs_available_levels(cycle: datetime, *, progress=print, opener=None,
                  f"{', '.join(transport.PRESSURE_FIELDS)}; the certified "
                  "ladder stands in")
     return transport.CERTIFIED_AVAILABLE_LEVELS_HPA
+
+
+#: The GRIB2 (discipline, category, number) of each 3-D field the selection
+#: takes on every isobaric level (``PRESSURE_FIELDS``; GDAS carries SPFH
+#: where GFS carries RH).
+_GFS_PRESSURE_PARAMETERS = {
+    "HGT": (0, 3, 5), "TMP": (0, 0, 0), "RH": (0, 1, 1), "SPFH": (0, 1, 0),
+    "UGRD": (0, 2, 2), "VGRD": (0, 2, 3),
+}
+
+
+def gfs_object_levels(path: Path, *, source: str = "gfs") -> tuple[float, ...]:
+    """The isobaric levels (hPa) one downloaded GFS/GDAS object carries for
+    every 3-D field, read from the object by the engine's Rust GRIB2
+    inventory; ``()`` when the inventory cannot be run or names none.
+
+    The object is the authority when its live ``.idx`` cannot be read: an
+    archive copy with no index (NCAR GDEX d084001) of a cycle from before
+    the 2021-03-22 12Z GFS v16 implementation carries 1-70 hPa as 1, 2, 3,
+    5, 7, 10, 20, 30, 50, 70, not v16's 15 and 40 hPa, so the certified
+    v16 ladder declared levels the file does not hold and the bridge
+    refused it ("missing required GFS field RH at 4000 Pa").
+    """
+
+    from gpuwm.bridges import find_bridge
+    from gpuwm.mapped_source import _grib2_inventory
+    from tools import download_gfs_native_subset as transport
+
+    executable = find_bridge("grib2_inventory")
+    if executable is None:
+        return ()
+    try:
+        rows = _grib2_inventory(Path(path), executable)
+    except (ValueError, RuntimeError, OSError):
+        return ()
+    names = tuple("SPFH" if source == "gdas" and name == "RH" else name
+                  for name in transport.PRESSURE_FIELDS)
+    per_field: dict[str, set[float]] = {name: set() for name in names}
+    for row in rows:
+        try:
+            if int(row["level_type"]) != 100:
+                continue
+            key = (int(row["discipline"]), int(row["category"]),
+                   int(row["parameter"]))
+            level = float(format(float(row["level_value"]) / 100.0, "g"))
+        except (KeyError, ValueError):
+            continue
+        for name in names:
+            if _GFS_PRESSURE_PARAMETERS[name] == key:
+                per_field[name].add(level)
+    if not all(per_field.values()):
+        return ()
+    return tuple(sorted(set.intersection(*per_field.values())))
 
 
 def gfs_derived_record_bar(cycle: datetime, *, progress=print,
@@ -3516,7 +4032,8 @@ def _ladder_flags(top_pressure_pa, all_levels) -> list[str]:
 
 
 def _existing_crop_refusal(name: str, observed: int, expected: int,
-                           levels: tuple[float, ...]) -> str:
+                           levels: tuple[float, ...],
+                           source: str = "gfs") -> str:
     """Why a crop already in the folder cannot serve this request.
 
     A file whose record count is exactly another ladder's was fetched
@@ -3530,9 +4047,10 @@ def _existing_crop_refusal(name: str, observed: int, expected: int,
 
     words = (f"existing {name} carries {observed} GRIB2 messages, "
              f"expected {expected}")
-    held = next((count for count in range(
-        1, len(transport.CERTIFIED_AVAILABLE_LEVELS_HPA) + 1)
-        if transport.record_count_for_levels(count) == observed), None)
+    ladder = transport.CERTIFIED_AVAILABLE_LEVELS_HPA
+    held = next((count for count in range(1, len(ladder) + 1)
+                 if container_record_count(source, ladder[-count:]) == observed),
+                None)
     if held is None or held == len(levels):
         return words + "; move it aside and re-fetch"
     return (words + f": this request takes {len(levels)} isobaric levels "
@@ -3541,32 +4059,58 @@ def _existing_crop_refusal(name: str, observed: int, expected: int,
             "or move it aside and re-fetch")
 
 
+def container_record_count(source: str, levels: tuple[float, ...]) -> int:
+    """Records one grib-filter crop of ``source`` carries on ``levels``.
+
+    The certified record bar the fetch holds every file to.  The declared
+    selection gives five records per isobaric level plus its single-level
+    records (``record_count_for_levels``).  A variable the crop asks for
+    because the source's packaged mapping binds it adds one record per
+    level the mapping says the publisher writes it on that the request
+    asks for: GDAS's five hydrometeors are written on 22 levels
+    (``published_levels``: 50..1000 hPa, no 70 hPa), 110 records on its
+    whole 41-level ladder, 334 in all.
+    """
+
+    from tools import download_gfs_native_subset as transport
+
+    declared = {name for name, _level in fetch_bars.nomads_selector_pairs(
+        transport.declared_variables(source), ("lev_surface",), ())}
+    mapped = {name: published for name, published
+              in (mapped_record_levels(source) or {}).items()
+              if name not in declared}
+    asked = fetch_bars.nomads_selector_pairs(
+        tuple(fetch_bars.filter_variable(name) for name in mapped),
+        transport.NOMADS_LEVELS, tuple(levels))
+    return transport.record_count_for_levels(len(levels)) + sum(
+        (name, level) in asked
+        for name, published in mapped.items() for level in published)
+
+
 def container_subset_record_count(source: str, *,
                                   top_pressure_pa: float | None = None,
                                   all_levels: bool = False) -> int:
     """Records one grib-filter file of ``source`` carries for this request.
 
-    Five per isobaric level of :func:`container_subset_levels` plus the
-    single-level records, which is the certified record bar the fetch
-    holds every file to.  Read against the captured inventory, so it
-    answers before any index is read (the download price asks it).
+    :func:`container_record_count` on the ladder of
+    :func:`container_subset_levels`.  Read against the captured
+    inventory, so it answers before any index is read (the download
+    price asks it).
     """
 
-    from tools import download_gfs_native_subset as transport
-
-    return transport.record_count_for_levels(len(container_subset_levels(
-        source, top_pressure_pa=top_pressure_pa, all_levels=all_levels)))
+    return container_record_count(source, container_subset_levels(
+        source, top_pressure_pa=top_pressure_pa, all_levels=all_levels))
 
 
 def fetch_gfs(*, cycle: datetime, hours: tuple[int, ...], area: Area,
               out: Path, progress=print, force: bool = False,
-              accept_inventory_change: bool = False,
+              accept_inventory_change: bool = True,
               derived_bar=gfs_derived_record_bar,
               source: str = "gfs",
               top_pressure_pa: float | None = None,
               all_levels: bool = False,
               file_workers: int | None = None,
-              available_levels=gfs_available_levels) -> Path:
+              available_levels=gfs_available_levels, settled=None) -> Path:
     """Download the exact GFS pgrb2.0p25 subset series into ``out``.
 
     Single writer per ``--out``: the whole flow -- reading the prior
@@ -3595,18 +4139,19 @@ def fetch_gfs(*, cycle: datetime, hours: tuple[int, ...], area: Area,
             derived_bar=derived_bar, source=source,
             top_pressure_pa=top_pressure_pa, all_levels=all_levels,
             file_workers=file_workers,
-            available_levels=available_levels)
+            available_levels=available_levels, settled=settled)
 
 
 def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
                       out: Path, progress=print, force: bool = False,
-                      accept_inventory_change: bool = False,
+                      accept_inventory_change: bool = True,
                       derived_bar=gfs_derived_record_bar,
                       source: str = "gfs",
                       top_pressure_pa: float | None = None,
                       all_levels: bool = False,
                       file_workers: int | None = None,
-                      available_levels=gfs_available_levels) -> Path:
+                      available_levels=gfs_available_levels,
+                      settled=None) -> Path:
     """The GFS transfer, with the output-root lock already held.
 
     Reuses the certified NOMADS query builder and downloader in
@@ -3650,6 +4195,26 @@ def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
         # files would otherwise pass every per-file bar here.
         require_matching_request(out, source=source, cycle=cycle, area=area,
                                  mode="nomads-cgi-subset")
+    if source == "gdas" and not force and any(out.glob("gdas.*.subset.grib2")):
+        # Before the receipt answers the record bar: a folder cut to
+        # another variable selection is refused for that, not as an
+        # upstream inventory change.
+        previous_path = out / FETCH_MANIFEST_NAME
+        previous = json.loads(previous_path.read_text(encoding="utf-8")) if previous_path.is_file() else {}
+        wanted = list(transport.nomads_variables(source))
+        recorded = previous.get("requested_variables")
+        if recorded != wanted:
+            missing = [name.removeprefix("var_") for name in wanted
+                       if name not in (recorded or ())]
+            raise ValueError(
+                f"{out}: these GDAS crops were fetched "
+                + (f"without {', '.join(missing)}"
+                   if recorded is not None and missing
+                   else "with another variable selection")
+                + ", and the packaged GDAS mapping reads every variable "
+                "this request asks for.  Fetch into a new folder, or pass "
+                "--force-refetch to move the old files aside and fetch "
+                "them again.")
     out.mkdir(parents=True, exist_ok=True)
     # A folder that already holds this whole request answers both index
     # questions from the receipt its files were admitted under.
@@ -3698,19 +4263,21 @@ def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
     bar = resolve_bar("gfs", derived,
                       accept_inventory_change=accept_inventory_change,
                       progress=progress,
-                      certified=transport.record_count_for_levels(
-                          len(levels)))
+                      certified=container_record_count(source, levels))
     if force:
         # Receipts first, then every other existing file: an interrupted
         # force must never leave a manifest behind that still claims a
         # payload it has already replaced.
         _force_quarantine_output(out, progress, source)
-    if source == "gdas" and not force and any(out.glob("gdas.*.subset.grib2")):
-        previous_path = out / FETCH_MANIFEST_NAME
-        previous = json.loads(previous_path.read_text(encoding="utf-8")) if previous_path.is_file() else {}
-        if previous.get("requested_variables") != list(transport.nomads_variables(source)):
-            raise ValueError("This GDAS cache predates the native specific-humidity selection. Use a new output directory or --force-refetch to preserve it and acquire the required fields.")
     prior_digests = _prior_manifest_digests(out)
+    if settled is not None:
+        # Crops a run found to match beside this folder: linked here, and
+        # held below to the sha256 the receipt they came with recorded.
+        for hour in hours:
+            name = f"{prefix}.t{cycle:%H}z.pgrb2.0p25.f{hour:03d}.subset.grib2"
+            entry = settled.place(name)
+            if entry is not None and entry.get("sha256"):
+                prior_digests.setdefault(name, entry["sha256"])
     box = area.as_nomads()
     longitude_amplification = area.nomads_longitude_amplification
     longitude_note = None
@@ -3734,6 +4301,11 @@ def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
     pool_summary: dict = {}
 
     def publish_manifest() -> Path:
+        # Another preparation may already be reading this completed series.
+        # A cached recheck must not replace it with its first verified hour.
+        # Fresh/interrupted downloads still publish each resumable prefix.
+        if receipt is not None and len(files) < len(hours):
+            return out / FETCH_MANIFEST_NAME
         # Relative names: gfs_grib2_bridge resolves them against the
         # TSV's own directory, so the fetched directory stays relocatable.
         series = out / f"{prefix}-series.tsv"
@@ -3840,7 +4412,7 @@ def _fetch_gfs_locked(*, cycle: datetime, hours: tuple[int, ...], area: Area,
             observed = count_grib2_messages(path)
             if observed != bar.expected:
                 raise ValueError(_existing_crop_refusal(
-                    name, observed, bar.expected, levels))
+                    name, observed, bar.expected, levels, source))
             digest = existing_file_digest(path)
             recorded = prior_digests.get(name)
             if recorded is not None and digest != recorded:
@@ -3967,6 +4539,19 @@ def _gfs_index_record_count(index_url: str, *, progress, label: str
     index cannot vouch for an object.
     """
 
+    return _gfs_index_census(index_url, progress=progress, label=label)[0]
+
+
+def _gfs_index_census(index_url: str, *, progress, label: str,
+                      selection: dict | None = None
+                      ) -> tuple[int | None, int | None]:
+    """``(messages in the whole object, messages the selection keeps)``.
+
+    Read from one copy of the live ``.idx``, so the two counts describe
+    the same object.  The second is ``None`` without a ``selection``;
+    both are ``None`` when the index cannot be read.
+    """
+
     request = Request(index_url, headers={"User-Agent": _USER_AGENT})
     try:
         with paced_urlopen(request, timeout=120) as response:
@@ -3975,9 +4560,18 @@ def _gfs_index_record_count(index_url: str, *, progress, label: str
         progress(f"fetch {label}: could not read {index_url} ({error}); "
                  "the GRIB2 envelope walk and the fail-closed bridge "
                  "remain the completeness gates")
-        return None
+        return None, None
     count = sum(1 for line in text.splitlines() if line.strip())
-    return count or None
+    if not count:
+        return None, None
+    if selection is None:
+        return count, None
+    from gpuwm.record_index import count_ncep
+
+    try:
+        return count, count_ncep(text.encode("utf-8"), selection["select"])
+    except ValueError:
+        return count, None
 
 
 def _rw_fetch_gfs_fullfile(*, binary: Path, cycle: datetime, hour: int,
@@ -3998,10 +4592,11 @@ def _rw_fetch_gfs_fullfile(*, binary: Path, cycle: datetime, hour: int,
 
     from gpuwm import rustwx_fetch
 
+    endpoint = fetch_endpoints.endpoint_named(source, transport)
     record = rustwx_fetch.run_fetch(
         binary, model=source, date=f"{cycle:%Y%m%d}", cycle=cycle.hour,
-        hours=(hour,), product=RW_FETCH_GFS_PRODUCT,
-        source=RW_FETCH_SOURCES[transport],
+        hours=(hour,), product=endpoint.product,
+        source=endpoint.rust_source,
         mode="full-file", out=out, cache_dir=cache_dir, streams=streams,
         on_progress=None if byte_relay is None else byte_relay())
     if len(record["files"]) != 1:
@@ -4009,12 +4604,25 @@ def _rw_fetch_gfs_fullfile(*, binary: Path, cycle: datetime, hour: int,
             f"rw_fetch returned {len(record['files'])} files for one "
             "forecast hour")
     entry = record["files"][0]
-    _remember_stream_facts(out / entry["name"], entry)
+    canonical = f"{GFS_CONTAINER_PREFIX[source]}.t{cycle:%H}z.pgrb2.0p25.f{hour:03d}"
+    if entry["name"] != canonical:
+        _rename_stream_payload(out / entry["name"], out / canonical, entry)
+        entry = {**entry, "name": canonical, "path": str(out / canonical),
+                 "publication": _publication(_stat_identity(out / canonical))}
+    else:
+        _remember_stream_facts(out / entry["name"], entry)
     progress(f"fetch {source} f{hour:03d}: {entry['name']} "
              f"{entry['bytes']:,} B in {entry['wall_seconds']:.1f} s "
              f"({entry['source']}, {entry['mode']} -- "
              f"{entry['mode_reason']})")
     return entry
+
+
+#: What a selected-record file's receipt entry carries beside the common
+#: fields: the index it was selected by and the object it was cut from.
+_RECORD_FILE_KEYS = ("selected_records", "index_url", "index_sha256",
+                     "index_format", "object_bytes", "object_etag",
+                     "requests")
 
 
 def fetch_gfs_fullfile(*, cycle: datetime, hours: tuple[int, ...],
@@ -4027,8 +4635,9 @@ def fetch_gfs_fullfile(*, cycle: datetime, hours: tuple[int, ...],
                        all_levels: bool = False,
                        file_workers: int | None = None,
                        transport: str | None = None,
-                       available_levels=gfs_available_levels) -> Path:
-    """Download whole ``pgrb2.0p25`` objects along the endpoint ladder.
+                       available_levels=gfs_available_levels,
+                       records: bool = False, settled=None) -> Path:
+    """Download ``pgrb2.0p25`` objects along the endpoint ladder.
 
     The full-file transport for the GFS container sources, holding the
     same output-root lock discipline as :func:`fetch_gfs`.  The raw
@@ -4040,6 +4649,13 @@ def fetch_gfs_fullfile(*, cycle: datetime, hours: tuple[int, ...],
     request property: the manifest records it and the front door
     declares it to the bridge, so a whole-globe object never drags the
     mesosphere into a tornado-scale decode.
+
+    ``records`` (``--mode idx-subset``, :data:`GFS_RECORDS_MODE`) takes
+    only the records the grib-filter crop asks for from each object, by
+    the byte ranges its ``.idx`` lists (:func:`gfs_record_selection`),
+    instead of the whole object.  The records are copied unchanged, so
+    the decode reads the same bytes either way.  An object whose host
+    keeps no index is moved whole, and the log says so.
     """
 
     transport = fetch_endpoints.policy_transport(source, transport)
@@ -4054,7 +4670,8 @@ def fetch_gfs_fullfile(*, cycle: datetime, hours: tuple[int, ...],
             # ``auto`` is the unpinned default written out, here as on
             # every check that asks a host before the transfer.
             pinned_host=pinned_host(transport),
-            available_levels=available_levels)
+            available_levels=available_levels, records=records,
+            settled=settled)
 
 
 def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
@@ -4067,9 +4684,10 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                                all_levels: bool,
                                file_workers: int | None = None,
                                pinned_host: str | None = None,
-                               available_levels=gfs_available_levels
+                               available_levels=gfs_available_levels,
+                               records: bool = False, settled=None
                                ) -> Path:
-    """The whole-object transfer, with the output-root lock held.
+    """The whole-object (or selected-record) transfer, lock held.
 
     Per object, three independent bars before the manifest admits it:
     the GRIB2 envelope walk (every message declares edition 2 and its
@@ -4089,18 +4707,27 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
         beyond = [hour for hour in hours if hour > GDAS_MAX_FORECAST_HOUR]
         if beyond:
             raise ValueError(gdas_capability_refusal(beyond[0]))
+    # A cycle no declared layout serves is refused by name before any
+    # host is asked (fetch_endpoints.layout_refusal: door item 11).
+    gap = fetch_endpoints.layout_refusal(source, cycle, pinned=pinned_host)
+    if gap is not None:
+        raise ValueError(gap)
     if top_pressure_pa is not None and all_levels:
         raise ValueError(
             "--p-top-pa names the model top the ladder must reach and "
             "--all-levels takes every level the product carries; they "
             "are two answers to the same question, so pass one")
     prefix = GFS_CONTAINER_PREFIX[source]
+    # The request's byte transport: its identity in the receipt, so a
+    # folder of whole objects and a folder of selected records are never
+    # resumed onto each other.
+    mode = GFS_RECORDS_MODE if records else "full-file"
     if not force:
         # Inside the output lock, before any provider is asked: a file
         # name carries the cycle hour but not the date, so another day's
         # files would otherwise pass every per-file bar here.
         require_matching_request(out, source=source, cycle=cycle, area=area,
-                                 mode="full-file")
+                                 mode=mode)
     out.mkdir(parents=True, exist_ok=True)
     # The ladder is a DECODE declaration here, not a transfer selection:
     # the whole object carries every published level either way.  It is
@@ -4108,14 +4735,19 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
     # manifest, and handed to the bridge by the front door.  A folder
     # that already holds this whole request resolves it against the
     # published ladder its receipt recorded, and reads no index.
-    available = _recorded_published_levels(_complete_request_receipt(
+    receipt = _complete_request_receipt(
         out, force=force, source=source, cycle=cycle, area=area,
-        hours=hours, mode="full-file"))
+        hours=hours, mode=mode)
+    available = _recorded_published_levels(receipt)
+    # True while the ladder is the certified stand-in (no live index): the
+    # first downloaded object then names what it really carries.
+    ladder_from_object = False
     if available is None:
         index_text = gfs_live_index(cycle, progress=progress,
                                     source=source)
         available = available_levels(cycle, progress=progress,
                                      source=source, index_text=index_text)
+        ladder_from_object = index_text is None
     if all_levels:
         levels = tuple(float(level) for level in available)
         progress(f"fetch {source}: --all-levels declares the whole "
@@ -4134,14 +4766,67 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                    "ladder)" if extra else " (the certified ladder "
                    "already reaches it)"))
     source_top_pa = min(levels) * 100.0
+    # The records this request takes, selected against the decode ladder
+    # just resolved.  Without a live index the ladder is the certified
+    # stand-in until the first object names what it carries, and a
+    # selection made against a stand-in could leave out a level the
+    # object really publishes, so those objects move whole.
+    selection = None
+    if records and ladder_from_object:
+        progress(f"fetch {source}: no live index to select records by; "
+                 "moving the whole pgrb2.0p25 objects instead")
+    elif records:
+        # The grib-filter's own ladder, which is not always the decode
+        # ladder declared below: GDAS takes every published level (its
+        # mapped preparation reads air temperature up to 1 hPa), so a
+        # selection cut to the declared ladder was refused at prepare
+        # ("air_temperature vertical coverage mismatch",
+        # 2026-10-29).  The crop route and this one take the same records.
+        selection = gfs_record_selection(source, container_subset_levels(
+            source, top_pressure_pa=top_pressure_pa, all_levels=all_levels,
+            available=tuple(float(level) for level in available)))
+        if selection is None:
+            progress(f"fetch {source}: its packaged mapping binds a record "
+                     "no index name here covers; moving the whole "
+                     "pgrb2.0p25 objects instead")
+    records_role = f"{source}-records"
+    whole_role = f"{source}-full-file"
+    #: Which role each file moved as, for the interrupt path's receipt.
+    file_roles: dict[str, str] = {}
     if force:
         _force_quarantine_output(out, progress, source)
     prior_digests = _prior_manifest_digests(out)
     prior_entries = _prior_manifest_entries(out)
+    if settled is not None:
+        # Whole objects a run found beside this folder; each is held to its
+        # host's index below, as any file here no receipt claims is.
+        for hour in hours:
+            settled.place(f"{prefix}.t{cycle:%H}z.pgrb2.0p25.f{hour:03d}")
     files: list[dict] = []
     pool_summary: dict = {}
+    file_ladder_receipt = None
 
     def publish_manifest() -> Path:
+        nonlocal available, levels, source_top_pa, ladder_from_object
+        # Keep a completed shared series stable while a second member checks
+        # cached files. Only a fresh/interrupted fetch needs prefix receipts.
+        if receipt is not None and len(files) < len(hours):
+            return out / FETCH_MANIFEST_NAME
+        if ladder_from_object and files:
+            first = min(files, key=lambda item: int(item["forecast_hour"]))
+            carried = gfs_object_levels(out / first["name"], source=source)
+            if carried:
+                ladder_from_object = False
+                if tuple(carried) != tuple(available):
+                    progress(f"fetch {source}: no live index; {first['name']} "
+                             f"carries {len(carried)} isobaric levels "
+                             f"({min(carried):g}..{max(carried):g} hPa), and the "
+                             "decode ladder is resolved against them")
+                available = carried
+                levels = (tuple(float(level) for level in available) if all_levels
+                          else transport.levels_for_top(top_pressure_pa,
+                                                        available=available))
+                source_top_pa = min(levels) * 100.0
         # Relative names: gfs_grib2_bridge resolves them against the
         # TSV's own directory, so the fetched directory stays relocatable.
         series = out / f"{prefix}-series.tsv"
@@ -4161,16 +4846,25 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
             hours=tuple(int(item["forecast_hour"]) for item in files),
             area=area, files=entries)
         payload["notes"] = (
-            "whole pgrb2.0p25 objects (north-to-south DRT 5.3 grids, "
-            "certified in gfs_grib2_bridge with its scan-order flip and "
-            "the SOILW missing-value matched pair); no area crop is "
-            "involved.  Both endpoints publish the same key with the "
-            "same bytes, so per-file endpoints may differ across a "
-            "fall-through without weakening any digest bar")
+            ("The records the grib-filter selection names, copied unchanged "
+             "from the archive GRIB2 objects by the byte ranges of their "
+             ".idx (an object whose host keeps no index is whole); no area "
+             "crop. "
+             if records else "Whole archive GRIB2 objects; no area crop. ")
+            + "The endpoint layout "
+            "declares the product resolution. Rust verifies the GRIB envelope "
+            "and the ingest bridge validates the grid and required fields.")
+        if selection is not None:
+            payload["record_selection"] = dict(selection)
+        payload["archive_products"] = {
+            name: {"product": fetch_endpoints.endpoint_named(source, name).product,
+                   "layouts": list(fetch_endpoints.endpoint_named(source, name).layouts)}
+            for name in sorted({str(item["endpoint"]) for item in files
+                                if item.get("endpoint")})}
         payload["engine"] = engine
         payload["engine_selection"] = _engine_selection(
             engine, engine_selection)
-        payload["mode"] = "full-file"
+        payload["mode"] = mode
         # WHERE THE BYTES CAME FROM, per file and in summary.  This was
         # the constant "s3" and is now what actually served: a receipt
         # that names one host while the ladder fell through to another
@@ -4206,6 +4900,8 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
         payload["source_top_pressure_pa"] = source_top_pa
         payload["published_pressure_levels_hpa"] = [
             float(format(float(level), "g")) for level in available]
+        if file_ladder_receipt is not None:
+            payload["pressure_ladder_basis"] = file_ladder_receipt
         if pool_summary:
             # The completed run's concurrency receipt; absent from
             # interrupted manifests, which measured no complete run.
@@ -4219,7 +4915,7 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
             "--cycle", cycle.strftime("%Y-%m-%dT%H"),
             "--hours", str(hours[-1] - hours[0]),
             "--cadence", str(cadence),
-            "--mode", "full-file", "--out", str(out),
+            "--mode", mode, "--out", str(out),
         ]
         if area is not None:
             command.extend(("--area", ",".join(
@@ -4276,6 +4972,10 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
         # seconds would under-report the wall a caller waited.
         file_started = time.perf_counter()
         downloaded = not path.exists()
+        role = whole_role
+        # What a selected-record file's receipt carries beside the
+        # common fields: its index, the object it was cut from.
+        extra: dict = {}
         if path.exists():
             digest = existing_file_digest(path)
             recorded = prior_digests.get(name)
@@ -4292,16 +4992,29 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                     url = prior["url"]
                 endpoint_name = prior.get("endpoint")
                 census = "its receipt recorded"
+                if prior.get("role") == records_role:
+                    role = records_role
+                    extra = {field: prior[field] for field in _RECORD_FILE_KEYS
+                             if field in prior}
+                observed = count_grib2_messages(path)
             else:
-                idx_records = _gfs_index_record_count(
+                whole, kept = ((_gfs_index_census(
                     url + ".idx", progress=progress,
-                    label=f"{source} f{hour:03d}")
+                    label=f"{source} f{hour:03d}", selection=selection))
+                    if rungs[0].idx_available else (None, None))
                 # Nothing records which host served a file the receipt
                 # never admitted, and naming the ladder head would be a
                 # claim.
                 endpoint_name = None
                 census = "the live index lists"
-            observed = count_grib2_messages(path)
+                observed = count_grib2_messages(path)
+                # A file left by an interrupted selected-record fetch
+                # carries the selection's census; one this request moved
+                # whole (its host kept no index) carries the object's.
+                if kept is not None and observed == kept:
+                    role, idx_records = records_role, kept
+                else:
+                    idx_records = whole
             if idx_records is not None and observed != idx_records:
                 raise ValueError(
                     f"existing {name} carries {observed} GRIB2 "
@@ -4310,12 +5023,17 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
             progress(f"fetch {source} f{hour:03d}: {name} exists, "
                      f"{path.stat().st_size:,} B verified -- skipped")
         else:
-            idx_records = _gfs_index_record_count(
+            # A selected-record transfer reads its index itself and holds
+            # the file to it; a whole object is held to the index's
+            # message count, read here.
+            idx_records = (_gfs_index_record_count(
                 url + ".idx", progress=progress,
                 label=f"{source} f{hour:03d}")
+                if rungs[0].idx_available and selection is None else None)
             started = time.perf_counter()
+            taken: dict = {}
 
-            def move(endpoint: fetch_endpoints.Endpoint) -> None:
+            def move_whole(endpoint: fetch_endpoints.Endpoint) -> None:
                 if engine == "rust":
                     entry = _rw_fetch_gfs_fullfile(
                         binary=engine_bin, cycle=cycle, hour=hour,
@@ -4333,48 +5051,107 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                 else:
                     transport._download(endpoint.url(key), path)
 
+            def move(endpoint: fetch_endpoints.Endpoint) -> None:
+                taken.clear()
+                if selection is not None:
+                    from gpuwm.record_index import IndexAbsent, download_records
+
+                    if endpoint.idx_available:
+                        try:
+                            taken.update(download_records(
+                                endpoint.url(key), endpoint.url(key) + ".idx",
+                                path, declaration=selection,
+                                streams=max(1, int(streams or 1)),
+                                progress=lambda line: progress(
+                                    f"fetch {source} f{hour:03d}: {line}")))
+                            return
+                        except IndexAbsent as error:
+                            progress(f"fetch {source} f{hour:03d}: "
+                                     f"{endpoint.name} keeps no index beside "
+                                     f"{name} ({error}); moving the whole "
+                                     "object instead")
+                    else:
+                        progress(f"fetch {source} f{hour:03d}: "
+                                 f"{endpoint.name} publishes no index for "
+                                 f"{name}; moving the whole object instead")
+                move_whole(endpoint)
+
             try:
                 # The tree's one shared retry: a transfer the network cut
                 # off is asked again 2, 4, 8 and 16 s later.  The Python
                 # transport retries inside itself on the same shared
                 # classification and attempt budget, so it gets one
-                # round here rather than five rounds of five.
+                # round here rather than five rounds of five.  A
+                # selected-record transfer does not retry inside itself.
                 chosen, _ = fetch_endpoints.ask_along_ladder(
                     rungs, move, label=f"fetch {source} f{hour:03d}",
                     name=name, progress=progress,
                     discard=lambda _endpoint: path.with_name(
                         path.name + ".part").unlink(missing_ok=True),
                     attempts=(fetch_endpoints.TRANSIENT_ATTEMPTS
-                              if engine == "rust" else 1))
+                              if engine == "rust" or selection is not None
+                              else 1))
             except fetch_endpoints.TransferRefusal as error:
                 raise RuntimeError(str(error)) from None
             endpoint_name = chosen.name
             url = chosen.url(key)
-            observed = _fetched_records(path)
-            if idx_records is not None and observed != idx_records:
-                _quarantine_rejected(path, progress,
-                                     f"{source} full-file")
-                raise ValueError(
-                    f"downloaded {name} carries {observed} GRIB2 "
-                    f"messages where its live .idx lists "
-                    f"{idx_records}; the file has been moved aside, "
-                    "nothing was deleted")
-            digest = _fetched_digest(path)
-            if engine != "rust":
+            if taken:
+                # download_records refused anything but whole messages,
+                # one per selected record, from one object version.
+                role = records_role
+                idx_records = int(taken["selected_records"])
+                observed = count_grib2_messages(path)
+                digest = str(taken["sha256"])
+                extra = {field: taken[field] for field in _RECORD_FILE_KEYS
+                         if field in taken}
                 progress(f"fetch {source} f{hour:03d}: {name} "
-                         f"{path.stat().st_size:,} B in "
+                         f"{idx_records} records, {path.stat().st_size:,} of "
+                         f"{int(taken.get('object_bytes') or 0):,} B in "
                          f"{time.perf_counter() - started:.1f} s "
-                         f"({endpoint_name}, full-file)")
+                         f"({endpoint_name}, {GFS_RECORDS_MODE})")
+            else:
+                observed = _fetched_records(path)
+                if idx_records is not None and observed != idx_records:
+                    _quarantine_rejected(path, progress,
+                                         f"{source} full-file")
+                    raise ValueError(
+                        f"downloaded {name} carries {observed} GRIB2 "
+                        f"messages where its live .idx lists "
+                        f"{idx_records}; the file has been moved aside, "
+                        "nothing was deleted")
+                digest = _fetched_digest(path)
+                if engine != "rust":
+                    progress(f"fetch {source} f{hour:03d}: {name} "
+                             f"{path.stat().st_size:,} B in "
+                             f"{time.perf_counter() - started:.1f} s "
+                             f"({endpoint_name}, full-file)")
+        file_roles[name] = role
         return {
-            "name": name, "role": f"{source}-full-file",
+            "name": name, "role": role,
             "forecast_hour": hour, "bytes": path.stat().st_size,
             "seconds": round(time.perf_counter() - file_started, 6),
             "downloaded": downloaded,
             "sha256": digest, "url": url, "endpoint": endpoint_name,
             "grib2_messages": observed, "idx_records": idx_records,
+            **extra,
         }
 
     def admit(index: int, entry: dict) -> Path:
+        nonlocal available, levels, source_top_pa, file_ladder_receipt, receipt
+        if index == 0 and entry.get("idx_records") is None and (
+                top_pressure_pa is not None or all_levels):
+            available, file_ladder_receipt = _gfs_file_levels(out / entry["name"], source)
+            file_ladder_receipt["file_sha256"] = entry["sha256"]
+            levels = (available if all_levels else
+                      transport.levels_for_top(top_pressure_pa, available=available))
+            source_top_pa = min(levels) * 100.0
+            if receipt is not None and tuple(receipt.get(
+                    "pressure_levels_hpa", ())) != tuple(levels):
+                # A corrected declaration must reach as-posted consumers
+                # before they start decoding the first admitted lead.
+                receipt = None
+            progress(f"fetch {source}: archived file inventory declares {len(levels)} "
+                     f"complete pressure levels, source top {source_top_pa:g} Pa")
         files.append(entry)
         return publish_manifest()
 
@@ -4421,6 +5198,12 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
             path = out / name
             if not path.is_file():
                 break
+            # The role the transfer recorded; a file whose transfer never
+            # said how it moved could be either, so the prefix ends there.
+            role = file_roles.get(name, None if selection is not None
+                                  else whole_role)
+            if role is None:
+                break
             try:
                 observed = count_grib2_messages(path)
                 digest = sha256_file(path)
@@ -4430,7 +5213,7 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
             if recorded is not None and digest != recorded:
                 break
             files.append({
-                "name": name, "role": f"{source}-full-file",
+                "name": name, "role": role,
                 "forecast_hour": hour,
                 "bytes": path.stat().st_size,
                 "sha256": digest,
@@ -4612,6 +5395,24 @@ def author_gfs_front_door_manifest(
     ``--source-manifest``/``--source-manifest-sha256`` wants verbatim.
     """
 
+    # Fetches atomically publish a resumable prefix after each lead, under
+    # this same lock. A second member can be rechecking the shared download
+    # when the first reaches this stage. Wait for its complete publication,
+    # and keep the inventory, series and hashes in one locked transaction.
+    with _fetch_out(out, progress=progress):
+        return _author_gfs_front_door_manifest_locked(
+            out=out, bridge=bridge, wps_namelist=wps_namelist,
+            experiment_config=experiment_config, static_input=static_input,
+            static_receipt=static_receipt, manifest_out=manifest_out,
+            source=source, forecast_start_hour=forecast_start_hour,
+            progress=progress)
+
+
+def _author_gfs_front_door_manifest_locked(
+        *, out, bridge, wps_namelist, experiment_config, static_input,
+        static_receipt, manifest_out, source, forecast_start_hour, progress):
+    """Author the front-door manifest with the download lock held."""
+
     if source not in GFS_CONTAINER_SOURCES:
         raise ValueError(
             f"the GFS front door serves {GFS_CONTAINER_SOURCES}, not "
@@ -4651,7 +5452,8 @@ def author_gfs_front_door_manifest(
     # Either transport's payload rows: the NOMADS CGI crop and the
     # whole-object S3 route feed the same front door and the same
     # bridge, which selects by exact field identity either way.
-    payload_roles = {f"{source}-subset", f"{source}-full-file"}
+    payload_roles = {f"{source}-subset", f"{source}-full-file",
+                     f"{source}-records"}
     subset_names = {
         item.get("forecast_hour"): item.get("name")
         for item in prior.get("files", ())
@@ -4801,19 +5603,17 @@ def author_gfs_front_door_manifest(
     try:
         from gpuwm.experiment import load_experiment
         from gpuwm.physics_compat import identify_single_domain_profile
-        from gpuwm.static.corridor import config_declares_follow_source
+        from gpuwm.static.corridor import configured_statics_corridor
 
         experiment = load_experiment(Path(experiment_config))
         matched = identify_single_domain_profile(experiment.root.run)
         if matched is not None:
             profile_arg = f" --physics-profile {matched}"
-        # A config that declares a [relocation] follow source needs the
-        # sealed statics corridor prepared, or the tree runner refuses
-        # the very bundle this command builds.  The predicate itself
-        # lives in the corridor module, so the pasted line, `gpuwm go`'s
-        # driven line and run-plan's refusal cannot drift apart on it.
-        if config_declares_follow_source(experiment):
+        corridor = configured_statics_corridor(experiment)
+        if corridor is not None:
             corridor_arg = " --statics-corridor"
+            if corridor != "all":
+                corridor_arg += f" {corridor}"
     except Exception:
         # A config this process cannot load is not a reason to withhold
         # the rest of a correct command.
@@ -4942,6 +5742,54 @@ def _prior_manifest_bars(out: Path) -> dict[str, object]:
         return bars
     except (ValueError, TypeError, AttributeError, KeyError):
         return {}
+
+
+#: The byte modes an HRRR file can land in; ``auto`` only chooses
+#: between them, per file.
+HRRR_LANDED_MODES = ("full-file", "idx-subset")
+
+
+def _hrrr_landed_mode(entry: dict | None, records: int | None,
+                      subset_ceiling: int) -> str | None:
+    """Is a kept HRRR file a whole object or an ``.idx`` record subset?
+
+    A receipt says so per file (``mode``).  One written before that key
+    existed is read by its census: a subset carries at most the
+    selection's records, a whole ``wrfnat`` or ``wrfprs`` hundreds more.
+    ``None`` when there is nothing to read it from.
+    """
+
+    recorded = (entry or {}).get("mode")
+    if recorded in HRRR_LANDED_MODES:
+        return recorded
+    if isinstance(records, bool) or not isinstance(records, int):
+        return None
+    return "full-file" if records > subset_ceiling else "idx-subset"
+
+
+def _hrrr_receipt_has_old_subsets(prior: dict, entries) -> bool:
+    """Does a receipt claim an atmosphere subset that predates the optional records?
+
+    A subset fetched before it took PBLH/LCDC/MCDC/HCDC
+    (``OPTIONAL_SURFACE_FIELDS``) carries no ``optional_surface`` key.
+    Next to a whole file or a current subset its hour selects a different
+    record set, which hrrr_grib2_bridge refuses, so the fetch sets it
+    aside and takes it again.  Whole files and current subsets mix
+    freely: they carry the same records for the bridge.
+    """
+
+    from tools import download_hrrr_native_subset as range_transport
+
+    ceiling = (range_transport.atmosphere_record_count(
+        analyzed_aerosol=True,
+        extras=tuple(prior.get("native_extras") or ()))
+        + len(range_transport.OPTIONAL_SURFACE_FIELDS))
+    return any(
+        entry.get("role") == "atmosphere"
+        and _hrrr_landed_mode(entry, entry.get("records"), ceiling)
+        == "idx-subset"
+        and "optional_surface" not in entry
+        for entry in entries)
 
 
 def _existing_hrrr_digest(dest: Path, *, expected_count: int,
@@ -5201,6 +6049,14 @@ def _rw_fetch_hrrr(*, binary: Path, cycle: datetime, hour: int, kind: str,
     selectors = (range_transport.atmosphere_selectors(
                      extras, analyzed_aerosol=analyzed_aerosol)
                  if kind == "atmosphere" else range_transport.soil_selectors())
+    optional: tuple[tuple[str, str], ...] = ()
+    if kind == "atmosphere" and mode != "full-file":
+        # The backbone refuses a selector the index does not list, and
+        # these records are read only where published, so the index says
+        # which of them to ask for before the transfer is planned.
+        optional = _hrrr_optional_surface(
+            cycle=cycle, hour=hour, host=host, retries=retries)
+        selectors += range_transport.optional_surface_selectors(optional)
     patterns = out / f".rw-fetch-{kind}-f{hour:02d}.selectors"
     rustwx_fetch.write_pattern_file(patterns, selectors)
     attempt = 0
@@ -5260,11 +6116,71 @@ def _rw_fetch_hrrr(*, binary: Path, cycle: datetime, hour: int, kind: str,
     dedup = record.get("dedup")
     if isinstance(dedup, dict):
         entry["dedup"] = dedup
+    if entry.get("mode") == "idx-subset" and kind == "atmosphere":
+        entry["optional_surface"] = list(
+            range_transport.optional_surface_selectors(optional))
     progress(f"fetch hrrr f{hour:02d} {kind}: {shown_name or entry['name']} "
              f"{entry['bytes']:,} B in {entry['wall_seconds']:.1f} s "
              f"({entry['source']}, {entry['mode']} -- "
              f"{entry['mode_reason']})")
     return entry
+
+
+def _hrrr_host_byte_mode(mode: str, url: str) -> str:
+    """The byte mode ``mode`` means on the host serving ``url``.
+
+    ``auto`` takes the record subset from the archive, but the whole
+    object from a host the NOMADS governor paces: that host is held to
+    one request every 2.5 s node-wide (:mod:`gpuwm.nomads_governor`), and
+    a wrfnat subset is about 108 coalesced ranges where the whole object
+    is about 45 chunks of 16 MiB, so there the request count, not the
+    bytes, sets the wall clock.  It serves a cycle only until the archive
+    holds it.  A named mode is taken as named.
+    """
+
+    from gpuwm.nomads_governor import is_nomads_url
+
+    if mode == "auto" and is_nomads_url(url):
+        return "full-file"
+    return mode
+
+
+def _hrrr_optional_surface(*, cycle: datetime, hour: int, host: str,
+                           retries: int = 0) -> tuple[tuple[str, str], ...]:
+    """Which ``OPTIONAL_SURFACE_FIELDS`` this hour's wrfnat ``.idx`` lists.
+
+    One small GET (about 70 kB) through the NOMADS governor, before the
+    backbone plans its ranges.  An index the host does not have (403,
+    404, 410) lists nothing: under ``auto`` the backbone then takes the
+    whole object, under ``idx-subset`` it refuses, as it always did.  A
+    transient fault is asked again on the tree's shared schedule.
+    """
+
+    from tools import download_hrrr_native_subset as range_transport
+
+    url = hrrr_object_url(cycle, hour, "wrfnat", transport=host) + ".idx"
+    budget = min(retries, fetch_endpoints.TRANSIENT_ATTEMPTS - 1)
+    attempt = 0
+    while True:
+        try:
+            request = Request(url, headers={"User-Agent": "rw-wps-hrrr-range/1"})
+            with paced_urlopen(request, timeout=60) as response:
+                text = response.read().decode("ascii", "replace")
+            return range_transport.optional_surface_published(text)
+        except HTTPError as error:
+            if error.code in (403, 404, 410):
+                return ()
+            failure: BaseException = error
+        except (URLError, OSError) as error:
+            failure = error
+        wait = (fetch_endpoints.retry_delay(
+            failure, attempt + 1,
+            wait_limit_s=fetch_endpoints.TRANSIENT_WAIT_LIMIT_S)
+            if attempt < budget else None)
+        if wait is None:
+            raise failure
+        attempt += 1
+        fetch_pool.sleep_unless_stopped(wait, sleep=time.sleep)
 
 
 #: Cache-accounting keys the Rust backbone reports per transfer.
@@ -5382,13 +6298,17 @@ def _download_one_hrrr_product(
         bar_kind: str, certified: int, accept_inventory_change: bool,
         progress, dedup: list[dict] | None = None,
         streams: int | None = None, byte_relay=None,
-        analyzed_aerosol: bool = False, extras=()):
+        analyzed_aerosol: bool = False, extras=(),
+        mode_sink: dict | None = None, settled=None):
     """Download one HRRR product from one host; ``(bar, url)``.
 
     ``dedup`` collects each Rust transfer's cache accounting, which the
     receipt sums; the download's own answer stays the two-value pair
-    every caller unpacks.  ``streams`` and ``byte_relay`` reach the Rust
-    backbone only (see :func:`_rw_fetch_hrrr`).
+    every caller unpacks.  ``mode_sink`` hears the byte mode the file
+    landed in (``mode_sink["mode"]``): under ``auto`` the backbone's
+    probe picks it per file, and the Python transport only takes
+    subsets.  ``streams`` and ``byte_relay`` reach the Rust backbone
+    only (see :func:`_rw_fetch_hrrr`).
 
     Raises
     :class:`tools.download_hrrr_native_subset.IndexInventoryError` when
@@ -5410,6 +6330,28 @@ def _download_one_hrrr_product(
         # by any receipt and nothing is deleted.
         landing = out / source_name
         if landing != dest and landing.exists():
+            if settled is not None:
+                # A run leaves what it found where it is, the whole wrfprs
+                # file somebody downloaded by hand included: this hour's
+                # records land in a folder of their own and only the named
+                # soil file comes out of it.
+                with tempfile.TemporaryDirectory(
+                        prefix=".landing-", dir=out) as scratch:
+                    landed_in = Path(scratch)
+                    answer = _download_one_hrrr_product(
+                        engine=engine, engine_bin=engine_bin, mode=mode,
+                        cycle=cycle, hour=hour, kind=kind, host=host, url=url,
+                        dest=landed_in / dest_name, dest_name=dest_name,
+                        source_name=source_name, out=landed_in, label=label,
+                        cache_dir=cache_dir, workers=workers, retries=retries,
+                        bar_kind=bar_kind, certified=certified,
+                        accept_inventory_change=accept_inventory_change,
+                        progress=progress, dedup=dedup, streams=streams,
+                        byte_relay=byte_relay,
+                        analyzed_aerosol=analyzed_aerosol, extras=extras,
+                        mode_sink=mode_sink)
+                    os.replace(landed_in / dest_name, dest)
+                return answer
             _quarantine_rejected(
                 landing, progress,
                 f"hrrr {label} orphaned {source_name}")
@@ -5424,6 +6366,11 @@ def _download_one_hrrr_product(
             **({"extras": extras} if extras else {}))
         if dedup is not None and isinstance(entry.get("dedup"), dict):
             dedup.append(entry["dedup"])
+        optional_surface = entry.get("optional_surface")
+        if mode_sink is not None:
+            mode_sink["mode"] = entry.get("mode")
+            if optional_surface is not None:
+                mode_sink["optional_surface"] = list(optional_surface)
         url = entry["grib_url"]
         landed = out / entry["name"]
         if landed != dest:
@@ -5443,7 +6390,10 @@ def _download_one_hrrr_product(
                 entry, kind=kind, out=out,
                 **({"analyzed_aerosol": True} if analyzed_aerosol else {}),
                 extras=extras),
-            accept_inventory_change=accept_inventory_change, certified=certified,
+            accept_inventory_change=accept_inventory_change,
+            # The optional records ride beside the certified selection
+            # where the index lists them; the bar stays the required set.
+            certified=certified + len(optional_surface or ()),
             progress=progress,
             on_refusal=lambda: _quarantine_inventory_payload(
                 dest, out, entry, progress, f"hrrr {label}"))
@@ -5463,6 +6413,8 @@ def _download_one_hrrr_product(
                 "the file has been moved aside, nothing was deleted")
         return bar, url
 
+    if mode_sink is not None:
+        mode_sink["mode"] = "idx-subset"
     request = range_transport.ProductRequest(
         url=url,
         index_url=url + ".idx",
@@ -5484,11 +6436,21 @@ def _download_one_hrrr_product(
         raise RuntimeError(hrrr_reach_refusal(
             host, cycle, hour, kind, error)) from None
     observed = count_grib2_messages(dest)
+    optional = ()
+    if kind == "atmosphere" and request.index_path.is_file():
+        # The selection took the optional records this index lists
+        # (OPTIONAL_SURFACE_FIELDS); the bar stays the required set.
+        optional = range_transport.optional_surface_published(
+            request.index_path.read_text(encoding="ascii", errors="replace"))
+        if mode_sink is not None:
+            mode_sink["optional_surface"] = list(
+                range_transport.optional_surface_selectors(optional))
     # An unaccepted change is normally refused inside the transport,
     # before any range GET.  Should one ever reach here the payload has
     # landed, so this refusal quarantines it and tells the truth too.
     bar = resolve_bar(bar_kind, observed,
-                      accept_inventory_change=accept_inventory_change, certified=certified,
+                      accept_inventory_change=accept_inventory_change,
+                      certified=certified + len(optional),
                       progress=progress,
                       on_refusal=lambda: _quarantine_inventory_payload(
                           dest, out, {"idx_name": f"{source_name}.idx"},
@@ -5555,6 +6517,253 @@ def _wait_for_hrrr_product(*, cycle: datetime, hour: int, product: str,
             min(HRRR_WAIT_POLL_SECONDS, remaining), sleep=sleeper)
 
 
+#: Version of the record-selection key an HRRR native object is stored under
+#: in the box store; a change in what one key's bytes mean changes it.
+HRRR_BOX_STORE_SELECTION = "hrrr-native-v1"
+
+
+class _HrrrBoxStore:
+    """HRRR's native objects through the box store (:mod:`gpuwm.fetch_store`).
+
+    The breakage it prevents (1 km domains prepared on one machine from one
+    HRRR cycle, 14 Dec 2026, their own prepare logs): every ``gpuwm go``
+    prepare downloaded its own 3.5 GiB of wrfnat and soil records into its
+    own run folder, 302.6 s on its own and 359-1,496 s when prepares shared
+    the link, because this route never used the store the table routes
+    share their objects through.
+
+    Each object is keyed by its cycle, product and forecast hour and by the
+    exact request its bytes answer: kind, the byte mode asked for, the
+    record selectors, the analyzed-aerosol pair and native extras, the
+    runtime surface rows a soil file carries, and whether an inventory
+    change is accepted.  Before the transfer pool starts the fetch takes
+    the lock of every object its folder lacks, in one order, holding no
+    connection slot: a stored object is linked into the folder, its stored
+    receipt becomes the folder's prior entry, and its lock goes at once;
+    the lock of an object to download is kept until that object's hour has
+    verified and been stored.  A second fetch of the same objects, in this
+    process or another, therefore waits on the lock and links each object
+    as it lands.  A linked object still passes the folder's own bars before
+    it is claimed (GRIB envelope walk, exact record count and the stored
+    sha256); one that fails is set aside, its stored copy is forgotten, and
+    it is downloaded and stored again.
+    """
+
+    def __init__(self, out: Path, *, cycle: datetime, mode: str, force: bool,
+                 analyzed_aerosol: bool, extras, runtime_rows, runtime_declared,
+                 accept_inventory_change: bool, progress, share: bool = True):
+        from gpuwm import fetch_store
+        from tools import download_hrrr_native_subset as range_transport
+
+        self._store_mod = fetch_store
+        self.out = out
+        self.cycle = cycle
+        self.force = force
+        self.progress = progress
+        # A caller with no exit stack for the locks shares nothing.
+        self.root = fetch_store.store_root(out) if share else None
+        if self.root is not None:
+            fetch_store.prune(self.root)
+        selectors = {
+            "atmosphere": list(range_transport.atmosphere_selectors(
+                extras, analyzed_aerosol=analyzed_aerosol)),
+            "soil": list(range_transport.soil_selectors())}
+        self._selection = {
+            kind: {"schema": HRRR_BOX_STORE_SELECTION, "kind": kind, "mode": mode,
+                   "selectors": selectors[kind],
+                   "analyzed_aerosol": bool(analyzed_aerosol) if kind == "atmosphere" else False,
+                   "extras": sorted(str(item) for item in extras) if kind == "atmosphere" else [],
+                   "runtime_surface": (sorted(str(row[0]) for row in runtime_rows)
+                                       if kind == "soil" else []),
+                   "runtime_declared": (sorted(str(name) for name in runtime_declared)
+                                        if kind == "soil" else []),
+                   "accept_inventory_change": bool(accept_inventory_change)}
+            for kind in ("atmosphere", "soil")}
+        self._slots: dict[str, Path] = {}
+        self._held: dict[str, object] = {}
+        self._kinds: dict[str, str] = {}
+        self._indexes: dict[str, Path] = {}
+        self.adopted: dict[str, str] = {}
+        self.adopted_bytes = 0
+        self.stored: list[str] = []
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self.root is not None
+
+    def slot(self, *, hour: int, kind: str, product: str) -> Path:
+        key = (f"hrrr.{self.cycle:%Y%m%d}/conus/"
+               f"hrrr.t{self.cycle:%H}z.{product}f{hour:02d}.grib2")
+        return self._store_mod.object_slot(self.root, source="hrrr", key=key,
+                                           selection=self._selection[kind])
+
+    def adopt(self, products, *, prior_entries: dict, prior_digests: dict,
+              prior_records: dict, bars: dict, bar_kinds: dict) -> None:
+        """Link every stored object the folder lacks; hold the lock of each other one."""
+
+        if not self.enabled:
+            return
+        from gpuwm.fetch_bars import RecordBar
+
+        for hour, kind, source_name, dest_name, product in products:
+            dest = self.out / dest_name
+            if dest.exists() or dest.is_symlink():
+                continue  # the folder's own receipt and bars decide a kept file
+            slot = self.slot(hour=hour, kind=kind, product=product)
+            label = f"fetch hrrr f{hour:02d} {kind}"
+            held = self._store_mod.hold(self._store_mod.lock_path(slot), name=label)
+            self._slots[dest_name] = slot
+            self._kinds[dest_name] = kind
+            self._indexes[dest_name] = self.out / f"{source_name}.idx"
+            found = None
+            if not self.force:
+                found = self._store_mod.adopt(
+                    slot, dest, companions={".idx": self._indexes[dest_name]})
+            if found is None:
+                self._held[dest_name] = held  # downloaded here, stored when its hour verifies
+                continue
+            held.release()
+            entry = {key: value for key, value in found.items()
+                     if key not in ("bar", "placed")}
+            prior_entries[dest_name] = entry
+            prior_digests[dest_name] = entry["sha256"]
+            if isinstance(entry.get("records"), int):
+                prior_records[dest_name] = entry["records"]
+            bar = found.get("bar")
+            if isinstance(bar, dict) and bar_kinds[kind] not in bars:
+                with contextlib.suppress(KeyError, TypeError, ValueError):
+                    bars[bar_kinds[kind]] = RecordBar(
+                        kind=bar["kind"], expected=int(bar["expected"]),
+                        certified=int(bar["certified"]),
+                        derived=None if bar.get("derived") is None else int(bar["derived"]))
+            self.adopted[dest_name] = str(slot)
+            self.adopted_bytes += int(entry.get("bytes") or 0)
+            self.progress(f"{label}: {dest_name} {found['placed']} from the box store "
+                          f"({int(entry.get('bytes') or 0):,} B not downloaded)")
+
+    def reclaim(self, dest_name: str) -> None:
+        """A linked object failed the folder's bars: forget the stored copy and take its lock."""
+
+        if dest_name not in self.adopted:
+            return
+        slot = self._slots[dest_name]
+        with self._lock:
+            held = self._held.get(dest_name)
+        if held is None:
+            held = self._store_mod.hold(self._store_mod.lock_path(slot),
+                                        name=f"fetch hrrr {dest_name}")
+            with self._lock:
+                self._held[dest_name] = held
+        self._store_mod.forget(slot)
+        del self.adopted[dest_name]
+        self.progress(f"fetch hrrr: the box store's {dest_name} failed this fetch's bars; "
+                      "its stored copy is forgotten and the file is downloaded again")
+
+    def store_hour(self, hour: int, entries, bars: dict, bar_kinds: dict) -> None:
+        """Store this hour's verified downloads and let their locks go."""
+
+        for entry in entries:
+            name = entry.get("name")
+            if entry.get("forecast_hour") != hour:
+                continue
+            with self._lock:
+                held = self._held.pop(name, None)
+            if held is None:
+                continue
+            try:
+                if entry.get("downloaded"):
+                    bar = bars.get(bar_kinds[self._kinds[name]])
+                    kept = {key: value for key, value in entry.items()
+                            if key not in ("seconds", "downloaded", "box_store")}
+                    if bar is not None:
+                        kept["bar"] = bar.as_manifest()
+                    self._store_mod.store(self._slots[name], self.out / name, kept,
+                                          companions={".idx": self._indexes[name]})
+                    self.stored.append(name)
+            except OSError as error:
+                # The download itself is whole and claimed; only the box's
+                # shared copy is missing, and the next fetch downloads it.
+                self.progress(f"fetch hrrr: {name} not kept in the box store ({error})")
+            finally:
+                held.release()
+
+    def summary(self) -> dict | None:
+        if not self.enabled:
+            return None
+        return {"root": str(self.root), "linked_files": len(self.adopted),
+                "linked_bytes": self.adopted_bytes, "stored_files": len(self.stored)}
+
+    def close(self) -> None:
+        with self._lock:
+            held, self._held = list(self._held.values()), {}
+        for one in held:
+            one.release()
+
+
+def _native_extras_argument(args) -> tuple[str, ...]:
+    """The ``--native-extras`` list, checked against the decoder's gate table.
+
+    Not given, an HRRR fetch brings what an HRRR start reads.  THE BREAKAGE
+    THIS PREVENTS (15 Dec 2026): only ``gpuwm go`` asked for them, so ensemble
+    members, the stream and every ``gpuwm fetch`` followed by ``gpuwm prep``
+    started from HRRR with W = 0 and no hydrometeor number.
+    """
+
+    from gpuwm.ingest.native_extras import requested_extra_fields
+    from gpuwm.preparation_assets import HRRR_START_EXTRAS
+
+    text = getattr(args, "native_extras", None)
+    if text is None:
+        return requested_extra_fields(
+            HRRR_START_EXTRAS if getattr(args, "source", None) == "hrrr" else ())
+    if text == "none":
+        return ()
+    return requested_extra_fields(name for name in str(text).split(",") if name)
+
+
+def hrrr_box_store_holds(out: Path, *, cycle: datetime, hours: tuple[int, ...],
+                         mode: str = "auto", analyzed_aerosol: bool = False,
+                         extras=(), runtime_surface: str | None = None,
+                         accept_inventory_change: bool = True) -> str | None:
+    """The host the box store's copies came from, when it holds every object of this HRRR request; else None.
+
+    Such a request moves no byte, so the front door neither asks a host
+    whether the cycle is published nor runs the as-posted loop: it links the
+    window in one call, as for a folder that already holds the request.  The
+    breakage it prevents (14 Dec 2026, a 512 x 512 prepare on a loaded
+    machine, its own timeline): a prepare whose 16 objects were all stored
+    spent 131.9 s of its fetch stage asking the host for each lead in turn.
+    """
+
+    from gpuwm.ingest.native_extras import requested_extra_fields
+    from gpuwm.runtime_surface_fetch import declared_runtime_surface_fields
+    from gpuwm.source_adapters import get_source_adapter
+
+    if not hours:
+        return None
+    adapter = get_source_adapter("hrrr")
+    box = _HrrrBoxStore(
+        Path(out), cycle=cycle, mode=mode, force=False,
+        analyzed_aerosol=analyzed_aerosol, extras=requested_extra_fields(extras),
+        runtime_rows=adapter.runtime_surface_fields,
+        runtime_declared=declared_runtime_surface_fields(runtime_surface, adapter),
+        accept_inventory_change=accept_inventory_change, progress=lambda _line: None)
+    if not box.enabled:
+        return None
+    from gpuwm import fetch_store
+
+    hosts = []
+    for hour in hours:
+        for kind, product in (("atmosphere", "wrfnat"), ("soil", "wrfprs")):
+            entry = fetch_store.stored_entry(box.slot(hour=hour, kind=kind, product=product))
+            if entry is None:
+                return None
+            hosts.append(entry.get("transport"))
+    named = [host for host in hosts if host in HRRR_TRANSPORTS[1:]]
+    return named[0] if named else HRRR_TRANSPORTS[-1]
+
+
 def fetch_hrrr(*, cycle: datetime, hours: tuple[int, ...],
                area: Area | None, out: Path, workers: int = 8,
                retries: int = 5, progress=print,
@@ -5566,12 +6775,13 @@ def fetch_hrrr(*, cycle: datetime, hours: tuple[int, ...],
                engine: str = "python", engine_bin: Path | None = None,
                engine_selection: str | None = None,
                mode: str = "auto", cache_dir: Path | None = None,
-               accept_inventory_change: bool = False,
+               accept_inventory_change: bool = True,
                file_workers: int | None = None,
                transport_fallback: tuple[str, ...] = (),
                on_hour_ready=None,
                runtime_surface: str | None = None,
-               analyzed_aerosol: bool = False, extras=()) -> Path:
+               analyzed_aerosol: bool = False, extras=(),
+               settled=None) -> Path:
     """Byte-range download the native HRRR subset series into ``out``.
 
     Single writer per ``--out``: the prior-receipt read, the ``force``
@@ -5582,12 +6792,14 @@ def fetch_hrrr(*, cycle: datetime, hours: tuple[int, ...],
     See :func:`_fetch_hrrr_locked` for the transfer itself.
     ``on_hour_ready(hour, manifest)`` runs after each complete hour's
     ordinary checks and durable manifest publication, in lead order.
+    ``settled`` is a run's :class:`gpuwm.fetch_folder.Settled`: the files it
+    found to match this request are used as they are.
     """
 
     if fetch_endpoints.policy_uses_aws("hrrr"):
         transport = fetch_endpoints.policy_transport("hrrr", transport)
         transport_fallback = ()
-    with _fetch_out(out, progress=progress):
+    with _fetch_out(out, progress=progress), contextlib.ExitStack() as box_locks:
         return _fetch_hrrr_locked(
             cycle=cycle, hours=hours, area=area,
             out=deep_io_path(out, DOWNLOAD_DEPTH_BUDGET), workers=workers,
@@ -5600,7 +6812,8 @@ def fetch_hrrr(*, cycle: datetime, hours: tuple[int, ...],
             file_workers=file_workers,
             transport_fallback=transport_fallback,
             on_hour_ready=on_hour_ready, runtime_surface=runtime_surface,
-            analyzed_aerosol=analyzed_aerosol, extras=extras)
+            analyzed_aerosol=analyzed_aerosol, extras=extras,
+            box_locks=box_locks, settled=settled)
 
 
 def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
@@ -5616,13 +6829,19 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                        engine_bin: Path | None = None,
                        engine_selection: str | None = None,
                        mode: str = "auto", cache_dir: Path | None = None,
-                       accept_inventory_change: bool = False,
+                       accept_inventory_change: bool = True,
                        file_workers: int | None = None,
                        transport_fallback: tuple[str, ...] = (),
                        on_hour_ready=None,
                        runtime_surface: str | None = None,
-                       analyzed_aerosol: bool = False, extras=()) -> Path:
+                       analyzed_aerosol: bool = False, extras=(),
+                       box_locks: contextlib.ExitStack | None = None,
+                       settled=None) -> Path:
     """The HRRR transfer, with the output-root lock already held.
+
+    ``box_locks``: the caller's exit stack, which releases the box-store
+    object locks this fetch still holds when it ends however it ends
+    (:class:`_HrrrBoxStore`).  ``None`` keeps the box store out of it.
 
     ``analyzed_aerosol``: the configuration's preparation reads HRRR's
     analyzed aerosol numbers (QNWFA/QNIFA), so the atmosphere subset
@@ -5745,12 +6964,92 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
     previous_extras = ()
     if previous.is_file():
         previous_extras = tuple(json.loads(previous.read_text()).get("native_extras", ()))
+    if (settled is not None and settled.known
+            and set(extras) < set(previous_extras)):
+        # The files here carry these records and more, so the rest of the
+        # window is fetched with the same ones and the folder stays one set.
+        extras = requested_extra_fields(previous_extras)
+        expected_counts["atmosphere"] = range_transport.atmosphere_record_count(
+            analyzed_aerosol=analyzed_aerosol, extras=extras)
+    receipt_claims = dict(prior_digests) if previous_extras == extras else {}
     if previous_extras != extras:
         # A full-file census alone cannot prove which subset was requested.
         prior_digests = {}
         prior_entries = {}
         prior_records = {}
     bars.update(_prior_manifest_bars(out))
+    # What a run found to match this request already
+    # (gpuwm.fetch_examine.examine_hrrr): files in this folder no receipt claims, and files in the folder the run was
+    # given, linked here.  Each is claimed by what its check recorded.
+    known: set[str] = set()
+    if settled is not None:
+        for hour in hours:
+            for name in (f"hrrr.t{cycle:%H}z.wrfnatf{hour:02d}.grib2",
+                         f"hrrr.t{cycle:%H}z.soilf{hour:02d}.grib2"):
+                entry = settled.place(name)
+                if entry is None or not (out / name).exists():
+                    continue
+                known.add(name)
+                prior_entries[name] = entry
+                prior_digests[name] = entry["sha256"]
+                prior_records[name] = entry["records"]
+    box = _HrrrBoxStore(
+        out, cycle=cycle, mode=mode, force=force,
+        analyzed_aerosol=analyzed_aerosol, extras=extras,
+        runtime_rows=runtime_rows, runtime_declared=runtime_declared,
+        accept_inventory_change=accept_inventory_change, progress=progress,
+        share=box_locks is not None)
+    if box_locks is not None:
+        box_locks.callback(box.close)
+    # One record set per series: hrrr_grib2_bridge refuses a series whose
+    # hours select different records.  A subset used to lack PBLH, LCDC,
+    # MCDC and HCDC, which the bridge reads from a whole file, so
+    # `--mode idx-subset` over an interrupted full-file folder was refused
+    # 80-146 s into the preparation (updraft factory, 2023-08-07 and
+    # 2019-06-09).  A subset now takes them wherever the index lists them
+    # (receipt key ``optional_surface``), so whole files and current
+    # subsets mix; a subset from before that is set aside and fetched
+    # again.  What each file landed as is read from the receipt key, else
+    # its census.
+    subset_ceiling = {
+        "atmosphere": range_transport.atmosphere_record_count(
+            analyzed_aerosol=True, extras=extras)
+        + len(range_transport.OPTIONAL_SURFACE_FIELDS),
+        "soil": range_transport.SOIL_RECORD_COUNT + len(runtime_rows)}
+    # What a download lands as: the Python transport only takes subsets;
+    # the backbone takes the named mode, and under 'auto' its probe
+    # decides per file.
+    lands = ("idx-subset" if engine == "python"
+             else None if mode == "auto" else mode)
+    series_mode: dict[str, str | None] = {}
+
+    def kept_index_optional(dest_name: str):
+        """The optional surface records the ``.idx`` kept beside an
+        atmosphere file lists, or None when no index was kept."""
+        index = out / f"{dest_name}.idx"
+        if not index.is_file():
+            return None
+        try:
+            return range_transport.optional_surface_published(
+                index.read_text(encoding="ascii", errors="replace"))
+        except OSError:
+            return None
+
+    def kept_mode(dest_name: str, kind: str) -> str | None:
+        dest = out / dest_name
+        if not dest.exists():
+            return None
+        records = prior_records.get(dest_name)
+        if records is None:
+            # On disk but claimed by no receipt (a half-fetched hour):
+            # its own census says what it is.
+            try:
+                records = count_grib2_messages(dest)
+            except ValueError:
+                return None
+        return _hrrr_landed_mode(prior_entries.get(dest_name), records,
+                                 subset_ceiling[kind])
+
     deadline = clock() + wait_timeout_s
     files: list[dict] = []
     complete_hours: list[int] = []
@@ -5801,7 +7100,13 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         payload["engine"] = engine
         payload["engine_selection"] = _engine_selection(
             engine, engine_selection)
-        payload["mode"] = mode
+        # The mode the claimed files ARE in (each file also says its
+        # own), not only the one asked for: a resume that kept another
+        # fetch's files labelled a whole + subset folder "full-file".
+        in_modes = {item.get("mode") for item in claimed}
+        payload["mode"] = (in_modes.pop() if len(in_modes) == 1
+                           and None not in in_modes else mode)
+        payload["requested_mode"] = mode
         if extras:
             payload["native_extras"] = list(extras)
         payload["record_bars"] = [
@@ -5812,6 +7117,10 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         # multiple of what was fetched with nothing on the receipt to
         # say so.
         payload["dedup"] = _cache_dedup_summary(cache_dedup)
+        shared = box.summary()
+        if shared is not None:
+            # What came from another fetch on this box, not from a host.
+            payload["box_store"] = shared
         if pool_summary:
             # The completed run's concurrency receipt; wait mode has
             # none, because publication-following is serial by design.
@@ -5827,6 +7136,12 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         expected = prior_records.get(dest_name, expected_counts[kind])
         if kind == "soil" and runtime_rows and dest_name not in prior_records:
             expected += len(runtime_rows)
+        unclaimed_optional = None
+        if kind == "atmosphere" and dest_name not in prior_records:
+            # An unclaimed subset also carries the optional records its
+            # kept index lists.
+            unclaimed_optional = kept_index_optional(dest_name)
+            expected += len(unclaimed_optional or ())
         label = f"f{hour:02d} {kind}"
         # The stopwatch starts on the WHOLE product, not on the download
         # alone: a verify-skip re-hashes the file on disk and walks its
@@ -5835,14 +7150,27 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         file_started = time.perf_counter()
         digest = None
         runtime_binding = None
+        mode_sink: dict = {}
         if (dest.exists() and not force and kind == "atmosphere"
-                and analyzed_aerosol
+                and analyzed_aerosol and dest_name not in known
                 and prior_records.get(dest_name, 0) < expected_counts[kind]):
             # A subset kept from a fetch whose preparation did not read the
             # aerosol pair: it lacks the records this one needs, so it is
-            # set aside (never deleted) and fetched again.
-            _quarantine_rejected(dest, progress, f"hrrr {label}")
-        if dest.exists() and not force and previous_extras != extras:
+            # set aside (never deleted) and fetched again.  Said in the
+            # line: an idx-subset folder fetched without --analyzed-aerosol
+            # for an mp=28 aerosol-aware run is moved aside file by file and
+            # downloaded again, and the bare "moved rejected file aside"
+            # read as a broken fetch (StormNet-plus factory, 2026-10-27).
+            _quarantine_rejected(
+                dest, progress,
+                f"hrrr {label} (subset lacks the analyzed aerosol records "
+                "QNWFA/QNIFA this preparation reads; fetch subsets for an "
+                "aerosol-aware mp=28 run with `gpuwm fetch --mode idx-subset "
+                "--analyzed-aerosol`)")
+        if (dest.exists() and not force and previous_extras != extras
+                and dest_name not in box.adopted and dest_name not in known):
+            # (A file linked from the box store was stored under this very
+            # extras request: the store keys objects by it.)
             _quarantine_rejected(dest, progress,
                 "native extra request changed; prevents reusing a different tracer inventory")
         if dest.exists() and not force:
@@ -5884,6 +7212,10 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                      f"{dest.stat().st_size:,} B / {expected} records "
                      "verified -- skipped")
         else:
+            if dest_name in box.adopted:
+                # Linked from the box store and failed this folder's bars:
+                # that stored copy is not served again (_HrrrBoxStore).
+                box.reclaim(dest_name)
             if dest.exists():
                 _quarantine_rejected(dest, progress, f"hrrr {label}")
             chosen = candidates[0]
@@ -5924,7 +7256,12 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                                       transport=host)
                 try:
                     bar, url = _download_one_hrrr_product(
-                        engine=engine, engine_bin=engine_bin, mode=mode,
+                        engine=engine, engine_bin=engine_bin,
+                        # The series' mode when one was settled above, so
+                        # a file fetched again lands like its neighbours.
+                        mode=_hrrr_host_byte_mode(
+                            series_mode.get(kind) or mode, url),
+                        mode_sink=mode_sink,
                         cycle=cycle, hour=hour, kind=kind, host=host,
                         url=url, dest=dest, dest_name=dest_name,
                         source_name=source_name, out=out, label=label,
@@ -5936,6 +7273,8 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                         progress=progress, dedup=cache_dedup,
                         **({"analyzed_aerosol": True}
                            if analyzed_aerosol else {}),
+                        **({"settled": settled}
+                           if settled is not None else {}),
                         streams=streams,
                         byte_relay=(None if monitor is None else
                                     functools.partial(monitor.relay,
@@ -5973,11 +7312,25 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                          f"{dest.stat().st_size:,} B in "
                          f"{time.perf_counter() - started:.1f} s "
                          f"({chosen})")
+        records = (_fetched_records(dest) if downloaded
+                   else count_grib2_messages(dest))
+        optional_surface = (
+            mode_sink.get("optional_surface") if downloaded
+            else (prior_entries.get(dest_name) or {}).get("optional_surface"))
+        if (optional_surface is None and not downloaded
+                and unclaimed_optional is not None):
+            optional_surface = list(
+                range_transport.optional_surface_selectors(unclaimed_optional))
         return {
             "name": dest_name, "role": kind, "forecast_hour": hour,
             "bytes": dest.stat().st_size, "sha256": digest,
             "url": url, "transport": chosen,
-            "records": _fetched_records(dest) if downloaded else count_grib2_messages(dest),
+            "records": records,
+            # The byte mode this file IS in, per file: a resume may keep
+            # files another fetch landed.
+            "mode": (mode_sink.get("mode") if downloaded else
+                     _hrrr_landed_mode(prior_entries.get(dest_name),
+                                       records, subset_ceiling[kind])),
             "seconds": round(time.perf_counter() - file_started, 6),
             # Said, not inferred.  Without it `fetch_throughput` read
             # every HRRR fetch as zero downloads -- so a re-run that
@@ -5985,7 +7338,16 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
             # GiB over the network published the same receipt, and a
             # caller could not tell a user which one had happened.
             "downloaded": downloaded,
+            # The box-store object this file is a link to, when it came
+            # from another fetch on this box rather than from a host.
+            **({"box_store": box.adopted[dest_name]}
+               if not downloaded and dest_name in box.adopted else {}),
             **({"runtime_surface": runtime_binding} if runtime_binding else {}),
+            # The optional surface records an atmosphere subset took
+            # (OPTIONAL_SURFACE_FIELDS); its presence marks a subset as
+            # current, so a resume keeps it beside whole files.
+            **({"optional_surface": optional_surface}
+               if optional_surface is not None else {}),
         }
 
     products = []
@@ -5996,6 +7358,97 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         products.append((hour, "atmosphere", atmosphere, atmosphere,
                          "wrfnat"))
         products.append((hour, "soil", pressure, soil, "wrfprs"))
+
+    # ONE COPY PER BOX (gpuwm.fetch_store): what another fetch on this box
+    # already downloaded is linked in, before anything is asked of a host
+    # and before the pool takes a connection slot; see _HrrrBoxStore.
+    if box.enabled:
+        box.adopt(products, prior_entries=prior_entries,
+                  prior_digests=prior_digests, prior_records=prior_records,
+                  bars=bars, bar_kinds=bar_kinds)
+
+    # Settle each product's series mode before anything moves.  A series
+    # already whole on disk in one mode is reused as it is, whatever was
+    # asked (refetching it would buy nothing).  Otherwise the named mode
+    # wins, and a kept file of the other mode is set aside (nothing is
+    # deleted) and fetched again in it.  Under 'auto' nothing is
+    # settled: a whole object and a current subset carry the same
+    # records for hrrr_grib2_bridge (the subset takes the optional
+    # surface records wherever the index lists them), so hours may land
+    # in either mode, each file as its own index allows.
+    for kind in ("atmosphere", "soil"):
+        if force:
+            series_mode[kind] = lands
+            continue
+        members = [(hour, dest_name) for hour, of_kind, _source, dest_name,
+                   _product in products if of_kind == kind]
+        if kind == "atmosphere":
+            for hour, dest_name in members:
+                if not ((out / dest_name).exists()
+                        and kept_mode(dest_name, kind) == "idx-subset"):
+                    continue
+                claimed = prior_entries.get(dest_name)
+                if claimed is not None:
+                    current = "optional_surface" in claimed
+                else:
+                    # A half-fetched hour no receipt claims: its census
+                    # against the index kept beside it says whether it
+                    # took the optional records that index lists.
+                    listed = kept_index_optional(dest_name)
+                    try:
+                        census = count_grib2_messages(out / dest_name)
+                    except ValueError:
+                        census = None
+                    current = (listed is not None and census
+                               == expected_counts[kind] + len(listed))
+                if not current:
+                    # Fetched before the subset took the optional surface
+                    # records: next to a whole file or a current subset
+                    # its hour selects a different record set, which the
+                    # bridge refuses (and alone it starts PBLH at zero).
+                    _quarantine_rejected(
+                        out / dest_name, progress,
+                        f"hrrr f{hour:02d} {kind} (subset fetched before "
+                        "subsets took PBLH/LCDC/MCDC/HCDC; fetching it "
+                        "again with them)")
+        present = {dest_name: (hour, kept_mode(dest_name, kind))
+                   for hour, dest_name in members
+                   if (out / dest_name).exists()}
+        found = {landed for _hour, landed in present.values()
+                 if landed is not None}
+        one_mode = (len(present) == len(members) and len(found) == 1
+                    and all(name in prior_entries for name in present))
+        if one_mode:
+            target = next(iter(found))
+        else:
+            target = lands
+        series_mode[kind] = target
+        if target is None:
+            continue
+        for dest_name, (hour, landed) in present.items():
+            if (landed is not None and landed != target
+                    and dest_name not in known):
+                _quarantine_rejected(
+                    out / dest_name, progress,
+                    f"hrrr f{hour:02d} {kind} ({landed} file kept from an "
+                    f"earlier fetch; this series is {target}, and "
+                    "hrrr_grib2_bridge refuses a series whose hours carry "
+                    f"different record sets; fetching it again as {target})")
+
+    def receipt_stands() -> bool:
+        """Whether the receipt on disk already says more than this prefix.
+
+        THE BREAKAGE THIS PREVENTS (15 Dec 2026): a fetch run again over a
+        finished window wrote the receipt anew for its first checked hour,
+        then its second.  A preparation bound to the receipt met another one,
+        and a fetch stopped there left files no receipt listed, which the
+        next run fetched again under the preparation reading them.
+        """
+
+        ahead = [name for hour, _kind, _source, name, _product in products
+                 if hour not in complete_hours and name in receipt_claims]
+        return bool(ahead) and all(
+            receipt_claims.get(item["name"]) == item["sha256"] for item in files)
 
     def hour_checkpoint(index: int, entry: dict) -> None:
         # Checkpoint per completed hour, as GFS already did.  Publishing
@@ -6010,12 +7463,16 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
         hour, kind = products[index][0], products[index][1]
         if kind == "soil":
             complete_hours.append(hour)
-            manifest = publish_manifest(tuple(complete_hours))
+            manifest = (out / FETCH_MANIFEST_NAME if receipt_stands()
+                        else publish_manifest(tuple(complete_hours)))
             if on_hour_ready is not None:
                 # Both files passed the normal inventory and digest bars,
                 # and the ordered prefix is durable. A preparation may now
                 # admit this lead while the remaining files still download.
                 on_hour_ready(hour, manifest)
+            # This hour's downloads are verified and claimed: keep them in
+            # the box store and let another fetch waiting on them link them.
+            box.store_hour(hour, files, bars, bar_kinds)
 
     if wait:
         # Live-cycle mode follows publication by definition: each
@@ -6803,12 +8260,27 @@ def _route_stream_downloader(plan, args):
     # The new object door is additive to the existing fetch ABI.
     if not _stream_capable(binary, _stat_identity(binary)):
         return None
-    streams = fetch_pool.chunk_streams_per_file(args.fetch_workers, files=len(plan.objects),
-        host=fetch_pool.host_key(plan.objects[0].url) if plan.objects else None)
-
+    from gpuwm.fetch_connections import max_connections
+    if (max_connections() <= rustwx_fetch.LEGACY_IDLE_CONNECTIONS and
+            not rustwx_fetch._idle_capable(str(binary), _stat_identity(binary))):
+        # An older bridge can retain idle sockets across redirected hosts.
+        # The generic Python transport can honor even a one-connection box.
+        return None
     def download(url, dest, *, magic, opener=None):
-        if opener is not None or magic != "GRIB":
-            return fetch_routes._download_object(url, dest, magic=magic, opener=opener)
+        # The ahead probe can promote a mirror above the plan's first
+        # endpoint. Size this transfer for its actual host, not that
+        # earlier endpoint's (possibly one-stream) politeness limit.
+        streams = fetch_pool.chunk_streams_per_file(args.fetch_workers,
+            files=len(plan.objects), host=fetch_pool.host_key(url))
+        # A host whose host_policy row says keep_alive (opendata.dwd.de) is moved by the Python transport, whose
+        # GETs reuse kept-alive connections (gpuwm.probe_connections.kept_alive_get).  Named breakage: WOOF
+        # the recorded run (ICON-D2 6 h, 26 Nov 2026) sent each of its 4,796 small DWD objects through its
+        # own object-door process on a new TLS connection, about 1.2 s each before the first useful byte: 15.5
+        # of the run's 18 minutes.
+        from gpuwm.probe_connections import keep_alive_host
+        if opener is not None or magic != "GRIB" or keep_alive_host(fetch_pool.host_key(url)):
+            return fetch_routes._download_object(url, dest, magic=magic,
+                                                opener=opener, streams=streams)
         env = dict(os.environ)
         env["RUSTWX_DOWNLOAD_STREAMS"] = str(streams)
         dest = Path(dest)
@@ -6826,6 +8298,8 @@ def _route_stream_downloader(plan, args):
         return {"name": dest.name, "bytes": entry["bytes"],
                 "sha256": entry["sha256"], "url": url}
 
+    # The route's own transport: a file row's record selection still applies.
+    download.route_transport = True
     return download
 
 
@@ -6853,7 +8327,7 @@ def _route_fetch_main(args, source: str) -> int:
         raise ValueError(f"fetch --source {source} requires --cycle, --hours and --out")
     # Dry validation precedes publication probes, locks, directories and bytes.
     hints = {"source": source, "cycle": args.cycle, "hours": args.hours}
-    for key in ("cadence", "forecast_start_hour", "member", "area", "point", "radius_km"):
+    for key in ("cadence", "forecast_start_hour", "member", "area", "point", "radius_km", "source_parameters"):
         value = getattr(args, key, None)
         if value is not None:
             hints[key] = value
@@ -6862,7 +8336,8 @@ def _route_fetch_main(args, source: str) -> int:
     if args.transport is not None:
         route.host(args.transport)
     start = 0 if args.forecast_start_hour is None else args.forecast_start_hour
-    options = dict(cadence=args.cadence, start_hour=start, member=args.member, transport=args.transport)
+    options = dict(cadence=args.cadence, start_hour=start, member=args.member, transport=args.transport,
+                   source_parameters=getattr(args, "source_parameters", None))
     last = start + args.hours
     as_posted = requested_as_posted(args)
     if args.cycle == "latest":
@@ -6878,8 +8353,24 @@ def _route_fetch_main(args, source: str) -> int:
     else:
         cycle = parse_cycle(args.cycle, source)
     plan = fetch_routes.resolve_request(source, cycle=cycle, hours=args.hours,
-        cadence=args.cadence, start_hour=start, host=args.transport, member=args.member, out=args.out)
+        cadence=args.cadence, start_hour=start, host=args.transport, member=args.member, out=args.out,
+        source_parameters=getattr(args, "source_parameters", None))
+    if getattr(args, "record_profile", None):
+        plan = record_profile_plan(plan, args.record_profile)
+    if getattr(args, "companion_cache", None) is not None:
+        if not plan.route.prep.get("extra_supplements"):
+            raise ValueError(f"--companion-cache: {source} fetches no companion objects to share; "
+                             "drop the option for this source")
+        from dataclasses import replace as _replace
+        plan = _replace(plan, companion_cache=Path(args.companion_cache).resolve())
+    from gpuwm.fetch_examine import examine_route
+
+    settled = _settle_folder(
+        args, {**fetch_routes._request_identity(plan),
+               "objects": [[obj.relpath, obj.record_index] for obj in plan.objects]},
+        functools.partial(examine_route, plan=plan))
     with _fetch_out(args.out):
+        settled.refresh()
         if not args.force_refetch:
             fetch_routes.check_prior_request(args.out, plan)
         loop = None
@@ -6887,6 +8378,8 @@ def _route_fetch_main(args, source: str) -> int:
                           or not fetch_routes.request_cached(plan, args.out)):
             loop = _posting_loop(source, cycle, args, leads=plan.leads,
                                  plan=plan, transport=args.transport)
+            if loop is not None:
+                loop.verified = settled.verified()
         if loop is not None:
             return _route_fetch_as_posted(plan, args, loop, last=last,
                                           options=options)
@@ -6934,7 +8427,8 @@ def _route_fetch_main(args, source: str) -> int:
         with fetch_pool.completion_hook(bind_completed):
             fetch_routes.run_plan(plan, out=args.out, force=args.force_refetch,
                 file_workers=args.fetch_workers, on_lead=bind_ready,
-                downloader=_route_stream_downloader(plan, args))
+                downloader=_route_stream_downloader(plan, args),
+                **({"settled": settled} if settled.known else {}))
         fetch_routes.write_handoff(plan, args.out, donor_files=donor_files)
     print(f"fetch {source}: manifest {args.out / fetch_routes.MANIFEST_NAME}")
     for line in fetch_routes.handoff_lines(plan, args.out):
@@ -6957,6 +8451,7 @@ def _route_fetch_as_posted(plan, args, loop, *, last: int, options: dict) -> int
     from gpuwm import fetch_as_posted
 
     source = plan.source_id
+    settled = getattr(args, "settled_folder", None)
     if args.force_refetch:
         fetch_routes._quarantine(args.out, print)
     loop.start()
@@ -7002,7 +8497,9 @@ def _route_fetch_as_posted(plan, args, loop, *, last: int, options: dict) -> int
                               file_workers=args.fetch_workers,
                               downloader=_route_stream_downloader(plan, args),
                               lead_gate=None if whole else loop,
-                              on_lead=published)
+                              on_lead=published,
+                              **({"settled": settled}
+                                 if settled is not None and settled.known else {}))
     finally:
         loop.close()
     fetch_routes.write_handoff(plan, args.out, donor_files=donor_files,
@@ -7059,10 +8556,17 @@ def _donor_route_plan(donor, args):
     # a host asked for every byte of this fetch from it, and a donor that
     # cannot serve that host refuses in its route's own words instead of
     # quietly walking its own ladder to another host.
-    return fetch_routes.resolve_request(
+    plan = fetch_routes.resolve_request(
         donor.source, cycle=donor.cycle, hours=max(donor.leads) - start,
         start_hour=start, host=getattr(args, "transport", None),
         out=_route_donor_out(args.out, donor))
+    if getattr(donor, "records", None):
+        # The donor row names the records the composition binds: only the
+        # bound primary object moves, and only those records of it
+        # (hrrr-native's soil donor: 29 MB of a 381 MB wrfprs, and not the
+        # 134 MB wrfsfcf00 the donor route would also take).
+        plan = fetch_routes.donor_records_plan(plan, donor.records)
+    return plan
 
 
 def _donor_route_primary(donor_plan, donor) -> Path:
@@ -7074,9 +8578,97 @@ def _donor_route_primary(donor_plan, donor) -> Path:
     return Path(donor_plan.primary_files[0])
 
 
+#: The receipt a record-selected donor folder carries.
+DONOR_RECORDS_RECEIPT = "donor-records.json"
+DONOR_RECORDS_SCHEMA = "gpuwm-donor-records-v1"
+
+
+def _donor_records_request(donor) -> dict:
+    return {"source": donor.source, "cycle": f"{donor.cycle:%Y-%m-%dT%H}",
+            "leads": list(donor.leads), "records": dict(donor.records)}
+
+
+def _donor_records_cached(donor, donor_out: Path) -> list[Path] | None:
+    """The donor's record files when ``donor_out`` already holds exactly them."""
+    try:
+        receipt = json.loads((Path(donor_out) / DONOR_RECORDS_RECEIPT)
+                             .read_text(encoding="utf-8"))
+        if (receipt.get("schema") != DONOR_RECORDS_SCHEMA
+                or receipt.get("request") != json.loads(json.dumps(
+                    _donor_records_request(donor)))):
+            return None
+        paths = []
+        for entry in receipt["files"]:
+            path = Path(donor_out) / entry["name"]
+            if not path.is_file() or path.stat().st_size != entry["bytes"]:
+                return None
+            with path.open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != entry["sha256"]:
+                    return None
+            paths.append(path)
+        return paths or None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _fetch_donor_records(donor, args, donor_out: Path) -> list[Path]:
+    """Move only the records a donor binds, by the donor object's index.
+
+    The four ECMWF-family routes bind one field from the same cycle's GFS
+    analysis (sea_ice_fraction from ICEC).  Moving the whole f000 for it
+    took about 490 MB and 25 s for a 0.1 MB record; hex already
+    took the same record by its ``.idx``.  The donor object's endpoints are
+    the GFS ladder (the hosted policy's pin first), throughput order.
+    """
+    from gpuwm.record_index import download_records
+
+    donor_out = Path(donor_out)
+    if not args.force_refetch:
+        cached = _donor_records_cached(donor, donor_out)
+        if cached is not None:
+            print(f"fetch {donor.source} donor: {len(cached)} record file"
+                  f"{'' if len(cached) == 1 else 's'} already present")
+            return cached
+    (donor_out / DONOR_RECORDS_RECEIPT).unlink(missing_ok=True)
+    ladder = fetch_endpoints.serving_ladder(
+        donor.source, cycle=donor.cycle,
+        pinned=fetch_endpoints.policy_transport(donor.source))
+    rungs = tuple(entry for entry in fetch_endpoints.transfer_order(ladder)
+                  if entry.idx_available)
+    if not rungs:
+        raise ValueError(f"no {donor.source} endpoint for {donor.cycle:%Y-%m-%dT%H} "
+                         "publishes an index")
+    entries = []
+    paths = []
+    for lead in donor.leads:
+        key = gfs_object_key(donor.cycle, lead, donor.source)
+        dest = donor_out / f"{key.rsplit('/', 1)[-1]}.records.grib2"
+
+        def transfer(endpoint, key=key, dest=dest):
+            return download_records(endpoint.url(key), endpoint.url(key) + ".idx",
+                                    dest, declaration=donor.records)
+
+        endpoint, entry = fetch_endpoints.ask_along_ladder(
+            rungs, transfer, label=f"fetch {donor.source} donor", name=dest.name,
+            progress=print,
+            discard=lambda _endpoint, dest=dest: dest.with_name(
+                dest.name + ".part").unlink(missing_ok=True))
+        entries.append({**entry, "lead": lead, "endpoint": endpoint.name})
+        paths.append(dest)
+        print(f"fetch {donor.source} donor: f{lead:03d} {entry['selected_records']} "
+              f"record(s), {entry['bytes']:,} of {entry['object_bytes'] or 0:,} bytes "
+              f"from {endpoint.name}")
+    _atomic_write_text(donor_out / DONOR_RECORDS_RECEIPT, json.dumps(
+        {"schema": DONOR_RECORDS_SCHEMA, "request": _donor_records_request(donor),
+         "files": entries}, indent=2) + "\n")
+    return paths
+
+
 def _donor_cached(donor, args) -> bool:
     """Whether the donor folder already holds this exact donor request."""
     donor_out = _route_donor_out(args.out, donor)
+    if getattr(donor, "records", None) and donor.source in GFS_CONTAINER_SOURCES:
+        return _donor_records_cached(donor, donor_out) is not None
     if _donor_is_table_route(donor):
         return fetch_routes.request_cached(_donor_route_plan(donor, args),
                                            donor_out)
@@ -7119,6 +8711,17 @@ def _fetch_route_donors(plan, args) -> dict:
             donor_files[donor.role] = donor_out / _donor_route_primary(
                 donor_plan, donor)
             continue
+        if donor.records:
+            try:
+                donor_files[donor.role] = _fetch_donor_records(
+                    donor, args, donor_out)[0]
+                continue
+            except (ValueError, OSError) as error:
+                # A per-run fallback that says so: the whole object holds
+                # the same record, so the start still gets its field.
+                print(f"fetch {plan.source_id}: WARNING: the {donor.source} "
+                      f"donor's records could not be taken by index ({error}); "
+                      "moving the whole object instead")
         choice = select_fetch_engine("auto")
         manifest = fetch_gfs_fullfile(
             cycle=donor.cycle, hours=tuple(donor.leads), area=None,
@@ -7145,9 +8748,24 @@ def _retrieve_inapplicable_refusal(source: str) -> str:
 def fetch_main(args) -> int:
     """``gpuwm fetch``; exit 75 when an as-posted source fell behind its budget."""
 
+    if getattr(args, "prefetch", None) is not None:
+        from gpuwm.prefetch import prefetch_main
+        return prefetch_main(args.prefetch)
+    if args.source is None:
+        raise SystemExit("gpuwm fetch: --source is required (or --prefetch "
+                         "CONFIG to download everything a configuration's "
+                         "preparation reads)")
+    from gpuwm.earth2_licensing import check_namespace
+    check_namespace(args)
     from gpuwm.fetch_as_posted import SourceBehind
     from gpuwm.timeline.ledger import emit
 
+    from gpuwm import fetch_connections
+    old_cap = os.environ.get(fetch_connections.MAX_CONNECTIONS_ENV)
+    configured_cap = getattr(args, "fetch_max_connections", None)
+    if configured_cap is not None:
+        os.environ[fetch_connections.MAX_CONNECTIONS_ENV] = str(fetch_connections.max_connections(configured_cap))
+    fetch_connections.max_connections()
     emit("fetch.request", "begin", attrs={"source": args.source,
          "worker_row": fetch_pool.worker_profile()["id"]})
     try:
@@ -7156,15 +8774,51 @@ def fetch_main(args) -> int:
         print(f"fetch {args.source}: {error}", file=sys.stderr)
         return error.exit_code
     finally:
+        settled = getattr(args, "settled_folder", None)
+        if settled is not None:
+            settled.release()
         emit("fetch.request", "end", attrs={"source": args.source})
+        if configured_cap is not None:
+            if old_cap is None:
+                os.environ.pop(fetch_connections.MAX_CONNECTIONS_ENV, None)
+            else:
+                os.environ[fetch_connections.MAX_CONNECTIONS_ENV] = old_cap
+
+
+def _settle_folder(args, request: dict, examine):
+    """Choose the folder this request's files go in, for the run that asked.
+
+    :mod:`gpuwm.fetch_folder` names the breakage.  ``args.out`` is the chosen
+    folder from here on; a plain ``gpuwm fetch`` keeps the one it was given.
+    """
+
+    from gpuwm import fetch_as_posted, fetch_folder
+
+    asked = args.out
+    settled = fetch_folder.settle(
+        args.out, request={"source": args.source, **request}, examine=examine,
+        note=fetch_folder.note_path(args))
+    args.settled_folder = settled
+    args.out = settled.folder
+    told = getattr(args, "folder_told", None)
+    if told is not None:
+        told(settled.folder)
+    if settled.folder != Path(asked):
+        fetch_as_posted.share_stop(asked, settled.folder)
+    return settled
 
 
 def _fetch_main(args) -> int:
+    args.source = source_adapters.source_for_cycle(args.source, getattr(args, "cycle", None))
     source = args.source
     if fetch_endpoints.policy_uses_aws(source):
         args.transport = fetch_endpoints.policy_transport(source)
-        if source in GFS_CONTAINER_SOURCES:
-            args.mode = "full-file"
+        if source in GFS_CONTAINER_SOURCES and args.mode != "full-file":
+            # The policy forbids the grib-filter host, so the bytes come
+            # from the archive's objects: the records the decode reads, by
+            # their .idx (1,556 MB -> 266.5 MB for a 6 h 3-lead start,
+            # 2026-10-29); '--mode full-file' still takes them whole.
+            args.mode = GFS_RECORDS_MODE
     _posting_flag_refusal(args, requested_as_posted(args))
     if getattr(args, "readiness", False):
         return _readiness_main(args, source)
@@ -7196,6 +8850,13 @@ def _fetch_main(args) -> int:
         # A table route refuses the flags it does not take, then validates
         # its window with the same validator.
         return _route_fetch_main(args, source)
+    acquisition_owner = source_adapters.get_source_adapter(source).acquisition_owner
+    if acquisition_owner is not None:
+        from importlib import import_module
+        return import_module(acquisition_owner).fetch(args)
+    if getattr(args, "model", None) is not None:
+        raise ValueError("--model applies to a source whose row runs a model "
+                         "(--source earth2)")
     if args.validate is not None and source != "era5":
         raise ValueError("--validate applies to --source era5 only")
     if args.fetch_workers is not None:
@@ -7224,28 +8885,32 @@ def _fetch_main(args) -> int:
                 f"{', '.join(transported)}: --source hrrr or "
                 f"{'/'.join(GFS_CONTAINER_SOURCES)} only (ERA5 is a "
                 "manual CDS retrieval)")
-    # The GFS container sources have exactly two byte transports, and
-    # --mode is how the second is chosen: the NOMADS grib-filter crop
-    # (the default; spatial subregion + exact record selection) and
-    # --mode full-file (the whole pgrb2.0p25 objects from the S3
-    # archive, the same first-class whole-file doctrine as HRRR).
-    # .idx record subsetting of the raw objects is not a certified GFS
-    # route.  'auto' asks for the default choice, so it takes exactly the
-    # path an omitted --mode takes: reuse of verified crops, the crop,
-    # and the archive's whole objects for a cycle the crop host no
-    # longer keeps.
+    # The GFS container sources have three byte transports, and --mode
+    # chooses between them: the NOMADS grib-filter crop (the default;
+    # spatial subregion + exact record selection), --mode idx-subset
+    # (the same records, copied unchanged from the whole pgrb2.0p25
+    # objects by their .idx byte ranges) and --mode full-file (the whole
+    # objects, the same first-class whole-file doctrine as HRRR).  The
+    # last two read the archive's objects; a host that keeps no index
+    # moves its objects whole under idx-subset, and says so.  'auto' asks
+    # for the default choice, so it takes exactly the path an omitted
+    # --mode takes: reuse of verified crops, the crop, and the archive's
+    # records for a cycle the crop host no longer keeps.
     gfs_fullfile = False
+    gfs_records = False
     gfs_named_mode = None if args.mode == "auto" else args.mode
     if source in GFS_CONTAINER_SOURCES:
-        if gfs_named_mode == "idx-subset":
-            raise ValueError(
-                f"--mode idx-subset: --source {source} has two byte "
-                "transports -- the NOMADS grib-filter crop (the default, "
-                "no --mode needed) and '--mode full-file' (whole "
-                "pgrb2.0p25 objects from the S3 archive).  .idx record "
-                "subsetting of the raw objects is not a certified GFS "
-                "route.")
-        gfs_fullfile = gfs_named_mode == "full-file"
+        pinned_rung = (
+            fetch_endpoints.endpoint_named(source, args.transport)
+            if args.transport not in (None, "auto") else None)
+        pinned_archive = pinned_rung is not None and bool(pinned_rung.layouts)
+        gfs_fullfile = (gfs_named_mode in ("full-file", GFS_RECORDS_MODE)
+                        or pinned_archive)
+        # An archive host named with --transport and no mode takes the
+        # records when it publishes an index, its whole objects when not.
+        gfs_records = gfs_named_mode == GFS_RECORDS_MODE or (
+            gfs_named_mode is None and pinned_archive
+            and pinned_rung.idx_available)
         if not gfs_fullfile:
             cgi_extras = sorted(
                 flag for flag, value in (
@@ -7255,10 +8920,11 @@ def _fetch_main(args) -> int:
                 ) if value is not None)
             if cgi_extras:
                 raise ValueError(
-                    f"{', '.join(cgi_extras)}: these choose how whole "
-                    "objects move and belong to '--mode full-file'; the "
-                    "default NOMADS grib-filter crop has exactly one "
-                    "transport (governed stdlib HTTP)")
+                    f"{', '.join(cgi_extras)}: these choose how the "
+                    "archive's objects move and belong to '--mode "
+                    "full-file' (or '--mode idx-subset', the same objects' "
+                    "records); the default NOMADS grib-filter crop has "
+                    "exactly one transport (governed stdlib HTTP)")
     if source not in GFS_CONTAINER_SOURCES:
         gfs_only = sorted(
             flag for flag, value in (
@@ -7496,32 +9162,102 @@ def _fetch_main(args) -> int:
                 said.add(line)
                 print(line)
 
-        subset_cached = (
-            not gfs_fullfile and gfs_named_mode is None
-            and args.cycle != "latest" and not args.force_refetch
-            and area is not None
-            and cached_request_complete(
-                args.out, source=source, cycle=cycle, area=area,
-                hours=hours, mode="nomads-cgi-subset", progress=say_once,
-                refuse_changed=True))
+        def crops_here(folder, say) -> bool:
+            return (
+                not gfs_fullfile and gfs_named_mode is None
+                and args.cycle != "latest" and not args.force_refetch
+                and area is not None
+                and cached_request_complete(
+                    folder, source=source, cycle=cycle, area=area,
+                    hours=hours, mode="nomads-cgi-subset", progress=say,
+                    refuse_changed=True))
+
+        def mode_in(folder) -> str:
+            """The byte transport this request takes in ``folder``, as below."""
+
+            whole, records = gfs_fullfile, gfs_records
+            if (not whole and gfs_named_mode is None
+                    and not crops_here(folder, None)
+                    and archive_only_cycle(source, cycle)):
+                whole = records = True
+            if records and args.cycle != "latest" and cached_request_complete(
+                    folder, source=source, cycle=cycle, area=area, hours=hours,
+                    mode="full-file", refuse_changed=True):
+                records = False
+            return ((GFS_RECORDS_MODE if records else "full-file") if whole
+                    else "nomads-cgi-subset")
+
+        def crops_fit(receipt) -> bool:
+            """Whether a receipt's crops carry the records this request asks for."""
+
+            from tools import download_gfs_native_subset as crop_transport
+
+            wanted = container_subset_levels(
+                source, top_pressure_pa=args.p_top_pa, all_levels=args.all_levels,
+                available=_recorded_published_levels(receipt))
+            variables = receipt.get("requested_variables")
+            return (receipt.get("pressure_levels_hpa")
+                    == [float(format(float(level), "g")) for level in wanted]
+                    and (variables is None or variables
+                         == list(crop_transport.nomads_variables(source))))
+
+        from gpuwm.fetch_examine import examine_gfs, gfs_names
+
+        settled = _settle_folder(
+            args, {"cycle": f"{cycle:%Y-%m-%dT%H}", "hours": list(hours),
+                   "area": None if area is None else area.as_manifest(),
+                   "mode": args.mode, "transport": args.transport,
+                   "p_top_pa": args.p_top_pa, "all_levels": bool(args.all_levels)},
+            functools.partial(
+                examine_gfs, source=source, cycle=cycle, area=area, hours=hours,
+                mode_of=mode_in, levels_of=crops_fit,
+                hosts=[endpoint.name for endpoint in fetch_endpoints.serving_ladder(
+                    source, cycle=cycle, pinned=pinned_host(args.transport))
+                    if endpoint.idx_available]))
+        if (not gfs_fullfile and gfs_named_mode is None and settled.known
+                and set(gfs_names(source, cycle, hours, whole=True).values())
+                <= set(settled.known)):
+            # Every hour is here as the whole object its host publishes,
+            # downloaded by hand: it carries every record a crop would.
+            gfs_fullfile = True
+            print(f"fetch {source}: using the whole pgrb2.0p25 objects found "
+                  "for every hour")
+
+        subset_cached = crops_here(args.out, say_once)
         if (not gfs_fullfile and gfs_named_mode is None and not subset_cached
                 and archive_only_cycle(source, cycle)):
             # The crop host keeps a rolling window; an older cycle exists
             # only as whole objects in the archive.  Asking the crop host
             # for it failed with a 403 and a refusal, so a date the
             # archive holds could not be fetched without knowing a flag.
+            # The archive's .idx gives the crop's records without the
+            # rest of each object.
             gfs_fullfile = True
+            gfs_records = True
             print(f"fetch {source}: {cycle:%Y-%m-%dT%H}Z is older than the "
-                  "grib-filter host keeps; reading whole objects from the "
-                  "archive (--mode full-file)")
+                  "grib-filter host keeps; reading the same records from the "
+                  f"archive's objects by their .idx (--mode {GFS_RECORDS_MODE})")
+        if (gfs_records and not args.force_refetch and args.cycle != "latest"
+                and cached_request_complete(
+                    args.out, source=source, cycle=cycle, area=area,
+                    hours=hours, mode="full-file", progress=say_once,
+                    refuse_changed=True)):
+            # Whole objects carry every record the selection would take,
+            # so a folder that already holds this request whole is used
+            # as it is rather than refused for its transport.
+            gfs_records = False
+            say_once(f"fetch {source}: {args.out} already holds this request "
+                     "as whole objects, which carry every record; using them")
         # The request-identity guard and the transfer it authorises are
         # one decision: taking the lock around BOTH is what stops two
         # writers from passing the guard together and then publishing
         # incompatible receipts into the same directory.  The library
         # call re-enters the same lock (it is re-entrant per process).
-        requested_gfs_mode = ("full-file" if gfs_fullfile
-                              else "nomads-cgi-subset")
+        requested_gfs_mode = (
+            (GFS_RECORDS_MODE if gfs_records else "full-file") if gfs_fullfile
+            else "nomads-cgi-subset")
         with _fetch_out(args.out):
+            settled.refresh()
             if not args.force_refetch:
                 require_matching_request(args.out, source=source,
                                          cycle=cycle, area=area,
@@ -7534,6 +9270,8 @@ def _fetch_main(args) -> int:
                         progress=say_once, refuse_changed=True)):
                 loop = _posting_loop(source, cycle, args, leads=hours,
                                      transport=pinned_host(args.transport))
+                if loop is not None:
+                    loop.verified = settled.verified()
             if args.cycle != "latest" and loop is None:
                 # A folder that already holds every file of this exact
                 # request needs nothing from the provider, so it is
@@ -7556,7 +9294,10 @@ def _fetch_main(args) -> int:
                          else "")
                       + (" [inherited, not chosen]" if choice.degraded
                          else "")
-                      + ", mode full-file (whole pgrb2.0p25 objects, "
+                      + (f", mode {GFS_RECORDS_MODE} (the grib-filter records "
+                         "of each pgrb2.0p25 object by its .idx, "
+                         if gfs_records else
+                         ", mode full-file (whole pgrb2.0p25 objects, ")
                       + " then ".join(
                           endpoint.name for endpoint in
                           fetch_endpoints.serving_ladder(
@@ -7573,7 +9314,9 @@ def _fetch_main(args) -> int:
                         top_pressure_pa=args.p_top_pa,
                         all_levels=args.all_levels,
                         transport=pinned_host(args.transport),
-                        file_workers=args.fetch_workers)
+                        file_workers=args.fetch_workers,
+                        records=gfs_records,
+                        **({"settled": settled} if settled.known else {}))
             else:
                 def transfer(window, force):
                     return fetch_gfs(
@@ -7582,7 +9325,8 @@ def _fetch_main(args) -> int:
                         accept_inventory_change=args.accept_inventory_change,
                         top_pressure_pa=args.p_top_pa,
                         all_levels=args.all_levels,
-                        file_workers=args.fetch_workers)
+                        file_workers=args.fetch_workers,
+                        **({"settled": settled} if settled.known else {}))
             manifest = _legacy_transfer(loop, transfer, hours,
                                         force=args.force_refetch)
     elif source == "hrrr":
@@ -7594,25 +9338,16 @@ def _fetch_main(args) -> int:
         choice = select_fetch_engine(
             args.engine if args.engine is not None else "auto")
         engine, engine_bin = choice.engine, choice.binary
-        # The default is the fast path wherever the fast path exists.
-        # The Python transport can only do .idx range subsets, so on an
-        # install without the backbone the default has to stay 'auto'.
-        # The line that says what that costs is no longer here: it is
-        # said at selection time now, by select_fetch_engine, so that
-        # the GFS full-file command, the streamer's preflight and every
-        # library caller of the front door get it too rather than only
-        # this one command.
+        # The default ('auto': the record subset, whole where the index
+        # cannot carry it) is the same on both engines; the Python
+        # transport only does .idx range subsets.  What that transport
+        # costs is said at selection time, by select_fetch_engine, so the
+        # GFS full-file command, the streamer's preflight and every
+        # library caller of the front door hear it too.
         if args.mode is not None:
             mode = args.mode
-            if mode == "idx-subset":
-                print("fetch hrrr: --mode idx-subset selected: record "
-                      "subsetting saves bandwidth and costs wall clock "
-                      "(hundreds of small range GETs per file instead of "
-                      "one parallel whole-file transfer).")
-        elif engine == "rust":
-            mode = HRRR_DEFAULT_MODE
         else:
-            mode = "auto"
+            mode = HRRR_DEFAULT_MODE
         if engine == "python" and mode != "auto":
             # The build line comes from the shared shell rule: a literal
             # `&&` here was a Windows PowerShell 5.1 parser error.
@@ -7647,9 +9382,28 @@ def _fetch_main(args) -> int:
         else:
             cycle = parse_cycle(args.cycle, source)
         hours = hrrr_forecast_hours(args.hours, cycle, start_hour)
+        from gpuwm.fetch_examine import examine_hrrr
+
+        settled = _settle_folder(
+            args, {"cycle": f"{cycle:%Y-%m-%dT%H}", "hours": list(hours),
+                   "area": None if area is None else area.as_manifest(),
+                   "mode": mode, "extras": list(_native_extras_argument(args)),
+                   "analyzed_aerosol": bool(getattr(args, "analyzed_aerosol", False)),
+                   "runtime_surface": getattr(args, "runtime_surface", None)},
+            functools.partial(
+                examine_hrrr, cycle=cycle, hours=hours, area=area,
+                extras=_native_extras_argument(args),
+                analyzed_aerosol=bool(getattr(args, "analyzed_aerosol", False)),
+                runtime_surface=getattr(args, "runtime_surface", None),
+                hosts=((pinned_host(args.transport),)
+                       if pinned_host(args.transport) is not None
+                       else tuple(reversed(HRRR_TRANSPORTS[1:]))),
+                binary=engine_bin if engine == "rust" else None,
+                cache_dir=args.cache_dir))
         # One lock over the guard and the transfer it authorises; see the
         # GFS branch above.
         with _fetch_out(args.out):
+            settled.refresh()
             if not args.force_refetch:
                 require_matching_request(args.out, source="hrrr",
                                          cycle=cycle, area=area)
@@ -7660,20 +9414,33 @@ def _fetch_main(args) -> int:
             cached = not args.force_refetch and cached_request_complete(
                 args.out, source="hrrr", cycle=cycle, area=area,
                 hours=hours, progress=print)
+            # Every object already in the box store (another fetch on this
+            # machine downloaded it): nothing moves, so no host is asked
+            # and nothing is waited for; the transfer links the window.
+            stored = (None if cached or args.force_refetch else hrrr_box_store_holds(
+                args.out, cycle=cycle, hours=hours, mode=mode,
+                analyzed_aerosol=bool(getattr(args, "analyzed_aerosol", False)),
+                extras=_native_extras_argument(args),
+                runtime_surface=getattr(args, "runtime_surface", None),
+                accept_inventory_change=args.accept_inventory_change))
+            if stored is not None:
+                print(f"fetch hrrr: every object of this request is in the box "
+                      f"store (fetched from {stored}); linking them, no host asked")
             loop = None
             whole = None
-            if not cached and requested_as_posted(args):
+            if not cached and stored is None and requested_as_posted(args):
                 # As posted, each hour is waited for by the loop and then
                 # fetched; a window already whole moves in one call.
                 loop = _posting_loop(source, cycle, args, leads=hours,
                                      transport=pinned_host(args.transport))
                 if loop is not None:
+                    loop.verified = settled.verified()
                     # The named cycle's own check still runs for what it
                     # says: the refusal of a host that no longer keeps the
                     # cycle, and the sentence naming a host that could not
                     # be heard (GS-05). Its answer does not make the window
                     # whole: a posted final lead does not prove the
-                    # intervening wrfnat/wrfprs pairs have reached this
+                    # intervening atmosphere, soil and runtime files reached this
                     # host, so each lead is checked before it joins the
                     # downloaded prefix.
                     if not fetch_endpoints.policy_uses_aws(source):
@@ -7682,7 +9449,8 @@ def _fetch_main(args) -> int:
                                 source, cycle, hours[-1], progress=said,
                                 transport=pinned_host(args.transport)))
                     whole = False
-            if not cached and args.cycle != "latest" and loop is None:
+            if (not cached and stored is None and args.cycle != "latest"
+                    and loop is None):
                 require_published_cycle(
                     source, cycle, hours[-1],
                     transport=pinned_host(args.transport))
@@ -7692,6 +9460,8 @@ def _fetch_main(args) -> int:
                 # they were fetched from.
                 transport = (pinned_host(args.transport)
                              or _recorded_hrrr_transport(args.out))
+            elif stored is not None:
+                transport = pinned_host(args.transport) or stored
             elif loop is None or whole:
                 # One transport decision per invocation; 'auto' probes
                 # NOMADS for the window's final hour pair, falls back S3.
@@ -7707,7 +9477,8 @@ def _fetch_main(args) -> int:
                   + (f", mode {mode} ({mode_chooser})"
                      if engine == "rust" else ""))
             advise_pacing = _hrrr_pacing_advice(
-                pinned=pinned_host(args.transport), mode=mode, cached=cached)
+                pinned=pinned_host(args.transport), mode=mode,
+                cached=cached or stored is not None)
             advise_pacing(transport)
             requested_transport = transport
 
@@ -7733,6 +9504,8 @@ def _fetch_main(args) -> int:
                     transport_fallback=transport_fallback,
                     runtime_surface=getattr(args, "runtime_surface", None),
                     analyzed_aerosol=bool(getattr(args, "analyzed_aerosol", False)),
+                    extras=_native_extras_argument(args),
+                    **({"settled": settled} if settled.examined else {}),
                     **({} if on_hour_ready is None else {
                         "on_hour_ready": on_hour_ready}))
 
@@ -7839,7 +9612,8 @@ def _window_posted(window, check) -> bool:
     try:
         check(unheard.append)
     except RuntimeError:
-        if readiness.retention_refusal(window, now=None) is not None:
+        if (readiness.retention_refusal(window, now=None) is not None
+                or readiness.layout_refusal(window, now=None) is not None):
             raise
         return False
     if unheard:
@@ -7973,8 +9747,30 @@ def _resolve_manifest_bridge(source: str) -> Path:
 #: types, and :func:`validate_fetch_hints` checks every value against its
 #: row.  The key set is read off the rows.
 FETCH_HINT_ROWS = key_rows(
+    KeyRow("source_parameters", "string", None,
+           "table-declared object selectors as comma-separated KEY=VALUE pairs"),
+    KeyRow("fetch_max_connections", "integer", None,
+           "box-wide connection cap for engine fetches; default 30, or GPUWM_FETCH_MAX_CONNECTIONS"),
     KeyRow("source", "string", None,
            "the source to acquire, a registry id or alias", required=True),
+    KeyRow("anomaly", "string", None,
+           "EXPERIMENTAL: a roster member's gpuwm.member-anomaly.v1 declaration, added before "
+           "real initialization; never part of the download"),
+    KeyRow("initial_source", "string", None,
+           "separate mapped analysis source at the forecast start; go fetches its analysis"),
+    KeyRow("initial_member", ("string", "integer"), None,
+           "EXPERIMENTAL: the ensemble member of initial_source's analysis (a blend row's inside source), "
+           "for example m001 of rrfs-ens under refs-gfs; absent is the route's control"),
+    KeyRow("initial_inputs", "string", None,
+           "EXPERIMENTAL: a gpuwm-initial-source-v1 inventory of local analysis files for initial_source "
+           "(a hex-global export frame), used in place of fetching the analysis; relative to the config"),
+    KeyRow("boundary_cycle_offset_hours", "integer", 0,
+           "boundary cycle offset from the nominal forecast cycle"),
+    KeyRow("boundary_lead_offset_hours", "integer", 0,
+           "boundary start lead offset; cancels the boundary cycle offset"),
+    KeyRow("boundary_cycle_fixed", "boolean", False,
+           "the offset names the boundary run itself (gpuwm domain --boundary-cycle); "
+           "it is never moved to another run"),
     KeyRow("cycle", "string", None,
            "the forcing cycle, YYYY-MM-DDTHH or 'latest'; absent means "
            "any cycle the source publishes"),
@@ -8000,11 +9796,19 @@ FETCH_HINT_ROWS = key_rows(
            "ERA5 only: 'cds' (Copernicus, keyed) or 'arco' (public store)"),
     KeyRow("era5_product", "string", "reanalysis",
            "ERA5 only: 'reanalysis' or 'ensemble_members'"),
+    KeyRow("reuse_fetch", "string", None,
+           "a completed generated fetch root to verify and reuse when it covers this request"),
     KeyRow("member", ("string", "integer"), None,
            "the ensemble member to fetch; absent is the route's control"),
     KeyRow("retrieve", "boolean", False,
            "ERA5 only: download and verify now instead of writing a "
            "retrieval template"),
+    KeyRow("mode", "string", None,
+           "the byte transport, the value `gpuwm fetch --mode` takes: "
+           "'full-file', 'idx-subset' or 'auto'; absent keeps the fetch "
+           "default (whole files).  Lets the preparation route's own fetch "
+           "take the .idx-selected records, as `gpuwm fetch --mode "
+           "idx-subset` does"),
     KeyRow("transport", "string", None,
            "the one host of the source's endpoint ladder to download "
            "from, the value `gpuwm fetch --transport` takes; absent walks "
@@ -8017,11 +9821,18 @@ FETCH_HINT_ROWS = key_rows(
            "how far past its scheduled time a lead may be before the run "
            "stops with exit 75; absent takes the source table's posting "
            "late_after_minutes"),
+    KeyRow("wait_for_cycle", "boolean", False,
+           "wait for a cycle whose first hours are due more than 24 h from "
+           "now (`gpuwm fetch --wait-for-cycle`); false refuses such a "
+           "cycle, naming its date, since it is most often a typo"),
     KeyRow("runtime_surface", "string", None,
            "comma-separated runtime surface fields (e.g. 'VEGFRA') the "
            "start must read from the cycle itself; absent, a field the "
            "source table declares starts from its recorded fallback when "
            "a cycle publishes no record for it"),
+    *(KeyRow(*hint) for hint in dict.fromkeys(
+        hint for adapter in source_adapters.source_adapters()
+        for hint in adapter.acquisition_hints)),
 )
 FETCH_HINT_KEYS = frozenset(FETCH_HINT_ROWS)
 
@@ -8056,14 +9867,14 @@ def transport_refusal(source: str, transport: object) -> str | None:
         return (f"transport: {name} has no host to choose between, so there "
                 "is nothing to pin. what to do: remove transport.")
     if name in GFS_CONTAINER_SOURCES:
-        if fetch_endpoints.policy_uses_aws(name):
-            fetch_endpoints.endpoint_named(name, transport)
+        try:
+            endpoint = fetch_endpoints.endpoint_named(name, transport)
+        except ValueError as error:
+            return str(error)
+        if endpoint.layouts or fetch_endpoints.policy_uses_aws(name):
             return None
-        return (f"transport pins the host of whole {name} archive objects, "
-                f"which only `gpuwm fetch --source {name} --mode full-file` "
-                "downloads; a [fetch] table fetches the NOMADS grib-filter "
-                "crop, which has exactly one transport, and `gpuwm fetch` "
-                "refuses --transport for it. what to do: remove transport.")
+        return ("transport pins whole archive objects; choose an archive "
+                "host declared in the source table or remove transport.")
     if name == "hrrr":
         if transport not in HRRR_TRANSPORTS:
             return (f"unknown HRRR transport {transport!r}; expected one of "
@@ -8133,6 +9944,11 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
     unknown = sorted(set(table) - FETCH_HINT_KEYS)
     if unknown:
         raise ValueError(f"unknown key(s) {unknown} in {prefix}; known keys: {sorted(FETCH_HINT_KEYS)}")
+    if table.get("mode") is not None and table["mode"] not in FETCH_MODES:
+        raise ValueError(f"mode = {table['mode']!r} in {prefix} is not a fetch mode; "
+                         f"what to do: write one of {', '.join(repr(m) for m in FETCH_MODES)}.")
+    from gpuwm.initial_source import boundary_fetch_request
+    table = boundary_fetch_request(table)
     # Common spellings precede every source, product and local-input branch.
     for key, minimum in (("hours", 0), ("forecast_start_hour", 0), ("cadence", 1)):
         value = table.get(key)
@@ -8152,6 +9968,9 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
     # the rows are what a front end is told these keys take.
     for key, value in table.items():
         FETCH_HINT_ROWS[key].check(value, where=prefix)
+    if table.get("fetch_max_connections") is not None:
+        from gpuwm.fetch_connections import max_connections
+        max_connections(table["fetch_max_connections"])
     if table.get("runtime_surface") is not None and isinstance(table.get("source"), str):
         from gpuwm.runtime_surface_fetch import declared_runtime_surface_fields
         from gpuwm.source_adapters import get_source_adapter
@@ -8178,13 +9997,32 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
     if isinstance(table.get("source"), str):
         from gpuwm.source_drivability import local_input_requested
         local_source = local_input_requested(table)
+        # An unregistered name is refused below with the hint table's own
+        # "not one of" list; resolving it here raised the registry's
+        # lookup error first, so the [fetch] table's refusal never fired.
+        try:
+            owner = source_adapters.get_source_adapter(table["source"]).acquisition_owner
+        except ValueError:
+            owner = None
+        # An owner can author an acquisition request and still prepare an
+        # existing local directory. Only explicit local tables prohibit crops.
+        if owner and not table.get("source_root"):
+            local_source = False
     if "source" not in table:
         raise ValueError(f"{prefix} must carry source = {'|'.join(known)}")
-    name = (fetch_routes.canonical_source(str(table["source"]))
-            if local_source else table["source"])
+    name = fetch_routes.canonical_source(str(table["source"]))
     if name not in known or (name not in fetch_front_door_sources() and not local_source):
         raise ValueError(f"source = {name!r} in {prefix} is not one of {known}")
     try:
+        model = table.get("model")
+        adapter = source_adapters.get_source_adapter(name)
+        if model is not None:
+            from importlib import import_module
+            resolve = (getattr(import_module(adapter.acquisition_owner), "acquisition_hints", None)
+                       if adapter.acquisition_owner else None)
+            if resolve is None:
+                raise ValueError("model requires a registry acquisition owner with model selection")
+            resolve(str(table["source"]), model)
         cadence = table.get("cadence")
         for key in ("cycle", "area", "point", "out", "source_root"):
             if key in table and not table[key].strip():
@@ -8209,7 +10047,19 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
         elif name in fetch_routes.route_ids():
             fetch_routes.resolve_member(fetch_routes.route_for(name), table.get("member"))
         elif "member" in table:
-            raise ValueError(f"{name} has no acquisition member axis. Omit member or select an ensemble product.")
+            adapter = source_adapters.get_source_adapter(name)
+            if adapter.acquisition_owner:
+                from importlib import import_module
+                validator = getattr(import_module(adapter.acquisition_owner), "validate_member", None)
+            else:
+                validator = None
+            if validator is None:
+                raise ValueError(f"{name} has no acquisition member axis. Omit member or select an ensemble product.")
+            selection = adapter.selection_owner
+            if selection and table.get("earth2_members"):
+                getattr(import_module(selection), "validate_member")(table["member"], cycle=cycle)
+            else:
+                validator(name, table["member"])
 
         area, point, radius = (table.get(key) for key in ("area", "point", "radius_km"))
         crop_keys = sorted(key for key in ("area", "point", "radius_km") if key in table)
@@ -8235,9 +10085,8 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
             if refusal is not None:
                 raise ValueError(refusal)
         if crop_keys and not fetch_accepts_area(name):
-            raise ValueError(f"{', '.join(crop_keys)} names a crop `gpuwm fetch --source {name}` refuses. "
-                "This source publishes whole objects without a subsetting service; "
-                "`gpuwm prep` maps them onto the namelist geometry.")
+            raise CropNotOffered(crop_not_offered_refusal(
+                name, crop_keys, command_line=source == COMMAND_LINE_HINTS, where=prefix))
         if area is not None and (point is not None or radius is not None):
             raise ValueError("--area and --point/--radius-km are mutually exclusive")
         if (point is None) != (radius is None):
@@ -8258,12 +10107,18 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
             # deliberately left to acquisition, when a real cycle is selected.
             cycles = ((cycle,) if cycle is not None else
                       fetch_routes.planning_cycles(route))
+            # A table that names no start opens at the route's first
+            # published lead: the GEFSv12 reforecast (first_lead = 3,
+            # development branch) publishes no f000, so checking f000
+            # refused every bare [fetch] source of it.
+            route_start = (start if "forecast_start_hour" in table
+                           else max(start or 0, route.first_lead))
             errors = []
             for candidate in cycles:
                 try:
                     fetch_routes.resolve_cycle(route, candidate)
                     fetch_routes.resolve_leads(route, candidate, 0 if hours is None else hours,
-                                               cadence=cadence, start_hour=start)
+                                               cadence=cadence, start_hour=route_start)
                     break
                 except ValueError as error:
                     errors.append(error)
@@ -8288,8 +10143,44 @@ def validate_fetch_hints(table: dict, *, source: str) -> None:
                 raise ValueError("HRRR is hourly; --cadence must be 1 or omitted")
             # A latest/unspecified request may select a long synoptic cycle.
             hrrr_forecast_hours(1 if hours is None else hours, cycle or datetime(2000, 1, 1), start)
+    except CropNotOffered:
+        raise
     except (ValueError, TypeError, OverflowError) as error:
         raise ValueError(f"{prefix}: {error}") from error
+
+
+class CropNotOffered(ValueError):
+    """A crop asked of a source that is published only as whole files."""
+
+
+#: How each crop key is spelled on the command line.
+_CROP_FLAGS = {"area": "--area", "point": "--point", "radius_km": "--radius-km"}
+
+
+def crop_not_offered_refusal(name: str, crop_keys, *, command_line: bool,
+                             where: str) -> str:
+    """The refusal for a crop (``--area``, ``--point``) on a whole-file source.
+
+    Breakage it prevents: the source has no subsetting service, so a crop
+    could only be applied after the whole grid had been downloaded, which
+    is what `gpuwm prep` does anyway; accepting it would promise a smaller
+    download that never happens.  The sentence used to be assembled from
+    the table key and the door's prefix ("the fetch command line: area
+    names a crop `gpuwm fetch --source nam218` refuses."), which read as
+    garbled; it now names the flag the user typed and the way on.
+    """
+
+    if command_line:
+        flags = " and ".join(_CROP_FLAGS.get(key, key) for key in crop_keys)
+        return (f"gpuwm fetch --source {name} takes no {flags}: {name} is "
+                "published as whole files with no subsetting service, so the "
+                "whole grid is downloaded and `gpuwm prep` cuts it to the "
+                f"domain. Run the same command without {flags}.")
+    keys = " and ".join(crop_keys)
+    return (f"{keys} in {where} does not apply to source = {name!r}: it is "
+            "published as whole files with no subsetting service, so the whole "
+            "grid is downloaded and `gpuwm prep` cuts it to the domain. Remove "
+            f"{keys} from [fetch].")
 
 
 def source_argument(value: str) -> str:
@@ -8311,7 +10202,14 @@ def source_argument(value: str) -> str:
     except ValueError:
         source_id = name
     if source_id in fetch_routes.all_fetchable_sources():
-        return source_id
+        return source_adapters.canonical_source_token(value)
+    try:
+        if source_adapters.get_source_adapter(source_id).acquisition_owner:
+            # Its bytes are produced by running something (a model), not
+            # downloaded; the row's owner module is the door.
+            return source_id
+    except ValueError:
+        pass
     try:
         fetch_routes.route_for(source_id)
     except ValueError as error:
@@ -8327,6 +10225,29 @@ def register_cli(subparsers) -> None:
              "source with public bytes; native GDAS uses its mapped preparation "
              "profile; retrieve ERA5 from the public ARCO store without a key, "
              "or from Copernicus CDS with configured credentials")
+    parser.add_argument("--source-parameters", default=None, metavar="KEY=VALUE,...",
+        help="source table object selectors, such as STORM=14l,DOMAIN=storm")
+    parser.add_argument("--prefetch", default=None, type=Path, metavar="CONFIG",
+        help="download, side by side, every large first-use file CONFIG's "
+             "preparation reads (geography, lookup tables, and each domain's "
+             "high-resolution terrain tiles, land cover and soil), then print "
+             "what was fetched and how fast; run it on a new machine before "
+             "the card is needed.  Takes no other option; forcing is not part of it")
+    parser.add_argument("--reuse-fetch", default=None, metavar="DIR",
+        help="reuse a verified completed generated fetch covering this request before loading its model")
+    parser.add_argument("--model", default=None, metavar="MODEL",
+        help="--source earth2: which NVIDIA Earth-2 model to run through "
+             "earth2studio (fcn3, sfno, pangu, aurora, fengwu, graphcast, aifs: "
+             "a row of gpuwm/authorities/earth2-models.v1.json); the forecast "
+             "and the ERA5 analysis at --cycle are written to --out")
+    parser.add_argument("--earth2-members", help="complete comma-separated Earth-2 noise-id roster")
+    parser.add_argument("--earth2-batch-root", help="shared generated-member batch folder")
+    parser.add_argument("--earth2-batch-size", type=int, help="members per admitted GPU sub-batch")
+    parser.add_argument("--earth2-weights-package", help="local pinned Earth2Studio weight package")
+    parser.add_argument("--prepare-only", action="store_true",
+        help="Earth-2 sources: run only the CPU stage (weights, CPU model construction, initial "
+             "conditions, donor) with no GPU, so it can run outside a card lease; the same "
+             "command with a card then generates from it. Implied when CUDA devices are hidden")
     parser.add_argument("--retrieve", action="store_true",
         help="ERA5: download and validate with the selected provider (default CDS); otherwise write a CDS retrieval template")
     parser.add_argument("--era5-provider", choices=("cds", "arco"), default=None,
@@ -8334,7 +10255,7 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--era5-product", choices=("reanalysis", "ensemble_members"), default=None,
         help="ERA5 product: reanalysis (default), or ten-member EDA with explicit --member 0..9 --retrieve, on a cadence that is a whole multiple of its three-hourly clock")
     parser.add_argument(
-        "--source", required=True, type=source_argument, metavar="MODEL",
+        "--source", default=None, type=source_argument, metavar="MODEL",
         help="public data source: "
              + ", ".join(fetch_routes.all_fetchable_sources())
              + ".  Registry aliases work too (gdps, ifs, hrrr-wrfprs).  A "
@@ -8364,6 +10285,13 @@ def register_cli(subparsers) -> None:
              "(QNWFA/QNIFA), so a subset fetch selects them too; implied by "
              "the native forecast chain when an mp=28 domain asks for the "
              "analyzed aerosol")
+    parser.add_argument(
+        "--native-extras", default=None, metavar="NAMES|none",
+        help="comma-separated HRRR records beyond the mass, wind and temperature "
+             "inventory; default OMEGA,QNC,QNI,QNR, HRRR's own vertical velocity "
+             "and cloud, ice and rain numbers, which an HRRR start carries. They "
+             "add 8 to 16 percent to the download; none leaves them out, and a "
+             "start from it has no vertical motion and no numbers")
     parser.add_argument(
         "--wif", action="store_true",
         help="stage the SHA-256-verified monthly aerosol climatology in its "
@@ -8479,6 +10407,11 @@ def register_cli(subparsers) -> None:
         help="a cap on the whole window, for every source: exit 75 if the "
              "window is not all in by then, keeping the fetched prefix")
     parser.add_argument(
+        "--wait-for-cycle", action="store_true", dest="wait_for_cycle",
+        help="wait for a cycle whose first hours are due more than 24 h "
+             "from now; without it such a cycle is refused (exit 2) with "
+             "its date and the wait, since it is most often a typo")
+    parser.add_argument(
         "--readiness", action="store_true",
         help="print gpuwm.readiness.v1 for this window on stdout and fetch "
              "nothing: exit 0 ready (or nothing to probe), 75 not yet "
@@ -8525,31 +10458,36 @@ def register_cli(subparsers) -> None:
         "--engine", default=None, choices=FETCH_ENGINES,
         help="hrrr, and gfs/gdas --mode full-file: which downloader "
              "moves the bytes.  'rust' is "
-             "the vendored rw_fetch backbone (16 MiB parallel range "
+             "the vendored rw_fetch backbone (parallel range "
              "GETs, .idx coalescing, the cross-process NOMADS rate "
              "governor, a disk cache); 'python' is the stdlib transport "
              "and always works; 'auto' (default) uses the backbone when "
              "it is built")
+    parser.add_argument("--record-profile", help="for a table route, fetch the records a packaged mapping binds by the NCEP index")
+    parser.add_argument("--companion-cache", type=Path, default=None, metavar="DIR",
+                        help="for a route whose members share a companion (rrfs-ens): keep each companion object "
+                             "once under DIR/<cycle folder>/ and hard-link it into --out; the members of one "
+                             "cycle fetched with the same DIR move the companion once")
     parser.add_argument(
         "--mode", default=None, choices=FETCH_MODES,
-        help="the byte transport.  hrrr (--engine rust): "
+        help="the byte transport.  hrrr: "
              f"'{HRRR_DEFAULT_MODE}' "
-             "is the default -- the whole object in parallel range GETs, "
-             "which is the pipeline this product is built on; "
-             "'idx-subset' is the opt-in bandwidth saver: it selects "
-             "records instead of taking the file, saves transfer volume, "
-             "costs wall clock, and refuses rather than silently "
-             "degrading when the index cannot carry the selection; "
-             "'auto' is the probe rule -- take the whole file when the "
-             ".idx is absent, malformed, or provably shorter than the "
-             "object -- which is what an install without the rust "
-             "backbone falls back to.  gfs/gdas: 'full-file' takes the "
+             "is the default -- the .idx record subset the preparation "
+             "reads (about 40 %% of the bytes), and the whole object for "
+             "a file whose .idx is absent, malformed, or provably "
+             "shorter than the object, each file's line saying which; "
+             "'full-file' takes every object whole (--engine rust); "
+             "'idx-subset' takes only subsets and refuses rather than "
+             "degrading when the index cannot carry the selection "
+             "(--engine rust).  gfs/gdas: 'full-file' takes the "
              "whole pgrb2.0p25 objects from the S3 archive (either "
-             "engine); omitted or 'auto', the NOMADS grib-filter crop "
-             "remains the default (whole archive objects for a cycle the "
-             "crop host no longer keeps), and 'idx-subset' refuses -- .idx "
-             "record subsetting of the raw objects is not a certified GFS "
-             "route.  The other forecast sources take whole objects, and "
+             "engine); 'idx-subset' takes from those objects only the "
+             "records the grib-filter asks for, by their .idx byte ranges "
+             "(an object whose host keeps no index moves whole); omitted "
+             "or 'auto', the NOMADS grib-filter crop remains the default "
+             "(the archive's records for a cycle the crop host no longer "
+             "keeps, and under the hosted AWS policy).  The other "
+             "forecast sources take whole objects, and "
              "'auto' there is that same full-file default")
     parser.add_argument(
         "--cache-dir", type=Path, default=None, metavar="DIR",
@@ -8557,6 +10495,12 @@ def register_cli(subparsers) -> None:
              "wx-core disk cache root, keyed "
              "by URL and byte range, so a re-run or an overlapping "
              "window re-reads bytes instead of re-downloading them")
+    parser.add_argument(
+        "--fetch-max-connections", type=int, default=None, metavar="N",
+        help="total engine fetch connections on this box (default 30, or "
+             "GPUWM_FETCH_MAX_CONNECTIONS). Shared across engine processes; "
+             "use the same cap for every process. File and range widths are "
+             "clipped to it; receipts record the cap and stream limits.")
     parser.add_argument(
         "--fetch-workers", type=int, default=None, metavar="N",
         help="how many FILES are in flight at once (default "
@@ -8581,12 +10525,13 @@ def register_cli(subparsers) -> None:
              "fallback when the cycle publishes no record for it; a listed "
              "field the cycle does not publish is refused by name")
     parser.add_argument(
-        "--accept-inventory-change", action="store_true",
-        help="proceed when the live provider inventory yields a "
-             "different record count than this ArWen was certified "
-             "against.  Without it such a mismatch is a refusal naming "
-             "both counts; with it the live count becomes the bar and "
-             "the fetch manifest records the acceptance")
+        "--accept-inventory-change", action="store_true", default=True,
+        help="the default since 3.0.11, kept for old command lines: when the "
+             "live provider inventory yields a different record count than "
+             "this ArWen was certified against, one line names both counts, "
+             "the live count becomes the bar and the fetch manifest records "
+             "the change; the bridge downstream still selects every field by "
+             "exact identity")
     front = parser.add_argument_group(
         "GFS front-door manifest authoring",
         "gfs only: write the gpuwm-gfs-direct-input-manifest-v1 document "
@@ -8659,7 +10604,8 @@ __all__ = [
     "fetch_gfs_fullfile",
     "fetch_hrrr", "fetch_main", "gfs_forecast_hours", "gfs_object_url",
     "gfs_suggested_fetch_margin_deg",
-    "hrrr_forecast_hours", "hrrr_object_url", "parse_area", "parse_cycle",
+    "hrrr_forecast_hours", "hrrr_lead_products", "hrrr_lead_urls",
+    "hrrr_object_url", "parse_area", "parse_cycle",
     "read_grib1_records", "register_cli", "resolve_fetch_engine",
     "select_fetch_engine", "resolve_hrrr_transport",
     "cycle_probe_urls", "objects_published",

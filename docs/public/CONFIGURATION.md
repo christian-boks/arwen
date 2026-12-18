@@ -15,22 +15,26 @@ ArWen's configuration surface is the experiment TOML
 import contract is *never silent*: every namelist key lands in exactly
 one of three report sections --
 
-- **translated** -- a TOML value came out of it (including the three
-  ratified physics substitutions);
+- **translated** -- a TOML value came out of it (including the one
+  ratified physics substitution, RRTMG to RTE+RRTMGP);
 - **fixed by ArWen** -- WRF has options there, ArWen implements exactly
   one value; the key is validated against that value (anything else is
   a hard error) and the report records the pin and why;
 - **not implemented** -- consumed without a counterpart, each with a
   reason.
 
-Groups and keys for machinery WOOF does not run (`&chem`, `&dfi_control`,
-`&logging`, the operational fork's `gsd_diagnostics` and history-cadence
-switch, `cycling`, HAILCAST, `ra_sw_eclipse`, `prec_acc_dt`, real.exe
-vertical-interpolation choices) never refuse: they are inert while their
-selector is off, and a requested package is a declared divergence printed
-under "Physics substitutions" with what the forecast does instead. The
-unmodified operational 3 km namelist (NOAA-EMC/HRRR v4.1.21
-`parm/conus/hrrr_wrf.nl`) imports this way.
+A setting that changes the forecast maps onto an implemented equivalent or
+is refused with the breakage named ("What a WRF namelist setting becomes",
+at the end of this page). Machinery WOOF does not run (`&logging`,
+the operational fork's `gsd_diagnostics` and history-cadence
+switch, `prec_acc_dt`, real.exe vertical-interpolation choices)
+is inert while its selector is off. Digital filter initialization is
+implemented on the GPU with Rust coefficient and output paths, for
+every `dfi_opt`; see
+[DFI startup](PHYSICS.md#digital-filter-initialization). Filter 8 is opt-in:
+"native WRF 4.7.1 fails here; this fixes it, not bitwise to WRF".
+The other machinery is reported under "Physics substitutions", limited to
+the initial placement or the output files.
 
 This page is the complete knob table. "Default" is the value a key
 takes when omitted from the TOML (the frozen `RunConfig` default,
@@ -348,6 +352,24 @@ the Davies boundary clock resets at a top-of-step seam. Five-minute forcing is
 therefore valid for a 60-second d01 step; 310-second forcing is not
 (`310/60 = 31/6` steps). History cadence is independent.
 
+### Constant moving frame
+
+Set `umove` and `vmove` (m/s, default `0.0`) in `[shared]`, or pass them
+to `RunConfig`, to translate a flat idealized Cartesian domain at constant
+speed. Initial and boundary winds are supplied ground-relative; the model
+subtracts the frame once for transport, and surface physics and history
+use ground-relative winds. Both zero skips the new path entirely. History
+records the speed and ground offset at each output time.
+
+Terrain, real-data land fields, nests, moving nests and Coriolis are
+refused: ground geometry would need translation each step, and Coriolis
+would need a consistently shifted geostrophic balance. Use a uniform
+prescribed surface; evolving soil, urban, lake, ocean and fire fields also
+need ground translation. The real-data WRF namelist importer accepts
+explicit zero `&dynamics umove/vmove` and refuses nonzero values for the
+same geography reason. See [moving-frame.md](../moving-frame.md) for the
+direct Python API, boundary conversion and output attributes.
+
 ### Dynamics
 
 Shared across domains unless marked per-domain. Every key below is a
@@ -356,69 +378,180 @@ consumed `RunConfig` field -- the knob-parity battery
 consuming kernel/module rather than being decorative -- and every one
 is importable from a WRF namelist.
 
-**Which keys a `[[domain]]` table may override.** Exactly these 230,
+**Experimental rain filtering.** In a standalone child TOML, setting
+`rain_mix6_off = true` in `[run]` skips sixth-order filtering for rain
+mass and its transported number concentration. The default is `false`.
+At 320 m the effect varied by storm. In the second trial both 1 km
+reflectivity power scores moved farther from the WRF values.
+
+**Which keys a `[[domain]]` table may override.** Exactly these 426,
 and no others (`gpuwm/experiment.py`'s `_DOMAIN_RUN_OVERRIDES`):
 
-    cu_physics  cudt_minutes  clos_choice  ishallow  radt  radt_minutes  bldt
-    ra_physics  ra_lw_physics  ra_sw_physics  ra_rrtmg_variant
-    wrf_rrtmg_compatibility  o3input  use_mp_re  swrad_scat  diff_6th_factor
-    epssm  spec_exp  mp_physics  moist  moist_cq  nest_microphysics_transition
-    spp_conv  spp_pbl  km_opt  bl_pbl_physics  sf_sfclay_physics  c_s  c_k
-    moist_mix6_off  diff_6th_factor2  diff_6th_opt  mix_isotropic
-    mix_upper_bound  isfflx  tke_heat_flux  tke_drag_coefficient
-    tke_upper_bound  diff_6th_slopeopt  diff_6th_thresh  dampcoef  zdamp  emdiv
-    smdiv  khdif  kvdif  diff_opt  mix_full_fields  h_sca_adv_order
-    moist_adv_opt  v_sca_adv_order  v_mom_adv_order  h_mom_adv_order
-    tke_budget  sase_flux_diag  hmix_k_diag  surface_energy_diag
+    madwrf_opt  madwrf_cldinit  madwrf_dt_relax  madwrf_dt_nudge  ra_call_offset
+    tc_flux_curve  tc_spray  tc_wave_roughness  tc_wave_source  tc_fetch_m
+    tc_horizontal_length_m  tc_spray_partition  numbins  thbinsize  rbinsize
+    mindeepfreq  minshallowfreq  shallowcu_forced_ra  auxhist22_interval_s
+    auxhist22_begin_s  auxhist22_end_s  auxhist22_outname  frames_per_auxhist22
+    z_lev_interval_s  auxhist23_interval_s  auxhist23_begin_s  auxhist23_end_s
+    auxhist23_outname  frames_per_auxhist23  p_lev_interval_s  moist_adv_dfi_opt
+    obs_nudge_opt  max_obs  fdda_start  fdda_end  obs_nudge_wind  obs_coef_wind
+    obs_nudge_temp  obs_coef_temp  obs_nudge_mois  obs_coef_mois  obs_nudge_pstr
+    obs_coef_pstr  obs_no_pbl_nudge_uv  obs_no_pbl_nudge_t  obs_no_pbl_nudge_q
+    obs_sfc_scheme_horiz  obs_sfc_scheme_vert  obs_max_sndng_gap
+    obs_nudgezfullr1_uv  obs_nudgezrampr1_uv  obs_nudgezfullr2_uv
+    obs_nudgezrampr2_uv  obs_nudgezfullr4_uv  obs_nudgezrampr4_uv
+    obs_nudgezfullr1_t  obs_nudgezrampr1_t  obs_nudgezfullr2_t  obs_nudgezrampr2_t
+    obs_nudgezfullr4_t  obs_nudgezrampr4_t  obs_nudgezfullr1_q  obs_nudgezrampr1_q
+    obs_nudgezfullr2_q  obs_nudgezrampr2_q  obs_nudgezfullr4_q  obs_nudgezrampr4_q
+    obs_nudgezfullmin  obs_nudgezrampmin  obs_nudgezmax  obs_sfcfact  obs_sfcfacr
+    obs_dpsmx  obs_rinxy  obs_rinsig  obs_twindo  obs_npfi  obs_ionf  obs_idynin
+    obs_dtramp  obs_prt_max  obs_prt_freq  obs_ipf_in4dob  obs_ipf_errob
+    obs_ipf_nudob  obs_ipf_init  obs_scl_neg_qv_innov  obs_inputfile  obs_domain_id
+    obs_parent_grid_ratio  obs_levelidn  obs_truelat1  obs_truelat2  obs_stand_lon
+    hailcast_opt  haildt  hailcast_version  lightning_option  lightning_dt
+    lightning_start_seconds  flashrate_factor  iccg_method  iccg_prescribed_num
+    iccg_prescribed_den  cellcount_method  cldtop_adjustment  do_radar_ref
+    dyn_lightning_option  coul_pos  coul_neg  coul_neu  j_pos  j_neg  j_neu
+    cu_physics  shcu_physics  icloud_bl  cudt_minutes  bmj_rad_feedback  clos_choice
+    ishallow  cugd_avedx  kf_edrates  maxiens  maxens  maxens2  maxens3  ensdim
+    cu_diag  convtrans_avglen_m  sas_pgcon  nsas_dx_factor  shalconv  radt
+    radt_minutes  bldt  grav_settling  ra_physics  ra_lw_physics  ra_sw_physics
+    ra_rrtmg_variant  wrf_rrtmg_compatibility  o3input  use_mp_re  swrad_scat
+    diff_6th_factor  epssm  spec_exp  mp_physics  moist  moist_cq
+    nest_microphysics_transition  spp_conv  spp_pbl  km_opt  bl_pbl_physics
+    sf_sfclay_physics  c_s  c_k  tke_adv_opt  sfs_opt  m_opt  tke_mix2_off
+    tke_mix6_off  moist_mix6_off  rain_mix6_off  diff_6th_factor2  diff_6th_opt  mix_isotropic
+    mix_upper_bound  isfflx  tke_heat_flux  tke_drag_coefficient  tke_upper_bound
+    diff_6th_slopeopt  diff_6th_thresh  dampcoef  zdamp  emdiv  smdiv  khdif  kvdif
+    diff_opt  mix_full_fields  h_sca_adv_order  moist_adv_opt  tracer_opt
+    tracer_adv_opt  tracer_mix2_off  tracer_mix6_off  tracer_pblmix  dm_has_traj
+    trajectory_input  v_sca_adv_order  v_mom_adv_order  h_mom_adv_order  rk_ord
+    momentum_adv_opt  tke_budget  sase_flux_diag  hmix_k_diag  surface_energy_diag
     inflow_perturbation  inflow_perturbation_seed
     inflow_perturbation_amplitude_scale  inflow_perturbation_faces  target_cfl
-    target_hcfl  max_step_increase_pct  starting_time_step
-    starting_time_step_den  max_time_step  max_time_step_den  min_time_step
-    min_time_step_den  min_time_step_sound  slope_rad  topo_shading
-    mosaic_urban_canopy  sf_lake_physics  use_lakedepth  lakedepth_default
-    lake_min_elev  topo_wind  gwd_opt  fmoist_run  fmoist_interp  fmoist_only
-    fmoist_freq  fmoist_dt  ifire  fire_boundary_guard  fire_num_ignitions
-    fire_ignition_ros1  fire_ignition_start_lon1  fire_ignition_start_lat1
-    fire_ignition_end_lon1  fire_ignition_end_lat1  fire_ignition_radius1
-    fire_ignition_start_time1  fire_ignition_end_time1  fire_ignition_ros2
-    fire_ignition_start_lon2  fire_ignition_start_lat2  fire_ignition_end_lon2
-    fire_ignition_end_lat2  fire_ignition_radius2  fire_ignition_start_time2
-    fire_ignition_end_time2  fire_ignition_ros3  fire_ignition_start_lon3
-    fire_ignition_start_lat3  fire_ignition_end_lon3  fire_ignition_end_lat3
-    fire_ignition_radius3  fire_ignition_start_time3  fire_ignition_end_time3
-    fire_ignition_ros4  fire_ignition_start_lon4  fire_ignition_start_lat4
-    fire_ignition_end_lon4  fire_ignition_end_lat4  fire_ignition_radius4
-    fire_ignition_start_time4  fire_ignition_end_time4  fire_ignition_ros5
-    fire_ignition_start_lon5  fire_ignition_start_lat5  fire_ignition_end_lon5
-    fire_ignition_end_lat5  fire_ignition_radius5  fire_ignition_start_time5
-    fire_ignition_end_time5  fire_ignition_start_x1  fire_ignition_start_y1
-    fire_ignition_end_x1  fire_ignition_end_y1  fire_ignition_start_x2
-    fire_ignition_start_y2  fire_ignition_end_x2  fire_ignition_end_y2
-    fire_ignition_start_x3  fire_ignition_start_y3  fire_ignition_end_x3
-    fire_ignition_end_y3  fire_ignition_start_x4  fire_ignition_start_y4
-    fire_ignition_end_x4  fire_ignition_end_y4  fire_ignition_start_x5
-    fire_ignition_start_y5  fire_ignition_end_x5  fire_ignition_end_y5
-    fire_lat_init  fire_lon_init  fire_ign_time  fire_shape  fire_sprd_mdl
-    fire_crwn_hgt  fire_ext_grnd  fire_ext_crwn  fire_sfc_flx  fire_heat_peak
-    fire_tg_ub  fire_smk_scheme  fire_smk_peak  fire_smk_ext  fire_wind_height
-    fire_fuel_read  fire_fuel_cat  fire_fmc_read  fire_print_msg
-    fire_print_file  fire_fuel_left_method  fire_fuel_left_irl
-    fire_fuel_left_jrl  fire_grows_only  fire_upwinding  fire_upwind_split
-    fire_viscosity  fire_lfn_ext_up  fire_topo_from_atm  fire_advection
-    fire_test_steps  fire_const_time  fire_const_grnhfx  fire_const_grnqfx
-    fire_atm_feedback  fire_mountain_type  fire_mountain_height
+    target_hcfl  max_step_increase_pct  starting_time_step  starting_time_step_den
+    max_time_step  max_time_step_den  min_time_step  min_time_step_den
+    time_step_sound  min_time_step_sound  slope_rad  topo_shading  pbl3d_opt
+    cloud_shadow_3d  mosaic_urban_canopy
+    sf_lake_physics  use_lakedepth  lakedepth_default  lake_min_elev
+    lake_state_source  lake_state_path  lake_state_accept_licence  topo_wind
+    gwd_opt  gwdo_version  gwd_dx_factor  gwd_if_nonhyd  wind_farm_scheme
+    wind_farm_table  wind_farm_max_dx_m  wind_farms  windfarm_tke_factor
+    windfarm_ij  windfarm_wake_model  windfarm_overlap_method  windfarm_deg
+    windfarm_induction  windfarm_fitch_version  windturbines_spec  td_turbgridid
+    td_hubheight  td_diameter  td_stdthrcoef  td_cutinspeed  td_cutoutspeed
+    td_power  td_turbpercell  td_ewfx  td_ewfy  td_pwfx  td_pwfy
+    history_interval2_s  history_interval_change_s  prec_acc_dt  prec_acc_dt1
+    gsd_diagnostics  reset_interval1  do_avgflx_em  do_avgflx_cugd  acc_phy_tend
+    auxhist3_interval  sf_surf_irr_scheme  irr_daily_amount  irr_start_hour
+    irr_num_hours  irr_start_julianday  irr_end_julianday  irr_freq  irr_ph
+    fmoist_run  fmoist_interp  fmoist_only  fmoist_freq  fmoist_dt  ifire
+    fire_boundary_guard  fire_num_ignitions  fire_ignition_ros1
+    fire_ignition_start_lon1  fire_ignition_start_lat1  fire_ignition_end_lon1
+    fire_ignition_end_lat1  fire_ignition_radius1  fire_ignition_start_time1
+    fire_ignition_end_time1  fire_ignition_ros2  fire_ignition_start_lon2
+    fire_ignition_start_lat2  fire_ignition_end_lon2  fire_ignition_end_lat2
+    fire_ignition_radius2  fire_ignition_start_time2  fire_ignition_end_time2
+    fire_ignition_ros3  fire_ignition_start_lon3  fire_ignition_start_lat3
+    fire_ignition_end_lon3  fire_ignition_end_lat3  fire_ignition_radius3
+    fire_ignition_start_time3  fire_ignition_end_time3  fire_ignition_ros4
+    fire_ignition_start_lon4  fire_ignition_start_lat4  fire_ignition_end_lon4
+    fire_ignition_end_lat4  fire_ignition_radius4  fire_ignition_start_time4
+    fire_ignition_end_time4  fire_ignition_ros5  fire_ignition_start_lon5
+    fire_ignition_start_lat5  fire_ignition_end_lon5  fire_ignition_end_lat5
+    fire_ignition_radius5  fire_ignition_start_time5  fire_ignition_end_time5
+    fire_ignition_start_x1  fire_ignition_start_y1  fire_ignition_end_x1
+    fire_ignition_end_y1  fire_ignition_start_x2  fire_ignition_start_y2
+    fire_ignition_end_x2  fire_ignition_end_y2  fire_ignition_start_x3
+    fire_ignition_start_y3  fire_ignition_end_x3  fire_ignition_end_y3
+    fire_ignition_start_x4  fire_ignition_start_y4  fire_ignition_end_x4
+    fire_ignition_end_y4  fire_ignition_start_x5  fire_ignition_start_y5
+    fire_ignition_end_x5  fire_ignition_end_y5  fire_lat_init  fire_lon_init
+    fire_ign_time  fire_shape  fire_sprd_mdl  fire_crwn_hgt  fire_ext_grnd
+    fire_ext_crwn  fire_sfc_flx  fire_heat_peak  fire_tg_ub  fire_smk_scheme
+    fire_smk_peak  fire_smk_ext  fire_wind_height  fire_fuel_read  fire_fuel_cat
+    fire_fmc_read  fire_print_msg  fire_print_file  fire_fuel_left_method
+    fire_fuel_left_irl  fire_fuel_left_jrl  fire_grows_only  fire_upwinding
+    fire_upwind_split  fire_viscosity  fire_lfn_ext_up  fire_topo_from_atm
+    fire_advection  fire_test_steps  fire_const_time  fire_const_grnhfx
+    fire_const_grnqfx  fire_atm_feedback  fire_mountain_type  fire_mountain_height
     fire_mountain_start_x  fire_mountain_start_y  fire_mountain_end_x
-    fire_mountain_end_y  delt_perturbation  xrad_perturbation
-    yrad_perturbation  zrad_perturbation  hght_perturbation  stretch_grd
-    stretch_hyp  z_grd_scale  sfc_full_init  sfc_lu_index  sfc_tsk  sfc_tmn
-    fire_read_lu  fire_read_tsk  fire_read_tmn  fire_read_atm_ht
-    fire_read_fire_ht  fire_read_atm_grad  fire_read_fire_grad  sfc_vegfra
-    sfc_canwat  sfc_ivgtyp  sfc_isltyp  fire_lsm_reinit  fire_lsm_reinit_iter
-    fire_upwinding_reinit  fire_is_real_perim  fire_lsm_band_ngp
-    fire_lsm_zcoupling  fire_lsm_zcoupling_ref  fire_tracer_smoke
-    fire_viscosity_bg  fire_viscosity_band  fire_viscosity_ngp
-    fire_slope_factor  fuel_crosswalk  sr_x  sr_y  fire_static
-    fire_fuel_namelist  fire_smoke
+    fire_mountain_end_y  delt_perturbation  xrad_perturbation  yrad_perturbation
+    zrad_perturbation  hght_perturbation  stretch_grd  stretch_hyp  z_grd_scale
+    sfc_full_init  sfc_lu_index  sfc_tsk  sfc_tmn  fire_read_lu  fire_read_tsk
+    fire_read_tmn  fire_read_atm_ht  fire_read_fire_ht  fire_read_atm_grad
+    fire_read_fire_grad  sfc_vegfra  sfc_canwat  sfc_ivgtyp  sfc_isltyp
+    fire_lsm_reinit  fire_lsm_reinit_iter  fire_upwinding_reinit  fire_is_real_perim
+    fire_lsm_band_ngp  fire_lsm_zcoupling  fire_lsm_zcoupling_ref  fire_tracer_smoke
+    fire_viscosity_bg  fire_viscosity_band  fire_viscosity_ngp  fire_slope_factor
+    fuel_crosswalk  sr_x  sr_y  fire_static  fire_fuel_namelist  fire_smoke
+
+`gpuwm go` accepts a stock WRF directory containing `namelist.input`,
+`wrfinput_d0N`, `wrfbdy_d01` and native turbine files. `windfarm_opt=1`
+selects Fitch and `windfarm_opt=2` selects MAV. Both require MYNN
+(`bl_pbl_physics=5`) with its paired surface layer and `bldt=0`.
+
+Fitch's `windfarm_ij=0` reads geographic `windturbines.txt`;
+`windfarm_ij=1` reads `windturbines-ij.txt` containing one-based integer
+`i j turbine_type`, with an optional farm id. The same indices apply
+independently to each enabled domain, including nests with either feedback
+setting. Rows outside that domain's mass grid are ignored. Duplicate
+locations remain separate turbines. `windfarm_induction=1` enables the
+native WRF induction correction and its native power normalization;
+`0` retains the existing Fitch coupling. History includes `POWER` and,
+with the updated native coupling, `THRUST` in newtons. The global native
+induction switch applies to Fitch domains and is ignored on MAV domains.
+
+MAV uses `windfarm_ij=1` for `windturbines-xy.txt` (`x y farm_id type`)
+or `windfarm_ij=2` for `windturbines-ll.txt` (`latitude longitude farm_id type`).
+Farm ids group layouts before the native rotation and domain placement.
+`windfarm_deg` rotates each domain's farm; `windfarm_wake_model=1..7`
+selects the native wake model or ensemble, and
+`windfarm_overlap_method=1..4` selects the native overlap rule. Defaults
+match WRF. MAV history adds turbine power and its MYNN TKE source.
+The [native oracle](../../tools/wind_mav_wrf471_oracle/README.md) gives
+source pins, exact replay commands, and the native GM undefined-sort limit.
+
+These modern formats use adjacent `wind-turbine-N.tbl` curves. The Rust reader
+retains native REAL*4 rounding, row order, duplicate locations and raw
+power curves. The native table header's nominal capacity is MW;
+power-curve rows are kW. The decoder converts the header to the JSON
+schema's kW. JSON tables already declare coordinates and require
+`windfarm_ij=0`. Replacing a table through `gpuwm go --wind-farms` clears
+an inherited index mode. Inputs remain anchored to the original namelist
+directory when `gpuwm go` stages WRF initial conditions. Active table
+identities include every input dependency; turbine-off identities retain
+their previous bytes.
+
+The older WRF V3.5 `windturbines_spec="windspec.in"` selector reads nine
+fields per row: `grid_id latitude longitude hub_height_m rotor_diameter_m
+standing_ct rated_power_mw cut_in_m_s cut_out_m_s`. It uses the native analytic
+coefficient function and base geopotential, without an adjacent turbine table.
+The Rust reader preserves row order, duplicate turbines and float32 parameters;
+each domain owns rows bearing its grid ID. Select it from a stock namelist or
+set `windturbines_spec` in the domain configuration. It requires the same
+MYNN5/surface5 pairing and every-step PBL call as modern turbines.
+
+`windturbines_spec="ideal"` takes `td_turbgridid`, the one-based southwest
+corner `td_pwfx,td_pwfy`, cell extents `td_ewfx,td_ewfy`, turbine density
+`td_turbpercell`, and the six `td_*` rotor/coefficient parameters listed above.
+The native rectangle is clipped to the selected domain. History includes
+`TKE_WINDFARM`, `WIND_TKE_SOURCE` and `WIND_TKE_SOURCE_MAX`; this native
+generation defines no power diagnostic. It cannot be combined with modern
+`windfarm_opt` physics or its induction switch. Native V3.5 leaves turbine
+indices at `-999` for file input with all-zero geographic coordinates, so that
+documented pseudo-real mode names the native defect and refuses; use `ideal`
+for a rectangular idealized farm. Source pins and capture instructions are in
+the [legacy oracle](../../tools/wind_legacy_wrf35_oracle/README.md).
+
+`hailcast_opt` and `haildt` select the GPU WRF HAILCAST hail diameter per
+domain (see the physics table below), and `hailcast_version` its stone
+model: `wrf_39_noaa` (default, the HAILCAST in NOAA's operational HRRR v4)
+or `wrf_461` (WRF v4.6.1's). `lake_state_source` picks the lake
+initial-state row from `gpuwm/data/surface_obs/lake-state-sources.v1.toml`
+(`auto` and `forcing` are the two built-in choices); a research-only row
+also needs `lake_state_path`, its acquired CF NetCDF file, and
+`lake_state_accept_licence` set to that row's licence string.
 
 `clos_choice` and `ishallow` configure the Grell-Freitas cumulus scheme
 (`cu_physics = 3`): which closure the deep scheme uses (0, the default,
@@ -457,6 +590,16 @@ absolute number of seconds while a nest's step is a fraction of the
 root's, so a `min_time_step` written once in `[shared]` reaches every
 domain unchanged and can sit ABOVE the step it was meant to protect on
 an inner nest. Set the clamps per domain on a refinement tree.
+A fixed-step experiment can set `time_step_sound` in each `[[domain]]`.
+The default namelist import uses the root count for all domains. To import
+each grid's count, use the experimental option
+`gpuwm import-namelist namelist.wps namelist.input --domain-sound-steps --output experiment.toml`.
+This option is off by default. For example, `time_step_sound = 4, 6` gives
+the parent four acoustic substeps and the child six. A zero or missing
+entry selects a count from that grid's time step, spacing and maximum
+mass map factor. Explicit counts must be positive and even. An adaptive
+clock still chooses its count at each step.
+
 `min_time_step_sound` is per domain because the ground that needs it is:
 the steep-terrain rules set it on the domains whose substep count they
 raise and leave every other domain at WRF's derived count.
@@ -491,7 +634,7 @@ wrong answer reported as a success. Put them in `[shared]`.
 
 | TOML key | WRF equivalent | default | allowed | note |
 |---|---|---|---|---|
-| `time_step_sound` | `time_step_sound` | 4 | even, > 0 | WRF 0 = auto imports as 4, recorded. A domain whose terrain is steeper than four substeps were measured stable on (a slope of 0.70 in any direction at `epssm` 0.5, lower at smaller `epssm`) runs 6 and the run says so; a larger value is never lowered (`gpuwm/acoustic_adaptation.py`). Under the adaptive clock the count follows the step, and the 6 is held as `min_time_step_sound` |
+| `time_step_sound` | `time_step_sound` | 4 | even, > 0 | WRF 0 selects the automatic count, typically 4. See `--domain-sound-steps` above. A domain whose terrain is steeper than four substeps were measured stable on (a slope of 0.70 in any direction at `epssm` 0.5, lower at smaller `epssm`) runs 6 and the run says so; a larger value is never lowered (`gpuwm/acoustic_adaptation.py`). Under the adaptive clock the count follows the step, and the 6 is held as `min_time_step_sound` |
 | `min_time_step_sound` | -- (ArWen) | 0 | even, >= 0, per domain | under the adaptive clock, the fewest acoustic substeps per step: the count the clock derives from its step (WRF's `time_step_sound = 0` rule, 4 at any step under about 3.3 s at 1 km) is raised to this. 0 keeps WRF's count. The steep-terrain rules set it on each adaptive domain whose count they raise. Nothing reads it under a fixed clock |
 | `terrain_clock` | -- (ArWen) | `"local_face"` | `"local_face"`, `"measured"`, `"pinned"` | whether the measured terrain rules may rewrite the clock at launch. `"local_face"` (the default from 2.8.8; `"measured"` before): the terrain clock reads every terrain face with the crest and crest-level wind around it (`gpuwm/terrain_clock_local.py`) and holds the domain to the least of them, never worse than `"measured"`: where that reading finds no measured step or would run a shorter first or longest step, the domain takes the `"measured"` decision and the receipt's `never_worse` entry says so. A checkpoint written under `"measured"` resumes only under `"measured"`. `"measured"`: the terrain clock (`gpuwm/terrain_clock.py`) divides the step, raises the substep count or caps an adaptive step where its map saw a longer step stop under the domain's slope, crest and crest-level wind, and the steep-ground rule (`gpuwm/acoustic_adaptation.py`) raises four substeps to six where its map says four fail. `"pinned"`: these launch rules preserve the configured clock; `time_step` and `time_step_sound` integrate exactly as written with `use_adaptive_time_step = false`, while a selected adaptive controller still updates its live clock; both rules still read the domain and write what they would have done into the run's `terrain_clock` and `acoustic_substeps` receipts (`clock = "pinned"`, an `advice` entry with `applied = false`) and print it, but apply nothing. The off-centering floor (a chosen `epssm` the map holds no count at) is refused either way. Pinned is what an operational WRF namelist means by its clock; the maps were measured on generated ridges, never on an operational grid, so there their verdict is advice and the run's own stability evidence is the referee. From 2.8.9 a WRF folder or namelist pair on a fixed step imports as `"pinned"`: it runs the `time_step_sound` the namelist names, or the count WRF's `solve_em.F` derives for 0, as wrf.exe does; an adaptive namelist, or one whose `! gpuwm-physics-selectors-v1:` comment states `terrain_clock`, keeps the terrain clock |
 | `epssm` | `epssm` | 0.1 | per-domain | acoustic off-centering; scalar namelist assignment changes d01 only (Registry tail keeps 0.1), preserved per-domain |
@@ -517,7 +660,7 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `zdamp` | `zdamp` | 5000.0 | m | |
 | `dampcoef` | `dampcoef` | 0.2 | | |
 | `w_damping`, `w_crit_cfl` | `w_damping`, `w_crit_cfl` | 0, 1.0 | 0, 1; > 0 | `w_crit_cfl` is where w-damping measures the excess vertical Courant number from, and with `zadvect_implicit = 1` where it starts (WRF suggests 2.0 there); without it damping starts at 1, so a value above 1 is refused there (it would push `w` along its own direction) |
-| `zadvect_implicit` | `zadvect_implicit` | 0 | 0, 1 (a positive WRF value imports as 1) | WRF's implicit-explicit vertical advection on the last RK substep; refused with open boundaries. The default numerical generation is WRF v4.7.1, with two declared `w` boundary corrections: uncouple the lower boundary's momentum tendencies, and divide the upper boundary's geopotential change over dt by g. The lower correction prevents a column-mass-sized acceleration error |
+| `zadvect_implicit` | `zadvect_implicit` | 0 | 0, 1 (a positive WRF value imports as 1) | WRF's implicit-explicit vertical advection on the last RK substep; refused with open boundaries. The default numerical generation is WRF v4.7.1, with two declared `w` boundary corrections: uncouple the lower boundary's momentum tendencies, and divide the upper boundary's geopotential change over dt by g. The lower correction prevents a column-mass-sized acceleration error. Fast numerics (the default) also corrects two WRF defects: `CALC_MUT_NEW`'s column-mass estimate moves with the acoustic step instead of against it, and the implicit solves keep every column's total of what they move on hybrid levels. Strict numerics keeps WRF's words for both |
 | `zadvect_implicit_variant` | no namelist spelling | `"wrf_471"` | `"wrf_471"`, `"wrf_legacy"` | `[shared]` selects the WRF numerical generation. `wrf_legacy` ports the operational HRRR v4 `module_advect_em` current-mass solve and `WW_SPLIT` one-sided horizontal Courant allowance (alpha_max 1.0); `wrf_471` retains the newer `module_ieva_em` old/new-mass solve and mean-flow allowance (alpha_max 1.1). Both retain the declared lower-boundary unit correction. A namelist does not identify its source revision, so import preserves `wrf_471`; select `wrf_legacy` explicitly when matching the older source. Changing this value changes forecast answers and is refused on restart |
 | `base_temp` | `base_temp` | 290.0 | K | base state; init-time only (see fixed table for `iso_temp`/lapse) |
 | `hypsometric_opt` | `hypsometric_opt` | 1 (ArWen legacy) | 1, 2 | WRF Registry default 2 emitted explicitly on import; WRF declares this key in **`&domains`**, as one scalar for the whole run (`Registry.EM_COMMON:2283`) -- a namelist that puts it in `&dynamics` is one `wrf.exe` cannot read, and the importer refuses it there by name |
@@ -525,12 +668,14 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `v_sca_adv_order` | `v_sca_adv_order` | 3 | 3, 5 | the vertical face-flux ladder of every scalar (theta, moisture, scalars, TKE) AND of w, which WRF's advect_w keys on the scalar order: 3 is WRF's vert_order 3 (2nd order one face in from the eta boundaries, flux3 between), 5 is WRF's vert_order 5 (2nd order one face in, flux3 two in, flux5 between), the operational HRRR value, which runs it with `zadvect_implicit = 1`; applies to the positive-definite limiter's high-order flux and to the explicit share under `zadvect_implicit`. Per domain (WRF max_domains). Checkpoints bind it; prepared bundles do not |
 | `v_mom_adv_order` | `v_mom_adv_order` | 3 | 3, 5 | the same ladder for u and v. Per domain |
 | `h_mom_adv_order` | `h_mom_adv_order` | 5 | 5 | declaration only: the u, v and w horizontal stencils are WRF's flux5; any other value is refused by name |
-| `moist_adv_opt` | `moist_adv_opt` | 1 | 0, 1 in TOML; import pins 1 | PD limiter; `scalar_adv_opt` must match (WRF option 1 on both) |
-| `top_lid` | `top_lid` | **true** (ArWen) | bool | WRF Registry default is false (open top); ArWen defaults to the rigid lid after the 2026-07-18 open-top NaN probes -- imports emit the Registry value explicitly, flip back only with a stability receipt |
+| `moist_adv_opt` | `moist_adv_opt` | 1 | 0, 1 in TOML; import pins 1 | PD limiter; `scalar_adv_opt` must match (WRF option 1 on both). Radiative-open domains run it with WRF's own open-edge terms. `GPUWM_OPEN_PD_FCT=1` (environment; experimental, off by default, refused under strict numerics) replaces limiter and edge terms there by one flux-corrected step whose faces, the open edges included, carry one flux for both their cells: no cell pays more than it holds and nothing is floored |
+| `top_lid` | `top_lid` | **true** (ArWen) | bool | WRF Registry default is false (open top); an ArWen TOML that omits it gets the rigid lid (the 2026-07-18 open-top NaN probes; flip only with a stability receipt). A **WRF namelist** that omits it imports as WRF's open top (`top_lid = false` in the emitted TOML), because that is the run the namelist describes; on NCAR's CONUS 12 km restart hour the rigid lid put PH RMS at 28.2 m2/s2 against 2.55 with the open top. Write `top_lid = .true.` in the namelist to keep the lid |
 | `moist_cq` | -- (WRF derives cq from its moist state) | **true** | bool | applies whenever water vapor exists, including passive vapor with microphysics off; dry states bypass it. Explicit `false` is a verification counterfactual |
 | `spec_zone`, `relax_zone`, `spec_exp` | `&bdy_control` | 1, 4, 0.0 | | `spec_exp` acts on the root (specified) branch only, exactly as in WRF's `lbc_fcx_gcx`; nonzero on a nested child is refused. `gpuwm downscale --point` sets `relax_zone` to two parent cells and `spec_exp` to 0 |
 | `relax_timescale_s` | -- (ArWen) | 0.0 | >= 0 | Davies relaxation time scale in seconds on the first relaxed row: `fcx = ramp / relax_timescale_s`, `gcx = ramp / (5 relax_timescale_s)`. 0 is WRF's recipe (`0.1/dt`, `1/(50 dt)`, a time scale of 10 of the domain's own steps). A nest reads it in WRF's nested operation order. `gpuwm downscale --point` sets it to the time a 20 m/s flow takes to cross one child cell, never shorter than 10 child steps |
 | `relax_w` | -- (ArWen) | false | bool | a specified domain relaxes `w` toward its boundary table and takes the table's `w` on the specified rows, as a WRF nest does. False is WRF's root rule: `w` is not relaxed and the specified rows copy the first interior row. Needs a `w` table (an offline child's parent history carries `W`); without one the run stops at its first step saying so. `gpuwm downscale --point` sets it |
+| `lbc_hydrometeor_envelope_km` | -- (ArWen; WRF has no such key) | 25.0 | >= 0 | the stretch of edge, in km, whose median caps a lateral-boundary hydrometeor mass (cloud, rain, ice, snow, graupel, with its paired number) on the root's specified ring: each of the two forcing frames bracketing an interval is served at the smaller of its own value and the median, over half this stretch either way along the edge, of the two frames' mean; the ring is linear in time between them. 25 km is a deep convective cell: a cloud deck or snow band that covers most of it comes in as the source has it, and a cell that covers less than half of it is not poured in from a fixed point for the whole interval. 0 feeds the prepared linear table as it is. Through 3.0.15 the ring served the smaller frame's minimum over the stretch, which emptied broken cloud: a 3 km winter domain was fed 10% of its source's cloud water. The run record (`lateral_boundary_hydrometeors`) states the envelope and the fraction of the source's condensate the ring served, the dry run and the run-plan estimate state the envelope, and the stock-WRF export writes into `wrfbdy_d01` the tables served at the value the cache was prepared with (read by WRF only under `have_bcs_moist = .true.`; the key does not bind the cache, so a forecast at another value against the same cache is fed differently, and its own run record says so). Read only by a specified root whose source publishes hydrometeors |
+| `relax_theta_inflow_only` | -- (ArWen; WRF has no such key) | false | bool | experimental, opt-in: a specified root relaxes theta on its relaxed rows (spec_zone to relax_zone - 1) only where the wind at that level enters the domain through the owning side; where it leaves, the model's own air is not pulled toward the forcing frames. WRF relaxes every relaxed cell, and frames that drift from the model then hold a strip along an outflow edge that sinks, spreads and lifts the outgoing flow on the first free row (an HRRR-forced 3 km run: a convection line along an outflow edge). The specified row, u, v, phi, mu, w and the moist fields keep WRF's treatment; a nest is untouched. Fast numerics only (refused under strict numerics and in a strict WRF process); a run on the held two-call relaxation (an attached tape) stops saying so, and batched ensemble members, tiled runs and the RK3 CUDA graph refuse it. It is array work after the ordinary relaxation kernel: no kernel text moves. No comparison against observations yet |
 
 ### Physics cadences and scheme knobs
 
@@ -539,6 +684,11 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `ra_lw_physics` | `ra_lw_physics` | -1 | 0 (off), 1 (WRF RRTM), 4 (RTE+RRTMGP), 90 (analytic proxy) | per-domain. The split spelling of the radiation selection, and the only spelling that can ask for a MIXED pair: `ra_physics = N` means N on both streams, so longwave off under Dudhia shortwave (0/1) and WRF RRTM under Dudhia (1/1) can be written no other way. `-1` means this table does not state it, and the stream takes `ra_physics` instead. Stating one half and leaving the other at `-1` is refused -- `ra_lw_physics and ra_sw_physics must both be explicit or both be -1` -- because a half-stated pair reads as a selection and resolves as the aggregate |
 | `ra_sw_physics` | `ra_sw_physics` | -1 | 0 (off), 1 (WRF Dudhia), 4 (RTE+RRTMGP), 90 (analytic proxy) | per-domain, resolved by the same rule. Restating one engine on all three keys (`ra_physics = 4` beside `4`/`4`) is one selection written twice and resolves to that pair. A nonzero `ra_physics` beside a split pair naming a DIFFERENT engine is refused as a contradiction rather than resolved: the run and its receipts would name different radiation and nothing in the configuration says which was meant. Keep the pair and set `ra_physics = 0`, or drop both to `-1` and keep `ra_physics` |
 | `radt` / `radt_minutes` | `radt` | 0.0 / 12.0 | minutes; 0 = every step | per-domain; WRF `radt = 0` imports as `radt_minutes = 0.0` |
+| `ra_call_offset` | `ra_call_offset` | 0 | -1, 0 | per-domain. Native fixed-step radiation phase: 0 calls at steps 1, 1+interval, ...; -1 uses the older phase at steps 1, interval, ... . Adaptive timing ignores it. The scheduler measured 956.5 ns versus 941 ns per decision, 15.5 ns extra within timer noise; it adds no GPU work outside the existing radiation calls. |
+| `madwrf_opt` | `madwrf_opt` | 0 | 0, 1, 2 | per-domain. 1 requires `mp_physics=96`, `use_mp_re=0`; 2 transports three cloud tracers and nudges qc/qi/qs. Explicit options, default off. See [MAD-WRF evidence and measured cost](wrf-comparison/madwrf-port.md). |
+| `madwrf_cldinit` | `madwrf_cldinit` | 0 | 0, 1 | per-domain satellite cloud initialization; needs an active qc/qi/qs package. Native initialized wrfinput clouds are restored once. |
+| `madwrf_dt_relax` | `madwrf_dt_relax` | 60.0 | positive finite seconds | per-domain relaxation time for mode 2. |
+| `madwrf_dt_nudge` | `madwrf_dt_nudge` | 60.0 | finite minutes >= 0 | per-domain duration of mode 2 nudging from the simulation start. |
 | `bldt` | `bldt` | 0.0 | minutes; 0 = every step | surface layer + LSM + PBL interval |
 | `cudt_minutes` | `cudt` | 5.0 | minutes | consumed where `cu_physics = 1` |
 | `icloud` | `icloud` | 1 | 0, 1 (Dudhia); fixed 1 with any RRTMG spectrum | |
@@ -547,7 +697,12 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `mp_tend_lim` | `mp_tend_lim` | 10.0 | > 0, K/s | microphysics theta-tendency clamp |
 | `morr_rimed_ice` | `morr_rimed_ice` | 1 (hail) | 0, 1 | Morrison dense ice identity |
 | `wsm6_hail_opt` | `hail_opt` | 0 (graupel) | 0, 1 | WSM6 rimed-ice identity |
+| `ntu_version` | no stock namelist spelling | `"wrf_480"` | `"wrf_480"`, `"wrf_471"` | NTU (`mp_physics = 56`) source generation. `wrf_480` is WRF 4.8.0: the rain-graupel collection ratio is taken after its riming density is set. `wrf_471` reproduces the WRF 4.7.1 transcription, which reads that density before setting it. A namelist imported as WRF 4.7 or older selects `wrf_471`. A generation change is refused on restart; an older header without the key means `wrf_471`. |
+| `udm_version` | no stock namelist spelling | `"wrf_480"` | `"wrf_480"`, `"wrf_471"` | UDM (`mp_physics = 27`) source generation. `wrf_480` is WRF 4.8.0: hail deposition joins the ice-nucleation supersaturation budget, and the graupel and hail fall densities are zeroed each substep. `wrf_471` reproduces WRF 4.7.1. Import, restart and old-header rules as `ntu_version`. |
 | `ysu_topdown_pblmix` | `ysu_topdown_pblmix` | 1 | 0, 1 | YSU top-down radiation-driven mixing |
+| `ysu_version` | no stock namelist spelling | `"wrf_480"` | `"wrf_480"`, `"wrf_461"` | Corrected YSU default. WRF 4.8 MMM `550b5b4` removes the old efficiency offset and caps `0.2*8*tmp1` at 0.4. `[shared]` selects the generation; namelist import uses the corrected default and preserves an explicit physics-selector comment (`! gpuwm-physics-selectors-v1: {...}`). `wrf_461` under default arithmetic reproduces 2.8.9's YSU kernel, under its restart identity. Under `GPUWM_WRF_EXACT=1` it matches WRF 4.6.1 `bl_ysu_run` word for word on the 1,188-column test set, with the same declared exceptions as `wrf_480` (YSU surface drag removed on mixed BEP urban columns; the bounded PBL-height search on four-level columns), under its own restart identity, so a strict-mode `wrf_461` checkpoint from 2.9.0 or earlier is refused rather than continued with different arithmetic. Four-level shallow columns use the declared bounded PBL-height search and zero final TKE word. A generation change is refused on restart; old headers without a selector mean `wrf_461`. The corrected path uses the shared no-FTZ loader and WOOF's own math routines |
+| `do_avgflx_em` | `do_avgflx_em` (&dynamics) | 0 | 0, 1 | Per-domain history-window means of mass-coupled wind fluxes, on the GPU. Writes `AVGFLX_RUM`, `AVGFLX_RVM`, `AVGFLX_WWM`; see [averaged fluxes](../averaged-fluxes.md) for intervals, checkpoints and output coverage. |
+| `do_avgflx_cugd` | `do_avgflx_cugd` (&dynamics) | 0 | 0 | 1 is refused: WRF 4.6.1 needs the unimplemented Grell-Devenyi (`cu_physics=93`) convective flux producers. |
 | `nwp_diagnostics` | `nwp_diagnostics` (&time_control) | 0 | 0, 1 | per-step UP_HELI_MAX running max (2-5 km updraft helicity, WRF cal_helicity), reset each history frame, restart-carried, trajectory-inert; the other WRF nwp_output maxima are not carried; wizard configs set 1 |
 | `isftcflx` | `isftcflx` | 0 | 0, 1, 2 | MM5 sfclay water-point roughness (Garratt/Donelan) |
 | `iz0tlnd` | `iz0tlnd` | 0 | 0, 1, 2 | MM5 sfclay land thermal roughness |
@@ -556,9 +711,12 @@ wrong answer reported as a success. Put them in `[shared]`.
 | `opt_thcnd` | `opt_thcnd` | 1 | 1, 2 | Noah soil thermal conductivity (Johansen/McCumber-Pielke) |
 | `slope_rad` | `slope_rad` | 0 | 0, 1 | per-domain. WRF v4.7.1's slope-dependent surface shortwave: the land surface receives the flux on the local slope (direct beam by slope and aspect, diffuse part unchanged), and SWNORM is written. Needs a longwave, a shortwave and a land-surface scheme, as in WRF. Refused on moving nests and streamed tiles |
 | `topo_shading` | `topo_shading` | 0 | 0, 1 | per-domain, with `slope_rad = 1`. WRF's terrain shadowing: a column in a neighbour's shadow gets the diffuse part only |
+| `pbl3d_opt` | -- | 0 | 0, 1 | experimental, per-domain. 1 adds the horizontal terms of MYNN's turbulence budget (production by horizontal shear, transport, stable damping) and, over stable land, stability functions that follow the turbulence's anisotropy. Needs `bl_pbl_physics = 5`, `sf_sfclay_physics = 5` and `km_opt = 4`; refused streamed or split across cards. [Physics options](../physics-options.md) |
+| `cloud_shadow_3d` | -- | 0 | 0, 1 | experimental, per-domain. 1 moves the surface direct beam onto the slanted path to the sun after each radiation call, so a cloud's shadow falls beside it, and spreads the cloud-scattered diffuse light over the ground it reaches. Needs `ra_sw_physics = 4`; refused with `swint_opt = 2`, streamed or split across cards. [Physics options](../physics-options.md) |
+| `p3_wet_ice_refl` | -- | 0 | 0, 1 | experimental, `[shared]` only, output only. 1 counts the liquid on melting and wet-growing ice in P3's REFL_10CM. Needs `mp_physics` 50, 51 or 53. [Physics options](../physics-options.md) |
 | `shadlen` | `shadlen` | 25000.0 | > 0, metres | how far the shadow search looks (`[shared]` only) |
 | `swint_opt` | `swint_opt` | 0 | 0, 1 | `[shared]` only (one value for the run, as in WRF). 1 is WRF's shortwave interpolation between radiation calls, as operational HRRR runs it: each radiation call fits the column's surface direct and global shortwave as a power of the solar zenith cosine, and every step rewrites SWDOWN, SWDDIR, SWDDIF, SWDDNI and GSW at the current sun, night columns zero. Needs the RRTMG shortwave (`ra_sw_physics = 4`). 0 holds the radiation call's fluxes for the whole interval. Checkpoints bind it; prepared bundles do not |
-| `aer_opt` | `aer_opt` | 0 | 0, 3 | `[shared]` only. 3 is the aerosol-aware radiation operational HRRR runs: on each radiation call the legacy RRTMG shortwave gets per-band aerosol optical depth, single-scattering albedo and asymmetry built from the Thompson water- and ice-friendly aerosol numbers; needs `mp_physics = 28` and the legacy RRTMG shortwave (`ra_sw_physics = 4`, `ra_rrtmg_variant = "rrtmg_legacy"`). The longwave takes no aerosol, as in that WRF. 1 and 2 (WRF's ECMWF climatology and its aod550 namelist path) are refused by name. Checkpoints bind it; prepared bundles do not |
+| `aer_opt` | `aer_opt` | 0 | 0, 1, 2, 3 | `[shared]` only. Active values require legacy RRTMG shortwave (`ra_sw_physics = 4`, `ra_rrtmg_variant = "rrtmg_legacy"`). 1 uses the six-type Tegen aerosol climatology and is restricted to the root domain; resident nests are refused until domain-1 `aerod` forcing is routed to children. 2 uses prescribed aerosol optical properties; gridded options require auxiliary input 15. 3 uses Thompson water- and ice-friendly aerosol numbers and requires `mp_physics = 28`. Checkpoints bind it; prepared bundles do not |
 | `alb_sol` | `alb_sol` | 0 | 0, 1 | `[shared]` only. 1 updates sun-angle-dependent land albedo `ALBSOL` and background albedo `ALBBCKSOL` on radiation steps. Shortwave uses `ALBSOL`; RUC uses both fields and retains the fractional sea-ice blend. Needs active shortwave and the MODIS21 land-use categories. HRRR namelist imports honor the supplied value; shipped HRRR demos and the new solar-albedo monthly RUC legacy-RRTMG template explicitly select 1. Other configurations remain at 0. Checkpoints bind it when enabled; prepared bundles do not. Stock WRF 4.6.1 export omits this fork-only key, and its comparison receipt records that the stock arm does not apply the correction |
 | `num_soil_layers` | `num_soil_layers` | 4 | scheme-defined | ArWen *refuses* a count the scheme does not define where WRF silently overwrites it |
 | `nest_microphysics_transition` | -- | `same-scheme-only` | + `mp8-to-mp18-mass-diagnosed-v1`, `mp-edge-mass-diagnosed-v1` | ArWen-only, one-way nest MP edges. Left at the default, a mixed edge between two ported schemes resolves to the closure that pair takes (`mp8-to-mp18-mass-diagnosed-v1` for Thompson over NSSL-2, the matrix id for every other pair) and the coupler receipt records the requested and the effective policy; naming the pair's own id pins it, and naming the other mixed id is refused. An `mp_physics = 28` child entering from another scheme is seeded with WRF's own non-aerosol-aware droplet number and aerosol floors, named in the receipt |
@@ -593,6 +751,45 @@ allowed values are the subject of [PHYSICS.md](PHYSICS.md). Selectable
 in the TOML schema is deliberately wider than runnable: readiness is
 owned by `gpuwm/physics_compat.py`, which fails closed with a complete
 port receipt, and the importer's runnable sets are narrower still.
+
+GBM uses `bl_pbl_physics = 12` with `sf_sfclay_physics = 1` or `91`,
+matching WRF's MM5 surface-layer requirement. It also requires moist
+microphysics carrying both cloud water and cloud ice. Its TKE and mixing
+length stay local to each domain and ensemble member and are carried by
+checkpoints. History includes `TKE_PBL`, `EL_PBL`, `EXCH_TKE`, `EXCH_H`,
+`EXCH_M`, `PBLH`, `KPBL` and `UST`. With this scheme, `scalar_pblmix = 1`
+uses its heat exchange coefficient through the shared CUDA diffusion
+path for the selected microphysics' extra scalars. A stock WRF directory
+runs through `gpuwm go --wrfinput CASE --outdir OUTPUT`; see the
+[GBM oracle and replay guide](../../tools/gbmpbl_wrf461_oracle/README.md)
+for the retained proof and the limits of the forecast evidence.
+
+### Correct mode (`[shared]`)
+
+Correct mode is the default. It fixes water-budget defects that WRF itself
+carries, one key per scheme, each `true` by default and read only by the
+schemes named in its row. Setting a key to `false` in `[shared]` runs that
+scheme's WRF-matched arithmetic, on every route. The HRRR route takes every
+key but `hydrometeor_handover_numbers` from the TOML it is bound to; that one
+its preparation reads, and the WRF namelists it prepares from have no key for
+it, so `false` there is refused by name. Strict WRF mode (`GPUWM_WRF_EXACT=1`)
+forces the WRF-matched arithmetic for every scheme. The run receipt's `correct_mode` block lists the
+findings each domain's schemes carry: `applied_findings` (corrected in this
+run) and `uncorrected` (carried with no correction). An engine
+configuration has no `[physics]` table; `physics.mode` is not an engine key.
+
+| key | schemes | finding | what `true` changes |
+|---|---|---|---|
+| `wsm6_conservative_surface` | WSM6 (`mp_physics = 6`) | WB5 | the below-ground part of the lowest falling cell is booked as surface rain with the remap's sloped profile, not the flat cell mean, so column water plus surface precipitation closes |
+| `wdm6_conservative_surface` | WDM6 (16) | WB5 | the same, in WDM6 |
+| `wsm3_conservative_surface` | WSM3 (3) | WB5 | the same, in WSM3 |
+| `wsm5_conservative_surface` | WSM5 (4) | WB5 | the same, in WSM5 |
+| `wsm7_conservative_surface` | WSM7 (24) | WB5 | the same, in WSM7 |
+| `ntiedtke_dry_mass_coupling` | New Tiedtke (`cu_physics = 16`) | WB4 | moist-mass tendencies are scaled onto dry-mass mixing ratios |
+| `thompson_cloud_surface_booking` | Thompson (`mp_physics = 8`) and aerosol-aware Thompson (28) | WB1 | cloud water that settles out of the lowest level is kept in `CLOUDNC` (mm, `CLOUDNCV` per call) instead of being lost; no other output changes |
+
+A checkpoint resumes only under the arithmetic it was written with; a
+mismatch is refused, and the refusal names the key to set.
 
 ### `[perturbation]` -- initial-state theta bubbles (ArWen-only)
 
@@ -671,7 +868,12 @@ boundary and streamed-domain refusals, and the CLI evidence door
 table binds the restart identity; an absent table leaves every existing
 fingerprint untouched.
 
-### `[ingest]` -- soil-state ingest policy (ArWen-only)
+### `[ingest]` -- ingest policy (ArWen-only)
+
+Ingest policy every config can carry, with no `[case_data]` needed:
+`soil_texture_downscale` (below) and the GFS route's three preparation
+choices, `gfs_lake_ice`, `gfs_lake_skin` and `gfs_snow_convention`
+([GFS humidity, snow and model-top preparation](#gfs-humidity-snow-and-model-top-preparation)).
 
 This switch disables a deliberate divergence from WRF that removes the
 forcing grid's imprint from the initial soil state. Its measured scope is
@@ -708,6 +910,30 @@ advisory when the model resolves more than five cells across one source
 cell. Refusals (never silent): an unknown key in the table, or a
 non-boolean value. Full rationale, the WRF references, and the
 measurements in `docs/soil-texture-downscaling.md`.
+
+### `[hydro]` -- the forecast's own hydrology request
+
+Hydrology is off unless asked for. A forecast configuration asks for it with
+
+```toml
+[hydro]
+enabled = true
+```
+
+which couples NextGen hydro exactly as `gpuwm go --hydro on` does: the door
+finds or builds the fabric that covers the domain, and a domain no fabric
+covers is refused with each gap named. `gpuwm go`, `gpuwm check` and the
+one-domain runner started without `go` all read it; `--hydro on|off` on the
+command line overrides it. `enabled = false` keeps hydro off. The other keys
+are the runtime settings of [HYDRO.md](HYDRO.md#settings-and-runtime-composition):
+`realization`, `numerics` (`"fast"` or `"strict"`), `interval_seconds`,
+`routing_interval_seconds`, `time_origin`, `driver_factory` and
+`output_factory` (each `"gpuwm.<module>:<callable>"`), `fabric_manifest`,
+`[hydro.settings_bindings]`, `[hydro.reference_bindings]` and
+`[[hydro.stages]]`, plus any key a shipped realization row sets by default.
+Refusals (never silent): an unknown key, with the near spelling; a
+non-boolean `enabled`; another numerics mode; a realization the table does
+not hold or admit; a non-positive interval; a factory outside `gpuwm`.
 
 ### `[radar_heating]` -- radar latent heating for the first part of a forecast (WOOF-only)
 
@@ -793,9 +1019,11 @@ still recorded as fixed at the pin the run used:
 - **MYNN** (`&physics`): `bl_mynn_closure 2.6`, `bl_mynn_cloudpdf 2`,
   `bl_mynn_edmf 1`, `bl_mynn_edmf_mom 1`,
   `bl_mynn_edmf_tke 0`, `bl_mynn_cloudmix 1`,
-  `bl_mynn_mixqt 0`, `bl_mynn_output 0`, `bl_mynn_tkeadvect false`,
+  `bl_mynn_mixqt 0`, `bl_mynn_output 0`,
   `icloud_bl 1` (`MYNN_PBL_OPTION_IDENTITY`, `gpuwm/config.py`).
-  `bl_mynn_mixlength` instead accepts 1 (default) or 2.
+  `bl_mynn_mixlength` instead accepts 1 (default) or 2, and
+  `bl_mynn_tkeadvect` accepts false (default) or true (QKE advected as
+  the `qke_adv` scalar).
   `scalar_pblmix = 1` runs WRF post-PBL local diffusion of
   `nc/ni/nwfa/nifa`; `bl_mynn_mixscalars = 1` runs MYNN plume transport.
   Both default to 0 (the WRF v4.6.1 Registry default; WRF 4.7.x defaults
@@ -817,7 +1045,8 @@ still recorded as fixed at the pin the run used:
   in `NOAHMP_OPTION_IDENTITY_EVIDENCE`.
 - **RUC** (`&physics`/`&stoch`): `mosaic_lu` and `mosaic_soil` accept 0 or 1,
   default 0. `flag_sm_adj 0` remains pinned. `spp_lsm 1` is recognised
-  and refused with the calibration reason, like the other `&stoch` selectors.
+  and binds its RUC parameter-pattern consumer through the ensemble door,
+  with the uncalibrated-spread warning in logs and receipts.
 - **CLM lake** (`&physics`): `sf_lake_physics` accepts 0 or 1, default 0.
   `use_lakedepth` defaults to 1 and requires input bathymetry;
   `lakedepth_default` defaults to 50 m. `lake_min_elev` defaults to 5 m
@@ -945,9 +1174,8 @@ Each of these keys has exactly one implemented value, and it is already
 what your run gets: in the TOML the key does not exist at all, so there
 is nothing for you to set. Import a namelist that names the pinned
 value and it passes; name anything else and the importer says which key
-and which value, rather than flipping it behind you. The row to read
-before importing is `use_theta_m`, whose pin differs from what a WRF V4
-namelist assumes for an omitted key (`mix_full_fields` is an ordinary knob).
+and which value, rather than flipping it behind you. `use_theta_m` is selectable: the engine default is 0, while an imported
+namelist uses the Registry default for its WRF line when the key is omitted.
 
 | WRF key | fixed at | where it is pinned |
 |---|---|---|
@@ -955,22 +1183,31 @@ namelist assumes for an omitted key (`mix_full_fields` is an ordinary knob).
 | `h_mom_adv_order` | 5 | WRF flux5 stencil hardcoded, `gpuwm/core/kernels/advection.cu` |
 | `momentum_adv_opt` | 1 | standard (non-PD) momentum advection |
 | `non_hydrostatic` | .true. | nonhydrostatic-only |
-| `use_theta_m` | 0 | the engine evolves dry theta and has no moist-theta branch; every import door (`import-namelist`, `run --wrfinput` and `run --met-em`) admits a namelist's `use_theta_m = 1` (the WRF V4 omitted default) as a DECLARED DIVERGENCE announced at the terminal and recorded under "Physics substitutions" in the import receipt: the initial and boundary state is recovered exactly (moist wrfbdy THM/QV/MU converted at each forcing time; metgrid TT is physical temperature; native initialization builds dry theta from physical temperature) but the integration is dry theta, so it differs from a `use_theta_m = 1` WRF run. The V3.9 line that operational HRRR v4 runs defaults an omitted key to 0 (NOAA-EMC/HRRR v4.1.21 `Registry.EM_COMMON:2633`; dry theta, matched, no substitution): `run --wrfinput` reads the line from the files' own `TITLE` ("OUTPUT FROM REAL_EM V3.9...") and needs no flag; `import-namelist`, which sees only the namelist, takes `--wrf-version 3` (the default stays 4). The import report and the run receipt name the line that was read, what chose it (the flag, the files' `TITLE` or the default) and the Registry row the default came from |
+| `use_theta_m` | 0 (engine default), 1 | 0 advances dry potential temperature; 1 advances moist potential temperature, theta times (1 + Rv/Rd times water-vapour mixing ratio). Physics receives dry theta under both choices. History T is dry theta minus 300 K and THM is the selected prognostic minus 300 K. Set the scalar in shared TOML or Python, or in the WRF namelist. An omitted namelist value uses its WRF line default (3: 0; 4: 1), named in the import report. `run --wrfinput` obtains the line from the input TITLE; `import-namelist` accepts `--wrf-version`. Matching option-1 inputs retain native THM and moist boundary fields. Both choices use fast numerics by default. See [WRF inputs](WRF-INPUTS.md#use_theta_m-on-the-wrf-doors) for input requirements and the scoped strict proof. |
 | `scalar_adv_opt` | 1 | must match `moist_adv_opt` |
 | `isfflx` | 1 | surface fluxes on |
 | `sf_lake_physics`, `mosaic_lu/soil` | 0 (default), 1 | CLM lake columns and RUC weighted land-use/soil parameters; lake bathymetry and mosaic source fractions must be supplied |
+| `solar_generation` | `"wrf_480"` (default), `"wrf_461"` | gpuwm key, `[shared]`: every WRF radiation, terrain, solar albedo, urban, Noah-MP and solar interpolation consumer takes this generation. `wrf_480` uses WRF 4.8 equation of time with julian minus 0.5 and sine coefficient 0.040849. `wrf_461` retains the old julian minus 1 and 0.04089 calculations for reproduction. A plain WRF namelist takes the corrected default; an explicit selector comment carries either generation. Restart refuses a generation change; older headers without the key mean `wrf_461`. The analytic flux proxy retains its separately declared NOAA formula. |
+| `noahmp_snow_age` | `"wrf_470"` (default), `"wrf_461"` | `[shared]` selects snow-aging call placement for Noah-MP (`sf_surface_physics = 4`). The default calls SNOW_AGE and SNOW_AGE_GLACIER before testing COSZ, as WRF v4.7.0 and v4.7.1 do. Solar calculations remain inside the daylight branch. `wrf_461` explicitly reproduces daylight-only aging. This does not select the complete Noah-MP 5.1.2 model. Ordinary namelist imports retain the corrected default; an explicit physics-selector comment preserves reproduction. Restart refuses a flip, including an old header without the key resumed under the corrected default. BATS albedo remains refused because SNOWALB_BATS and SNOWALB_BATS_GLACIER are not implemented. |
 | `mynn_sfclay_variant` | `"wrf_461"` (global default), `"gsl_wrf39"` | gpuwm key, `[shared]`: which generation of the MYNN surface layer (`sf_sfclay_physics = 5`) runs. `wrf_461` is WRF v4.6.1 `module_sf_mynn.F`. `gsl_wrf39` uses the GSL WRF 3.9 fork's 5-pass secant z/L search, 5 Ri / 8 Ri fallback, cap and Richardson clamp at 50, thermal log numerators and psih lower limit. Imports named `hrrr_wrf.nl` or `hrrr_wrf.nl.*`, newly authored HRRR recipes, and shipped HRRR templates select `gsl_wrf39` explicitly. Other requests retain the global default. Explicit TOML selections are preserved, and a flip is refused on restart. This does not claim exact HRRR forecast parity |
 | `ruc_soilprop` | `"wrf_45"` (default), `"wrf_461"` | gpuwm key, `[shared]`: which WRF lineage's LSMRUC SOILPROP sets soil-water diffusivity and hydraulic conductivity. `wrf_45` (WRF v4.0-4.5, also the operational RAP/HRRR branch) normalises both by the moisture above the residual, (theta - qmin)/(theta_sat - qmin), with mineral conductivity 2.0 at every quartz fraction. `wrf_461` (WRF v4.6.1) uses total moisture over porosity and 3.0 below 20 percent quartz; in dry soil its water diffusivity is 2.5 to 8 times larger, measured to raise a 3 km afternoon top soil level from 0.161 to 0.187 m3/m3 in one hour from the levels below. Select it by name for WRF v4.6.1 parity. Every RUC configuration changes answers with this key; a flip is refused on restart |
-| `thompson_version` | `"wrf_461"` (default), `"wrf_39_noaa"` | gpuwm key, `[shared]`: which generation of the aerosol-aware Thompson microphysics (`mp_physics = 28`) runs. `wrf_461` is WRF v4.6.1's. `wrf_39_noaa` is the operational WRF 3.9 fork's (NOAA-EMC/HRRR v4.1.21): graupel intercept from graupel content and supercooled rain, non-increasing downward; ice-to-snow size 200 microns; graupel density 500 kg/m3; the fork's rain-number, ice-number, ice fall speed, nucleation, sublimation and melting rules, surface CCN emission recomputed from the analyzed lowest-level number at each domain start, and its own lookup tables, acquired before first use into `GPUWM_THOMPSON_FORK_TABLE_ROOT` or `~/.gpuwm/tables/thompson-wrf39-noaa`. A fresh cache downloads the four `thompson-wrf39-noaa-*` release assets (330 MiB, from this version's release, then from v2.8.7, the first to carry them); when no release answers it builds the unmodified, hash-pinned public Fortran source using GNU Fortran and a pinned portable libc on Linux x86-64, or an installed WSL Ubuntu distribution on Windows, for which `gfortran` and `dpkg-deb` are required. `gpuwm fetch-tables --thompson-fork --thompson-fork-only` acquires the same set explicitly. A run that does not select `wrf_39_noaa` never reads or acquires it. Offline, add `--from DIR` or set `GPUWM_THOMPSON_FORK_TABLE_SOURCE_ROOT`; a pinned mirror can use `GPUWM_THOMPSON_FORK_TABLE_ASSET_URL_BASE`. Every file must match the existing size and SHA-256 pins. Configuration preview declares those pins and defers acquisition and validation to execution. Refused with `mp_physics = 8`; a flip is refused on restart |
+| `thompson_version` | `"wrf_461"` (default), `"wrf_39_noaa"` | gpuwm key, `[shared]`: which generation of the aerosol-aware Thompson microphysics (`mp_physics = 28`) runs. `wrf_461` is WRF v4.6.1's. `wrf_39_noaa` is the operational WRF 3.9 fork's (NOAA-EMC/HRRR v4.1.21): graupel intercept from graupel content and supercooled rain, non-increasing downward; ice-to-snow size 200 microns; graupel density 500 kg/m3; the fork's rain-number, ice-number, ice fall speed, nucleation, sublimation and melting rules, surface CCN emission recomputed from the analyzed lowest-level number at each domain start, and its own lookup tables, acquired before first use into `GPUWM_THOMPSON_FORK_TABLE_ROOT` or `~/.gpuwm/tables/thompson-wrf39-noaa`. A fresh cache downloads the four `thompson-wrf39-noaa-*` release assets (330 MiB, from this version's release, then from v2.8.7, the first to carry them); when no release answers it builds the unmodified, hash-pinned public Fortran source using GNU Fortran and a pinned portable libc on Linux x86-64, or an installed WSL Ubuntu distribution on Windows, for which `gfortran` and `dpkg-deb` are required. `gpuwm fetch-tables --thompson-fork --thompson-fork-only` acquires the same set explicitly. A run that does not select `wrf_39_noaa` never reads or acquires it, and a run that does reads this set and `CCN_ACTIVATE.BIN` only, never the four v4.6.1 tables; its checkpoints bind this set's digests. Offline, add `--from DIR` or set `GPUWM_THOMPSON_FORK_TABLE_SOURCE_ROOT`; a pinned mirror can use `GPUWM_THOMPSON_FORK_TABLE_ASSET_URL_BASE`. Every file must match the existing size and SHA-256 pins. Configuration preview declares those pins and defers acquisition and validation to execution. Refused with `mp_physics = 8`; a flip is refused on restart |
 | `thompson_fork_snow_fall` | `"blend"` (default), `"wrf_39_noaa"` | gpuwm key, `[shared]`, read only with `thompson_version = "wrf_39_noaa"`: how melting snow falls. `blend` uses the rain-share blend (WRF v4.6.1, and the fix the fork carries commented out). `wrf_39_noaa` is the fork's live form, a 1.5 boost above 0 C and a speed divided by (T - 273.15) just above +0.1 C, singular there. It is what the operational model integrates: the HRRR namelist importer, the shipped mp28 HRRR recipes and a configuration whose `[fetch] source` names an operational-fork model (hrrr*, rap*) under the fork generation on every domain select it at load when the key is omitted; a written value is kept, and the generic default stays `blend` |
 | `bl_mynn_version` | `"wrf_461"` (default), `"gsd_41"` | gpuwm key, `[shared]`: which generation of the MYNN boundary layer runs. `wrf_461` is WRF v4.6.1 `module_bl_mynn.F`. `gsd_41` ports the GSD MYNN v4.1 surface vapour flux, mixing length option 2, cloud block and radiation merge, mass-flux block, TKE predictor and water tendency conversion. Mixing length option 1, cycled initialization and closure 2.5 remain unported (`docs/dev/mynn-gsd41.md`). The named `hrrr_wrf.nl` importer, explicit HRRR recipes and the fork budget spelling `bl_mynn_tkebudget` select `gsd_41`. Requires the legacy RRTMG pair for radiation and `bl_mynn_mixscalars = 0`; refused with `spp_pbl = 1`. A flip is refused on restart |
 | `bl_mynn_gsd41_unsquared_qtke` | false (default), true | gpuwm key, `[shared]`: true takes the `gsd_41` option-2 mixing length's TKE conversion as written, 0.5*q without the square (v4.1.21 `module_bl_mynn.F:995`); false takes 0.5*q**2, as that file's option 1 and every later generation do. Read only under `bl_mynn_version = "gsd_41"`, `bl_mynn_mixlength = 2` |
+| `mynn_column_mass` | true (default), false | gpuwm key, `[shared]`: MYNN's vertical transport keeps the column's water. Under `bl_mynn_version = "gsd_41"` the diffusion and plume fluxes of TKE, heat, water and momentum carry the air density, which the fork leaves out (a 2 h May afternoon forecast at 3 km lost 30% of its surface evaporation); under `"wrf_471"` and `"wrf_480"` water returns to mixing ratio with the dry-air factor the solve conserves. `"wrf_461"` closes and does not read it. Correct-mode finding MY2. False is each source's own arithmetic, on every route; `GPUWM_WRF_EXACT=1` runs it false. |
 
 | `ruc_irrigation` | `"wrf_461"` (generic default), `"wrf_45"` | gpuwm key, `[shared]`: `wrf_461` preserves WRF v4.6.1's root-layer relaxation under `mosaic_lu = 1`. `wrf_45` uses the operational WRF v4.0-4.5 crop-fraction floor, gated on leaf area, with or without mosaic land use. The operational HRRR namelist importer and the shipped HRRR configuration recipes explicitly select `wrf_45`. An HRRR data source alone does not select it. A named change is refused on restart |
-| `ruc_qvg_cold_start` | `"wrf"` (default), `"air"` | gpuwm key, `[shared]`: how LSMRUC starts the ground vapour and condensate when the run starts without them. `wrf` (public WRF) starts QCG from the lowest-level condensate and QVG from saturation at the skin times moisture availability. `air` (the operational RAP/HRRR branch's fallback; that branch cycles QVG) starts an invalid QVG from the lowest-level vapour with no ground condensate; because SOILTEMP carries the old QVG as vapour storage it pulls the skin toward the air's dewpoint on the first steps, measured 2.7 K colder after 20 steps on a moist test column and -0.013 to +0.018 K of 2 m dewpoint on a 3 km cut of an operational-HRRR start. Read only on a cold start; a flip is refused on restart |
-| `ruc_2m_diagnostic` | `"flux"` (default), `"log_profile"` | gpuwm key, `[shared]`: how RUC's SFCDIAGS_RUCLSM writes T2, TH2 and Q2. `flux` is public WRF's flux form. `log_profile` adds the block the operational RAP/HRRR branch carries and no public WRF has: where the air is warmer or moister than the surface, T2 and Q2 follow a logarithmic profile between the surface and half the lowest layer, with no saturation cap. Its final surface-driver bound limits Q2 to 1.05 times the lowest-level vapour mixing ratio over both land and water; `flux` applies that bound to land only. Measured at night on a 3 km cut of an operational-HRRR start: T2 0.33 to 0.36 K lower and 2 m dewpoint 0.01 K lower than the flux form, where the operational model's own files match the flux form's T2 within 0.04 K. A flip is refused on restart |
-| `ruc_snow` | `"wrf_461"` (generic default), `"wrf_45"` | gpuwm key, `[shared]`: `wrf_461` preserves WRF v4.6.1 snow conductivity, cover, albedo and melt. `wrf_45` selects the operational WRF v4.0-4.5 set: conductivity 0.265 W/m/K, depth-based cover without the final rebuild, fresh-snow albedo from depth on the ground, a melt cap independent of the step, capped bottom melt and cover-weighted bookkeeping. SNOWFALLAC stays in millimetres. The operational HRRR namelist importer and shipped HRRR configuration recipes explicitly select `wrf_45`; a data source alone does not. The full raw HRRR namelist still refuses unported controls; the automatic selections apply to supported resolved imports. A named change is refused on restart |
+| `ruc_qvg_cold_start` | `"wrf"` (default), `"air"` | gpuwm key, `[shared]`: how LSMRUC starts the ground vapour and condensate when the run starts without them. `wrf` (public WRF) starts QCG from the lowest-level condensate and QVG from saturation at the skin times moisture availability. `air` (the operational RAP/HRRR branch's fallback; that branch cycles QVG) starts an invalid QVG from the lowest-level vapour with no ground condensate; because SOILTEMP carries the old QVG as vapour storage it pulls the skin toward the air's dewpoint on the first steps, measured 2.7 K colder after 20 steps on a moist test column and -0.013 to +0.018 K of 2 m dewpoint on a 3 km cut of an operational-HRRR start. Read only on a cold start; a flip is refused on restart. `gpuwm domain`, `gpuwm physics-catalog --into` and a `gpuwm downscale` child moved onto RUC write `air` for a RUC suite whose file states no form (no source carries the ground vapour, so every RUC forecast cold-starts it, and the public-WRF form dropped the land skin 3.5-4 K on the first step over dry soil); an imported WRF namelist, or a file already on RUC that states no form, keeps `wrf` |
+| `ruc_2m_diagnostic` | `"flux"` (default), `"log_profile"` | gpuwm key, `[shared]`: how RUC's SFCDIAGS_RUCLSM writes T2, TH2 and Q2. `flux` is public WRF's flux form. `log_profile` adds the block the operational RAP/HRRR branch carries and no public WRF has: where the air is warmer or moister than the surface, T2 and Q2 follow a logarithmic profile between the surface and half the lowest layer, with no saturation cap. Its final surface-driver bound limits Q2 to 1.05 times the lowest-level vapour mixing ratio over both land and water; `flux` applies that bound to land only. Measured at night on a 3 km cut of an operational-HRRR start: T2 0.33 to 0.36 K lower and 2 m dewpoint 0.01 K lower than the flux form, where the operational model's own files match the flux form's T2 within 0.04 K. HRRR's own 2 m temperature is nonetheless the `log_profile` block: where the lowest level is warmer than the skin, the block computed from HRRR's own skin, lowest-level temperature and lowest mass level height gives HRRR's TMP:2 m to a median within 0.01 K over the sea and 0.025 K over land (HRRR 14 Dec 2026 15Z, f00-f03, off and over Washington and Oregon; `tests/test_ruc_2m_log_profile_matches_hrrr.py` repeats it on 24 of those columns from HRRR's f01 file), so the match above is between two different land states. `flux` stays the default; a file that wants HRRR's own 2 m values writes `log_profile`. A flip is refused on restart |
+| `ruc_snow` | `"wrf_461"` (generic default), `"wrf_45"` | gpuwm key, `[shared]`: `wrf_461` preserves WRF v4.6.1 snow conductivity, cover, albedo and melt. `wrf_45` selects the operational WRF v4.0-4.5 set: conductivity 0.265 W/m/K, depth-based cover without the final rebuild, fresh-snow albedo from depth on the ground, a melt cap independent of the step, capped bottom melt and cover-weighted bookkeeping. SNOWFALLAC stays in millimetres. The operational HRRR namelist importer, `gpuwm domain` with an HRRR source and the shipped HRRR configuration recipes write `wrf_45`. A hand-written file that omits the key takes `wrf_45` too when its `[fetch] source` is HRRR and every domain runs RUC, since the start is HRRR's own snow and the soil under it; write `ruc_snow = "wrf_461"` to keep WRF v4.6.1's. Through 3.0.15 such a file ran `wrf_461` (on the Arctic front of 18 Dec 2025, 2.5 km, 2 m temperature came out about 1 F warmer behind the front than with HRRR's snow). The full raw HRRR namelist still refuses unported controls; the automatic selections apply to supported resolved imports. A named change is refused on restart |
+| `ruc_snow_closure` | `false` (default), `true` | gpuwm key, `[shared]`, experimental, RUC only (`sf_surface_physics = 3`): the snow energy closure. Off, RUC is the WRF transcription `ruc_snow` names, in which a snow cell's grid-mean skin can be above 0 C (the snow-free part of the cell, and a thin pack merged with warm soil), as in operational HRRR. On, a cell has one skin under fractional snow optics, the snow and soil temperatures are solved together with the skin held at or below the melting point while snow lies, melt takes its energy from the surface balance, canopy interception and SWE are kept in binary64 (`ruc_swe_lo` carries the remainder and is in the checkpoint), and a start cell with snow mass but no depth, or depth but no mass, is made consistent. It changes the forecast and has not been compared with observations. Refused with `spp_lsm` and by packed ensembles. A named change is refused on restart |
 | `sf_urban_physics` | 0 (default) | 1 single-layer urban canopy, 2 BEP, 3 BEP+BEM; requires Noah or Noah-MP; mosaic admits only option 1 |
+| `urban_water_balance` | `"wrf_480"` (default), `"wrf_471"` | gpuwm key in `[shared]`, read with `sf_urban_physics = 1`, including Noah mosaic. `wrf_480` removes the roof, wall and ground rain-positive storage clamps, so weak rain can accompany net evaporation. `wrf_471` explicitly reproduces the older clamps. Both retain the `rho_air/1000` conversion and zero/cap bounds. This selects the WRF 4.8 water-balance change only; it does not select vegetation or tree physics. A public WRF namelist keeps the corrected default because it carries no source-version selector; the gpuwm extension `&physics urban_water_balance` can select a generation explicitly. A generation change refuses an SLUCM restart, including an older header that omitted the key. |
+| `urban_ucm_generation` | `"wrf_471"` (default), `"wrf_480"` | `[shared]` numerical generation for `sf_urban_physics = 1`. The 4.8 arm adds vegetated canyon ground, moisture/root uptake, ground temperature and canopy flux feedback. It carries eight additional restart fields. A generation change refuses an incompatible restart. Qualification limits are stated in the port report |
+| `urban_treeoption`, `urban_ttscheme` | -1 (table), 0, 1 | `[shared]` overrides for WRF 4.8 URBPARM TREEOPTION and TTscheme. TREEOPTION=1 activates the vegetation/tree solve. TTscheme=0 diagnoses tree temperature; 1 carries prognostic temperature. TS_SCHEME=2 with TREEOPTION=1 is refused because the source omits vegetated-ground heat/water calculations and reads undefined exchange coefficients |
+| `urban_fvg` | -1 (table), 0.0 through 1.0 | `[shared]` vegetated ground fraction for WRF 4.8. FVG alone does not activate the TREEOPTION=1 solve. Changing it refuses an incompatible restart |
+| `urban_table_dir` | empty (bundled pinned tables) | `[shared]` directory of explicit URBPARM tables for the selected generation. Table hashes and packed coefficients bind restart identity; custom tables use the same parser and bounds checks. The first-level height admission reads the selected tables |
 | `sf_surface_mosaic`, `mosaic_cat` | 0, 3 | Noah land-use tiles; enabled only at 1, positive tile count; requires LANDUSEF; urban option 1 runs per tile; urban options 2 and 3 are refused as in WRF |
 | `mosaic_urban_canopy` | "dominant" | gpuwm key, per domain: where mosaic runs urban option 1. "dominant" is WRF's rule (only cells whose dominant category is urban); "every_tile" also runs the town tiles of mostly rural cells at their own land-use weights, sharing the URBPARM urban fraction of the largest urban tile's type; needs `sf_surface_mosaic = 1` and `sf_urban_physics = 1` |
 | `use_mp_re` | 1 | microphysics effective radii reach radiation per WRF's scheme table |
@@ -981,6 +1218,37 @@ namelist assumes for an omitted key (`mix_full_fields` is an ordinary knob).
 | `shcu_physics` | 0 | no shallow cumulus |
 | `cu_rad_feedback` | .false. | KF cloud fraction does not feed radiation |
 | `kf_edrates` | 0 | no KF rate diagnostics |
+| `tmn_update` | 0 or 1 | WRF 4.6.1 daily/deep-soil update; 1 requires `lagday=150`; carries TMN, TLAG, TYR, TYRA, TDLY, NYEAR and NDAY through restart |
+
+`sst_update=1` cycles a prescribed analysis stream at source valid times.
+The WRF-input door reads the standard `wrflowinp_dNN` auxinput4 file for each
+domain. Other doors take `[physics] surface_analysis` as an absolute path to a
+Rust-prepared `manifest.json`. Prepare that manifest with:
+
+```sh
+python -m gpuwm.surface_analysis --grid wrfinput_d01 \
+  --input oisst=analysis-1.nc --input oisst=analysis-2.nc --out surface
+```
+
+The packaged `gpuwm/data/surface_analyses.json` declares OISST, GHRSST L4,
+GLSEA lake temperature, OSI SAF concentration and WRF lower-boundary rows.
+`--table` accepts another table using the same schema. The Rust reader applies
+CF packing and missing values, converts the declared units, and remaps to the
+destination grid with a bounded nearest neighbour. Missing cells preserve their
+initial or previously valid value. Land is untouched; a lake owned by
+`sf_lake_physics=1` keeps its prognostic temperature and ice.
+
+This is an analysis-forcing arm, selected by WRF's existing switch. It holds
+the latest available valid time, never uses a future analysis, and refuses an
+expired stream. It does not reproduce WRF's temporal interpolation or all of
+auxinput4's vegetation, snow and albedo fields. Sea-ice concentration can change
+within initialized open water. Changing an ice-covered fraction requires its
+saved ice-component temperature and matching albedo blend, which this stream
+does not carry. Crossing the water/ice category threshold is
+refused because the land model's soil and vegetation parameters would remain
+stale. SST skin and mixed-layer ocean evolution belong to their separate ports.
+
+| `kf_edrates` | 0 or 1 with `cu_physics=99` | publish KF entrainment/detrainment profiles and convective timescale |
 | `sst_update`, `sst_skin`, `tmn_update` | 0 | single-analysis case runs |
 | `use_aero_icbc` | .false. | imported `.true.` with `wif_input_opt 1` selects the monthly WIF dataset |
 | `use_rap_aero_icbc` | .false. | `.true.` selects analyzed QNWFA/QNIFA initial and lateral values, with operational monthly surface emissions; see [analyzed aerosol inputs](ANALYZED-AEROSOL-INPUT.md) |
@@ -988,10 +1256,29 @@ namelist assumes for an omitted key (`mix_full_fields` is an ordinary knob).
 | `qna_update` | 0 | no auxiliary `wrfqnainp` input stream |
 | `wif_fire_emit`, `wif_fire_inj` | .false. / unused | no biomass-burning aerosol emission inventory |
 | `dust_emis` | 0 | no non-chem dust source; `nifa2d` stays exactly zero, matching `thompson_init` |
-| `grav_settling` | 0 | fog gravitational settling not ported. WRF *silently* forces 0 on every `mp_physics = 28` domain (`share/module_check_a_mundo.F:2459-2474`); ArWen refuses a nonzero value instead |
+| `grav_settling` | 0 | 1 Duynkerke fog settling; 2 FogDES canopy deposition and settling. Both use the shared surface/PBL paths for all native PBL schemes. The surface pass requires MMINLU `USGS` or `MODIFIED_IGBP_MODIS_NOAH`; with `sf_sfclay_physics=0` only the land-use-independent PBL pass runs. Native WRF disables the separate pass under MP 28 and 29 (`share/module_check_a_mundo.F:2474-2487`); a nonzero request there is refused by name |
+| `kfeta_trigger` | 1 | KF-eta trigger: 1 vertical velocity; 2 moisture-advection temperature perturbations; 3 relative humidity. Values 2/3 require `cu_physics=1`; other cumulus schemes do not consume them. Trigger 2 retains the real RQVFTEN forcing and adds its native horizontal/vertical prepass (`phys/module_cu_kfeta.F:254-398,991-1017`) |
 | `interp_method_type` | 2 | SINT nest interpolation only |
 | `input_from_file` | .true. | per-domain real init is the T branch |
-| `&stoch` selectors (`sppt`, `skebs`, `spp`, `spp_conv`, `spp_pbl`, `spp_lsm`, `rand_perturb`, `pert_*`) | 0 | recognised; an active selector is refused (exit 2) before any download or GPU work, because the spread amplitudes have not been calibrated against observations. All-off controls run the ordinary forecast. See [stochastic import](../ensemble-wrf-stochastic-import.md) |
+| `&stoch` selectors (`sppt`, `skebs`, `spp`, `spp_conv`, `spp_pbl`, `spp_lsm`) | 0 | connected consumers run with `uncalibrated spread, WRF default amplitudes` in logs and receipts; SPP requires GF, WRF MYNN or RUC as appropriate. All-off controls preserve ordinary forecast bytes. `rand_perturb`, `multi_perturb`, boundary and `pert_*` switches refuse because their missing runtime consumers would leave requested fields unperturbed. The ensemble also accepts `perturbation = {kind = "uniform-wind", amplitude = 0.5}` in m/s, labelled as an illustrative engine IC amplitude. See [stochastic import](../ensemble-wrf-stochastic-import.md) |
+
+KF's trigger is global across a domain tree. The planner offers
+`thompson-mp8-ysu-mm5-noah-kf-trigger2-rte-rrtmgp-v1` and
+`thompson-mp8-ysu-mm5-noah-kf-trigger3-rte-rrtmgp-v1` as explicit variants
+of its shared default template. Every domain must resolve the same trigger.
+Imported WRF cases also retain the global value. Kept native-call replay
+counts and the rerun command are in `gpuwm/data/fog_kfeta/verification.json`;
+the capture format and limits are in `tools/fog_kfeta_wrf471/README.md`.
+
+Fog settling 1/2 are explicit opt-ins and keep default 0. Their measured
+complete YSU stage plus added fog surface pass costs 1.2717x and 1.3431x
+YSU without settling. KF triggers 2/3 cost 0.8193x and 1.0417x trigger 1's
+complete CU stage. These are 299 interleaved steps after excluding the
+first step from each one-hour real forecast, on one RTX PRO 6000 card.
+Costs depend on the case. `gpuwm/data/fog_kfeta/stage-ratios.json` records
+the measurement; `native-profile.json` beside it records the added native
+REAL32 surface/PBL calls. Their CPU cost is 3.315% and 4.096% of native
+YSU; those CPU percentages are separate from the measured GPU costs.
 
 Init-side constants frozen at the WRF reference behavior (no namelist
 counterpart is honored): base-state `iso_temp = 200 K` and
@@ -1004,6 +1291,86 @@ the whole real.exe vertical-interpolation policy set
 preprocessing provenance contract. `sfcp_to_sfcp` is the one
 real-init policy that is a knob (`[case_data]`, and `false` is
 fail-loud unimplemented).
+
+One exception to that set, on by default: a source on terrain-following
+model levels (any source whose PRES on some level varies over the domain
+by more than 1 Pa, such as native HRRR) is assembled with
+`zap_close_levels 0 Pa` and `force_sfc_in_vinterp 0`, so every source
+level above the ground reaches the vertical operator. real.exe's two
+removals were written for isobaric input; on native HRRR they removed
+HRRR's model levels 1 and 2 (about 10 and 38 m up) and drew the start's
+lowest levels on a line from the 2 m value to HRRR's level 3, which
+started those levels too cool (HRRR 14 Dec 2026 15Z, a 3 km Pacific
+Northwest domain: the three lowest levels 0.29 / 0.26 / 0.18 K cooler
+than HRRR's own column over the sea and 0.82 / 0.63 / 0.35 K over land,
+medians; with the exception, within 0.06 K). Where the mapped surface
+pressure lies closer to the source's lowest level than half the source's
+own distance (a packaged profile maps the two by different rules, and over
+steep ground they can meet), the surface level is assembled at that
+distance, recorded as `lowest_level_gap_fraction`; the start's surface
+pressure does not change. An isobaric source (HRRR and
+RRFS pressure levels among them, also when a roster member's anomaly has
+scaled its PRES with the surface) keeps real.exe's assembly: there the
+removals drop levels the source extrapolated below the ground. Exact
+mode keeps real.exe's assembly for every source: `physics.mode =
+"exact"`, which in an ArWen configuration is every correct-mode key (see
+Correct mode) set to `false`, and a strict `GPUWM_WRF_EXACT=1` process
+forces it. The start records which assembly it used in
+`vertical_column_assembly` (`gpuwm.ingest.real.source_column_assembly`).
+The chemistry start and boundary (`chem_sources`, for example HRRR smoke or
+CAMS) and the donors of a recentered ensemble follow the same rule: a source
+on model levels keeps every level above the ground, an isobaric one and exact
+mode keep real.exe's assembly.
+
+## TEMPO and Thompson graupel-hail numbers at the start and the boundary
+
+TEMPO (`mp_physics = "tempo"`) carries a number beside each of its cloud,
+rain, ice and graupel masses, and a volume for graupel. Few analyses hold
+them: native HRRR has cloud, ice and rain numbers on most of its cells,
+HRRR's pressure levels have none, and neither has a graupel number. TEMPO's
+first call sizes a mass with no number at its own limits: cloud droplets
+100 um across, which rain out, 1 mm rain, 5 um ice and 5 mm graupel. On the
+lateral boundary the mass entered the same way on every step.
+
+From 3.0.16 the start and every forcing frame give such a mass a number, and
+the boundary carries the numbers and the graupel volume. A number the source
+published is kept.
+
+- cloud, rain and ice take WRF's `make_DropletNumber`, `make_RainNumber` and
+  `make_IceNumber`, as real.exe gives them to Thompson
+  (`module_initialize_real.F`; NOAA's TEMPO driver does the same);
+- graupel takes the size TEMPO gives it from its mass alone (median 0.8 mm
+  at 1e-8 kg m-3, 2.8 mm at 1e-5), at 500 kg m-3.
+
+Thompson graupel-hail (`mp_physics = 38`), which also carries a graupel
+number and volume and which real.exe leaves at zero too, is treated the same
+way, by its own graupel relation: the one WRF's Thompson module uses for a
+host without them (median 1.1 mm at 1e-8 kg m-3, 8.6 mm at 1e-3), at
+400 kg m-3. Its first call left all graupel with no number at its largest
+size, 25.4 mm hail at 800 kg m-3, in a storm's core and in a trace alike. Its
+first frame's reflectivity is drawn from these numbers; it was blank.
+
+This is correct-mode key `hydrometeor_handover_numbers`, on by default. With
+it `false` in `[shared]` both schemes start at real.exe's zeros.
+
+TEMPO gives a column with no aerosol its own profile, and then overwrites it
+on the same call. From 3.0.16 such a column keeps the profile, unless every
+correct-mode key is `false`.
+
+A preparation made by 3.0.15 or earlier holds no boundary numbers: starting a
+forecast on it is refused with the command that prepares it again. A
+prepared forecast that was checkpointed by an earlier release resumes on that
+release, as for every scheme.
+
+RCON (`mp_physics = 29`), aerosol-aware Thompson with a lognormal cloud, is
+one of the three schemes real.exe itself seeds (`module_initialize_real.F`
+names THOMPSON, THOMPSONAERO and RCON). From 3.0.17 its start and every
+forcing frame give a cloud, rain or ice mass with no number real.exe's
+number, in every mode, exact included, and its boundary carries them; until
+then every such mass started and entered with none. Its first frame's
+reflectivity stays WRF's initial zero: RCON fills it inside its own step. A
+preparation made for it by 3.0.16 or earlier is refused at a start with the
+command that prepares it again.
 
 ## Sub-grid terrain drag
 
@@ -1033,10 +1400,13 @@ high-resolution overlay.
 After at most 32 additional passes, terrain still outside the limit is refused
 before GPU initialization. Use a coarser grid or smoother terrain input and
 prepare again. A previously prepared over-limit forecast is also refused and
-names re-preparation as the remedy. Moving domains that require independent
-footprint smoothing are refused before initialization: their shared edge
-heights would differ at relocation. Use a fixed domain or a shared statics
-corridor already below the slope limit.
+names re-preparation as the remedy. A moving domain prepared with
+`--statics-corridor` is smoothed once over its whole corridor and starts on
+the corridor's crop, so every move shares its edge heights; over steep
+ground that footprint can get one more smoothing pass than a fixed domain
+would. A moving domain without a corridor that requires smoothing is refused
+before initialization: its shared edge heights would differ at relocation.
+Use a fixed domain or prepare a statics corridor.
 
 WPS smooths `HGT_M` with whatever its `GEOGRID.TBL` names; the stock table
 runs one `smth-desmth_special` pass, and so does ArWen unless a domain asks
@@ -1152,11 +1522,12 @@ to require the original run-control bytes.
 
 ## Not implemented (refused or dropped with a reason)
 
-Moving nests,
-vertical nest refinement, FDDA nudging
-(active `grid_fdda`/`grid_sfdda`/`obs_nudge_opt` refuse; inert keys
-drop), active `&stoch` selectors (refused with the calibration reason; see the
-`&stoch` row above), unimplemented stochastic field and boundary consumers, urban/lake/seaice physics,
+WRF's namelist moving nests (the vortex-following keys; ArWen's own moving
+nests are configured in its experiment file),
+vertical nest refinement, point-observation FDDA (`obs_nudge_opt`;
+grid/spectral and surface analysis nudging are described in [NUDGING.md](NUDGING.md)), implemented active `&stoch` selectors (admitted with a spread warning; see the
+`&stoch` row above), unimplemented stochastic field and boundary consumers,
+the physics options `docs/public/WRF-OPTIONS.md` lists as refused,
 auxiliary I/O streams (`auxhist*`/`auxinput*`, `iofields_filename`;
 ArWen writes one fixed wrfout frame per file per domain -- fields are
 not namelist-selectable), quilt servers, and WRF process/tile
@@ -1229,3 +1600,129 @@ and `gpuwm render --products smoke_near_surface,pm25_near_surface,aod_550`
 draws them. Dust needs `gpuwm fetch-geog --datasets chem-dust` once; CAMS
 sources need an Atmosphere Data Store key. Every option, refusal and output is
 in [SMOKE-AND-AIR-QUALITY.md](SMOKE-AND-AIR-QUALITY.md).
+
+## What a WRF namelist setting becomes
+
+One rule: a namelist setting that changes the forecast either maps onto an
+implemented equivalent or is **refused with the breakage named**; it never
+imports to run as something else. `tools/namelist_door_audit.py` checks
+every WRF v4.7.1 key against it (each key written off its Registry default
+into a valid pair, one at a time), and `tests/test_namelist_door_audit.py`
+keeps the count of keys consumed with no record at zero.
+
+| Namelist asks for | What the importer does |
+|---|---|
+| `mp_physics = 55` (Jensen-ISHMAEL) | refused by name (it ran Morrison until 2026-10-12); ask for 10 to run Morrison |
+| `mp_tend_radar = 1` (operational fork radar latent heating) | applied on `gpuwm run --wrfinput` when the WRF input carries the cloud analysis's `RAD_TTEN_DFI_1..4` and `TTEN_TIMES`, as the operational fork applies them (the tendency replaces the clamped microphysics heating where the radar covers, the last slot holding after its time); refused, with the breakage named, on a door whose input has no tendency (GRIB, met_em). ArWen's radar heating from observed reflectivity is the `[radar_heating]` table |
+| `ra_sw_eclipse = 1` | exact when WRF's eclipse table has no eclipse inside the run; refused, with the eclipse named, when it has one |
+| `&dynamics top_lid` omitted | WRF's open top (`top_lid = false`); write `.true.` to keep the rigid lid |
+| `&chem` with `chem_opt` on | mapped onto ArWen's chemistry (`chem_sets`, `chem_sources`, the carried `&chem` keys) or refused key by key; never run with no chemistry |
+| a `&stoch` selector with no consumer | refused, naming the WRF operation that would be lost |
+| `fractional_seaice = 1` with Noah (2) or Noah-MP (4) | WRF 4.7.1 ice/open-water surface calls and post-land blend; named opt-in with measured extra native work. Noah surface plus land: 1.526x; Noah-MP surface layer: 1.958x, shared-card measurements. See [surface options](PHYSICS.md#wrf-471-noah-and-sea-ice-options). |
+| `hailcast_opt = 1` | GPU WRF HAILCAST and PSD hail diameter; automatic at spacing up to 4 km by default. `haildt` is seconds (60 by default, 0 means every step); `hailcast_version` picks operational HRRR v4's stone model (`wrf_39_noaa`, default) or WRF v4.6.1's (`wrf_461`); [hail diameter products](HAIL-DIAMETER.md) |
+| `dfi_opt = 1..3` | WRF's DFL (1), DDFI (2) and TDFI (3). 2 and 3 begin with a backward integration, which moves water vapour only with `moist_adv_dfi_opt = 0` (WRF's default); 1 and 2 are refused with them by name. GPU digital filter initialization with native startup passes and Rust coefficient/output paths; filters 0..7 retain native arithmetic. Filter 8 is opt-in: "native WRF 4.7.1 fails here; this fixes it, not bitwise to WRF". See [DFI startup](PHYSICS.md#digital-filter-initialization) for supported controls and limits. |
+
+The unmodified operational 3 km namelist (NOAA-EMC/HRRR v4.1.21
+`parm/conus/hrrr_wrf.nl`) is refused with its four uncarried smoke
+settings listed in one message (smoke dry deposition, `enh_vermix`,
+`flam_part`, smoke direct radiative feedback); with those changed it
+imports with `chem_sets = "smoke"` and HAILCAST enabled.
+Its WPS partner (`parm/conus/hrrr_namelist.wps`) names
+`geog_data_res = 'modis_15s+modis_fpar+modis_lai+30s'`, which builds: the
+15 arc-second MODIS land use, the MODIS FPAR greenness fraction (the same
+dataset and interpolation as `default`), the 30 arc-second MODIS LAI and
+the 30 arc-second soil types, as WPS 4.6 `GEOGRID.TBL.ARW` selects them.
+The 15 arc-second land use has no lake class, so geogrid writes
+`NUM_LAND_CAT = 20` for it and WRF's real.exe stops on the pair's
+`num_land_cat = 21`; the importer refuses that value by name with the same
+reason (set `num_land_cat = 20`). Stage the two datasets the default fetch
+does not carry with
+`gpuwm fetch-geog --datasets modis_landuse_20class_15s,lai_modis_30s`.
+
+
+## GFS humidity, snow and model-top preparation
+
+GFS RH is converted with WPS `fix_gfs_rh` before horizontal interpolation,
+including the 2 m field. Below freezing this uses the existing mixed-phase
+saturation conversion; ERA5 and explicitly water-relative routes retain their
+own conventions. Lakes use the water mask for ice and skin temperature and
+exclude land snow.
+
+A lake GFS does not resolve takes the skin temperature of the nearest GFS
+water, as WPS metgrid and real.exe give it. This is the default,
+`gfs_lake_skin = "wps"`. To give such lakes the 2 m air temperature instead,
+as the inland-water reach does for other routes, add
+`gfs_lake_skin = "air_temperature"` to the experiment's `[ingest]` table (a
+complete `[case_data]` table also accepts it). Other
+inland water (enclosed water that is not a land-use lake) keeps the inland-water
+reach either way, and the preparation log counts the cells it fills.
+
+The 2 m temperature, dew point, relative humidity and mixing ratio over
+inland water use the same reach. A reservoir with no source water within it
+keeps the source's own 2 m air over that place, as WPS metgrid interpolates
+it, instead of the air over the nearest source water, which can be another
+basin hundreds of kilometres away; the preparation log counts these cells.
+The native HRRR route does the same for its 2 m temperature and mixing ratio.
+
+GFS carries no ice for a lake it does not resolve, so the GFS route starts its
+lakes from an observed snow and ice analysis: the NOAA/NESDIS IMS daily
+Northern Hemisphere analysis (NSIDC data set G02156, 1 km, with 4 km as the
+fallback), valid at 00 UTC on the start day or up to three days earlier. A
+lake cell is frozen where the analysis shows lake ice, or, for a lake too small
+for its water mask, snow-covered ground. The cell then starts with
+`SEAICE = XICE = 1` and a skin temperature of at most 271.4 K, and the soil
+column is built as for sea ice. Open cells keep the rule above, and ice the
+forcing already has is never removed. Every domain of a nested tree is frozen
+from the same analysis on its own grid. This is the default,
+`gfs_lake_ice = "observed"`. The preparation log says which analysis it read
+and how many cells it froze, and the source identity records the file and its
+SHA-256. The analysis is fetched without a key into
+`~/.gpuwm/cache/surface-obs` (`GPUWM_SURFACE_OBS_CACHE` moves it). On a machine
+without network access, put the file there under its own name. When no
+analysis can be read, the run prints a warning that names each file it tried,
+and keeps the forcing's ice for that run only. The analysis is asked for only
+when a domain of the tree has land-use lake cells; a domain without any says so
+in one line and nothing is downloaded. `[ingest] gfs_lake_ice = "wps"` (or
+`gpuwm go --lake-ice wps`, which writes that key into the run's copy of the
+config) keeps the forcing's ice outright, which is what WPS and real.exe give,
+and fetches nothing. `gpuwm domain` writes `[ingest] gfs_lake_ice = "observed"`
+into every GFS config it emits, and `gpuwm go --dry-run` names the choice. A
+complete `[case_data]` table still accepts the key; the same key set to two
+values in `[ingest]` and `[case_data]` is refused.
+
+The GFS decoder defaults to the WPS snow convention: `SNOW = 2 * WEASD` and
+`SNOWH = 0.005 * SNOW`. To retain the raw GFS WEASD and separately supplied SNOD,
+add `gfs_snow_convention = "raw"` to the experiment's `[ingest]` table (a
+complete `[case_data]` table also accepts it). The decoder
+records the convention and refuses a cached decoder result using another
+convention. Direct bridge callers can select the same behavior with
+`GPUWM_GFS_SNOW_CONVENTION=raw`; normal preparation uses the experiment policy.
+This default establishes WPS parity. On one winter start (2025-02-20 12Z,
+71,467 snow-covered US land cells around the Great Lakes) it was also closer
+to the SNODAS snow analysis than the raw value: snow water bias +3.5 mm
+(RMSE 23.2 mm) against -17.8 mm (35.7 mm) for raw WEASD. That is one case.
+
+Fetched and decoded pressure ladders include at least one level strictly above
+`p_top`. A 100 hPa top therefore includes 70 hPa. An old full-file download can
+be decoded again; an old subset missing that extra level must be fetched again.
+
+## Two-way feedback and a moving nest's precipitation
+
+With `feedback = 1` the parent's accumulated precipitation (RAINNC, RAINC, RAINSH) inside the nest's feedback window
+is the nest's mean over each parent cell, WRF's Registry "avg" rule. When the nest moves (`[relocation]` or a follow
+table), the first feedback after the move replaces the parent's own totals on the cells newly inside the window with
+the nest's, as WRF's own moving nests do (WRF 4.6.1 `frame/module_integrate.F`, `integrate`: `med_nest_feedback`, then
+`med_nest_move`; RAINNC is Registry `rh01du`, averaged by `copy_fcn` in `share/interp_fcn.F`), so the d01 counters in
+the history files can fall there once per move by the parent-minus-nest difference. Under heavy rain this is large
+enough to see: on a 3 km parent with a 1 km nest moving through the 16 May 2024 East Texas convective system (HRRR 23Z
+start), each of five moves 15 minutes apart lowered 463 to 749 parent cells, by up to 38.2 mm at one cell, with 184 to
+700 cells lowered by 0.01 in or more; on a nearly dry case it was 7 cells and 5.6e-5 mm. The files keep WRF's values.
+The engine records each move's replacement (cells and millimetres) on every later d01 frame, in the global attributes
+`GPUWM_RAIN_RELOCATION_CARRY` (a JSON head) and `GPUWM_RAIN_RELOCATION_CARRY_0001`, `_0002`, ... (the cells, 3,000 to
+an attribute), and in an ensemble's `rain_relocations` receipt. The run-total and windowed precipitation maps
+(`qpf_total`, `qpf_1h`; an ensemble's rain total and 1, 3 and 6 h QPF) add it back, so a total or window across a move
+is the rain that fell, never negative and never a hole. Where the nest had more than the parent, the replacement
+raised the counters, and that rise is taken out of the window too. On the case above, the run total at hour 2 differs
+from the files' counters on 3,737 cells, by up to 1.69 in. The ensemble door lets a member's d01 total fall only on
+those cells, at that move, by at most the recorded amount; any other fall is refused as a counter reset. Point and
+column readouts read the files' counters as written.

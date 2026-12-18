@@ -137,8 +137,30 @@ class CycleGrid:
     #: ``publication_lag`` rows).  Empty means one delay for every cycle
     #: and lead: ``delay_hours``.
     delays: tuple[PublicationRule, ...] = ()
+    #: UTC hours at which the source holds an ANALYSIS valid time, where
+    #: that set is wider than the grid ``latest`` snaps to.  Empty means
+    #: :attr:`hours`.  ERA5 keeps ``latest`` on 00/06/12/18 (whole
+    #: 6-hourly files, the cheapest fetch) but publishes an analysis
+    #: every hour, and the ordinary fetch takes any of them.  Breakage
+    #: it prevents: a WOOF ensemble from ERA5 2011-04-27T16 (12 h) was
+    #: refused by the WoFS ladder with "era5 2011-04-27T16Z does not
+    #: cover the requested window" because its knots 16Z/22Z/04Z were
+    #: checked against the ``latest`` grid.  Read through
+    #: :attr:`analysis_valid_hours`.
+    analysis_hours: tuple[int, ...] = ()
+
+    @property
+    def analysis_valid_hours(self) -> tuple[int, ...]:
+        """The hours an analysis valid time may fall on."""
+        return self.analysis_hours or self.hours
 
     def __post_init__(self) -> None:
+        if self.analysis_hours and (
+                sorted(set(self.analysis_hours)) != list(self.analysis_hours)
+                or not all(0 <= hour <= 23 for hour in self.analysis_hours)):
+            raise ValueError(
+                f"CycleGrid analysis_hours {self.analysis_hours} must be "
+                "sorted, unique UTC hours of day")
         if not self.hours:
             raise ValueError(
                 "a CycleGrid must declare at least one UTC hour; a source "
@@ -396,6 +418,19 @@ def cycle_grid_for(source_id: str, *, posting: bool = False) -> CycleGrid | None
                        basis=f"{grid.basis}; lead timing from the fetch route "
                              f"table's legacy_posting rows for "
                              f"{adapter.source_id!r}")
+    elif not grid.delays and adapter.source_id in fetch_routes.route_ids():
+        # A routed source whose registry row also declares a grid (HAFS-A,
+        # HAFS-B, the full GFS pressure product) keeps its route row's
+        # publication_lag for the posting schedule.  Without it the grid's
+        # delay_hours of 0 dated every lead at the cycle hour, so a run
+        # waiting on such a source asked for leads hours before they post
+        # and called them late at late_after_minutes past the cycle.
+        route_rules = fetch_routes.route_for(adapter.source_id).publication_lag
+        if route_rules:
+            grid = replace(grid, delays=tuple(route_rules),
+                           basis=f"{grid.basis}; lead timing from the fetch "
+                                 f"route table's publication_lag rows for "
+                                 f"{adapter.source_id!r}")
     return grid
 
 

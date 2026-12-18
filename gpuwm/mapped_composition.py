@@ -24,11 +24,10 @@ products).  The grammar is per-field source bindings in
 source's OWN sealed mapping document by SHA-256, and declares a
 grid-alignment and a cycle/time-alignment rule.  The primary mapping
 declares each borrowed field as ``provider: "composition_bound"`` so the
-gap is a declaration, never an absence.  Same-grid contributions (an exact
-coordinate subset) land; a cross-grid contribution refuses by NAMING the
-horizontal regrid capability this composition does not have; a
-member-bearing donor refuses by naming member alignment; a vertical-bearing
-borrow on a different ladder refuses by naming vertical alignment.  The
+gap is a declaration, never an absence.  A binding declares either exact
+coordinate subsetting or native bilinear alignment with nearest categories
+and land/sea-aware surface state.  Member alignment and vertical merging
+remain explicit contracts.  The
 contributing mapping document is deliberately NOT a row of the input
 manifest: the composition itself pins it by hash, and the manifest pins the
 composition, so the donor's table version is bound transitively while the
@@ -98,6 +97,7 @@ def _shared_composition_key(arguments, source_key):
         "member": arguments["member"], "member_identity": arguments["member_identity"],
         "grids": [grid.definition() for grid in arguments["atmospheric_grids"]],
         "lead_batch": arguments["lead_batch"],
+        **({"full_initial_frame": True} if arguments.get("full_initial_frame") else {}),
         "memory_budget_bytes": arguments["memory_budget_bytes"],
         # A fallback the engine substitutes for an unpublished field changes
         # the composed frames, so two members that differ only here must not
@@ -166,6 +166,7 @@ def _shared_engine_composition(arguments, binding):
                 emit("prep.compose", "end", product="ensemble", attrs=attrs)
                 emit("prep.decode", "end", product="ensemble", attrs=attrs)
 
+from gpuwm.authority_digests import map_parallel
 from gpuwm.mapped_source import (
     MappedSourceFrame,
     NothingMatched,
@@ -179,8 +180,10 @@ from gpuwm.mapped_source import (
     _load_json_bytes,
     _mapped_engine_choice,
     _materialize_frames,
+    _object,
     _require_authority_snapshot,
     _snapshot_authority,
+    _string,
     completed_field_summary,
     load_mapping,
     mapped_frames_to_regular_snapshots,
@@ -224,45 +227,55 @@ _SOIL_PAIR = ("soil_temperature", "volumetric_soil_moisture")
 #: is carried to every primary lead -- soil from a physical analysis under
 #: an AI forecast is deliberately frozen at the shared analysis, and the
 #: receipt names every carried time so nothing is silently frozen.
+#: ``source_cycle_window_start_broadcast`` takes the donor's ONE record
+#: valid at the primary's first valid time, from the primary's own cycle,
+#: and carries it: a forecast started at its cycle gets the same analysis
+#: record, a time-lagged member started at lead L gets its own run's state
+#: at L instead of an analysis three to seventeen hours stale.
+#: ``static_broadcast`` takes the ONE record of a donor tied to no cycle
+#: (a reanalysis's fixed fields, NARR's rr-fixed.grb) to every valid time,
+#: an analysis series' many source cycles included.
 _BOUND_TIME_ALIGNMENTS = frozenset({
-    "valid_time_exact", "cycle_invariant_broadcast",
-    "source_cycle_analysis_broadcast",
+    "valid_time_exact", "cycle_invariant_broadcast", "static_broadcast",
+    "source_cycle_analysis_broadcast", "source_cycle_analysis_select_broadcast",
+    "source_cycle_window_start_broadcast",
 })
 
-#: The only landed grid relationship for a borrowed field: the donor grid
-#: contains the primary grid as an exact coordinate subset (identical grids
-#: are the degenerate full subset).  Anything else is cross-grid and
-#: refuses by naming the regrid capability.
-_BOUND_GRID_ALIGNMENTS = frozenset({"exact_coordinate_subset"})
+#: Borrowed fields support exact contiguous/strided subsets and native
+#: horizontal regridding. Continuous fields use bilinear weights; masks use nearest.
+#: ``exact_coordinate_subset_or_bilinear_mask_aware_nearest`` is the exact
+#: subset when the donor publishes every primary point and the native regrid
+#: (with a one-donor-step edge allowance) when it does not: two ERA5 files
+#: from two CDS services can sit on lattices shifted by part of a cell.
+_EXACT_OR_REGRID = "exact_coordinate_subset_or_bilinear_mask_aware_nearest"
+_BOUND_GRID_ALIGNMENTS = frozenset({
+    "exact_coordinate_subset", "exact_coordinate_strided_subset", "nearest_coordinate",
+    "bilinear_mask_aware_nearest", _EXACT_OR_REGRID,
+})
 
 _BINDING_KEYS = {
     "source_id", "mapping_role", "mapping_sha256", "data_role",
-    "provenance_role", "fields", "grid_alignment", "time_alignment",
+    "provenance_role", "fields", "grid_alignment", "time_alignment", "vertical_merge",
 }
-
-
-def _object(
-    value: object,
-    label: str,
-    *,
-    allowed: set[str],
-    required: set[str] = frozenset(),
-) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise TypeError(f"{label} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise ValueError(f"{label} has unknown key(s): {unknown}")
-    missing = sorted(required - set(value))
-    if missing:
-        raise ValueError(f"{label} is missing required key(s): {missing}")
-    return value
-
-
-def _string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label} must be a non-empty string")
-    return value
+#: Optional binding keys.  ``companion`` declares the contributing source a
+#: DECLARED COMPANION of the primary: a run of the same grid and cycle
+#: whose column extends the primary's vertical ladder above the primary's
+#: top (a member-only ensemble subset completed by its deterministic run).
+_BINDING_OPTIONAL_KEYS = {"companion"}
+_COMPANION_KEYS = {"vertical_extension", "fields"}
+#: ``lent_columns``: fields the primary does not publish at any level, which
+#: the companion lends whole, level for level, on the composed column (the
+#: deterministic run's condensate under an ensemble member).  Composed by the
+#: Rust mapped engine (compose.rs, join.rs ``apply_companion``).
+_COMPANION_OPTIONAL_KEYS = {"lent_columns"}
+#: The one declared way a companion extends the primary ladder: the
+#: companion's levels strictly above the primary's top are stacked on top
+#: of the primary column, and every primary level stays the primary's.
+_COMPANION_VERTICAL_EXTENSIONS = frozenset({"above_primary_top"})
+#: The vertical coordinate whose "above" this composition can name:
+#: pressure, where above is lower pressure.  A hybrid ladder would need its
+#: A/B coefficients spliced as well, which is not declared here.
+_COMPANION_VERTICAL_KINDS = frozenset({"pressure"})
 
 
 def _digest(value: object, label: str) -> str:
@@ -296,12 +309,17 @@ def load_composition(
         raw, "composition",
         allowed={
             "schema", "name", "mapping_binding", "soil_layers", "supplements",
-            "field_sources",
+            "field_sources", "upper_air_donor",
         },
         required={
             "schema", "name", "mapping_binding", "soil_layers", "supplements",
         },
     )
+    if "upper_air_donor" in contract:
+        # The column above the source's top, from a declared analysis
+        # (gpuwm.ingest.upper_air_donor); applied to the written WPS file.
+        from gpuwm.ingest.upper_air_donor import validate_upper_air_donor
+        validate_upper_air_donor(contract["upper_air_donor"])
     if contract["schema"] != COMPOSITION_SCHEMA:
         raise ValueError(f"unsupported composition schema {contract['schema']!r}")
     _string(contract["name"], "composition.name")
@@ -394,8 +412,8 @@ def _validate_terrain_supplement(
         raise ValueError("terrain supplement format must equal the mapping format")
     if spec["selector_authority"] != "mapping_field_exact":
         raise ValueError("terrain selector authority must be mapping_field_exact")
-    if spec["grid_alignment"] != "exact_coordinate_subset":
-        raise ValueError("terrain grid alignment must be exact_coordinate_subset")
+    if spec["grid_alignment"] not in {"exact_coordinate_subset", "exact_coordinate_strided_subset"}:
+        raise ValueError("terrain grid alignment must be exact_coordinate_subset or exact_coordinate_strided_subset")
     if spec["time_alignment"] not in _TERRAIN_TIME_ALIGNMENTS:
         raise ValueError(
             "terrain time alignment must be one of "
@@ -421,6 +439,37 @@ def _validate_terrain_supplement(
         )
 
 
+def _validate_vertical_merge(value, label):
+    spec = _object(value, f"{label}.vertical_merge", allowed={
+        "method", "pressure_band_hpa", "primary_pressure_scale", "donor_pressure_scale",
+        "fields", "max_relative_humidity", "pressure_field"}, required={
+        "method", "pressure_band_hpa", "primary_pressure_scale", "donor_pressure_scale",
+        "fields", "max_relative_humidity"})
+    if spec.get("pressure_field") not in (None, "air_pressure"):
+        raise ValueError(f"{label}: pressure_field must name air_pressure")
+    if spec["method"] != "cosine_pressure_distance_log_anomaly":
+        raise ValueError(f"{label}: unsupported vertical transition method")
+    band = spec["pressure_band_hpa"]
+    if (not isinstance(band, list) or len(band) != 2 or
+            not all(isinstance(x, (int, float)) and np.isfinite(x) for x in band) or
+            not 0 <= band[0] < band[1]):
+        raise ValueError(f"{label}: pressure_band_hpa must be increasing nonnegative distances")
+    for key in ("primary_pressure_scale", "donor_pressure_scale"):
+        if spec[key] not in (1, 100):
+            raise ValueError(f"{label}: pressure scales must convert Pa or hPa to Pa")
+    if not 1 <= spec["max_relative_humidity"] <= 1.05:
+        raise ValueError(f"{label}: max_relative_humidity must be in [1, 1.05]")
+    if not isinstance(spec["fields"], dict) or not spec["fields"]:
+        raise ValueError(f"{label}: vertical merge needs field rules")
+    for name, rule in spec["fields"].items():
+        _object(rule, f"{label}.{name}", allowed={"primary_field", "representation"},
+                required={"primary_field", "representation"})
+        _string(rule["primary_field"], f"{label}.{name}.primary_field")
+        if (rule["representation"] not in ("canonical", "relative_humidity_percent") or
+                (rule["representation"] == "relative_humidity_percent" and name != "specific_humidity")):
+            raise ValueError(f"{label}.{name}: unsupported representation")
+
+
 def _validate_field_sources(
     value: object,
     mapping: Mapping[str, object],
@@ -433,11 +482,13 @@ def _validate_field_sources(
     bindings: dict[str, dict[str, object]] = {}
     covered: dict[str, str] = {}
     roles: dict[str, str] = {}
+    companions: list[str] = []
     for binding_name, raw_binding in value.items():
         _string(binding_name, "field_sources binding name")
         label = f"composition.field_sources.{binding_name}"
         binding = _object(
-            raw_binding, label, allowed=_BINDING_KEYS, required=_BINDING_KEYS,
+            raw_binding, label, allowed=_BINDING_KEYS | _BINDING_OPTIONAL_KEYS,
+            required=_BINDING_KEYS - {"vertical_merge"},
         )
         _string(binding["source_id"], f"{label}.source_id")
         _digest(binding["mapping_sha256"], f"{label}.mapping_sha256")
@@ -453,25 +504,66 @@ def _validate_field_sources(
         if binding["grid_alignment"] not in _BOUND_GRID_ALIGNMENTS:
             raise ValueError(
                 f"{label}.grid_alignment must be one of "
-                f"{sorted(_BOUND_GRID_ALIGNMENTS)}: a cross-grid "
-                "contribution has no landed regrid capability"
+                f"{sorted(_BOUND_GRID_ALIGNMENTS)}"
             )
         if binding["time_alignment"] not in _BOUND_TIME_ALIGNMENTS:
             raise ValueError(
                 f"{label}.time_alignment must be one of "
                 f"{sorted(_BOUND_TIME_ALIGNMENTS)}"
             )
+        merge = binding.get("vertical_merge")
+        if merge is not None:
+            _validate_vertical_merge(merge, label)
+            vertical = mapping["coordinates"]["vertical"]
+            column_pressure = merge.get("pressure_field") == "air_pressure"
+            if column_pressure:
+                if vertical["kind"] != "model_level" or vertical["units"] != "1":
+                    raise ValueError(f"{label}: column pressure merge requires model_level indices")
+                expected = 1
+                if merge["donor_pressure_scale"] != 1:
+                    raise ValueError(f"{label}: column pressure must be in Pa")
+            else:
+                if vertical["kind"] != "pressure":
+                    raise ValueError(f"{label}: vertical merge requires a pressure coordinate")
+                expected = {"Pa": 1, "hPa": 100}.get(vertical["units"])
+            if merge["primary_pressure_scale"] != expected:
+                raise ValueError(f"{label}: primary pressure scale disagrees with coordinate units")
+        if merge is not None and "companion" in binding:
+            raise ValueError(f"{label}: companion and vertical_merge both rewrite the column ladder")
+        companion = None
+        if "companion" in binding:
+            companion = _validate_companion(
+                binding["companion"], mapping, label=label,
+                time_alignment=binding["time_alignment"],
+            )
+            companions.append(binding_name)
+            if len(companions) > 1:
+                raise ValueError(
+                    f"bindings {companions[0]!r} and {binding_name!r} both "
+                    "declare a companion; two companions extending one "
+                    "primary ladder would leave the levels above its top "
+                    "with two sources"
+                )
         fields = binding["fields"]
-        if not isinstance(fields, list) or not fields:
+        # A declared companion may lend nothing but the levels above the
+        # primary's top; every other binding exists to lend fields.
+        if not isinstance(fields, list) or (not fields and companion is None):
             raise ValueError(f"{label}.fields must be a non-empty list")
         names = [_string(name, f"{label}.fields[]") for name in fields]
+        if merge:
+            if not set(merge["fields"]).issubset(names):
+                raise ValueError(f"{label}: every vertical merge output must be a bound field")
+            for name, rule in merge["fields"].items():
+                declared = mapping["fields"].get(rule["primary_field"])
+                if declared is not None and declared["target_axes"] != ["vertical", "y", "x"]:
+                    raise ValueError(f"{label}.{name}: primary column must have vertical,y,x axes")
         if len(set(names)) != len(names):
             raise ValueError(f"{label}.fields repeats a field")
         for name in names:
             declared = mapping["fields"].get(name)
             if declared is None:
                 raise ValueError(f"{label} binds unknown field {name!r}")
-            if name not in declared_bound:
+            if name not in declared_bound and name not in (merge or {}).get("fields", {}):
                 raise ValueError(
                     f"field {name!r} has two providers: the primary mapping "
                     f"and contributing source binding {binding_name!r}"
@@ -483,7 +575,101 @@ def _validate_field_sources(
                 )
             covered[name] = binding_name
         bindings[binding_name] = dict(binding, fields=list(names))
+        if companion is not None:
+            bindings[binding_name]["companion"] = companion
     return bindings
+
+
+def _companion_vertical_fields(mapping: Mapping[str, object]) -> list[str]:
+    """The primary's own directly decoded fields that stack on its ladder."""
+
+    return sorted(
+        name for name, field in mapping["fields"].items()
+        if field.get("provider") != "composition_bound"
+        and field.get("derivation") is None
+        and field.get("selectors")
+        and "vertical" in tuple(field.get("source_axes", ()))
+    )
+
+
+def _validate_companion(
+    value: object,
+    mapping: Mapping[str, object],
+    *,
+    label: str,
+    time_alignment: object,
+) -> dict[str, object]:
+    """Validate one binding's ``companion`` declaration.
+
+    A declared companion is the only contributing source whose values may
+    share a column with the primary's: its levels above the primary's top
+    are stacked onto the primary's own fields.  Every refusal names what a
+    looser rule would let through.
+    """
+
+    spec = _object(
+        value, f"{label}.companion",
+        allowed=_COMPANION_KEYS | _COMPANION_OPTIONAL_KEYS, required=_COMPANION_KEYS,
+    )
+    if spec["vertical_extension"] not in _COMPANION_VERTICAL_EXTENSIONS:
+        raise ValueError(
+            f"{label}.companion.vertical_extension must be one of "
+            f"{sorted(_COMPANION_VERTICAL_EXTENSIONS)}"
+        )
+    if time_alignment != "valid_time_exact":
+        raise ValueError(
+            f"{label} declares a companion on the {time_alignment!r} clock; "
+            "a companion extends every valid time's column with its own "
+            "valid time, and a broadcast would freeze the top of a moving "
+            "column, so it requires valid_time_exact"
+        )
+    vertical = mapping["coordinates"]["vertical"]
+    if str(vertical.get("kind")) not in _COMPANION_VERTICAL_KINDS:
+        raise ValueError(
+            f"{label} declares a companion over a {vertical.get('kind')!r} "
+            "ladder; only a pressure ladder says which levels lie above "
+            "its top, and a hybrid ladder would need its coefficients "
+            "spliced as well"
+        )
+    fields = spec["fields"]
+    if not isinstance(fields, list) or not fields:
+        raise ValueError(f"{label}.companion.fields must be a non-empty list")
+    names = [_string(name, f"{label}.companion.fields[]") for name in fields]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{label}.companion.fields repeats a field")
+    stacked = _companion_vertical_fields(mapping)
+    for name in names:
+        if name not in stacked:
+            raise ValueError(
+                f"{label}.companion extends {name!r}, which the primary "
+                "mapping does not decode directly on its vertical ladder; "
+                "a companion extends the primary's own columns and lends "
+                "nothing else through this declaration"
+            )
+    short = [name for name in stacked if name not in names]
+    if short:
+        raise ValueError(
+            f"{label}.companion leaves {short} on the primary's ladder "
+            "alone: those fields would stop at the primary's top while the "
+            "extended fields reach above it, so one frame would carry "
+            "columns of two heights"
+        )
+    validated = {"vertical_extension": str(spec["vertical_extension"]),
+                 "fields": list(names)}
+    if "lent_columns" in spec:
+        lent = spec["lent_columns"]
+        if not isinstance(lent, list) or not lent:
+            raise ValueError(f"{label}.companion.lent_columns must be a non-empty list when declared")
+        lent_names = [_string(name, f"{label}.companion.lent_columns[]") for name in lent]
+        if len(set(lent_names)) != len(lent_names):
+            raise ValueError(f"{label}.companion.lent_columns repeats a field")
+        for name in lent_names:
+            if name in (mapping.get("fields") or {}):
+                raise ValueError(
+                    f"{label}.companion lends {name!r} whole, but the primary mapping declares it; a lent "
+                    "column is a field the primary does not publish at any level")
+        validated["lent_columns"] = lent_names
+    return validated
 
 
 def _pending_composition_refusal(raw: Mapping[str, object], path: Path) -> str:
@@ -714,6 +900,7 @@ def _exact_subset_indices(
     label: str,
     *,
     cyclic_degrees: bool = False,
+    allow_strided: bool = False,
 ) -> np.ndarray:
     larger = np.asarray(larger, dtype=np.float64)
     smaller = np.asarray(smaller, dtype=np.float64)
@@ -746,11 +933,36 @@ def _exact_subset_indices(
             wrapped = np.mod(differences, larger.size)
             contiguous = bool(np.all(wrapped == 1)
                               or np.all(wrapped == larger.size - 1))
+        if not contiguous and allow_strided:
+            contiguous = _regular_index_stride(
+                result, larger.size,
+                cyclic_degrees and _closed_longitude_circle(larger),
+            ) is not None
         if not contiguous:
+            kind = "regular strided" if allow_strided else "contiguous"
             raise ValueError(
-                f"primary {label} is not a contiguous terrain-grid subset"
+                f"primary {label} is not a {kind} terrain-grid subset"
             )
     return result
+
+
+def _regular_index_stride(indices: np.ndarray, size: int, cyclic: bool) -> int | None:
+    """Exact regular selection, with no repeated cells or second circle."""
+    if indices.size < 2:
+        return 0
+    differences = np.diff(indices)
+    step = int(differences[0])
+    if step != 0 and np.all(differences == step):
+        return step
+    if cyclic:
+        wrapped = np.mod(differences, size)
+        step = int(wrapped[0])
+        if step > size // 2:
+            step -= size
+        if (step != 0 and np.all(wrapped == step % size)
+                and abs(step) * (indices.size - 1) < size):
+            return step
+    return None
 
 
 def _closed_longitude_circle(longitude: np.ndarray) -> bool:
@@ -816,12 +1028,15 @@ def _compose_terrain(
     terrain: _DecodedCollection,
     *,
     time_alignment: str = "valid_time_exact",
+    grid_alignment: str = "exact_coordinate_subset",
 ) -> tuple[_DecodedCollection, dict[str, object]]:
     if time_alignment not in _TERRAIN_TIME_ALIGNMENTS:
         raise ValueError(
             "terrain supplement time_alignment must be one of "
             f"{sorted(_TERRAIN_TIME_ALIGNMENTS)}, got {time_alignment!r}"
         )
+    if grid_alignment != "exact_coordinate_subset":
+        raise ValueError("declared strided terrain selection requires the native Rust engine")
     primary_terrain = [key for key in primary.direct if key[2] == _EXTERNAL_FIELD]
     if primary_terrain:
         raise ValueError(
@@ -973,6 +1188,9 @@ def _bind_manifest_member(
     """
 
     encoded = {value.member for value in collection.direct.values()}
+    if encoded == {member}:
+        # Records that already encode exactly the declared member confirm it; nothing is overwritten.
+        return collection
     if encoded != {None}:
         raise ValueError(
             f"the composition input manifest binds explicit member "
@@ -1007,16 +1225,52 @@ def _binding_subset_indices(
     primary: _DecodedCollection,
     donor: _DecodedCollection,
     binding_name: str,
+    grid_alignment: str = "exact_coordinate_subset",
 ) -> tuple[np.ndarray, np.ndarray]:
+    if grid_alignment == "nearest_coordinate":
+        # The Rust engine's own rule (join.rs binding_subset_indices), so the
+        # reference composes what the engine composes: each primary
+        # coordinate takes the donor's nearest published cell, longitude
+        # cyclic, ties to the first published cell (argmin's first minimum
+        # is min_by's).  Explicit nearest-cell sampling, as for categorical
+        # surface analyses (a sea-ice analysis under an IFS atmosphere).
+        def nearest(source, target, cyclic: bool) -> np.ndarray:
+            source = np.asarray(source, dtype=np.float64)
+            target = np.asarray(target, dtype=np.float64)
+            if source.size == 0 or not np.isfinite(source).all()                     or not np.isfinite(target).all():
+                raise ValueError("nearest-coordinate binding requires finite nonempty axes")
+            indices = np.empty(target.size, dtype=np.intp)
+            for position, value in enumerate(target):
+                distance = np.abs(source - value)
+                if cyclic:
+                    distance = np.mod(distance, 360.0)
+                    distance = np.minimum(distance, 360.0 - distance)
+                indices[position] = int(np.argmin(distance))
+            return indices
+
+        return (nearest(donor.latitude, primary.latitude, False),
+                nearest(donor.longitude, primary.longitude, True))
+    allow_strided = grid_alignment == "exact_coordinate_strided_subset"
     try:
         latitude = _exact_subset_indices(
             donor.latitude, primary.latitude, "latitude",
+            allow_strided=allow_strided,
         )
         longitude = _exact_subset_indices(
             donor.longitude, primary.longitude, "longitude",
             cyclic_degrees=True,
+            allow_strided=allow_strided,
         )
     except ValueError as error:
+        if grid_alignment == _EXACT_OR_REGRID:
+            # The regrid half of this alignment is the native engine's
+            # (regrid.rs); the reference composes only the exact half.
+            raise ValueError(
+                f"contributing source binding {binding_name!r} is cross-grid "
+                f"({error}); its composition declares {_EXACT_OR_REGRID!r}, "
+                "whose horizontal regrid runs in the native mapped engine "
+                "only -- run the preparation with the native engine"
+            ) from error
         raise ValueError(
             f"contributing source binding {binding_name!r} is cross-grid "
             f"({error}); borrowing a field across grids requires a "
@@ -1056,6 +1310,11 @@ def _compose_bound_fields(
     """
 
     fields = tuple(str(name) for name in binding["fields"])
+    companion = binding.get("companion")
+    extended = (
+        tuple(str(name) for name in companion["fields"])
+        if companion is not None else ()
+    )
     alignment = str(binding["time_alignment"])
     if alignment not in _BOUND_TIME_ALIGNMENTS:
         raise ValueError(
@@ -1070,11 +1329,36 @@ def _compose_bound_fields(
             "member-alignment capability and requires a single-member donor"
         )
     donor_member = next(iter(donor_members))
+    primary_members = sorted(
+        {member for _time, member in primary.source_cycles},
+        key=lambda value: (value is not None, str(value)),
+    )
+    # Two product-declared members that differ are two trajectories.  A
+    # donor that declares no member (a deterministic run or an analysis)
+    # lends land state under any member, as the hybrids always have; a
+    # member lending to ANOTHER member is refused unless it is the
+    # declared companion, whose receipt names both.
+    other = [member for member in primary_members
+             if member is not None and member != donor_member]
+    # A cycle-invariant static (one record broadcast to every time: the
+    # GEFS reforecast's land mask, whose GRIB2 says member 1) carries no
+    # trajectory, so it lends under any member; refusing it stopped every
+    # control-member (c00) reforecast preparation.
+    static_broadcast = alignment == "cycle_invariant_broadcast"
+    if (companion is None and donor_member is not None and other
+            and not static_broadcast):
+        raise ValueError(
+            f"contributing source binding {binding_name!r} decoded member "
+            f"{donor_member!r} under primary member {other[0]!r}; borrowing "
+            "another member's fields would mix two trajectories in one "
+            "frame, which only a declared companion may do"
+        )
     donor_inventory = {key[2] for key in donor.direct}
-    if donor_inventory != set(fields):
+    if donor_inventory != set(fields) | set(extended):
         raise ValueError(
             f"contributing source binding {binding_name!r} decoded fields "
-            f"{sorted(donor_inventory)} instead of the bound {sorted(fields)}"
+            f"{sorted(donor_inventory)} instead of the bound "
+            f"{sorted(set(fields) | set(extended))}"
         )
     provided_twice = sorted(
         {key[2] for key in primary.direct if key[2] in set(fields)}
@@ -1084,7 +1368,8 @@ def _compose_bound_fields(
             f"field {provided_twice[0]!r} has two providers: the primary "
             f"decode and contributing source binding {binding_name!r}"
         )
-    if any("vertical" in value.axes for value in donor.direct.values()) \
+    if any("vertical" in value.axes for value in donor.direct.values()
+           if value.name not in extended) \
             and not np.array_equal(donor.vertical_values, primary.vertical_values):
         raise ValueError(
             f"contributing source binding {binding_name!r} borrows a "
@@ -1093,7 +1378,7 @@ def _compose_bound_fields(
             "capability this composition does not declare"
         )
     latitude_indices, longitude_indices = _binding_subset_indices(
-        primary, donor, binding_name,
+        primary, donor, binding_name, str(binding["grid_alignment"]),
     )
     primary_keys = tuple(sorted(
         primary.source_cycles, key=lambda item: (item[0], str(item[1]))
@@ -1121,6 +1406,36 @@ def _compose_bound_fields(
                     f"{name!r} at primary valid time(s) {missing}"
                 )
             carrier = None
+        elif alignment == "source_cycle_analysis_select_broadcast":
+            raise ValueError("cycle analysis selection requires the Rust mapped engine")
+        elif alignment == "source_cycle_window_start_broadcast":
+            if len(primary_cycles) != 1:
+                raise ValueError(
+                    "source-cycle window-start broadcast cannot span mixed "
+                    f"primary source cycles {primary_cycles}"
+                )
+            first = min(time for time, _member in primary_keys)
+            if len(supplied) != 1:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} supplies "
+                    f"{name!r} at {len(supplied)} valid times; the window-start "
+                    "broadcast requires exactly one record, valid at the run's start"
+                )
+            valid_time, carrier = next(iter(supplied.items()))
+            # The run's start is no later than this call's first primary
+            # time (a remaining-forcing pass starts one lead in) and no
+            # earlier than the primary cycle.
+            if (not primary_cycles[0] <= valid_time <= first
+                    or carrier.source_cycle != primary_cycles[0]):
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} supplies "
+                    f"{name!r} valid at {valid_time.isoformat()} from cycle "
+                    f"{carrier.source_cycle.isoformat()}; the window-start "
+                    f"broadcast needs the primary cycle "
+                    f"{primary_cycles[0].isoformat()}'s own record valid "
+                    f"between that cycle and the first primary time "
+                    f"{first.isoformat()}"
+                )
         elif alignment == "source_cycle_analysis_broadcast":
             if len(primary_cycles) != 1:
                 raise ValueError(
@@ -1143,6 +1458,14 @@ def _compose_bound_fields(
                     "initialization state from the SAME cycle's analysis"
                 )
             carrier = supplied[analysis_time]
+        elif alignment == "static_broadcast":
+            if len(supplied) != 1:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} supplies "
+                    f"{name!r} at {len(supplied)} valid times; a static "
+                    "broadcast takes exactly one record"
+                )
+            carrier = next(iter(supplied.values()))
         else:  # cycle_invariant_broadcast
             if len(primary_cycles) != 1:
                 raise ValueError(
@@ -1194,7 +1517,13 @@ def _compose_bound_fields(
         "source_id": str(binding["source_id"]),
         "fields": sorted(fields),
         "grid_alignment": str(binding["grid_alignment"]),
-        "coordinate_match": "exact_equivalent_contiguous_subset",
+        "coordinate_match": (
+            "nearest_published_cell"
+            if binding["grid_alignment"] == "nearest_coordinate"
+            else "exact_equivalent_regular_strided_subset"
+            if binding["grid_alignment"] == "exact_coordinate_strided_subset"
+            else "exact_equivalent_contiguous_subset"
+        ),
         "longitude_equivalence": "modulo_360_exact",
         "primary_shape": [int(primary.latitude.size), int(primary.longitude.size)],
         "donor_shape": [int(donor.latitude.size), int(donor.longitude.size)],
@@ -1216,19 +1545,206 @@ def _compose_bound_fields(
         ),
         "field_subset_sha256": subset_hashes,
     }
+    if binding["grid_alignment"] == "exact_coordinate_strided_subset":
+        receipt.update({
+            "latitude_indices": latitude_indices.tolist(),
+            "longitude_indices": longitude_indices.tolist(),
+            "latitude_index_stride": _regular_index_stride(
+                latitude_indices, donor.latitude.size, False),
+            "longitude_index_stride": _regular_index_stride(
+                longitude_indices, donor.longitude.size,
+                _closed_longitude_circle(donor.longitude)),
+        })
+    vertical_values = primary.vertical_values
+    if companion is not None and companion.get("lent_columns"):
+        raise ValueError(
+            f"contributing source binding {binding_name!r} lends {list(companion['lent_columns'])} whole on the "
+            "composed column, which the Rust mapped engine composes; run without --mapped-engine python")
+    if companion is not None:
+        vertical_values, receipt["companion"] = _extend_above_top(
+            primary, donor, direct,
+            binding_name=binding_name,
+            fields=extended,
+            extension=str(companion["vertical_extension"]),
+            primary_keys=primary_keys,
+            primary_members=primary_members,
+            donor_member=donor_member,
+            latitude_indices=latitude_indices,
+            longitude_indices=longitude_indices,
+        )
     return _DecodedCollection(
         latitude=primary.latitude,
         longitude=primary.longitude,
-        vertical_values=primary.vertical_values,
+        vertical_values=vertical_values,
         direct=MappingProxyType(direct),
         source_cycles=primary.source_cycles,
         grid_fingerprint=primary.grid_fingerprint,
         # The composed frame keeps the PRIMARY's vertical identity, its
         # hybrid coefficient ladder included: the borrow injects surface
-        # and soil planes, never a vertical coordinate.
+        # and soil planes, never a vertical coordinate.  A declared
+        # companion is the one exception, and only on a pressure ladder:
+        # it stacks its levels above the primary's top.
         hybrid_a=primary.hybrid_a,
         hybrid_b=primary.hybrid_b,
     ), receipt
+
+
+def companion_ladder(
+    primary_levels: np.ndarray,
+    companion_levels: np.ndarray,
+    *,
+    binding_name: str,
+) -> tuple[np.ndarray, list[int]]:
+    """The composed ladder and the companion level indices above the top.
+
+    On a pressure ladder "above the top" is every companion level whose
+    pressure is lower than the primary's lowest; they are stacked in the
+    primary's own order (top first for an ascending ladder), and every
+    primary level stays the primary's.  Refuses when there is nothing above
+    the top, because the receipt would then claim an extension that did
+    not happen.
+    """
+
+    primary_levels = np.asarray(primary_levels, dtype=np.float64)
+    companion_levels = np.asarray(companion_levels, dtype=np.float64)
+    if primary_levels.size == 0:
+        raise ValueError(
+            f"contributing source binding {binding_name!r} declares a "
+            "companion, but the primary decode carries no vertical ladder "
+            "to extend"
+        )
+    top = float(primary_levels.min())
+    above = [index for index, level in enumerate(companion_levels)
+             if float(level) < top]
+    if not above:
+        raise ValueError(
+            f"contributing source binding {binding_name!r} declares a "
+            "companion that extends the ladder above the primary's top "
+            f"({top!r}), but the companion carries no level above it"
+        )
+    ascending = primary_levels.size < 2 \
+        or float(primary_levels[0]) < float(primary_levels[-1])
+    above.sort(key=lambda index: float(companion_levels[index]),
+               reverse=not ascending)
+    stacked = companion_levels[above]
+    composed = (np.concatenate([stacked, primary_levels]) if ascending
+                else np.concatenate([primary_levels, stacked]))
+    return composed, above
+
+
+def _extend_above_top(
+    primary: _DecodedCollection,
+    donor: _DecodedCollection,
+    direct: dict,
+    *,
+    binding_name: str,
+    fields: Sequence[str],
+    extension: str,
+    primary_keys,
+    primary_members,
+    donor_member,
+    latitude_indices: np.ndarray,
+    longitude_indices: np.ndarray,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Stack a declared companion's levels above the primary's top.
+
+    ``direct`` (the composed field table, already a copy) is updated in
+    place: each extended field at each primary valid time becomes the
+    companion's levels above the primary's top, cut to the primary grid,
+    joined to the primary's own column along the vertical axis.  The
+    returned receipt names exactly which levels of which field came from
+    which source, and both members, so the mix is never silent.
+    """
+
+    if extension not in _COMPANION_VERTICAL_EXTENSIONS:
+        raise ValueError(
+            f"companion vertical_extension must be one of "
+            f"{sorted(_COMPANION_VERTICAL_EXTENSIONS)}, got {extension!r}"
+        )
+    composed, above = companion_ladder(
+        primary.vertical_values, donor.vertical_values,
+        binding_name=binding_name,
+    )
+    ascending = primary.vertical_values.size < 2 or float(
+        primary.vertical_values[0]) < float(primary.vertical_values[-1])
+    stacked_short = sorted({
+        key[2] for key, value in primary.direct.items()
+        if "vertical" in value.axes and key[2] not in set(fields)
+    })
+    if stacked_short:
+        raise ValueError(
+            f"contributing source binding {binding_name!r} extends "
+            f"{sorted(fields)} above the primary's top, but the primary also "
+            f"decoded {stacked_short} on its ladder; those columns would stop "
+            "at the primary's top"
+        )
+    above_array = np.asarray(above, dtype=np.intp)
+    slab_hashes: dict[str, str] = {}
+    for name in fields:
+        supplied = {
+            key[0]: value for key, value in donor.direct.items()
+            if key[2] == name
+        }
+        for valid_time, member in primary_keys:
+            own = primary.direct.get((valid_time, member, name))
+            if own is None:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} extends "
+                    f"{name!r}, which the primary decode does not carry at "
+                    f"{valid_time.isoformat()}"
+                )
+            value = supplied.get(valid_time)
+            if value is None:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} lacks "
+                    f"{name!r} at primary valid time(s) [{valid_time!r}]"
+                )
+            cycle = primary.source_cycles[(valid_time, member)]
+            if value.source_cycle != cycle:
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} is a "
+                    f"companion from cycle {value.source_cycle.isoformat()} "
+                    f"under primary cycle {cycle.isoformat()}; a companion "
+                    "from another cycle would put a different forecast on "
+                    "top of this one's column"
+                )
+            if tuple(value.axes) != tuple(own.axes):
+                raise ValueError(
+                    f"contributing source binding {binding_name!r} field "
+                    f"{name!r} has axes {list(value.axes)} where the primary "
+                    f"has {list(own.axes)}; a column is joined on one axis "
+                    "order"
+                )
+            axis = tuple(own.axes).index("vertical")
+            slab = _take_subset(
+                value.values, value.axes, latitude_indices, longitude_indices,
+            ).take(above_array, axis=axis)
+            if name not in slab_hashes:
+                slab_hashes[name] = _array_sha256(slab)
+            parts = [slab, own.values] if ascending else [own.values, slab]
+            values = np.concatenate(parts, axis=axis)
+            direct[(valid_time, member, name)] = _DirectValue(
+                name=name,
+                valid_time=valid_time,
+                member=member,
+                source_cycle=own.source_cycle,
+                axes=own.axes,
+                values=values,
+                missing_count=int(np.isnan(values).sum()),
+                references=tuple(own.references) + tuple(value.references),
+            )
+    real_members = [member for member in primary_members if member is not None]
+    receipt = {
+        "vertical_extension": extension,
+        "fields": sorted(fields),
+        "primary_member": real_members[0] if len(real_members) == 1 else None,
+        "companion_member": donor_member,
+        "primary_levels": [float(level) for level in primary.vertical_values],
+        "companion_levels": [float(level) for level in donor.vertical_values[above_array]],
+        "composed_levels": [float(level) for level in composed],
+        "companion_slab_sha256": slab_hashes,
+    }
+    return composed, receipt
 
 
 @dataclass(frozen=True)
@@ -1418,24 +1934,29 @@ class _RegularSnapshots(_ABCSequence):
         self._cached_position: int | None = None
         self._cached_snapshot = None
         self._target_longitudes: tuple[np.ndarray, ...] | None = None
-        self._ring_cuts: dict[bytes, object] = {}
+        self._ring_cuts: dict[tuple[bytes, bytes], object] = {}
 
-    def _ring_cut(self, longitude, projection):
+    def _ring_cut(self, latitude, longitude, projection):
         """The re-cut this sequence's targets need on ``longitude``, or ``None``."""
 
         if not self._target_grids or projection is not None:
             return None
-        from gpuwm.ingest.horiz import global_ring_cut
+        from gpuwm.ingest.horiz import global_source_cut
 
-        key = np.ascontiguousarray(longitude, dtype=np.float64).tobytes()
+        key = (np.ascontiguousarray(latitude, dtype=np.float64).tobytes(),
+               np.ascontiguousarray(longitude, dtype=np.float64).tobytes())
         if key not in self._ring_cuts:
             if self._target_longitudes is None:
                 self._target_longitudes = tuple(
                     pair[1] for grid in self._target_grids
                     for pair in (grid.latlon_mass(), grid.latlon_u(),
                                  grid.latlon_v()))
-            self._ring_cuts[key] = global_ring_cut(
-                longitude, *self._target_longitudes)
+            self._ring_cuts[key] = global_source_cut(
+                latitude, longitude, *self._target_longitudes,
+                target_latitudes=tuple(
+                    pair[0] for grid in self._target_grids
+                    for pair in (grid.latlon_mass(), grid.latlon_u(),
+                                 grid.latlon_v())))
         return self._ring_cuts[key]
 
     def __len__(self) -> int:
@@ -1464,6 +1985,12 @@ class _RegularSnapshots(_ABCSequence):
         """Keep full donor fields and pack only exact atmospheric support."""
         return _RegularSnapshots(self._bundle, self._order, target_grids=grids)
 
+    def select(self, positions):
+        """The snapshots at ``positions`` of this sequence, in that order."""
+        return _RegularSnapshots(
+            self._bundle, tuple(self._order[int(position)] for position in positions),
+            target_grids=self._target_grids)
+
     def snapshot_metadata(self, position: int):
         """Describe the fixed snapshot ABI without copying its field arrays."""
         from gpuwm.ingest.source_metadata import SourceSnapshotMetadata
@@ -1484,8 +2011,10 @@ class _RegularSnapshots(_ABCSequence):
         projection = (None if grid.projection == "regular_latitude_longitude"
                       else {"family": grid.projection,
                             "parameters": dict(grid.parameters)})
-        cut = self._ring_cut(longitude, projection)
+        cut = self._ring_cut(latitude, longitude, projection)
         if cut is not None:
+            from gpuwm.ingest.horiz import polar_donor_latitude
+            latitude, _, _ = polar_donor_latitude(latitude, cut)
             longitude = cut.longitude
         # _pack always constructs Era5Snapshot, for every mapped input format.
         # Full field validation still happens in that constructor and frameset.
@@ -1512,6 +2041,76 @@ class _RegularSnapshots(_ABCSequence):
         else:
             pressure = field(index, "air_pressure").values
         return np.median(np.asarray(pressure), axis=(1, 2)) / 100.0
+
+    def prefetch_through(self, positions) -> None:
+        """Ask a batching frameset to decode every time ``positions`` name at once."""
+
+        hook = getattr(self._bundle.frames, "prefetch_through", None)
+        indices = [self._order[int(position)] for position in positions]
+        if hook is not None and indices:
+            hook(max(indices))
+
+    def _leading_positions(self, reader_name: str) -> int:
+        reader = getattr(self._bundle.frames, reader_name, None)
+        if reader is None:
+            return len(self)
+        ready = int(reader())
+        count = 0
+        while count < len(self) and self._order[count] < ready:
+            count += 1
+        return count
+
+    def decoded_positions(self) -> int:
+        """How many leading snapshots read with no decode and no wait (all, unless as posted)."""
+
+        return self._leading_positions("decoded_through")
+
+    def posted_positions(self) -> int:
+        """How many leading snapshots the source has posted now (all, unless as posted).
+
+        A live window's later leads are not posted yet; an archived window's
+        are all posted, whether or not the fetch has moved them yet.
+        """
+
+        return self._leading_positions("posted_through")
+
+    def surface_field_values(self, position: int, legacy: str):
+        """One surface field of one snapshot, as :meth:`_pack` packs it, or ``None``.
+
+        ``_pack`` builds a whole valid time -- every field read, verified and
+        joined -- and the daily-mean inland air temperature needs one 2 m
+        field from each.  On the 18 h HRRR CONUS start that was 19 whole
+        packs, 30 s on one core in front of the start time's build.  A field
+        the frameset stores under its canonical name is read and verified
+        alone here and converted exactly as the pack converts it
+        (``np.asarray(values, dtype=np.float64)``).  A latitude-longitude
+        source re-cut around the globe by the pack, and any frameset
+        without single-field reads, answers ``None``; an uncut source
+        reads only the requested surface plane.
+        """
+
+        from gpuwm.mapped_source import REGULAR_SNAPSHOT_LEGACY_NAMES
+
+        canonical = next((name for name, value in REGULAR_SNAPSHOT_LEGACY_NAMES.items()
+                          if value == legacy), None)
+        frames = self._bundle.frames
+        field = getattr(frames, "field", None)
+        header = getattr(frames, "header", None)
+        if canonical is None or field is None or header is None:
+            return None
+        index = self._order[int(position)]
+        if header(index).grid.projection == "regular_latitude_longitude":
+            coordinates = getattr(frames, "coordinates", None)
+            if coordinates is None:
+                return None
+            latitude, longitude = coordinates(index)
+            if self._ring_cut(latitude, longitude, None) is not None:
+                return None
+        try:
+            values = field(index, canonical).values
+        except KeyError:
+            return None
+        return np.asarray(values, dtype=np.float64)
 
     def _pack(self, index: int, *, full=False):
         fieldwise = getattr(self._bundle.frames, "fieldwise_frame", None)
@@ -1546,7 +2145,7 @@ class _RegularSnapshots(_ABCSequence):
         if MAPPED_SOIL_TEMPERATURE not in snapshot.fields \
                 or MAPPED_SOIL_MOISTURE not in snapshot.fields:
             raise ValueError("canonical mapped soil arrays are absent")
-        cut = self._ring_cut(snapshot.longitude, snapshot.projection)
+        cut = self._ring_cut(snapshot.latitude, snapshot.longitude, snapshot.projection)
         if cut is not None:
             from gpuwm.ingest.horiz import recut_global_ring
 
@@ -1557,6 +2156,21 @@ class _RegularSnapshots(_ABCSequence):
         if release is not None:
             release(frame)
         return snapshot
+
+    def pack_uncached(self, position):
+        """The snapshot ``self[position]`` returns, packed without the one-deep cache.
+
+        For builds that run side by side (the forcing-time workers): each
+        call packs its own copy from the frames, whose field reads open their
+        own handles, so concurrent calls share no cache. Element for element
+        the snapshot indexing returns; the peak is one snapshot per caller.
+        """
+        value = int(position)
+        if value < 0:
+            value += len(self._order)
+        if not 0 <= value < len(self._order):
+            raise IndexError(position)
+        return self._pack(self._order[value])
 
     def __getitem__(self, position):
         if isinstance(position, slice):
@@ -1698,7 +2312,8 @@ def _partition_contributing(
     fields = partition["fields"]
     assert isinstance(fields, dict)
     kept: dict[str, object] = {}
-    for name in field_names:
+    pending = list(field_names)
+    for name in pending:
         field = fields.get(name)
         if field is None:
             raise ValueError(
@@ -1713,6 +2328,9 @@ def _partition_contributing(
                 "field is not decodable in a partitioned donor decode"
             )
         kept[name] = field
+        if field.get("missing", {}).get("kind") in {"landmask_water", "landmask_zero_water"}:
+            if "land_fraction" not in pending:
+                pending.append("land_fraction")
     partition["fields"] = kept
     return partition
 
@@ -1866,6 +2484,7 @@ def _compose_through_engine(
     member_identity: str | None = None,
     scratch_destination: Path | None = None,
     atmospheric_grids=(),
+    full_initial_frame: bool = False,
     workers: int | None = None,
     lead_batch: bool = False,
     memory_budget_bytes: int | None = None,
@@ -1878,7 +2497,7 @@ def _compose_through_engine(
     Everything above this call has already run: manifest verification,
     the role inventory, the primary-versus-donor field agreement, the
     authority hash window.  What crosses the seam is the byte work the
-    design's §1.1 names -- partition decode, terrain composition, bound
+    design's Ã‚Â§1.1 names -- partition decode, terrain composition, bound
     fields, frame materialization -- and what comes back is a frameset
     plus the two evidence products only that work can produce.
 
@@ -1936,6 +2555,7 @@ def _compose_through_engine(
                         contributing_mappings=contributing, input_manifest=manifest_path,
                         input_manifest_sha256=manifest_sha256, engine=engine,
                         atmospheric_grids=atmospheric_grids, threads=workers, lead_batch=lead_batch,
+                        **({"full_initial_frame": True} if full_initial_frame else {}),
                         **({} if memory_budget_bytes is None else {"memory_budget_bytes": memory_budget_bytes}),
                         **({"unpublished_fallbacks": unpublished_fallbacks}
                            if unpublished_fallbacks else {}),
@@ -1947,6 +2567,13 @@ def _compose_through_engine(
         except ScratchDiskRefusal as refusal:
             raise scratch_disk_refusal(refusal, scratch_base) from refusal
         evidence = mapped_engine_bridge.read_composition_evidence(directory)
+        for record in evidence["contributing_sources"]:
+            regrid = record.get("alignment", {}).get("horizontal_regrid")
+            if regrid:
+                print(f"prep donor regrid: {record['binding']} {regrid['method']} "
+                      f"{regrid['source_shape']} -> {regrid['target_shape']}, "
+                      f"{regrid['seconds']:.3f} s, {regrid['threads']} threads",
+                      flush=True)
         decode_control = {"budget_bytes": memory_budget_bytes,
                           "pending": bool(atmospheric_grids)}
         def full_fallback():
@@ -2082,8 +2709,7 @@ def _composed_bundle_from_frames(
             contract["soil_layers"], mapping=soil_donor_mapping,
         )
 
-    for snapshot in snapshots.values():
-        _require_authority_snapshot(snapshot)
+    map_parallel(_require_authority_snapshot, snapshots.values())
 
     if terrain_spec is not None:
         terrain_paths = tuple(supplements[str(terrain_spec["data_role"])])
@@ -2145,6 +2771,7 @@ def decode_composed_source(
     grib2_dump: str | Path | None = None,
     scratch_destination: str | Path | None = None,
     atmospheric_grids=(),
+    full_initial_frame: bool = False,
     workers: int | None = None,
     lead_batch: bool = False,
     memory_budget_bytes: int | None = None,
@@ -2273,7 +2900,21 @@ def decode_composed_source(
                 f"source_id {binding['source_id']!r} but the pinned mapping "
                 f"is {donor_mapping['name']!r}"
             )
-        for name in binding["fields"]:
+        companion = binding.get("companion")
+        extended = [str(name) for name in (companion or {}).get("fields", ())]
+        if companion is not None:
+            ours = mapping["coordinates"]["vertical"]
+            theirs = donor_mapping["coordinates"]["vertical"]
+            for aspect in ("kind", "units"):
+                if ours.get(aspect) != theirs.get(aspect):
+                    raise ValueError(
+                        f"contributing source binding {binding_name!r} is a "
+                        f"companion whose vertical {aspect} is "
+                        f"{theirs.get(aspect)!r} where the primary's is "
+                        f"{ours.get(aspect)!r}; levels on two coordinates "
+                        "cannot be stacked into one column"
+                    )
+        for name in [*binding["fields"], *extended]:
             name = str(name)
             declared = mapping["fields"][name]
             donor_field = donor_mapping["fields"].get(name)
@@ -2290,6 +2931,8 @@ def decode_composed_source(
                 ("missing.kind", declared["missing"]["kind"],
                  donor_field["missing"]["kind"]),
             ):
+                if aspect == "missing.kind" and name in binding.get("vertical_merge", {}).get("fields", {}):
+                    continue
                 if ours != theirs:
                     raise ValueError(
                         f"field {name!r} {aspect} disagrees between the "
@@ -2353,9 +2996,11 @@ def decode_composed_source(
         manifest_path: manifest_snapshot,
         **contributing_snapshots,
     }
-    for path in authorities:
-        if path not in snapshots:
-            snapshots[path] = _snapshot_authority(path)
+    # Every input file at once across the cores (gpuwm.authority_digests): the
+    # serial loop read ~22 GB of HRRR GRIB on one core before the decode.
+    missing = [path for path in dict.fromkeys(authorities) if path not in snapshots]
+    for path, snapshot in zip(missing, map_parallel(_snapshot_authority, missing)):
+        snapshots[path] = snapshot
     manifest_document = _verify_manifest(
         manifest_path, input_manifest_sha256,
         mapping_path=mapping_path, composition_path=composition_path,
@@ -2374,6 +3019,11 @@ def decode_composed_source(
     ):
         _require_authority_snapshot(snapshot)
     before = {str(path): snapshots[path].sha256 for path in authorities}
+    if any(binding.get("vertical_merge") for binding in bindings.values()) and engine_binary is None:
+        raise ValueError("vertical_merge requires the native mapped engine for column splicing")
+    if any(binding.get("grid_alignment") == "bilinear_mask_aware_nearest"
+           for binding in bindings.values()) and engine_binary is None:
+        raise ValueError("horizontal donor regrid requires the native mapped engine")
     if memory_budget_bytes is not None and engine_binary is None:
         from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
 
@@ -2406,6 +3056,7 @@ def decode_composed_source(
                 None if scratch_destination is None
                 else Path(scratch_destination)),
             atmospheric_grids=atmospheric_grids,
+            **({"full_initial_frame": True} if full_initial_frame else {}),
             workers=workers,
             lead_batch=lead_batch,
             memory_budget_bytes=memory_budget_bytes,
@@ -2435,6 +3086,7 @@ def decode_composed_source(
         combined, terrain_supplement_receipt = _compose_terrain(
             combined, terrain_collection,
             time_alignment=str(terrain_spec["time_alignment"]),
+            grid_alignment=str(terrain_spec["grid_alignment"]),
         )
         if derived_terrain is not None:
             # Recorded only when terrain was derived, so every receipt of
@@ -2451,16 +3103,23 @@ def decode_composed_source(
     for binding_name in sorted(bindings):
         binding = bindings[binding_name]
         bound_names = [str(name) for name in binding["fields"]]
+        extended_names = [
+            str(name)
+            for name in (binding.get("companion") or {}).get("fields", ())
+        ]
         donor_files = supplements[str(binding["data_role"])]
         try:
             donor_collection = _decode_partition(
                 _partition_contributing(
-                    donor_mappings[binding_name], bound_names,
+                    donor_mappings[binding_name], bound_names + extended_names,
                     binding_name=binding_name,
                 ),
                 donor_files, decoders,
             )
         except NothingMatched:
+            if binding.get("companion") is not None:
+                # Land fallbacks cannot supply the absent upper column.
+                raise
             # Twin of the engine's unpublished binding (compose.rs
             # unpublished_record): files that publish no record for any
             # bound field, every one of which has a field-keyed fallback.
@@ -2475,6 +3134,9 @@ def decode_composed_source(
             contributing_records.append(record)
             unpublished.update(bound_names)
             continue
+        donor_collection = _dataclass_replace(donor_collection, direct={
+            key: value for key, value in donor_collection.direct.items()
+            if key[2] in bound_names})
         combined, receipt = _compose_bound_fields(
             combined, donor_collection,
             binding_name=binding_name, binding=binding,
@@ -2555,8 +3217,7 @@ def decode_composed_source(
         union, combined, mapping_sha256=before[str(mapping_path)],
         input_sha256=input_hashes, lead_batch=lead_batch,
     )
-    for snapshot in snapshots.values():
-        _require_authority_snapshot(snapshot)
+    map_parallel(_require_authority_snapshot, snapshots.values())
     if terrain_spec is not None:
         terrain_paths = supplements[terrain_data_role]
         terrain_provenance_path = provenance[terrain_provenance_role]
@@ -2905,10 +3566,33 @@ class PostedFrames(_ABCSequence):
     is answered from the batch's own frameset, one valid time at a time.
     """
 
-    def __init__(self, valid_times, locate):
+    def __init__(self, valid_times, locate, *, prefetch=None, decoded=None,
+                 posted=None):
         self._valid_times = tuple(valid_times)
         self._locate = locate
+        self._prefetch = prefetch
+        self._decoded = decoded
+        self._posted = posted
         self._parts: list = []
+
+    def prefetch_through(self, index) -> None:
+        """Have every time through ``index`` decoded in one batch, if the source batches."""
+
+        if self._prefetch is not None:
+            self._prefetch(int(index))
+
+    def decoded_through(self) -> int:
+        """How many leading times are decoded now: read with no decode and no wait."""
+
+        return len(self) if self._decoded is None else int(self._decoded())
+
+    def posted_through(self) -> int:
+        """How many leading times the source has posted now (its posting schedule).
+
+        Not how many this fetch has moved: reading one may wait for its lead.
+        """
+
+        return len(self) if self._posted is None else int(self._posted())
 
     def __len__(self) -> int:
         return len(self._valid_times)
@@ -3023,6 +3707,17 @@ _BATCH_TIME_LIST_KEYS = frozenset({
 #: Alignment receipt keys the whole decode takes from its first valid time
 #: (``plan_bound_fields`` hashes the first valid time's subset only).
 _FIRST_TIME_KEYS = frozenset({"field_subset_sha256"})
+#: Keys of a companion binding's ``companion`` receipt that the engine hashes
+#: at the first valid time alone (tools/rw_wps/crates/mapped-engine/src/join.rs
+#: takes each stacked slab's and lent column's digest once, at the first
+#: primary time; gpuwm.mapped_composition's Python join does the same), so the
+#: whole decode's value is the first batch's.
+_COMPANION_FIRST_TIME_KEYS = frozenset({"companion_slab_sha256", "lent_column_sha256"})
+
+
+def _without_first_time_companion_keys(value):
+    return {key: item for key, item in value.items()
+            if key not in _COMPANION_FIRST_TIME_KEYS}
 
 
 def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
@@ -3049,6 +3744,12 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
         if all(value == values[0] for value in values):
             merged[key] = values[0]
         elif key in _FIRST_TIME_KEYS:
+            merged[key] = values[0]
+        elif key == "companion" and all(
+                isinstance(value, Mapping) for value in values) and all(
+                _without_first_time_companion_keys(value)
+                == _without_first_time_companion_keys(values[0])
+                for value in values):
             merged[key] = values[0]
         elif key in _BATCH_TIME_LIST_KEYS and all(
                 isinstance(value, list) for value in values):

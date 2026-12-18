@@ -179,7 +179,7 @@ impl WindowFrame {
         self.lead_seconds / SECONDS_PER_HOUR
     }
 
-    /// `F001` on a whole-hour lead, `+000:15` between hours.
+    /// `F001` on a whole-hour lead, `F000:15` between hours.
     pub fn label(&self) -> String {
         if self.closes_windows() {
             format!("F{:03}", self.whole_hours())
@@ -189,15 +189,16 @@ impl WindowFrame {
     }
 }
 
-/// `+HHH:MM`, with `:SS` only when the seconds are not zero.
+/// `FHHH:MM`, with `:SS` only when the seconds are not zero: the hourly frames' `FHHH` with its minutes, so a
+/// themed header files it as the lead beside the valid time on every frame (it read `+HHH:MM` and stayed on the left).
 fn lead_label(lead_seconds: u64) -> String {
     let hours = lead_seconds / SECONDS_PER_HOUR;
     let minutes = (lead_seconds % SECONDS_PER_HOUR) / 60;
     let seconds = lead_seconds % 60;
     if seconds == 0 {
-        format!("+{hours:03}:{minutes:02}")
+        format!("F{hours:03}:{minutes:02}")
     } else {
-        format!("+{hours:03}:{minutes:02}:{seconds:02}")
+        format!("F{hours:03}:{minutes:02}:{seconds:02}")
     }
 }
 
@@ -384,6 +385,7 @@ pub fn compute_windowed_products(
     let exact_axis = manifest.is_exact_time_axis();
     let run_frames = manifest_window_frames(&manifest)?;
     let last_hour = last_window_hour(&run_frames);
+    let cadence = history_cadence(&run_frames);
     // The frames this pass may read, in slot (= lead) order; the anchor is
     // the last of them.
     let frames: Vec<WindowFrame> = run_frames
@@ -458,6 +460,19 @@ pub fn compute_windowed_products(
                 continue;
             }
         };
+        let footprint_swath = reduces_the_nest_track(slug)
+            && manifest.hours.get(&anchor_slot).and_then(|entry| HourReader::open(&run_dir.join(&entry.file)).ok())
+                .is_some_and(|reader| reader.variable("nest_sample_coverage").is_some());
+        if footprint_swath && product == HrrrWindowedProduct::QpfTotal {
+            // Nest totals include only integrated exposure. Keep departed
+            // ground, including return visits, without borrowing parent rain.
+            spec.reduce = Reduce::Max;
+            spec.hours = (1..=anchor_hour).collect();
+        }
+        if let Some(reason) = off_cadence_reason(&spec, cadence, exact_axis) {
+            blockers.push((slug.clone(), reason));
+            continue;
+        }
         let slots = if exact_axis {
             exact_window_slots(&spec, &frames)
         } else {
@@ -470,16 +485,22 @@ pub fn compute_windowed_products(
                 if slots.len() > 1 && spec.reduce == Reduce::Direct {
                     spec.reduce = Reduce::Max;
                 }
-                accums.push(Accum::new(spec, slots).with_gaps(gaps));
+                let mut accum = Accum::new(spec, slots).with_gaps(gaps);
+                accum.footprint_swath = footprint_swath;
+                accums.push(accum);
             }
             Err(reason) => blockers.push((slug.clone(), reason)),
         }
     }
 
+    for accum in &mut accums {
+        restore_wind_carry(&run_dir, &manifest, &grid.hash, exact_axis, accum);
+    }
+
     // Which source planes each frame must serve, across live products.
     let mut slots_needed: BTreeMap<u16, BTreeSet<SourceKind>> = BTreeMap::new();
     for accum in &accums {
-        for &slot in &accum.slots {
+        for &slot in accum.slots.iter().filter(|s| !accum.carried_slots.contains(s)) {
             slots_needed
                 .entry(slot)
                 .or_default()
@@ -494,6 +515,7 @@ pub fn compute_windowed_products(
     for (&slot, kinds) in &slots_needed {
         let needs = |accum: &Accum, kind: SourceKind| {
             accum.failed.is_none() && accum.spec.source == kind && accum.slots.contains(&slot)
+                && !accum.carried_slots.contains(&slot)
         };
         if !accums
             .iter()
@@ -504,7 +526,7 @@ pub fn compute_windowed_products(
         let name = name_of(slot);
         let fail_all = |accums: &mut Vec<Accum>, reason: String| {
             for accum in accums.iter_mut() {
-                if accum.failed.is_none() && accum.slots.contains(&slot) {
+                if accum.failed.is_none() && accum.slots.contains(&slot) && !accum.carried_slots.contains(&slot) {
                     accum.failed = Some(reason.clone());
                 }
             }
@@ -583,7 +605,14 @@ pub fn compute_windowed_products(
                             // window is read at the whole-hour frames alone.
                             continue;
                         }
-                        accum.fold(&plane.values);
+                        if accum.footprint_swath {
+                            match read_grid_2d(&reader, &grid, "nest_sample_coverage") {
+                                Ok(mask) if mask.units == "1" => accum.fold_footprint(&plane.values, &mask.values),
+                                _ => {accum.failed = Some("moving-nest swath lacks its explicit footprint mask".into()); continue;}
+                            }
+                        } else {
+                            accum.fold(&plane.values);
+                        }
                         match plane.fidelity {
                             PlaneFidelity::Exact => {
                                 accum.exact_planes += 1;
@@ -611,6 +640,7 @@ pub fn compute_windowed_products(
 
     let mut grids = Vec::with_capacity(accums.len());
     for accum in accums {
+        save_wind_carry(&run_dir, &manifest, &grid.hash, exact_axis, &accum);
         let slug = accum.spec.product.slug().to_string();
         match accum.finish(exact_axis) {
             Ok(grid) => grids.push(grid),
@@ -624,9 +654,20 @@ pub fn compute_windowed_products(
     })
 }
 
+/// The windowed products that, over a moving nest, reduce every place the
+/// nest has visited (its run-total swaths, folded over each frame's
+/// footprint): their picture is the nest's track so far, and it is framed
+/// on that track, not on the anchor frame's place.
+pub fn reduces_the_nest_track(slug: &str) -> bool {
+    matches!(
+        HrrrWindowedProduct::from_slug(slug),
+        Some(HrrrWindowedProduct::Wind10mRunMax | HrrrWindowedProduct::QpfTotal)
+    )
+}
+
 /// How a message names one stored frame: `hour F001` on the whole-hour
 /// axis (the wording every reason used before exact-time windows), and
-/// `frame +000:15 (slot 1)` on the exact-time axis.  `at` is the short
+/// `frame F000:15 (slot 1)` on the exact-time axis.  `at` is the short
 /// form a strategy note lists.
 struct FrameName {
     frame: WindowFrame,
@@ -805,6 +846,92 @@ fn exact_window_slots(
         previous = frame.lead_seconds;
     }
     Ok((inside.iter().map(|frame| frame.slot).collect(), gaps))
+}
+
+/// The opening of a blocker that is not a gap but a product this history
+/// can never draw.  The render reads a pass whose only skips carry it as a
+/// successful skip (`gpuwm.render.NOT_APPLICABLE_SKIP`).
+pub const NOT_APPLICABLE_PREFIX: &str = "not-applicable: ";
+
+/// A history written on a regular interval of two or more whole hours, as
+/// `(interval seconds, phase seconds)`, or `None` (an hourly or finer grid,
+/// an interval that is not whole hours, a single frame, or frames on no
+/// common interval).
+///
+/// The interval is the smallest spacing between stored frames; every other
+/// spacing must be a whole number of it (a missing frame on that interval is
+/// a gap, and stays one).
+fn history_cadence(frames: &[WindowFrame]) -> Option<(u64, u64)> {
+    let mut leads: Vec<u64> = frames.iter().map(|frame| frame.lead_seconds).collect();
+    leads.sort_unstable();
+    leads.dedup();
+    let steps: Vec<u64> = leads.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let interval = *steps.iter().min()?;
+    if interval <= SECONDS_PER_HOUR
+        || interval % SECONDS_PER_HOUR != 0
+        || steps.iter().any(|step| step % interval != 0)
+    {
+        return None;
+    }
+    Some((interval, leads[0] % interval))
+}
+
+/// The blocker for a window that needs a whole hour this history never
+/// writes.
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): a 3 km nest that keeps 3-hourly
+/// history (d02 history 10800 s under a 1-hourly 12 km parent) was asked for
+/// `qpf_1h` by the finalize stage's windowed pass; every window F(h-1)-Fh
+/// needs a frame the history never writes, so the pass drew nothing, exited
+/// 1 and `gpuwm go` printed `FAILED render` on a run whose every picture was
+/// in place.  Such a window is not a gap in the history: it does not apply
+/// to it, and says so with [`NOT_APPLICABLE_PREFIX`].  A window whose hours
+/// all fall on the history's interval (`qpf_3h`, `qpf_6h` on that nest) is
+/// planned as before, and a frame missing on the interval stays a gap.
+fn off_cadence_reason(
+    spec: &ProductSpec,
+    cadence: Option<(u64, u64)>,
+    exact_axis: bool,
+) -> Option<String> {
+    let (interval, phase) = cadence?;
+    let needed: Vec<u16> = if exact_axis && folds_interval_maxima(spec.source) {
+        // On the exact-time axis an interval maximum needs the frame its
+        // window ends on and the one at its start (none for a window that
+        // starts with the run), not one on every whole hour between
+        // (`exact_window_slots`).
+        let start = spec.hours.first().and_then(|first| first.checked_sub(1));
+        start
+            .filter(|&start| start > 0)
+            .into_iter()
+            .chain(spec.hours.last().copied())
+            .collect()
+    } else {
+        spec.hours.clone()
+    };
+    let never: Vec<u16> = needed
+        .iter()
+        .copied()
+        .filter(|&hour| (u64::from(hour) * SECONDS_PER_HOUR) % interval != phase)
+        .collect();
+    if never.is_empty() {
+        return None;
+    }
+    let first = needed.first().copied().unwrap_or_default();
+    let last = needed.last().copied().unwrap_or_default();
+    Some(format!(
+        "{NOT_APPLICABLE_PREFIX}this grid's history is written every {}, so F{} that window \
+         F{first:03}-F{last:03} needs is never stored; the product does not apply to this history",
+        if interval % SECONDS_PER_HOUR == 0 {
+            format!("{} h", interval / SECONDS_PER_HOUR)
+        } else {
+            duration_label(interval)
+        },
+        never
+            .iter()
+            .map(|hour| format!("{hour:03}"))
+            .collect::<Vec<_>>()
+            .join(", F"),
+    ))
 }
 
 fn duration_label(seconds: u64) -> String {
@@ -1361,6 +1488,58 @@ fn history_interval_max_row(source: SourceKind) -> Option<&'static HistoryInterv
     HISTORY_INTERVAL_MAX_ROWS.iter().find(|row| row.source == source)
 }
 
+/// Every store variable [`read_source_plane`] may read for `source`, in the
+/// order it tries them: the native plane, the wrfout import's
+/// history-interval maximum ([`HISTORY_INTERVAL_MAX_ROWS`]), then the
+/// instantaneous fallbacks.
+fn source_store_names(source: SourceKind) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = match source {
+        SourceKind::Apcp1h => vec![APCP_1H_VAR],
+        SourceKind::ApcpRunTotal => vec![APCP_RUN_TOTAL_VAR, APCP_WRFOUT_RUN_TOTAL_VAR],
+        SourceKind::Uh2to5km => vec!["uh_2to5km_max_1h", "uh_2to5km"],
+        SourceKind::WindSpeed10m => vec!["wind_speed_10m_max_1h"],
+        SourceKind::Temp2mC => vec!["temperature_2m"],
+        SourceKind::Rh2mPct => vec!["rh_2m", "relative_humidity_2m"],
+        SourceKind::Dewpoint2mC => vec!["dewpoint_2m"],
+        SourceKind::Vpd2mHpa => vec!["vpd_2m"],
+    };
+    if let Some(row) = history_interval_max_row(source) {
+        names.push(row.store_name);
+    }
+    if source == SourceKind::WindSpeed10m {
+        names.extend(["u_10m", "v_10m"]);
+    }
+    names
+}
+
+/// Every store variable `product`'s window may read, over every plan it can
+/// take (a QPF window reads `apcp_1h` or differences the run totals,
+/// whichever the store carries).  What a scoped wrfout import keeps for a
+/// window (`rw-wrfbatch`'s `required_fields_for_products`).
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): the scoped import kept only the
+/// window's recipe selector, so `10m_wind_1h_max` and the other 10 m wind
+/// windows found neither `wrf_wspd10max` nor `u_10m`/`v_10m` in the store
+/// and drew no picture, while the whole import they fell back to without a
+/// scope spent about 5 minutes importing 25 frames at 3 km for the
+/// end-of-run windowed pass.
+pub fn window_store_reads(product: HrrrWindowedProduct) -> Vec<&'static str> {
+    let Some(end) = minimum_window_hour(product) else {
+        return Vec::new();
+    };
+    let mut names: Vec<&'static str> = Vec::new();
+    for source in [QpfSource::NativeHourly, QpfSource::DifferencedRunTotal] {
+        if let Ok(spec) = plan_product(product, end, source) {
+            for name in source_store_names(spec.source) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
 /// What one hour's source plane actually measures — recorded so the
 /// product's strategy note can label the fold accurately.  The
 /// distinction matters scientifically: an instantaneous snapshot makes
@@ -1652,6 +1831,8 @@ struct Accum {
     interval_max_field: Option<&'static str>,
     exact_planes: usize,
     gaps: WindowGaps,
+    footprint_swath: bool,
+    carried_slots: BTreeSet<u16>,
 }
 
 enum AccumState {
@@ -1673,6 +1854,92 @@ enum AccumState {
     DifferenceReady(Vec<f64>),
 }
 
+// The unconverted f64 accumulator is carried, including the provenance
+// used in the picture's strategy text. A source replacement invalidates
+// the prefix before any value can be reused. This cache is disposable.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WindCarry {
+    schema: u32,
+    grid: String,
+    exact_axis: bool,
+    sources: Vec<(u16, String, u64, u128)>,
+    fallback_frames: Vec<String>,
+    interval_max_frames: Vec<String>,
+    interval_max_field: Option<String>,
+    exact_planes: usize,
+}
+fn carry_sources(dir: &Path, manifest: &RwsRunManifest, slots: &[u16])
+    -> Option<Vec<(u16, String, u64, u128)>> {
+    slots.iter().map(|slot| {
+        let entry = manifest.hours.get(slot)?;
+        let path = canonical_contained_path(dir, &dir.join(&entry.file), "carry source").ok()?;
+        let stat = std::fs::metadata(path).ok()?;
+        Some((*slot, entry.file.clone(), stat.len(), stat.modified().ok()?
+            .duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()))
+    }).collect()
+}
+fn wind_carry_enabled(accum: &Accum) -> bool {
+    std::env::var("RUSTWX_INCREMENTAL_IMPORT").as_deref() == Ok("1")
+        && accum.spec.product == HrrrWindowedProduct::Wind10mRunMax
+        && !accum.footprint_swath && accum.failed.is_none()
+}
+fn read_wind_carry(dir: &Path) -> Option<(WindCarry, Vec<f64>)> {
+    let path = dir.join("wind-carry.bin");
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size < 8 || size > 128 * 1024 * 1024 { return None; }
+    let bytes = std::fs::read(path).ok()?;
+    let header = u64::from_le_bytes(bytes[..8].try_into().ok()?) as usize;
+    if header > 1024 * 1024 || header > bytes.len() - 8 { return None; }
+    let meta = serde_json::from_slice(&bytes[8..8 + header]).ok()?;
+    let data = &bytes[8 + header..];
+    if data.len() % 8 != 0 { return None; }
+    Some((meta, data.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect()))
+}
+fn restore_wind_carry(dir: &Path, manifest: &RwsRunManifest, grid: &str, exact_axis: bool, accum: &mut Accum) {
+    if !wind_carry_enabled(accum) { return; }
+    let Some((cache, values)) = read_wind_carry(dir) else { return };
+    let Some(sources) = carry_sources(dir, manifest, &accum.slots) else { return };
+    if cache.schema != 1 || cache.grid != grid || cache.exact_axis != exact_axis
+        || cache.sources.is_empty() || !sources.starts_with(&cache.sources)
+        || values.len() != manifest.nx * manifest.ny { return; }
+    let interval_max_field = match cache.interval_max_field.as_deref() {
+        None => None,
+        Some("WSPD10MAX") => Some("WSPD10MAX"),
+        _ => return,
+    };
+    accum.state = Some(AccumState::Max(values));
+    accum.fallback_frames = cache.fallback_frames;
+    accum.interval_max_frames = cache.interval_max_frames;
+    accum.interval_max_field = interval_max_field;
+    accum.exact_planes = cache.exact_planes;
+    accum.carried_slots = cache.sources.iter().map(|s| s.0).collect();
+    eprintln!("WINDOW_CARRY reused={} anchor={}", accum.carried_slots.len(), accum.slots.last().unwrap_or(&0));
+}
+fn save_wind_carry(dir: &Path, manifest: &RwsRunManifest, grid: &str, exact_axis: bool, accum: &Accum) {
+    if !wind_carry_enabled(accum) { return; }
+    let Some(AccumState::Max(values)) = &accum.state else { return };
+    let Some(sources) = carry_sources(dir, manifest, &accum.slots) else { return };
+    if let Some((old, _)) = read_wind_carry(dir) {
+        if old.schema == 1 && old.grid == grid && old.exact_axis == exact_axis
+            && old.sources.starts_with(&sources) { return; }
+    }
+    let cache = WindCarry { schema: 1, grid: grid.into(), exact_axis, sources,
+        fallback_frames: accum.fallback_frames.clone(), interval_max_frames: accum.interval_max_frames.clone(),
+        interval_max_field: accum.interval_max_field.map(String::from), exact_planes: accum.exact_planes };
+    let Ok(header) = serde_json::to_vec(&cache) else { return };
+    let mut bytes = Vec::with_capacity(8 + header.len() + values.len() * 8);
+    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&header);
+    for value in values { bytes.extend_from_slice(&value.to_le_bytes()); }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = dir.join(format!(".wind-carry-{}-{id}.tmp", std::process::id()));
+    if std::fs::write(&temporary, bytes).is_ok() {
+        let _ = std::fs::rename(&temporary, dir.join("wind-carry.bin"));
+    }
+    let _ = std::fs::remove_file(temporary);
+}
+
 impl Accum {
     fn new(spec: ProductSpec, slots: Vec<u16>) -> Self {
         Self {
@@ -1685,12 +1952,24 @@ impl Accum {
             interval_max_field: None,
             exact_planes: 0,
             gaps: WindowGaps::default(),
+            footprint_swath: false,
+            carried_slots: BTreeSet::new(),
         }
     }
 
     fn with_gaps(mut self, gaps: WindowGaps) -> Self {
         self.gaps = gaps;
         self
+    }
+
+    fn fold_footprint(&mut self, values: &[f64], mask: &[f32]) {
+        if mask.len() != values.len() || mask.iter().any(|m| *m != 0. && *m != 1.) {
+            self.failed = Some("invalid moving-nest footprint mask".into());
+            return;
+        }
+        let sampled: Vec<_> = values.iter().zip(mask).map(|(v,m)|
+            if *m == 0. {f64::NEG_INFINITY} else {*v}).collect();
+        self.fold(&sampled);
     }
 
     fn fold(&mut self, values: &[f64]) {
@@ -1820,6 +2099,9 @@ impl Accum {
                 .map(|(max, min)| max - min)
                 .collect(),
         };
+        if self.footprint_swath {
+            for value in &mut values {if *value == f64::NEG_INFINITY {*value = f64::NAN;}}
+        }
         match self.spec.finish {
             Finish::None => {}
             Finish::MmToInches => {
@@ -1906,10 +2188,22 @@ impl Accum {
                 ));
             }
         }
+        if self.footprint_swath {
+            strategy.push_str("; union of explicitly sampled nest footprints; periods outside the nest are unobserved, never parent-filled");
+            if self.spec.product == HrrrWindowedProduct::QpfTotal {
+                strategy.push_str("; only history-sampled totals are available: rain between the last saved frame and departure can be absent from a departed strip; use committed-step cyclone rain for the full sampled exposure");
+            }
+        }
         Ok(WindowedGrid {
             slug: self.spec.product.slug().to_string(),
             units: self.spec.units.to_string(),
-            title: title.to_string(),
+            title: if self.footprint_swath {
+                if title == "10 m Wind Speed (largest hourly snapshot, no stored max)" {
+                    "10 m wind max (hourly samples; sampled nest exposure)".to_string()
+                } else if self.spec.product == HrrrWindowedProduct::QpfTotal {
+                    "Nest rain total (sampled nest exposure)".to_string()
+                } else { format!("{title} (sampled nest exposure)") }
+            } else { title.to_string() },
             values,
             hours_used: self.spec.hours,
             window_hours: self.spec.window_hours,
@@ -1930,6 +2224,20 @@ mod tests {
         DerivedFieldInput, write_hour_from_fields_with_derived,
         write_hour_from_fields_with_derived_exact,
     };
+
+    #[test]
+    fn moving_nest_max_retains_both_strips_but_not_missing_interior() {
+        let spec = plan_product(HrrrWindowedProduct::Wind10mRunMax, 2, QpfSource::NativeHourly).unwrap();
+        let mut a = Accum::new(spec, vec![1, 2]);
+        a.footprint_swath = true;
+        a.fold_footprint(&[25., 20., f64::NAN, f64::NAN, f64::NAN], &[1., 1., 0., 1., 0.]);
+        a.fold_footprint(&[f64::NAN, 30., 35., 40., f64::NAN], &[0., 1., 1., 1., 0.]);
+        let result = a.finish(false).unwrap();
+        assert_eq!(&result.values[..3], &[25.*MS_TO_KT, 30.*MS_TO_KT, 35.*MS_TO_KT]);
+        assert!(result.values[3].is_nan()); // Missing inside a footprint stays missing.
+        assert!(result.values[4].is_nan()); // Never visited is not a zero wind.
+        assert!(result.title.contains("sampled nest exposure"));
+    }
 
     const NX: usize = 2;
     const NY: usize = 2;
@@ -3151,6 +3459,35 @@ mod tests {
     }
 
     #[test]
+    fn a_three_hourly_history_does_not_apply_hourly_windows_and_keeps_its_gaps() {
+        // A nest keeping 3-hourly history: qpf_1h needs F005, which this
+        // history never writes, so it is not applicable rather than a gap;
+        // qpf_6h falls on the interval and is drawn.
+        let dir = test_dir("wrfout-qpf-3hourly");
+        let run = "20260608_00z";
+        for hour in [0u16, 3, 6] {
+            write_wrfout_apcp_hour(&dir, run, hour, apcp_run_accum_plane(hour));
+        }
+        let outcome = compute(&dir, run, &[0, 3, 6], &["qpf_1h", "qpf_6h"]);
+        let reason = blocker_reason(&outcome, "qpf_1h");
+        assert!(reason.starts_with(NOT_APPLICABLE_PREFIX), "{reason}");
+        assert!(reason.contains("every 3 h") && reason.contains("F005"), "{reason}");
+        assert_eq!(grid_named(&outcome, "qpf_6h").hours_used, vec![0, 6]);
+        let _ = fs::remove_dir_all(&dir);
+
+        // A frame missing ON the interval is a gap and stays one.
+        let dir = test_dir("wrfout-qpf-3hourly-gap");
+        for hour in [0u16, 3, 9, 12] {
+            write_wrfout_apcp_hour(&dir, run, hour, apcp_run_accum_plane(hour));
+        }
+        let outcome = compute(&dir, run, &[0, 3, 9, 12], &["qpf_6h"]);
+        let reason = blocker_reason(&outcome, "qpf_6h");
+        assert!(!reason.starts_with(NOT_APPLICABLE_PREFIX), "{reason}");
+        assert!(reason.contains("F006") && reason.contains("never skipped"), "{reason}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wrfout_run_total_store_differences_only_the_6h_window_endpoints() {
         let dir = test_dir("wrfout-qpf-6h");
         let run = "20260608_00z";
@@ -3549,7 +3886,7 @@ mod tests {
             .collect();
         assert_ne!(uh.values, last_quarter, "the last interval alone reads low");
         assert!(
-            uh.strategy.contains("+000:15, +000:30, +000:45, +001:00"),
+            uh.strategy.contains("F000:15, F000:30, F000:45, F001:00"),
             "every folded frame is named: {}",
             uh.strategy
         );
@@ -3573,7 +3910,7 @@ mod tests {
         for slug in ["qpf_1h", "uh_2to5km_1h_max"] {
             let reason = blocker_reason(&between, slug);
             assert!(
-                reason.contains("whole forecast hours") && reason.contains("+000:30"),
+                reason.contains("whole forecast hours") && reason.contains("F000:30"),
                 "{slug}: {reason}"
             );
         }
@@ -3640,8 +3977,8 @@ mod tests {
         for slug in ["uh_2to5km_1h_max", "10m_wind_1h_max"] {
             let reason = blocker_reason(&outcome, slug);
             assert!(
-                reason.contains("+000:15")
-                    && reason.contains("+000:45")
+                reason.contains("F000:15")
+                    && reason.contains("F000:45")
                     && reason.contains("read low"),
                 "{slug}: {reason}"
             );

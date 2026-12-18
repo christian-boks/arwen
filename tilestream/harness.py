@@ -180,7 +180,52 @@ def halo_radius(cfg) -> int:
     if ns % 2 != 0:
         raise ValueError(f"time_step_sound must be even, got {ns}")
     radius = 10 + 3 * ns // 2
-    if int(getattr(cfg, "nwp_diagnostics", 0) or 0):
+    # KF trigger 2 adds two nine-point averages to its forcing dependency.
+    if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
+        radius += 2
+    if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
+            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)):
+        from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
+
+        radius += UH_DIAGNOSTIC_HALO_CELLS
+    from tilestream.sfire import dependency_halo
+    return max(radius, dependency_halo(cfg))
+
+
+def stage_halo_radius(cfg) -> int:
+    """Horizontal dependency radius of ONE RK stage, in mass cells, for ``cfg``.
+
+    The radius a split run's halo pays when its ranks exchange the
+    stage-advanced fields between RK stages (:mod:`tilestream.stage_exchange`)
+    instead of only after the whole step.  :func:`halo_radius` adds the three
+    stages' reaches, ``(3 + 1) + (3 + ns // 2) + (3 + ns)``; with every
+    stage's output refreshed in the halo before the next stage starts, only
+    the widest single stage is paid: the last one, 5th-order advection (3)
+    plus ``ns`` acoustic substeps::
+
+        radius = 3 + ns
+
+    The held tendencies a stage also reads (the once-per-step Smagorinsky and
+    sixth-order filter terms, computed from the step's starting fields, which
+    the post-step exchange made exact across the whole window) reach no
+    further than the advection stencil, so they add nothing to it.  The two
+    consumers :func:`halo_radius` widens for widen this the same way: KF
+    trigger 2's nine-point averages (+2) and the epilogue's updraft-helicity
+    stencil (``UH_DIAGNOSTIC_HALO_CELLS``), which reads the final stage's
+    output at the one instant the stage's own cone has eaten the halo.  The
+    fire coupling keeps its own reach (:func:`tilestream.sfire.dependency_halo`).
+
+    ``ns = 10`` (the acoustic ceiling of a 6 km run whose adaptive step may
+    reach 72 s) gives 13, against 25 for the whole step.
+    """
+    ns = int(cfg.time_step_sound)
+    if ns % 2 != 0:
+        raise ValueError(f"time_step_sound must be even, got {ns}")
+    radius = 3 + ns
+    if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
+        radius += 2
+    if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
+            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)):
         from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
 
         radius += UH_DIAGNOSTIC_HALO_CELLS
@@ -637,7 +682,15 @@ def declared_carrier_kwargs(cfg) -> dict:
     (:func:`declare_offline_gsw`), because ``initialize_physics`` has no
     ``gsw`` keyword: RUC's net shortwave is an offline forcing by design.
     """
-    return {**declared_glw_kwargs(cfg), **declared_swdown_kwargs(cfg)}
+    result = {**declared_glw_kwargs(cfg), **declared_swdown_kwargs(cfg)}
+    if int(cfg.sf_surface_physics) == 1:
+        # The seeded builder uses initialize_physics' default MODIS category
+        # 10 and its April Northern Hemisphere date (summer table). Supply
+        # the same THERIN/100 that landuse_init would give that category.
+        from gpuwm.core.landuse import load_landuse_table
+        table = load_landuse_table("MODIFIED_IGBP_MODIS_NOAH")
+        result["thermal_inertia"] = np.float32(table.values[0, 9, 4]) / np.float32(100.0)
+    return result
 
 
 def declare_offline_gsw(driver, cfg) -> None:
@@ -790,6 +843,8 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
                 dtype=state.qc.dtype)
         update_diagnostics(state)
 
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+    adopt_wrf_theta_carrier(state)
     if not physics_driver_required(cfg):
         return state, None
     if start_time is None:

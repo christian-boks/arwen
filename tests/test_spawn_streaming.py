@@ -181,9 +181,11 @@ def _only(nodes, description):
 
 
 def _body_call(body, name):
+    # A direct statement: the bare call, or the call bound to one name (the
+    # spawn walk keeps each leg's executor report).
     return _only([
         statement.value for statement in body
-        if isinstance(statement, ast.Expr)
+        if isinstance(statement, (ast.Expr, ast.Assign))
         and isinstance(statement.value, ast.Call)
         and _same_expression(statement.value.func, name)
     ], f"expected one direct {name} call")
@@ -197,7 +199,7 @@ def _assert_spawn_streaming_ownership(tree):
     """
     functions = {node.name: node for node in tree.body
                  if isinstance(node, ast.FunctionDef)}
-    route = functions["run_experiment"]
+    route = functions["_run_experiment"]
     scheduled = functions["_run_built_experiment"]
     walk = functions["walk_spawn_legs"]
 
@@ -286,7 +288,10 @@ def _assert_spawn_streaming_ownership(tree):
     loop = _only([statement for statement in walk.body
                   if isinstance(statement, ast.While)], "spawn leg loop")
     leg_execute = _body_call(loop.body, "execute_experiment")
-    assert any(kw.arg is None and _same_expression(kw.value, "execute_kwargs")
+    # Each leg passes the incoming keywords on (leg_kwargs is execute_kwargs,
+    # less a schedule stop that belongs to a later leg).
+    assert any(kw.arg is None and (_same_expression(kw.value, "execute_kwargs")
+                                   or _same_expression(kw.value, "leg_kwargs"))
                for kw in leg_execute.keywords), "spawn walk dropped incoming steppers"
     for owner in (scheduled, walk):
         assert any(isinstance(statement, ast.ImportFrom)
@@ -337,10 +342,14 @@ def test_both_spawn_capable_routes_either_stream_or_refuse_by_name():
     from gpuwm import prepared_domain_tree_forecast as tree
     from gpuwm import prepared_single_domain_forecast as single
 
-    for module in (tree, single):
-        src = inspect.getsource(module)
-        assert "refuse_unrouted_spawn" in src
-        assert "steppers_for_tree" in src
+    src = inspect.getsource(single)
+    assert "refuse_unrouted_spawn" in src
+    assert "steppers_for_tree" in src
+    # The prepared tree route spawns (docs/storm-nests.md) and adjudicates
+    # each newborn against the cold plan that priced it.
+    src = inspect.getsource(tree)
+    assert "steppers_for_tree" in src
+    assert "spawned_stepper_factory=_newborn_stepper" in src
 
 
 # ---------------------------------------------------------------------------
@@ -586,13 +595,17 @@ def test_the_streaming_inventory_carries_what_restart_deliberately_does_not():
 
     added = set(physinv.streaming_only_members())
     # Strict acoustic mass carriers survive the gap between steps too.
-    # Restart deliberately reconstructs them at start_em instead.
+    # Exact restart now retains these too; tracker windows remain stream-only.
     acoustic_slots = {"wrf_exact_muts", "wrf_exact_mu_halo"}
-    assert added == {f"scratch/{s}" for s in
-                     set(uh_diag.TRACKER_WINDOW_SLOTS) | acoustic_slots}
+    # The physics-tendency output's pre-microphysics vapor (3.0) is carried
+    # through the stream and rewritten before its first use after a restart
+    # (gpuwm.core.physics_tendency_output; preflight lifetime 'carrying').
+    assert added == ({f"scratch/{s}" for s in uh_diag.TRACKER_WINDOW_SLOTS}
+                     | {"scratch/tendency_qv_before"})
     for slot in acoustic_slots:
         assert restart.classify_scratch_slot(slot) == "carry"
         assert slot not in restart.SERIALIZED_SCRATCH_SLOTS
+        assert slot in restart.CHECKPOINTED_CARRIED_SCRATCH_SLOTS
     for slot in uh_diag.TRACKER_WINDOW_SLOTS:
         # "carry", not "rebuild", since feat-uh-accum: restart.py grew a
         # THIRD scratch class for exactly this pair -- genuine cross-step

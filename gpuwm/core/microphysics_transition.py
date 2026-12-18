@@ -183,9 +183,13 @@ _MP28_EDGE_ENTRY_VALUES = {
 #: mapping is named before the run rather than found in a receipt.  A
 #: scheme whose every moment maps from the parent has no row here.
 MIXED_EDGE_ENTRY_NOTES = {
+    13: ("SBU-YLin child: RIMI is diagnosed from cloud water, snow and "
+         "density using WRF 4.6.1 module_mp_sbu_ylin.F:500-520, including "
+         "the first column maximum propagated downward."),
     16: ("WDM6 child: nc and nr enter at zero and the CCN reservoir nn at "
          "this domain's wdm6_ccn_conc, the seed a WDM6 inflow face uses."),
-    28: ("Thompson aerosol-aware child: nr and ni are diagnosed as on the "
+    28: ("Thompson aerosol-aware child: nr and ni are carried from a "
+         "Morrison or Thompson parent and otherwise diagnosed as on the "
          "mp=8 edge; nc, nwfa and nifa enter at WRF's non-aerosol-aware "
          "values."),
 }
@@ -253,7 +257,18 @@ def mixed_edge_entry_note(contract) -> str | None:
 #: target's moments are diagnosed from target mass by the arms already in
 #: the kernel and the departing scheme's reservoir/aerosol fields are
 #: dropped, which is what ``species_actions`` has always receipted.
-PORTED_MP_PHYSICS = (1, 6, 8, 10, 18, 50, 9, 16, 28)
+#: mp_physics=4 (WSM5) and mp_physics=106 (WSM6R) were APPENDED last.
+#: Neither carries a number moment and every mass either holds already has
+#: a code (qv..qs = 0..4 for WSM5, qv..qg = 0..5 for WSM6R), so the append
+#: allocated no code and moved none.  Their edges are the mass-only edges
+#: WSM7 (24), Lin (2) and SBU-YLin (13) already take: shared species map
+#: one to one, a species the target lacks is dropped on a receipt row
+#: (exactly as a six-class parent's graupel is dropped entering mp=13's
+#: five classes), and a target species the parent lacks enters at zero.
+#: WSM6R's single rimed category is graupel (WRF's hail_opt does not reach
+#: module_mp_wsm6r.F), so graupel maps straight across to every other
+#: graupel-category scheme.
+PORTED_MP_PHYSICS = (1, 6, 8, 10, 18, 50, 9, 16, 28, 2, 24, 13, 4, 106)
 
 #: Selectors that carry graupel and hail as SEPARATE prognostic categories,
 #: so ``qg`` means graupel unambiguously and ``qh`` is its own species.
@@ -263,7 +278,7 @@ PORTED_MP_PHYSICS = (1, 6, 8, 10, 18, 50, 9, 16, 28)
 #: because ``mass_source`` asked ``== 18`` in four places and a second
 #: dual-rimed scheme would otherwise have had its hail dropped and its
 #: graupel mapped by a rimed-category comparison that returns None for it.
-_DUAL_RIMED_SELECTORS = (9, 18)
+_DUAL_RIMED_SELECTORS = (9, 18, 24)
 
 #: Schemes ArWen has ported but whose MIXED nest edges are refused rather
 #: than approximated.  Consulted by :func:`resolve_microphysics_transition`
@@ -272,7 +287,7 @@ _DUAL_RIMED_SELECTORS = (9, 18)
 #: "the scheme is not implemented" when in fact only the edge closure is
 #: missing.
 #:
-#: EMPTY, and that is the finished state rather than a stub.  mp=50 left it
+#: WDM5 (14) awaits its five-class entry closure. The mp=50 row left this list
 #: when its rime-pair closure was ratified; mp=16 and mp=28 left it
 #: together (R-004) when the closures described on
 #: :data:`PORTED_MP_PHYSICS` were ratified -- each is an operation this
@@ -282,10 +297,15 @@ _DUAL_RIMED_SELECTORS = (9, 18)
 #: scheme-independent, it is held to its two tables by the import-time
 #: check below, and it is how the next scheme with a genuinely missing
 #: closure gets named instead of falling into the generic message.
-UNVALIDATED_MIXED_EDGE_SELECTORS: tuple[int, ...] = (30,)
+#:
+#: mp=3 (WSM3) is a member for a reason of its own: WSM3 has no
+#: moments at all; what a mixed edge lacks for it is a PHASE closure.
+UNVALIDATED_MIXED_EDGE_SELECTORS: tuple[int, ...] = (3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 52, 55, 56, 95, 97)
 
-_DYNAMIC_FIELDS = ("u", "v", "w", "t", "ph", "mu")
 _MASS_FIELDS = {
+    2: ("qv", "qc", "qr", "qi", "qs", "qg"),
+    13: ("qv", "qc", "qr", "qi", "qs"),
+    56: ("qv", "qc", "qr", "qi", "qs", "qg", "qh"),
     1: ("qv", "qc", "qr"),
     # Milbrandt-Yau (Registry.EM_COMMON:3025): the six-species set plus a
     # separate hail category, the same mass shape NSSL carries.
@@ -304,8 +324,19 @@ _MASS_FIELDS = {
     # Thompson aerosol-aware (Registry.EM_COMMON:3036) carries classic
     # Thompson's six masses unchanged and adds no rimed category.
     28: ("qv", "qc", "qr", "qi", "qs", "qg"),
+    # WSM7 (Registry.EM_COMMON:3034): WSM6's six masses plus a separate
+    # hail category, no moments.
+    24: ("qv", "qc", "qr", "qi", "qs", "qg", "qh"),
+    # WSM5 (Registry.EM_COMMON wsm5scheme, moist:qv,qc,qr,qi,qs): five
+    # classes, no graupel, no moments.
+    4: ("qv", "qc", "qr", "qi", "qs"),
+    # WSM6R (Registry.EM_COMMON:3022, wsm6rscheme, moist:qv,qc,qr,qi,qs,qg):
+    # WSM6's six masses, no moments.
+    106: ("qv", "qc", "qr", "qi", "qs", "qg"),
 }
 _MOMENT_FIELDS = {
+    2: (),
+    13: ("rimi",),
     1: (),
     # A number moment for every one of the six hydrometeors; the WRF
     # driver binds qnc/qnr/qni/qns/qng/qnh at
@@ -314,6 +345,9 @@ _MOMENT_FIELDS = {
     # hold codes 6..9; ``nc`` and ``nh`` took 22 and 23.
     9: ("nc", "nr", "ni", "ns", "ng", "nh"),
     6: (),
+    24: (),
+    4: (),
+    106: (),
     8: ("nr", "ni"),
     10: ("nr", "ni", "ns", "ng"),
     18: (
@@ -329,13 +363,29 @@ _MOMENT_FIELDS = {
     28: ("nc", "nr", "ni", "nwfa", "nifa"),
 }
 
+#: Number moments a mixed edge CARRIES instead of re-diagnosing: rain and
+#: cloud-ice numbers between schemes whose rain and cloud ice are both
+#: inverse-exponential (mu = 0) -- Morrison (10), Thompson (8) and aerosol
+#: Thompson (28).  Between those, the same mass and number describe the same
+#: size distribution, so the parent's number IS the child's.
+#:
+#: THE BREAKAGE THIS PREVENTS (CP-CHILD-PHYSICS-2026-10-24): a 1 km
+#: Thompson child of a 3 km Morrison parent re-diagnosed rain number from
+#: rain mass; Thompson's closure gave about 400 drops per kg where the parent
+#: carried about 3,500, nine times larger drops by volume, so the child's
+#: analysis frame drew a 15-28 dBZ blanket over 9,704 columns that the parent
+#: does not have (gone by +15 min), and the ring drew 10-25 dBZ strips along
+#: the inflow edges for the whole run.
+_CARRIED_NUMBER_SCHEMES = frozenset({8, 10, 28})
+_CARRIED_NUMBERS = ("nr", "ni")
+
 #: What a mixed edge touching each refused selector WOULD have to move,
 #: recorded so the refusal is specific and so a future package does not have
 #: to rediscover it.  Every tuple must lead with the moments that ALREADY
 #: have a stable host field code, so appending the selector to
 #: :data:`PORTED_MP_PHYSICS` extends the code table and reorders nothing.
 #:
-#: EMPTY: mp=50's row left when its rime-pair closure was ratified, and
+#: WDM5's number row remains. mp=50 left when its rime-pair closure was ratified;
 #: mp=16's and mp=28's left together with theirs.  The moments the two
 #: rows described are now REAL rows in :data:`_MOMENT_FIELDS` with real
 #: field codes (nn = 24 for WDM6; nwfa = 25 and nifa = 26 for
@@ -343,7 +393,30 @@ _MOMENT_FIELDS = {
 #: ratification means -- the append discipline this comment describes was
 #: followed and no pre-existing code moved.
 from gpuwm.core.fast_sbm_contract import BIN_SPECIES as _FSBM_BIN_SPECIES
-UNVALIDATED_MIXED_EDGE_MOMENTS: dict[int, tuple[str, ...]] = {30: _FSBM_BIN_SPECIES}
+UNVALIDATED_MIXED_EDGE_MOMENTS: dict[int, tuple[str, ...]] = {
+    40: ("nr", "ni", "ns", "ng", "nc"),
+    # WSM3 carries no number moment; its refusal is about the phase split
+    # of its two condensate masses (see its reason below).
+    97: (),
+    3: (),
+    14: WDM6_NUMBER_SPECIES,
+    26: ("qh",) + WDM6_NUMBER_SPECIES,
+    27: ("qh",) + WDM6_NUMBER_SPECIES,
+    5: ("f_rimef",),
+    15: ("qrimef",),
+    30: _FSBM_BIN_SPECIES,
+    52: ("nc", "ni", "qir", "qib", "ni2", "qir2", "qib2"),
+    55: ("nr", "ni", "ni2", "ni3", "qvoli", "qaoli", "qvoli2", "qaoli2", "qvoli3", "qaoli3"),
+    29: ("nc", "nr", "ni", "nwfa", "nifa"),
+    38: ("ng", "qvolg"),
+    # NTU (mp=56): the six numbers lead (nr/ni/ns/ng already hold field
+    # codes), then the aerosol budget and the ice volume, shape and
+    # moment fields no other scheme carries.
+    56: ("nr", "ni", "ns", "ng", "nc", "nh", "qdcn", "qtcn",
+         "qccn", "qrcn", "qnin", "fi", "fs", "vi", "vs", "vg",
+         "ai", "as_", "ag", "ah", "i3m"),
+    95: ("qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy"),
+}
 
 #: The scheme's own name, and the paragraph that says why ITS closure is
 #: missing.  One row per :data:`UNVALIDATED_MIXED_EDGE_SELECTORS` entry: the
@@ -353,14 +426,68 @@ UNVALIDATED_MIXED_EDGE_MOMENTS: dict[int, tuple[str, ...]] = {30: _FSBM_BIN_SPEC
 #: completes "... but it has no validated cross-scheme entry closure for
 #: its moments (...) -- ".
 #:
-#: EMPTY, with :data:`UNVALIDATED_MIXED_EDGE_SELECTORS`.  The two rows that
+#: WDM5 and MP38 name their missing entry closures below. The two rows that
 #: stood here (WDM6's CCN reservoir, Thompson-aerosol's three aerosol
 #: numbers) were retired by R-004: both named a seeding operation as
 #: unmeasured while the same operation shipped as the correct one on the
 #: LATERAL boundary of a domain running that very scheme.  The closures
 #: they asked for are now on :data:`PORTED_MP_PHYSICS`, with the WRF lines
 #: that define them.
-_UNVALIDATED_MIXED_EDGE_REASONS: dict[int, tuple[str, str]] = {30: ("FAST_SBM", "142 spectral distributions have no validated cross-scheme entry closure; transferring bulk moisture would not specify their shape") }
+_UNVALIDATED_MIXED_EDGE_REASONS: dict[int, tuple[str, str]] = {
+    97: ("Goddard GCE three-ice",
+         "gsfcgce_hail selects the meaning of qg and gsfcgce_2ice removes "
+         "frozen classes; a mixed edge has no defined mapping for those "
+         "switches and could populate a removed class or relabel hail as graupel"),
+    55: ("ISHMAEL", "A mixed edge has no closure for both volume moments of all three adaptive-habit categories; copying mass alone would change particle habit and deposition rates"),
+    40: ("Morrison aerosol", "Mixed-scheme conversion of the passive aercu_opt=0 QNC tracer has no native closure. Use a same-scheme edge."),
+    3: ("WSM3",
+        "WSM3 keeps cloud ice inside qc and snow inside qr below 0 C "
+        "(phys/module_mp_wsm3.F:172-180, the phase split its own "
+        "effectRad_wsm3 reads), so a WSM3 parent's cold qc would enter a "
+        "child with separate ice, snow and graupel classes as cloud WATER, "
+        "and a six-class parent's qi/qs/qg have no WSM3 field to land in "
+        "unless folded into qc/qr; nest_microphysics.cu defines neither "
+        "temperature split, so the edge is refused rather than "
+        "mis-phased"),
+    5: ("Ferrier-Aligo", "qi carries all ice together and f_rimef carries "
+        "its fall-speed history. Mapping a separated-ice parent into qi "
+        "without a rime-factor closure changes sedimentation. Same-scheme "
+        "nests preserve the Ferrier state; mixed edges need that closure."),
+    30: ("FAST_SBM", "142 spectral distributions have no validated cross-scheme entry closure; transferring bulk moisture would not specify their shape"),
+    14: ("WDM5", "a mixed edge can introduce rain or cloud mass without its transported number, and this five-class entry closure has not been validated"),
+    52: ("P3 two-category", "a mixed edge would need a category partition and moment closure for both free ice populations; the one-category closure cannot preserve that inventory"),
+    27: ("UDM", "A mixed edge has no validated graupel/hail partition and cloud/rain/CCN number closure."),
+    29: ("RCON", "No mixed-scheme entry closure has been qualified for RCON aerosol and hydrometeor number moments."),
+    38: ("Thompson graupel-hail", "A cross-scheme edge has no density-consistent graupel number and volume closure."),
+    15: ("Ferrier-Aligo advected rime", "no cross-scheme mass-weighted rime "
+         "closure; a child would lose QRIMEF and change ice fall speeds"),
+    56: ("NTU multi-moment",
+         "its pristine-ice, snow, graupel and hail volume, shape and "
+         "second/third moments and its five-field aerosol budget have "
+         "no ratified entry closure from another scheme's two moments, "
+         "and inventing one would hand the child an ice habit and a "
+         "CCN cut-off the parent never had; a same-scheme NTU edge "
+         "interpolates every field and is not affected"),
+    95: ("Eta Ferrier", "no cross-scheme closure for total qt with carried phase and rime fractions"),
+}
+
+# P3 with predicted droplet number (mp=51) runs same-scheme nests (an
+# mp=51 parent and child carry the same field set, gpuwm/core/nest_fields.py
+# forcing nc with the rest).  A MIXED edge into or out of it is refused by
+# name: the cross-scheme P3 closure is the ``target_mp == 50`` /
+# ``source_mp == 50`` arm of kernels/nest_microphysics.cu, which carries no
+# droplet number.  Entering MP51 through it would hand the child cloud water
+# with no matching nc (P3 then rebuilds nc from its lambda limiter,
+# module_mp_p3.F:6679-6685, a number no scheme predicted); leaving it would
+# drop nc where the target carries one (code 22, mp=9/16/28).
+UNVALIDATED_MIXED_EDGE_SELECTORS += (51,)
+UNVALIDATED_MIXED_EDGE_MOMENTS[51] = ("nc", "nr", "ni", "qir", "qib")
+_UNVALIDATED_MIXED_EDGE_REASONS[51] = (
+    "P3 one-category, predicted droplet number",
+    "the P3 entry/exit closure of kernels/nest_microphysics.cu (its "
+    "mp == 50 arms) carries no droplet number, so an edge into MP51 would "
+    "seed nc from P3's lambda limiter rather than from any predicted "
+    "number and an edge out of it would drop nc")
 
 # Named schemes (gpuwm.microphysics_schemes) run same-scheme nests; a mixed
 # edge into or out of one has no validated entry closure for its moments
@@ -374,11 +501,33 @@ for _s in _NAMED_MP_SCHEMES.values():
         "a named WOOF scheme whose cross-scheme moment closure (graupel "
         "number and volume included) has not been written or measured")
 
+# P3 three-moment ice (mp=53) runs same-scheme nests (the generic SINT rows
+# carry its nc and qzi, gpuwm/ingest/nest_init.py).  A MIXED edge into it
+# would have to diagnose the sixth ice moment Z -- carried as qzi =
+# (N*Z)**0.5 -- and a prognostic droplet number from a parent that has
+# neither, and no WRF operation defines that closure: real.exe seeds no P3
+# moment at all, and a qzi of zero is not neutral, because p3_main floors Z
+# at zsmall and then clamps it to the mu_i = 20 bound (module_mp_p3.F:2612,
+# :2654-2660), so every child ice PSD would enter at the narrowest shape
+# the table allows.  An edge OUT of it would drop Z silently from a
+# parent-side receipt that never names it.  Refused by name until that
+# closure is written and measured.
+UNVALIDATED_MIXED_EDGE_SELECTORS += (53,)
+UNVALIDATED_MIXED_EDGE_MOMENTS[53] = ("nr", "ni", "qir", "qib", "nc", "qzi")
+_UNVALIDATED_MIXED_EDGE_REASONS[53] = (
+    "P3 three-moment ice",
+    "the edge would have to invent the sixth ice moment (qzi) and a "
+    "prognostic droplet number from a parent that carries neither, and a "
+    "zero qzi puts every child ice PSD at the mu_i = 20 bound on its first "
+    "call (module_mp_p3.F:2612, :2654-2660)")
+
 # A selector may not join UNVALIDATED_MIXED_EDGE_SELECTORS without bringing
 # its own moments and its own sentence.  Adding 16 to the selector tuple and
 # not to the moments table turned the named refusal into a bare KeyError(16),
 # with every advertised gate still claiming the refusal worked; this check
 # turns that into an import-time failure that no code path can reach past.
+_UNVALIDATED_MIXED_EDGE_REASONS[26] = ("WDM7", "a mixed edge needs a conservative graupel/hail partition and hail exit, which are not implemented")
+
 _missing_edge_rows = sorted(
     mp for mp in UNVALIDATED_MIXED_EDGE_SELECTORS
     if mp not in UNVALIDATED_MIXED_EDGE_MOMENTS
@@ -465,8 +614,14 @@ def _rimed_category(cfg) -> str | None:
         # classic and the aerosol-aware path alike, and mp=28 adds no hail
         # category.
         return "graupel"
+    if mp == 2:
+        return "graupel"
     if mp == 6:
         return "hail" if int(getattr(cfg, "wsm6_hail_opt", 0)) else "graupel"
+    if mp == 106:
+        # WSM6R reads no hail_opt (module_mp_wsm6r.F sets the graupel
+        # constants only), so its one rimed category is always graupel.
+        return "graupel"
     if mp == 16:
         # WDM6 carries WSM6's rimed category and WSM6's hail_opt arm
         # (module_mp_wdm6.F:2096-2108 sets the same five constants), under
@@ -493,12 +648,40 @@ class MicrophysicsTransitionContract:
     #: seeds the reservoir from the DOMAIN's own value rather than from a
     #: constant restated in the kernel.  Inert unless the target is mp=16.
     target_wdm6_ccn_conc: float = 1.0e8
+    #: The target NSSL domain's concentration. Its entry closure uses the
+    #: same REAL ABS(cccn)/1.225 seed as its cold-start and inflow paths.
+    target_nssl_cccn: float = 0.5e9
+    target_nssl_shapes: tuple[float, float] = (0.0, 1.0)
     #: Which way this contract runs, in words, for the receipt.  A FORCE
     #: edge diagnoses on the parent and interpolates; a FEEDBACK edge
     #: diagnoses on the child and restricts.  The kernel is the same and is
     #: column-local either way; what differs is whose grid it runs on and
     #: what the spatial operator after it does.
     translation_order: str = TRANSITION_ORDER
+    #: Whether this edge carries the parent's rain and cloud-ice numbers
+    #: (:data:`_CARRIED_NUMBER_SCHEMES`).  The carry is part of correct-mode
+    #: finding HN1 (key ``hydrometeor_handover_numbers``, read off the
+    #: TARGET domain's configuration by the resolver): exact mode switches
+    #: it off and the edge re-diagnoses both numbers from mass, as 2.9.6
+    #: did, so an exact-mode mixed edge is byte-identical to 2.9.6.
+    carry_numbers: bool = True
+
+    def number_source(self, target_field: str) -> str | None:
+        """The source number a mixed edge carries into ``target_field``.
+
+        ``None`` when the number is diagnosed from mass (or seeded) instead:
+        see :data:`_CARRIED_NUMBER_SCHEMES` for the edges that carry, and
+        :attr:`carry_numbers` for the exact-mode switch.
+        """
+
+        if (self.mixed and self.carry_numbers
+                and target_field in _CARRIED_NUMBERS
+                and self.source_mp_physics in _CARRIED_NUMBER_SCHEMES
+                and self.target_mp_physics in _CARRIED_NUMBER_SCHEMES
+                and target_field in _MOMENT_FIELDS[self.source_mp_physics]
+                and target_field in _MOMENT_FIELDS[self.target_mp_physics]):
+            return target_field
+        return None
 
     def mass_source(self, target_field: str) -> str | None:
         """Source mass field for one target mass, or ``None`` for default."""
@@ -599,7 +782,18 @@ class MicrophysicsTransitionContract:
                     "target_field": target,
                     "reason": "shared_physical_mass_species",
                 })
+        carried: set[str] = set()
         for target in _MOMENT_FIELDS[self.target_mp_physics]:
+            source = self.number_source(target)
+            if source is not None:
+                carried.add(source)
+                rows.append({
+                    "action": "mapped",
+                    "source_field": source,
+                    "target_field": target,
+                    "reason": "shared_exponential_number_moment",
+                })
+                continue
             row = {
                 "action": "diagnosed",
                 "source_field": None,
@@ -612,7 +806,11 @@ class MicrophysicsTransitionContract:
             # The seeded entries name their VALUE and its authority, so a
             # receipt reader can see what a mixed edge put in the child
             # rather than only that something was diagnosed.
-            if self.mixed and self.target_mp_physics == 16:
+            if self.mixed and self.target_mp_physics == 13:
+                row["reason"] = "wrf_sbu_ylin_cloud_snow_riming_diagnosis"
+                row["units"] = "fraction"
+                row["source"] = "WRF 4.6.1 module_mp_sbu_ylin.F:500-520"
+            elif self.mixed and self.target_mp_physics == 16:
                 row["reason"] = _WDM6_EDGE_ENTRY_REASONS[target]
                 row["seeded_value"] = (
                     self.target_wdm6_ccn_conc if target == "nn"
@@ -644,6 +842,8 @@ class MicrophysicsTransitionContract:
                         if source == "qir"
                         else "p3_rime_volume_sets_partition_weight"),
                 })
+                continue
+            if source in carried:
                 continue
             rows.append({
                 "action": "dropped",
@@ -711,11 +911,17 @@ class MicrophysicsTransitionContract:
                     name: "ignored_due_to_scheme_closure_mismatch"
                     for name in _IGNORED_SOURCE_FIELDS
                 },
-                "nssl2_background_ccn_per_kg":
-                    NSSL2_BACKGROUND_CCN_PER_KG,
+                "nssl2_background_ccn_per_kg": float(
+                    _nssl2_background_ccn(self.target_nssl_cccn)),
                 "canonicalization_thresholds": dict(
                     _CANONICALIZATION_THRESHOLDS),
             })
+        if self.target_mp_physics == 18 and self.target_nssl_cccn != 0.5e9:
+            receipt["nssl2_cccn"] = self.target_nssl_cccn
+            receipt["nssl2_background_ccn_per_kg"] = float(
+                _nssl2_background_ccn(self.target_nssl_cccn))
+        if self.target_mp_physics == 18 and self.target_nssl_shapes != (0.0, 1.0):
+            receipt["nssl2_shapes"] = list(self.target_nssl_shapes)
         # Every edge touching P3 records the closure it executes, the same
         # way the ratified pair records its constants: the diagnosis is a
         # DEFINED ArWen behaviour where WRF defines nothing, so the receipt
@@ -971,6 +1177,13 @@ def resolve_microphysics_transition(
             source_mp_physics=source, target_mp_physics=target,
             policy_id=policy, mixed=False)
 
+    from gpuwm.physics_registry import column_microphysics_binding
+    for mp in (source, target):
+        binding = column_microphysics_binding(mp)
+        if binding is not None and binding.get('mixed_edge_refusal'):
+            raise ValueError(f'mixed nest microphysics edge MP{source}->MP{target}: '
+                             + binding['mixed_edge_refusal'])
+
     # NAMED refusal before the generic "not a ported selector" message,
     # for a scheme that IS ported but whose cross-scheme entry closure is
     # missing: an operator who reads "ported selectors are (...)" would
@@ -981,15 +1194,23 @@ def resolve_microphysics_transition(
         {source, target} & set(UNVALIDATED_MIXED_EDGE_SELECTORS))
     if unvalidated:
         mp = unvalidated[0]
-        moments = ", ".join(UNVALIDATED_MIXED_EDGE_MOMENTS[mp])
+        moments = (", ".join(UNVALIDATED_MIXED_EDGE_MOMENTS[mp])
+                   or "none: its two condensate classes change phase at "
+                   "0 C")
         scheme, reason = _UNVALIDATED_MIXED_EDGE_REASONS[mp]
         raise ValueError(
             f"mixed nest microphysics edge MP{source}->MP{target} is REFUSED: "
             f"MP{mp} ({scheme}) is ported and runs, but it has "
-            f"no cross-scheme entry closure for its moments "
-            f"({moments}) -- {reason}.  Configure both domains with "
+            f"no defined cross-scheme entry mapping "
+            f"(number moments: {moments or 'none'}) because {reason}. "
+            f"Configure both domains with "
             f"mp_physics={mp}, or keep MP{mp} on a single domain.")
 
+    if 0 in (source, target):
+        raise ValueError(
+            f"mixed nest microphysics edge MP{source}->MP{target} is REFUSED: "
+            + MIXED_EDGE_ABSENCES[0]
+            + " Configure both domains with the same mp_physics.")
     if source not in PORTED_MP_PHYSICS or target not in PORTED_MP_PHYSICS:
         raise ValueError(
             f"unsupported mixed nest microphysics edge MP{source}->MP{target}; "
@@ -1024,14 +1245,22 @@ def resolve_microphysics_transition(
         and int(getattr(child_cfg, "morr_rimed_ice", 1)) == 0
         else 900.0
     )
+    # HN1: the target domain's key decides whether the edge carries numbers
+    # (off in exact mode and in a strict WRF process).
+    from gpuwm.ingest.handover_numbers import closure_active
     return MicrophysicsTransitionContract(
         source_mp_physics=source, target_mp_physics=target,
         policy_id=policy, mixed=True,
+        carry_numbers=closure_active(child_cfg),
         source_rimed_category=_rimed_category(parent_cfg),
         target_rimed_category=_rimed_category(child_cfg),
         target_morrison_rimed_density=target_density,
         target_wdm6_ccn_conc=float(
             getattr(child_cfg, "wdm6_ccn_conc", 1.0e8)),
+        target_nssl_cccn=(float(_nssl2_concentration(
+            getattr(child_cfg, "nssl_cccn", 0.5e9))) if target == 18 else 0.5e9),
+        target_nssl_shapes=(float(getattr(child_cfg,"nssl_alphah",0.0)),
+                            float(getattr(child_cfg,"nssl_alphahl",1.0))),
     )
 
 
@@ -1155,6 +1384,9 @@ def transition_source_field_shape(state, field_name: str) -> tuple[int, ...]:
 _WINDOWED_EDGE_PLANES = (
     "alt", "qv", "qc", "qr", "qi", "qs", "qg", "qh",
     "qir", "qib", "mub2d", "mup", "thp", "p",
+    # The numbers a mixed edge carries (_CARRIED_NUMBERS); a parent without
+    # them skips them, as an mp8 parent skips qh.
+    "nr", "ni",
 )
 
 
@@ -1197,6 +1429,7 @@ def transition_source_window(state, window):
     thb = getattr(state, "thb", None)
     fields["thb"] = (None if thb is None else cp.ascontiguousarray(cp.asarray(
         thb if thb.ndim == 1 else thb[(...,)+window])))
+    fields["use_theta_m"] = int(getattr(state, "use_theta_m", 0) or 0)
     fields.update(c1h=cp.ascontiguousarray(cp.asarray(state.c1h)),
                   c2h=cp.ascontiguousarray(cp.asarray(state.c2h)))
     return SimpleNamespace(**fields)
@@ -1289,7 +1522,6 @@ def launch_microphysics_edge_field(
     the FEEDBACK path passes the child and ``coupled=False``.
     """
 
-    from gpuwm.core.kernels import get_kernel
 
     if not transition_handles_field(contract, field_name):
         raise ValueError(
@@ -1299,11 +1531,36 @@ def launch_microphysics_edge_field(
         raise TypeError("coupled must be bool")
     if (contract.source_mp_physics, contract.target_mp_physics) == (8, 18):
         return launch_mp8_to_mp18_parent_field(
-            state, field_name, out=out, coupled=coupled)
+            state, field_name, out=out, coupled=coupled,
+            nssl_cccn=contract.target_nssl_cccn,
+            nssl_shapes=contract.target_nssl_shapes)
+    if (contract.number_source(field_name) is not None
+            and getattr(state, field_name, None) is not None):
+        # A parent that does not hold the number (a frame written without
+        # it) falls through to the target's own closure below.
+        return _carry_number_field(
+            state, contract.number_source(field_name), out=out,
+            coupled=coupled)
 
     shape = transition_source_field_shape(state, field_name)
     _validate_transition_arrays(contract, state, out, shape)
     placeholder = state.qv
+    if contract.target_mp_physics == 13 and field_name == "rimi":
+        # Preserve the existing mass translations and field-code authorities.
+        # This column diagnostic carries no source moment across an edge.
+        from gpuwm.core.kernels import get_kernel
+        snow = getattr(state, "qs", None)
+        columns = shape[1] * shape[2]
+        get_kernel("sbu_ylin_edge", "sbu_ylin_edge_rimi")(
+            ((columns + _THREADS - 1) // _THREADS,), (_THREADS,), (
+                state.alt, state.qc, placeholder if snow is None else snow,
+                getattr(state, "qi", placeholder), getattr(state, "qir", placeholder),
+                getattr(state, "qib", placeholder),
+                state.mub2d, state.mup, state.c1h, state.c2h, out,
+                np.int32(snow is not None), np.int32(contract.source_mp_physics),
+                np.int32(coupled),
+                np.int32(shape[0]), np.int32(columns)))
+        return out
     source_arrays = []
     for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh"):
         value = getattr(state, name, None)
@@ -1353,7 +1610,10 @@ def launch_microphysics_edge_field(
                 mass_sources[slot] = _SOURCE_MASS_CODES[name]
     count = int(out.size)
     ny, nx = shape[1:]
-    get_kernel("nest_microphysics", "microphysics_edge_field")(
+    kernel, ccn_args = _nssl2_edge_kernel(
+        "microphysics_edge_field", contract.target_nssl_cccn, contract.target_nssl_shapes,
+        extra_defines=(("GPUWM_USE_THETA_M", 1),) if getattr(state, "use_theta_m", 0) else ())
+    kernel(
         ((count + _THREADS - 1) // _THREADS,), (_THREADS,), (
             state.alt, *source_arrays, *rime_arrays, *my2_arrays,
             state.mub2d, state.mup,
@@ -1367,16 +1627,121 @@ def launch_microphysics_edge_field(
             np.float32(contract.target_wdm6_ccn_conc),
             np.int32(coupled), np.int32(shape[0]), np.int32(ny),
             np.int32(nx),
+            *ccn_args,
         ))
     return out
 
 
+_CARRY_NUMBER_KERNEL = None
+
+
+def _carry_number_field(state, source_name: str, *, out, coupled: bool):
+    """The source number, mass-coupled exactly as the edge kernel couples.
+
+    ``coupled`` multiplies by the hybrid column mass
+    ``(c1h*mub + c2h) + c1h*mup`` in the kernel's own rounding order.
+    """
+
+    import cupy as cp
+
+    global _CARRY_NUMBER_KERNEL
+    source = getattr(state, source_name, None)
+    shape = tuple(int(v) for v in state.qv.shape)
+    if source is None or tuple(source.shape) != shape:
+        raise ValueError(
+            f"microphysics transition source {source_name} must have "
+            f"shape {shape}")
+    if tuple(out.shape) != shape or out.dtype != cp.float32:
+        raise ValueError(
+            f"microphysics transition output must be float32 with shape {shape}")
+    if not coupled:
+        out[...] = cp.asarray(source, dtype=cp.float32)
+        return out
+    if _CARRY_NUMBER_KERNEL is None:
+        _CARRY_NUMBER_KERNEL = cp.ElementwiseKernel(
+            "float32 value, float32 c1, float32 c2, float32 mub, float32 mup",
+            "float32 out",
+            "out = __fmul_rn(__fadd_rn(__fadd_rn(__fmul_rn(c1, mub), c2), "
+            "__fmul_rn(c1, mup)), value)",
+            "gpuwm_edge_carry_number")
+    nz, ny, nx = shape
+    _CARRY_NUMBER_KERNEL(
+        cp.asarray(source, dtype=cp.float32),
+        cp.asarray(state.c1h, dtype=cp.float32).reshape(nz, 1, 1),
+        cp.asarray(state.c2h, dtype=cp.float32).reshape(nz, 1, 1),
+        cp.asarray(state.mub2d, dtype=cp.float32).reshape(1, ny, nx),
+        cp.asarray(state.mup, dtype=cp.float32).reshape(1, ny, nx), out)
+    return out
+
+
+def _nssl2_concentration(value):
+    from gpuwm.core.nssl2_contract import nssl2_cccn_concentration
+    return nssl2_cccn_concentration(value)
+
+
+def _nssl2_background_ccn(value):
+    from gpuwm.core.nssl2_contract import nssl2_background_ccn_per_kg
+    return nssl2_background_ccn_per_kg(value)
+
+
+def _nssl2_edge_kernel(name, nssl_cccn, nssl_shapes=(0.0, 1.0), *, extra_defines=()):
+    from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
+    from gpuwm.core.nssl2_shape import shape_defines
+    defines = () if nssl_shapes == (0.0, 1.0) else shape_defines(nssl_shapes)
+    defines += tuple(extra_defines)
+    coefficient_args = ()
+    if _nssl2_concentration(nssl_cccn) != np.float32(0.5e9):
+        defines += (("NSSL2_VARIABLE_CCCN", 1),)
+        coefficient_args = (_nssl2_background_ccn(nssl_cccn),)
+    from gpuwm.core import regional_speed
+    if regional_speed.fast_libm_enabled():
+        # GPUWM_REGIONAL_FAST_LIBM (experimental, opt-in): the edge's number
+        # diagnosis in binary32, a module of its own (_fast_edge_module).
+        return (_fast_edge_module(tuple(sorted(defines))).get_function(name),
+                coefficient_args)
+    kernel = (get_kernel_int_defines("nest_microphysics", name, tuple(sorted(defines)))
+              if defines else get_kernel("nest_microphysics", name))
+    return kernel, coefficient_args
+
+
+#: Compile options of the fast edge module: the ordinary unit's RawModule-route
+#: options (as gpuwm.core.dycore_fast's composed units take them), plus its defines.
+FAST_EDGE_OPTIONS = ("-std=c++17", "-ftz=true")
+_FAST_EDGE_MODULES = {}
+
+
+def fast_edge_source() -> str:
+    """The nest edge unit under GPUWM_REGIONAL_FAST_LIBM (regional_speed.rewrite_nest_microphysics_fast_libm)."""
+    from gpuwm.core.kernels import module_source
+    from gpuwm.core.regional_speed import rewrite_nest_microphysics_fast_libm
+    return rewrite_nest_microphysics_fast_libm(module_source("nest_microphysics"))
+
+
+def _fast_edge_module(defines):
+    """The binary32 edge module for ``defines``, compiled once per card.
+
+    Composed and compiled here, not in the shared loader or the unit's own
+    text, which the frozen-module pins seal.
+    """
+    import cupy as cp
+    from gpuwm import numerics
+    key = (defines, int(cp.cuda.Device().id), numerics.mode())
+    module = _FAST_EDGE_MODULES.get(key)
+    if module is None:
+        from gpuwm.core.kernels import _load_module_preserving_subnormals
+        options = FAST_EDGE_OPTIONS + tuple(f"-D{k}={int(v)}" for k, v in defines)
+        module = _load_module_preserving_subnormals(
+            "nest_microphysics_fast", fast_edge_source(), options)
+        _FAST_EDGE_MODULES[key] = module
+    return module
+
+
 def launch_mp8_to_mp18_parent_field(
-        state, field_name: str, *, out, coupled: bool) -> object:
+        state, field_name: str, *, out, coupled: bool,
+        nssl_cccn: float = 0.5e9, nssl_shapes=(0.0, 1.0)) -> object:
     """Original bit-specified MP8 -> MP18 translation entry point."""
 
     import cupy as cp
-    from gpuwm.core.kernels import get_kernel
 
     if field_name not in _FIELD_CODES:
         raise ValueError(f"unsupported MP8->MP18 transition field {field_name!r}")
@@ -1411,12 +1776,15 @@ def launch_mp8_to_mp18_parent_field(
                 f"MP8 transition {name} must be float32 with shape {expected}")
 
     count = int(out.size)
-    get_kernel("nest_microphysics", "mp8_to_mp18_mass_diagnosed_field")(
+    kernel, ccn_args = _nssl2_edge_kernel(
+        "mp8_to_mp18_mass_diagnosed_field", nssl_cccn, nssl_shapes)
+    kernel(
         ((count + _THREADS - 1) // _THREADS,), (_THREADS,), (
             state.alt, state.qv, state.qc, state.qr, state.qi, state.qs,
             state.qg, state.mub2d, state.mup, state.c1h, state.c2h, out,
             np.int32(_FIELD_CODES[field_name]), np.int32(coupled),
             np.int32(shape[0]), np.int32(ny), np.int32(nx),
+            *ccn_args,
         ))
     return out
 
@@ -1462,9 +1830,23 @@ __all__ = [
 # publishes each option's ``consumers.nest_transition`` row from it
 # (tools/build_registry.py), and this holds the two to each other so a
 # scheme appended here without a rebuilt registry -- or a registry edited
-# without this tuple -- fails this import instead of a tree load.  The two
-# selectors in neither tuple are cited by defect id; a mixed edge touching
-# them falls through to the generic refusal today.
+# without this tuple -- fails this import instead of a tree load.  The
+# selectors in neither tuple are cited below: MAD-WRF (96) falls through to
+# the generic refusal, and mp=0 is refused by name in the resolver.
+MIXED_EDGE_ABSENCES = {
+    96: "MAD-WRF has no qualified mixed-scheme cloud/tracer nest edge.",
+    0: ("mp_physics=0 (microphysics off) carries no hydrometeor "
+        "inventory, so a 0->X or X->0 edge has no species to map and no "
+        "closure to run."),
+}
+
+
+def _column_unvalidated_options():
+    from gpuwm.physics_registry import component_options
+    return {int(option['selectors']['mp_physics']): option
+            for option in component_options('microphysics').values()
+            if option.get('extensions', {}).get('column_kernel', {}).get('mixed_edge_refusal')}
+
 def _require_agreement_with_the_registry() -> None:
     from gpuwm.physics_registry import require_consumer_rows_agreement
 
@@ -1490,11 +1872,9 @@ def _require_agreement_with_the_registry() -> None:
         "gpuwm.core.microphysics_transition (PORTED_MP_PHYSICS, "
         "UNVALIDATED_MIXED_EDGE_SELECTORS, _MASS_FIELDS, _MOMENT_FIELDS)",
         "microphysics", "nest_transition", observed, project=project,
-        cited_absences={
-            0: ("mp_physics=0 carries no hydrometeors to close a mixed edge "
-                "over; a 0->X or X->0 edge falls through to the generic "
-                "refusal"),
-        })
+        cited_absences={**MIXED_EDGE_ABSENCES, **{
+            mp: option['extensions']['column_kernel']['mixed_edge_refusal']
+            for mp, option in _column_unvalidated_options().items()}})
 
 
 _require_agreement_with_the_registry()

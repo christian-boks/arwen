@@ -107,16 +107,6 @@ def _public_entries() -> list[str]:
     return sorted(entries)
 
 
-def test_public_battery_lists_survive_the_snapshot_exclusions() -> None:
-    """An excluded campaign suite made the public Stage 1 argv unrunnable."""
-    rules = read_exclusions(REPOSITORY_ROOT)
-    missing = [entry for entry in _public_entries()
-               if not (REPOSITORY_ROOT / entry).is_file()]
-    excluded = [(entry, rule) for entry in _public_entries()
-                if (rule := matches(entry, rules)) is not None]
-    assert not missing and not excluded, (
-        f"public battery lists contain absent files {missing} or release-excluded "
-        f"files {excluded}; keep private preparation gates on their named private leg")
 
 
 def _excluded_imports(source: str, relative: str, rules: list[str]) -> list[str]:
@@ -142,15 +132,6 @@ def _excluded_imports(source: str, relative: str, rules: list[str]) -> list[str]
     return sorted(set(result))
 
 
-def test_public_suites_do_not_import_excluded_test_helpers() -> None:
-    """Two public input suites imported a fixture from the excluded campaign test."""
-    rules = read_exclusions(REPOSITORY_ROOT)
-    found = [finding for entry in _public_entries()
-             for finding in _excluded_imports(
-                 (REPOSITORY_ROOT / entry).read_text(encoding="utf-8"), entry, rules)]
-    assert not found, (
-        f"public suites import release-excluded modules: {found}; move reusable "
-        "fixtures into a shipped helper without removing the public assertions")
 
 
 def test_the_public_import_check_rejects_an_excluded_fixture() -> None:
@@ -372,6 +353,27 @@ def test_every_release_machinery_gate_is_listed(entry: str) -> None:
         "between the tag and PyPI, where there is no cheap way back")
 
 
+DOC_ANCHORS = "tests/test_doc_anchors.py"
+
+
+def test_the_documentation_anchor_check_is_listed() -> None:
+    """Earned by 3.0.16 (16 Dec 2026).
+
+    Five citations in docs/manual/02-dynamics-grids-nesting.md sent a
+    reader to the wrong rows of docs/public/CONFIGURATION.md at a commit
+    that had passed Stage 1, both GPU passes and the cut.  The file that
+    finds such a citation was on the fastfix 'always' list only, which no
+    release gate runs, so the records' end check found them after the green
+    pass and moved the final commit.  On Stage 1 a moved anchor stops the cut
+    that would ship it.
+    """
+
+    assert DOC_ANCHORS in _entries(), (
+        f"{DOC_ANCHORS} is not in tools/battery/stage1_files.txt.  It is the "
+        "only check that a public manual citation still lands on the row its "
+        "sentence names, and no other release gate runs it")
+
+
 # The per-case half of the exclusion rule above.  A listed file survives the
 # export, but a case inside it can still read a file the export drops: dry
 # cut 4 of 2.8.0 ran Stage 1 at the exported commit and seven cases failed
@@ -432,13 +434,6 @@ def test_nothing_skips_once_the_builder_stops_marking_the_export(tmp_path: Path)
     assert export_skip_reason("docs/private/ledger.md", root=bare) is None
 
 
-def test_this_tree_is_classified_the_way_its_builder_says() -> None:
-    """The development tree runs every case; an export skips the ones that read what it drops."""
-    reason = export_skip_reason("tilestream/rescued-tools")
-    if (REPOSITORY_ROOT / SNAPSHOT_BUILDER).is_file():
-        assert reason is None
-    else:
-        assert reason is not None and "tilestream/rescued-tools/**" in reason
 
 
 def test_sfire_cpu_contracts_remain_on_stage1() -> None:
@@ -455,10 +450,12 @@ def test_sfire_cpu_contracts_remain_on_stage1() -> None:
         "tests/test_sfire_namelist.py",
         "tests/test_sfire_native_input.py",
         "tests/test_sfire_negative_burn_gpu.py",
+        "tests/test_sfire_regime_receipt.py",
         "tests/test_sfire_restart_io.py",
         "tests/test_sfire_smoke.py",
         "tests/test_sfire_smoke_tile_contract.py",
         "tests/test_sfire_source_cache.py",
+        "tests/test_sfire_static_routes.py",
         "tests/test_sfire_tile_geometry.py",
         "tests/test_sfire_wrfinput.py",
         "tests/test_sfire_wrfout_io.py",

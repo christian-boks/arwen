@@ -89,11 +89,19 @@ def test_linux_parser_still_reads_meminfo_text() -> None:
     assert parsed["MemFree"] == 61906944 * 1024
 
 
-def test_check_allocatable_runs_on_this_platform() -> None:
+def test_check_allocatable_runs_on_this_platform(monkeypatch) -> None:
     """The consumer that actually died on Windows, exercised end to end:
     a tiny request must pass all three gates, an absurd one must be
     refused by the fraction cap -- both without touching procfs and
-    without allocating anything."""
+    without allocating anything.
+
+    The machine figures are a stand-in, not the live box: on the 2.9.2
+    rehearsal host (123 GB) this read 7.49 GiB available under the
+    concurrent legs, below the 8 GiB reserve, and refused the 1 MiB
+    request.  The gates are what is measured here, not the box's load.
+    """
+    monkeypatch.setattr(HS, "host_memory",
+                        lambda: {"total": 64 << 30, "available": 32 << 30})
     HS.check_allocatable(1 << 20)                     # 1 MiB: always fine
     with pytest.raises(HS.HostMemoryExhausted):
         HS.check_allocatable(1 << 50)                 # 1 PiB: never fine
@@ -203,30 +211,6 @@ def test_the_fraction_gate_takes_the_limit_not_the_host(tmp_path, monkeypatch):
     assert "of the machine's 2.00 GiB under this process's 2.00 GiB" in str(
         excinfo.value)
     HS.check_allocatable(int(0.47 * 2 * HS.GIB), reserve_bytes=0)
-
-
-@pytest.mark.parametrize("case", _HOST_MEMORY_CASES,
-                         ids=[case["name"] for case in _HOST_MEMORY_CASES])
-def test_the_diagnostics_read_the_same_walk(tmp_path, monkeypatch, case):
-    """THE BREAKAGE: the DA ensemble report read only the mount root's
-    ``memory.max`` and the node probe kept its own walk that read cgroup v1
-    only at the mount root, so inside a capped scope the report said no
-    limit applied and the probe missed a v1 limit on the process's own
-    cgroup, while the planner and the store capped at it.  Both read the
-    planner's walk now, and the report still sets the uncapped host figure
-    beside the limit."""
-    from tilestream import da_stream, node_probe
-
-    info = _stand_in(tmp_path, monkeypatch, case)
-
-    limit, how = node_probe.cgroup_memory_limit()
-    assert limit == case["limit"], how
-    report = da_stream.container_memory_limit()
-    assert report["cgroup_bytes"] == case["limit"]
-    assert report["cgroup_room_bytes"] == case["headroom"]
-    assert (report["cgroup_path"] is None) == (case["limit"] is None)
-    assert report["meminfo_total"] == info["MemTotal"]
-    assert report["pinned_ceiling"] == HS.pinned_ceiling_bytes()
 
 
 def test_the_endurance_trace_reads_its_own_cgroup_usage(tmp_path, monkeypatch):

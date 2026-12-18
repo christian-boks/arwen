@@ -45,6 +45,56 @@ def test_public_emitted_config_bytes_match_independent_staging(
     raw = tomllib.loads(row["input_toml"])
     raw.pop("fetch", None)
     exp = build_experiment(raw, source=baseline["source_label"])
+    # Declared default correction, 2.9.0: an input that leaves
+    # solar_generation unset reads "wrf_480" (WRF 4.8's equation of time);
+    # the baseline was captured under WRF 4.6.1's.  The default binds that
+    # one key and nothing else; the pinned bytes below are read under the
+    # generation they were captured with, which the document omits.
+    assert all(domain.run.solar_generation == "wrf_480" for domain in exp.domains)
+    assert all(domain["run"]["solar_generation"] == "wrf_480"
+               for domain in experiment_config_document(exp)["domains"])
+    exp = replace(exp, domains=tuple(replace(
+        domain, run=replace(domain.run, solar_generation="wrf_461"))
+        for domain in exp.domains))
+    assert all("solar_generation" not in domain["run"]
+               for domain in experiment_config_document(exp)["domains"])
+    # Declared default capability, 2.9.4 (development branch): prognostic sea
+    # ice is on wherever a land surface runs it, and such a document writes
+    # it with its three parameters; the baseline predates it.  The pinned
+    # bytes are read with the switch off, which the document omits.
+    seaice = ("seaice_prognostic", "seaice_initial_thickness",
+              "seaice_new_ice_thickness", "seaice_ocean_heat_flux")
+    for domain, document in zip(
+            exp.domains, experiment_config_document(exp)["domains"]):
+        assert domain.run.seaice_prognostic is True
+        assert all((name in document["run"])
+                   == bool(domain.run.sf_surface_physics) for name in seaice)
+    exp = replace(exp, domains=tuple(replace(
+        domain, run=replace(domain.run, seaice_prognostic=False))
+        for domain in exp.domains))
+    assert all(name not in domain["run"] for name in seaice
+               for domain in experiment_config_document(exp)["domains"])
+    # Declared correct-mode key, 2.9.7 (HN1, hydrometeor_handover_numbers,
+    # F22): on by default and written where a selected microphysics reads
+    # it; the baseline predates it.  The pinned bytes are read with it off,
+    # which the document omits.
+    exp = replace(exp, domains=tuple(replace(
+        domain, run=replace(domain.run, hydrometeor_handover_numbers=False))
+        for domain in exp.domains))
+    assert all("hydrometeor_handover_numbers" not in domain["run"]
+               for domain in experiment_config_document(exp)["domains"])
+    # Declared default corrections, 3.0.3: correct-mode MY1 (mynn_fixes_v61)
+    # and ML1 (mynn_boulac_down_sign) are on by default and written where a
+    # selected MYNN reads them; the baseline predates both.  The pinned bytes
+    # are read with both off, which the document omits.
+    exp = replace(exp, domains=tuple(replace(
+        domain, run=replace(domain.run, mynn_fixes_v61=False,
+                            mynn_boulac_down_sign=False,
+                            mynn_column_mass=False))
+        for domain in exp.domains))
+    assert all(key not in domain["run"]
+               for domain in experiment_config_document(exp)["domains"]
+               for key in ("mynn_fixes_v61", "mynn_boulac_down_sign", "mynn_column_mass"))
     if inactive_nondefaults:
         exp = replace(exp, domains=tuple(replace(
             domain, run=replace(domain.run, chem_adv_opt=2, kemit=17,

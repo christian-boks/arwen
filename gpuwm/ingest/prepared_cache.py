@@ -63,6 +63,12 @@ _LEGACY_HRRR_SOIL = frozenset({"SOILT", "SOILW"})
 _MET_OPTIONAL = frozenset({
     "SST", "XICE", "SEAICE", "SNOW", "SNOW_EC", "SNOWH",
     "VEGFRA",
+    # The source's own PBL height (HRRR wrfnat HPBL), when it publishes
+    # one: the initial physics state is seeded from it.
+    "PBLH",
+    # The source's low/middle/high cloud cover (HRRR wrfnat LCDC/MCDC/HCDC,
+    # percent): the initial CLDFRA's cover.
+    "LCDC", "MCDC", "HCDC",
 })
 _CANONICAL_SURFACE_REQUIRED = frozenset({
     "TSK", "TSLB", "SMOIS", "SH2O", "TMN", "SEAICE", "XLAND",
@@ -71,9 +77,6 @@ _CANONICAL_SURFACE_REQUIRED = frozenset({
 
 
 def _creation_utc(directory):
-    if os.environ.get("GPUWM_BENCH_CHECKPOINT_TOKEN"):
-        from tools.bench.checkpoint_stamps import prepared_created
-        return prepared_created(directory)
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -86,24 +89,27 @@ class PreparedCacheCorruptError(ValueError):
 
 
 class PreparedCacheResourceLimitError(OSError):
-    """Opening a prepared cache exhausted process or system file handles."""
+    """Opening a prepared cache exhausted file handles or mapping resources."""
 
 
 def _raise_if_resource_limit(error: BaseException, *, context: str) -> None:
-    """Preserve descriptor exhaustion instead of reporting damaged data."""
+    """Preserve resource exhaustion instead of reporting damaged data."""
     if isinstance(error, PreparedCacheResourceLimitError):
         raise error
     if not isinstance(error, OSError) or error.errno not in {
-            errno.EMFILE, errno.ENFILE}:
+            errno.EMFILE, errno.ENFILE, errno.ENOMEM}:
         return
-    if error.errno == errno.EMFILE:
-        reason = "process open-file resource limit (EMFILE)"
+    if error.errno == errno.ENOMEM:
+        reason = "memory or virtual-memory mapping resource limit (ENOMEM)"
+        remedy = ("release unused mappings; inspect available memory, address-space "
+                  "limits and Linux vm.max_map_count")
     else:
-        reason = "system open-file resource limit (ENFILE)"
-    remedy = ("check ulimit -n and raise the process open-file limit, or "
-              "close unused file descriptors before retrying")
-    if error.errno == errno.ENFILE:
-        remedy += "; also free system file handles or raise the system open-file limit"
+        reason = ("process open-file resource limit (EMFILE)" if error.errno == errno.EMFILE
+                  else "system open-file resource limit (ENFILE)")
+        remedy = ("check ulimit -n and raise the process open-file limit, or "
+                  "close unused file descriptors before retrying")
+        if error.errno == errno.ENFILE:
+            remedy += "; also free system file handles or raise the system open-file limit"
     raise PreparedCacheResourceLimitError(
         error.errno, f"{context}: {reason}; {remedy}",
         error.filename) from error
@@ -192,7 +198,7 @@ def prepared_domain_config_identity(domain_config) -> dict[str, object]:
 #: existed, so after upgrading the wheel EVERY prepared tree in the
 #: field became unrunnable -- refused with "d01 cache domain config
 #: differs from experiment", a sentence that points at the user's
-#: experiment TOML when the cause was a package upgrade.  A node-7
+#: experiment TOML when the cause was a package upgrade.  A test host G
 #: validation run diffed the two documents: exactly one added key, and
 #: zero value differences among the eleven shared keys and ~110 run
 #: fields.
@@ -242,6 +248,246 @@ def prepared_domain_config_identity(domain_config) -> dict[str, object]:
 #: the flag existed was prepared with, so "absent" and "default"
 #: describe the same prepared state provably rather than plausibly.
 DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
+    # These runtime controls did not affect the pre-field prepared state.
+    # Only their existing defaults may stand in for an absent old header key.
+    "run.waves",  # pre-wave path at 'off'
+    "run.waves_options",  # no wave options at ''
+    "run.wtddt",  # groundwater runtime cadence at 30.0 minutes
+    "run.opt_snow_compact",  # WRF fixed snow-compaction C_bd at 1
+    # Snow optics reads these on radiation steps, not during preparation.
+    "run.snicar_snowshape_opt",  # existing shape default at 3
+    "run.snicar_snowbc_intmix",  # existing mixing default at True
+    "run.snicar_snowdust_intmix",  # existing mixing default at False
+    "run.snicar_bc_ppb",  # no added black carbon at 0.0
+    "run.snicar_dust_ppm",  # no added dust at 0.0
+    "run.snicar_ice_density",  # existing density at 900.0
+    "run.snicar_bubble_radius_um",  # existing bubble radius at 1000.0
+    # Ground snow cover fraction is computed each land step, not at prep.
+    "run.opt_scf",  # Niu-Yang table SCF at 1
+    "run.snicar_fresh_grain_opt",  # existing fresh-grain ramp at 1
+    # snicar_lap_opt / _table / _series are PREPARATION_INERT_RUN_FIELDS
+    # below (the Noah-MP radiation stage alone reads them): one ruling each.
+    # WRF port defaults: no new feature is selected by an old cache.
+    "run.tracer_opt",  # pre-port path at 0
+    "run.tracer_adv_opt",  # pre-port path at 1
+    "run.tracer_mix2_off",  # pre-port path at False
+    "run.tracer_mix6_off",  # pre-port path at False
+    "run.tracer_pblmix",  # pre-port path at 1
+    "run.traj_opt",  # pre-port path at 0
+    "run.dm_has_traj",  # pre-port path at False
+    "run.num_traj",  # pre-port path at 1000
+    "run.trajectory_input",  # pre-port path at ''
+    "run.shcu_physics",  # pre-port path at 0
+    "run.accum_mode",  # pre-port path at 1000000000.0
+    "run.aitken_mode",  # pre-port path at 300000000.0
+    "run.coarse_mode",  # pre-port path at 200000.0
+    "run.ntu_ccnty",  # pre-port path at 2
+    "run.shalconv",  # pre-port path at 1
+    "run.force_read_thompson",  # pre-port path at False
+    "run.write_thompson_tables",  # pre-port path at True
+    "run.write_thompson_mp38table",  # pre-port path at False
+    "run.ghg_input",  # pre-port path at 0
+    "run.umove",  # pre-port path at 0.0
+    "run.vmove",  # pre-port path at 0.0
+    "run.windfarm_wake_model",  # pre-port path at 2
+    "run.windfarm_overlap_method",  # pre-port path at 4
+    "run.windfarm_induction",  # pre-port path at 0 (-1 resolves to it under wrf_471)
+    "run.windfarm_deg",  # pre-port path at 0.0
+    "run.tslist",  # pre-port path at ''
+    "run.ts_buf_size",  # pre-port path at 200
+    "run.max_ts_locs",  # pre-port path at 5
+    "run.max_ts_level",  # pre-port path at 15
+    "run.tslist_unstagger_winds",  # pre-port path at False
+    "run.windturbines_spec",  # pre-port path at 'none'
+    "run.td_turbgridid",  # pre-port path at -1
+    "run.td_hubheight",  # pre-port path at 100.0
+    "run.td_diameter",  # pre-port path at 60.0
+    "run.td_stdthrcoef",  # pre-port path at 0.158
+    "run.td_cutinspeed",  # pre-port path at 4.0
+    "run.td_cutoutspeed",  # pre-port path at 27.0
+    "run.td_power",  # pre-port path at 2.0
+    "run.td_turbpercell",  # pre-port path at 1.0
+    "run.td_ewfx",  # pre-port path at 0
+    "run.td_ewfy",  # pre-port path at 0
+    "run.td_pwfx",  # pre-port path at 1
+    "run.td_pwfy",  # pre-port path at 1
+    "run.use_theta_m",  # pre-port path at 0
+    "run.do_avgflx_em",  # pre-port path at 0
+    "run.do_avgflx_cugd",  # pre-port path at 0
+    "run.numbins",  # pre-port path at 1
+    "run.thbinsize",  # pre-port path at 1.0
+    "run.rbinsize",  # pre-port path at 1.0
+    "run.mindeepfreq",  # pre-port path at 1.0
+    "run.minshallowfreq",  # pre-port path at 1.0
+    "run.shallowcu_forced_ra",  # pre-port path at False
+    "run.gsfcgce_hail",  # pre-port path at 0
+    "run.gsfcgce_2ice",  # pre-port path at 0
+    "run.sst_skin",  # pre-port path at 0
+    "run.sst_update",  # pre-port path at 0
+    "run.surface_analysis",  # pre-port path at ''
+    "run.tmn_update",  # pre-port path at 0
+    "run.lagday",  # pre-port path at 150
+    "run.co2tf",  # pre-port path at 1
+    "run.aercu_opt",  # pre-port path at 0
+    "run.bmj_rad_feedback",  # pre-port path at False
+    "run.cam_abs_freq_s",  # pre-port path at 21600.0
+    "run.mfshconv",  # pre-port path at 1
+    "run.afwa_bad_data_check",  # pre-port path at 0
+    "run.afwa_diag_opt",  # pre-port path at 0
+    "run.afwa_therm_opt",  # pre-port path at 0
+    "run.afwa_ptype_opt",  # pre-port path at 0
+    "run.afwa_vil_opt",  # pre-port path at 0
+    "run.afwa_radar_opt",  # pre-port path at 0
+    "run.afwa_vis_opt",  # pre-port path at 0
+    "run.afwa_icing_opt",  # pre-port path at 0
+    "run.afwa_buoy_opt",  # pre-port path at 0
+    "run.afwa_severe_opt",  # pre-port path at 0
+    "run.afwa_ptype_ccn_tmp",  # pre-port path at 264.15
+    "run.afwa_ptype_tot_melt",  # pre-port path at 50.0
+    "run.bucket_mm",  # pre-port path at -1.0
+    "run.bucket_j",  # pre-port path at -1.0
+    "run.acc_phy_tend",  # pre-port path at 0
+    "run.p_lev_diags",  # pre-port path at 0
+    "run.z_lev_diags",  # pre-port path at 0
+    "run.p_lev_diags_dfi",  # pre-port path at 0
+    "run.z_lev_diags_dfi",  # pre-port path at 0
+    "run.press_levels",  # pre-port path at ()
+    "run.z_levels",  # pre-port path at ()
+    "run.use_tot_or_hyd_p",  # pre-port path at 2
+    "run.extrap_below_grnd",  # pre-port path at 1
+    "run.p_lev_missing",  # pre-port path at -999.0
+    "run.z_lev_missing",  # pre-port path at -999.0
+    "run.auxhist22_interval_s",  # pre-port path at 0.0
+    "run.auxhist22_begin_s",  # pre-port path at 0.0
+    "run.auxhist22_end_s",  # pre-port path at 0.0
+    "run.auxhist22_outname",  # pre-port path at 'auxhist22_d<domain>_<date>'
+    "run.frames_per_auxhist22",  # pre-port path at 1
+    "run.auxhist23_interval_s",  # pre-port path at 0.0
+    "run.auxhist23_begin_s",  # pre-port path at 0.0
+    "run.auxhist23_end_s",  # pre-port path at 0.0
+    "run.auxhist23_outname",  # pre-port path at 'auxhist23_d<domain>_<date>'
+    "run.frames_per_auxhist23",  # pre-port path at 1
+    "run.p_lev_interval_s",  # pre-port path at 0.0
+    "run.z_lev_interval_s",  # pre-port path at 0.0
+    "run.dfi_opt",  # pre-port path at 0
+    "run.dfi_savehydmeteors",  # pre-port path at 0
+    "run.dfi_nfilter",  # pre-port path at 7
+    "run.dfi_cutoff_seconds",  # pre-port path at 3600
+    "run.dfi_bckstop_seconds",  # pre-port path at 0
+    "run.dfi_fwdstop_seconds",  # pre-port path at 0
+    "run.dfi_write_filtered_input",  # pre-port path at True
+    "run.dfi_write_dfi_history",  # pre-port path at False
+    "run.time_step_dfi",  # pre-port path at -1
+    "run.moist_adv_dfi_opt",  # pre-port path at 0
+    "run.dfi_constant_bc",  # pre-port path at False
+    "run.dfi_time_dim",  # pre-port path at 1000
+    "run.aercu_fct",  # pre-port path at 1.0
+    "run.kf_edrates",  # pre-port path at 0
+    "run.solar_diagnostics",  # pre-port path at 0
+    "run.mean_diag",  # pre-port path at 0
+    "run.diurnal_diag",  # pre-port path at 0
+    "run.mean_freq",  # pre-port path at 0
+    "run.mean_interval",  # pre-port path at 0
+    "run.obs_nudge_opt",  # pre-port path at 0
+    "run.max_obs",  # pre-port path at 0
+    "run.fdda_start",  # pre-port path at 0.0
+    "run.fdda_end",  # pre-port path at 0.0
+    "run.obs_nudge_wind",  # pre-port path at 0
+    "run.obs_coef_wind",  # pre-port path at 0.0
+    "run.obs_nudge_temp",  # pre-port path at 0
+    "run.obs_coef_temp",  # pre-port path at 0.0
+    "run.obs_nudge_mois",  # pre-port path at 0
+    "run.obs_coef_mois",  # pre-port path at 0.0
+    "run.obs_nudge_pstr",  # pre-port path at 0
+    "run.obs_coef_pstr",  # pre-port path at 0.0
+    "run.obs_no_pbl_nudge_uv",  # pre-port path at 0
+    "run.obs_no_pbl_nudge_t",  # pre-port path at 0
+    "run.obs_no_pbl_nudge_q",  # pre-port path at 0
+    "run.obs_sfc_scheme_horiz",  # pre-port path at 0
+    "run.obs_sfc_scheme_vert",  # pre-port path at 0
+    "run.obs_max_sndng_gap",  # pre-port path at 20.0
+    "run.obs_nudgezfullr1_uv",  # pre-port path at 50.0
+    "run.obs_nudgezrampr1_uv",  # pre-port path at 50.0
+    "run.obs_nudgezfullr2_uv",  # pre-port path at 50.0
+    "run.obs_nudgezrampr2_uv",  # pre-port path at 50.0
+    "run.obs_nudgezfullr4_uv",  # pre-port path at -5000.0
+    "run.obs_nudgezrampr4_uv",  # pre-port path at 50.0
+    "run.obs_nudgezfullr1_t",  # pre-port path at 50.0
+    "run.obs_nudgezrampr1_t",  # pre-port path at 50.0
+    "run.obs_nudgezfullr2_t",  # pre-port path at 50.0
+    "run.obs_nudgezrampr2_t",  # pre-port path at 50.0
+    "run.obs_nudgezfullr4_t",  # pre-port path at -5000.0
+    "run.obs_nudgezrampr4_t",  # pre-port path at 50.0
+    "run.obs_nudgezfullr1_q",  # pre-port path at 50.0
+    "run.obs_nudgezrampr1_q",  # pre-port path at 50.0
+    "run.obs_nudgezfullr2_q",  # pre-port path at 50.0
+    "run.obs_nudgezrampr2_q",  # pre-port path at 50.0
+    "run.obs_nudgezfullr4_q",  # pre-port path at -5000.0
+    "run.obs_nudgezrampr4_q",  # pre-port path at 50.0
+    "run.obs_nudgezfullmin",  # pre-port path at 50.0
+    "run.obs_nudgezrampmin",  # pre-port path at 50.0
+    "run.obs_nudgezmax",  # pre-port path at 3000.0
+    "run.obs_sfcfact",  # pre-port path at 1.0
+    "run.obs_sfcfacr",  # pre-port path at 1.0
+    "run.obs_dpsmx",  # pre-port path at 7.5
+    "run.obs_rinxy",  # pre-port path at 0.0
+    "run.obs_rinsig",  # pre-port path at 0.0
+    "run.obs_twindo",  # pre-port path at 0.0
+    "run.obs_npfi",  # pre-port path at 0
+    "run.obs_ionf",  # pre-port path at 1
+    "run.obs_idynin",  # pre-port path at 0
+    "run.obs_dtramp",  # pre-port path at 0.0
+    "run.obs_prt_max",  # pre-port path at 1000
+    "run.obs_prt_freq",  # pre-port path at 1000
+    "run.obs_ipf_in4dob",  # pre-port path at False
+    "run.obs_ipf_errob",  # pre-port path at False
+    "run.obs_ipf_nudob",  # pre-port path at False
+    "run.obs_ipf_init",  # pre-port path at True
+    "run.obs_scl_neg_qv_innov",  # pre-port path at 0
+    "run.obs_inputfile",  # pre-port path at ''
+    "run.obs_domain_id",  # pre-port path at 1
+    "run.obs_parent_grid_ratio",  # pre-port path at 1
+    "run.obs_levelidn",  # pre-port path at 0
+    "run.obs_truelat1",  # pre-port path at 0.0
+    "run.obs_truelat2",  # pre-port path at 0.0
+    "run.obs_stand_lon",  # pre-port path at 0.0
+    "run.pxlsm_smois_init",  # pre-port path at 1
+    "run.pxlsm_modis_veg",  # pre-port path at 0
+    "run.pxlsm_soil_nudge",  # pre-port path at 0
+    "run.sgfdda_interval_m",  # pre-port path at 180
+    "run.sgfdda_inname",  # pre-port path at 'sgfdda_d<domain>'
+    "run.io_form_sgfdda",  # pre-port path at 2
+    "run.polar",  # pre-port path at False
+    "run.fft_filter_lat",  # pre-port path at 45.0
+
+    # 2.9.4 lake and sea-ice capability fields. Ocean runtime controls and
+    # seaice_prognostic belong to PREPARATION_INERT_RUN_FIELDS below.
+    # Each remaining field is read by the
+    # forecast, not by the preparation that wrote an older tree, and its default is what such a tree was
+    # run with; a non-default value is refused against an older header, which re-prepares (the safe side).
+    "run.lake_state_accept_licence", "run.lake_state_path", "run.lake_state_source",
+    "run.seaice_initial_thickness", "run.seaice_new_ice_thickness", "run.seaice_ocean_heat_flux",
+    # The operational HRRR output controls (2.9.4): interval precipitation
+    # buckets and the fork's gsd_diagnostics maxima (the history cadence
+    # change is a non-trajectory field).  Off (their defaults) is exactly
+    # what every older tree was prepared and run with; a stated value
+    # against an older header re-prepares (the safe side).
+    "run.prec_acc_dt", "run.prec_acc_dt1", "run.gsd_diagnostics", "run.reset_interval1",
+    "run.output_diagnostics", "run.diag_print", "run.diag_int", "run.wind_int", "run.auxhist3_interval",
+    # G3 controls are absent from older trees; only their declared defaults tolerate absence.
+    "run.maxiens",
+    "run.maxens",
+    "run.maxens2",
+    "run.maxens3",
+    "run.ensdim",
+    "run.cu_diag",
+    "run.convtrans_avglen_m",
+    # An absent coefficient header seeded the original 0.5e9 concentration.
+    # Only that default is compatible; a changed seed changes prepared state.
+    "run.nssl_cccn",
+    # Native shape defaults are implicit in older prepared headers.
+    "run.nssl_alphah", "run.nssl_alphahl",
+    "run.nssl_icdx", "run.nssl_icdxhl",
     # 2.6.1's members: top-level DomainConfig declarations whose
     # off state is None.
     "start_time", "spawn", "tiles", "output", "retire", "rearm", "follow",
@@ -269,6 +515,23 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # exists to close, reopened by the merge that adopted its fix.
     "run.mp28_aerosol_source", "run.wif_climatology_path",
     "run.ntiedtke_tiedtke_closure",
+    # Correct-mode keys (gpuwm/correct_mode.py): HN1 alone is ruled here.
+    # thompson_cloud_surface_booking (WB1) is output-only
+    # (correct_mode.OUTPUT_ONLY_KEYS) and so is ruled on once, in
+    # INERT_DIAGNOSTIC_IDENTITY_FIELDS through CONFIG_DIAGNOSTIC_FIELDS.  The
+    # step-time keys (WB4, WB5, SN1, MY1, ML1 and its second key) were ruled
+    # here until 3.0.17 and are PREPARATION_INERT_RUN_FIELDS now, which
+    # tolerates their absence a fortiori.
+    # HN1 (2.9.7), read by preparation (the handover closure on every
+    # forcing frame).  An older tree was prepared with it off; its absence
+    # is tolerated at the RunConfig default, and an exact-mode run (off)
+    # against an older header re-prepares.
+    "run.hydrometeor_handover_numbers",
+    # The New SAS knobs (cu_physics = 96 port), on the p3_backend argument
+    # below: scheme-scoped (gpuwm.config refuses a non-default value under
+    # any other cumulus scheme), so a tree prepared before they existed
+    # could not have selected anything but their defaults.
+    "run.nsas_dx_factor", "run.sas_pgcon",
     # 2.6.1 added run.p3_backend to RunConfig without adding it here,
     # which refused EVERY tree prepared before it -- 16 of them on the
     # box that found this.  The FOURTH instance of this exact trap in
@@ -281,7 +544,7 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # A tree that really did carries the value in its header and is
     # still compared strictly.
     "run.p3_backend",
-    # The urban canopy keys (lane/urban-infra).  Preparation reads them
+    # The urban canopy keys (development branch).  Preparation reads them
     # only when sf_urban_physics > 0 (the urban land-use legend and
     # FRC_URB2D, gpuwm/static/highres*.py); at the default, 0, it
     # prepares the legend and tables every pre-urban tree was prepared
@@ -289,13 +552,19 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # urban run against an older header carries a non-default value and
     # is still refused, as it must be: that tree has no urban legend.
     "run.sf_urban_physics", "run.use_wudapt_lcz", "run.num_urban_hi",
-    # WRF's topo_wind and gwd_opt (lane/282-terrain-drag), on the urban
+    # WRF's topo_wind and gwd_opt (development branch), on the urban
     # keys' argument: preparation reads them only to add the sub-grid
     # orographic statistics to the static build (gpuwm.static.orographic);
     # at 0 it builds exactly the statics every older tree carries.  A
     # non-default value against an older header is refused, as it must be:
     # that tree has no orographic statistics.
     "run.topo_wind", "run.gwd_opt",
+    # WRF-480 L07/L08, on the same argument: kim_tofd adds VAR and
+    # gwdo_version = "wrf_480" adds ELVMAX to that static build; at their
+    # defaults (off, "wrf_471") it is the build every older tree carries,
+    # and the two WRF 4.8.0 KIM keys are read by the forecast's drag alone.
+    "run.kim_tofd", "run.tofd_factor",
+    "run.gwdo_version", "run.gwd_dx_factor", "run.gwd_if_nonhyd",
     # CLM lake off is the prescribed-water state in older prepared files.
     "run.sf_lake_physics", "run.use_lakedepth", "run.lakedepth_default", "run.lake_min_elev",
     # ---------------------------------------------------------------
@@ -337,6 +606,7 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     "run.bl_mynn_edmf", "run.bl_mynn_edmf_mom", "run.bl_mynn_edmf_tke",
     "run.bl_mynn_mixscalars", "run.scalar_pblmix", "run.bl_mynn_cloudmix", "run.bl_mynn_mixqt",
     "run.bl_mynn_output", "run.bl_mynn_tkeadvect", "run.icloud_bl",
+    "run.scalar_adv_opt",
     # MM5/MYNN surface layer (76cd7f18b):
     "run.isftcflx", "run.iz0tlnd",
     # Noah LSM selector (9fae17c50), admitted for RUC as well. Prescribed
@@ -345,12 +615,19 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # is absent-tolerant at its default 0. A stated 1 still binds: soil
     # preparation preserves the fraction and builds its ice column.
     "run.opt_thcnd", "run.fractional_seaice",
+    # real.exe's seaice_threshold rule is absent-tolerant at its default
+    # 100 K, which converts no water cell. A stated value still binds: soil
+    # preparation turns open water colder than it into sea ice
+    # (gpuwm/ingest/soil.py preprocess_noah_soil).
+    "run.seaice_threshold",
     # Noah-MP (ab60dc8ab):
     "run.dveg", "run.opt_crs", "run.opt_btr", "run.opt_run", "run.opt_sfc",
     "run.opt_frz", "run.opt_inf", "run.opt_rad", "run.opt_alb",
-    "run.opt_snf", "run.opt_tbot", "run.opt_stc", "run.opt_gla",
+    "run.opt_snf", "run.opt_tbot", "run.opt_stc", "run.opt_gla", "run.opt_tksno", "run.noahmp_snow_tinit",
     "run.opt_rsf", "run.opt_soil", "run.opt_pedo", "run.opt_crop",
     "run.opt_irr", "run.opt_irrm", "run.opt_infdv", "run.opt_tdrn",
+    # opt_runsrf/opt_runsub split (absent = 0 = the stock opt_run pair):
+    "run.opt_runsrf", "run.opt_runsub",
     "run.soiltstep", "run.noahmp_output", "run.noahmp_acc_dt",
     # RUC (6153ea505); flag_sm_adj is documented as not applied by
     # ingest/ruc_soil.py. Disabled stochastic consumers preserve old inputs:
@@ -367,6 +644,10 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     "run.c_k", "run.mix_isotropic", "run.mix_upper_bound",
     "run.tke_heat_flux", "run.tke_drag_coefficient", "run.tke_upper_bound",
     "run.isfflx", "run.moist_mix6_off",
+    # SMS-3DTKE exposes existing runtime switches. Older preparations
+    # used these defaults and no preparation operator reads them.
+    "run.tke_adv_opt", "run.sfs_opt", "run.m_opt",
+    "run.tke_mix2_off", "run.tke_mix6_off",
     # SASE (604de61e3, e11e2eee2, 1a0e8a7f8); the closure selectors moved
     # to PREPARATION_INERT_RUN_FIELDS below:
     "run.km_opt_zero_acknowledgement",
@@ -449,7 +730,7 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # that added them, so no tree prepared before them is refused.
     "run.relax_timescale_s", "run.relax_w",
     # WRF's horizontal diffusion form and its full-field logical
-    # (lane/282-namelist-tolerance, 679a5f5fe), on argument (c): only the
+    # (development branch, 679a5f5fe), on argument (c): only the
     # FORECAST reads them (gpuwm/core/dycore.py's mixing branch, the
     # diff_opt = 1 thermal reference it captures at the first step, and
     # the restart that carries it); nothing under gpuwm/ingest, the
@@ -459,6 +740,36 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # exactly the default.  A tree prepared for coordinate-surface
     # diffusion carries diff_opt = 1 and is compared strictly.
     "run.diff_opt", "run.mix_full_fields",
+    # Fields that joined RunConfig after the identity header without a
+    # ruling (the guard in tests/test_prepared_cache.py named them).  Each
+    # is off at its default, which is the state every older header was
+    # prepared and run with, and the public document omits each at that
+    # default (gpuwm.experiment._public_config_value and
+    # checkpoint_identity.drop_default_surface_port_keys), so an older
+    # header and a live default document already agree; a non-default
+    # value against an older header re-prepares (the safe side).  Three
+    # are read by preparation itself -- madwrf_opt / madwrf_cldinit
+    # (ingest/wrfinput.py cloud initialization) and noahmp_wetland
+    # (static/wetland.py) -- and their defaults run neither path, so
+    # absence and default are the same prepared state.  The rest are read
+    # by the forecast only: the irrigation scheme and its schedule, the
+    # sea-ice albedo, thickness and snow-depth options, the SNICAR snow
+    # optics, MAD-WRF's relax and nudge times, the KF-eta trigger, MYNN's
+    # gravitational settling, the radiation call offset and the RK order
+    # and momentum advection form (core/dycore.py).
+    "run.sf_surf_irr_scheme", "run.irr_daily_amount", "run.irr_start_hour",
+    "run.irr_num_hours", "run.irr_start_julianday", "run.irr_end_julianday",
+    "run.irr_freq", "run.irr_ph",
+    "run.seaice_albedo_opt", "run.seaice_snowdepth_opt",
+    "run.seaice_thickness_opt", "run.seaice_thickness_default",
+    "run.seaice_snowdepth_min", "run.seaice_snowdepth_max",
+    "run.snicar_ice_ri_opt", "run.snicar_dust_optics_opt",
+    "run.snicar_solarspec_opt", "run.snicar_bandnumber_opt",
+    "run.snicar_solver_opt",
+    "run.madwrf_opt", "run.madwrf_cldinit", "run.madwrf_dt_relax",
+    "run.madwrf_dt_nudge",
+    "run.noahmp_wetland", "run.kfeta_trigger", "run.grav_settling",
+    "run.ra_call_offset", "run.rk_ord", "run.momentum_adv_opt",
 })
 
 #: RunConfig fields that joined after the identity header and for which
@@ -625,11 +936,21 @@ NON_TRAJECTORY_IDENTITY_FIELDS = frozenset({
     "tiles",
     "run.run_seconds",
     "run.output_interval_s",
+    "run.history_interval2_s", "run.history_interval_change_s",
     "run.restart_interval_s",
     "history_interval_s",
     # WRF's history_begin / history_end: when the forecast writes, like
     # the cadence beside them.
     "history_begin_s", "history_end_s",
+    # Which variables reach the history tape, per domain, and the
+    # quick-look stream's cadence and subset: output-only on the restart
+    # identity's own terms (gpuwm.core.model drops all three).  Binding
+    # them refused a prepared tree whose d03 asked for a quick-look stream
+    # ("these identity fields differ: full_history_interval_s,
+    # quicklook_output"), and a per-domain `output = {...}` subset on a
+    # bundle prepared without one (WOOF run-controls feasibility, defect 7),
+    # although preparation reads none of them.
+    "output", "full_history_interval_s", "quicklook_output",
 })
 
 #: Output-only diagnostic toggles, on the same footing as the cadences
@@ -716,6 +1037,43 @@ SFIRE_PREPARATION_INERT_RUN_FIELDS = frozenset({
 RETIRED_INACTIVE_IDENTITY_FIELDS = {"run.fire_moisture_namelist": ""}
 
 PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
+    # The boundary hydrometeor envelope (fix/door-10) is read when the
+    # forecast SERVES the ring (lateral_bc._held_resident_interval), never
+    # while the tables are prepared: one prepared boundary serves any value.
+    "run.lbc_hydrometeor_envelope_km",
+    # The RUC snow energy closure is read by forecast physics only (its
+    # start-pack consistency runs at the forecast's cold start).
+    "run.ruc_snow_closure",
+    "run.qv_relaxation_mass",
+    # Theta relaxed on inflow cells only: read when the forecast relaxes the
+    # zone (lateral_bc.outflow_free_bit), never while tables are prepared.
+    "run.relax_theta_inflow_only",
+    # The slab snow switch is read by forecast physics only; preparation
+    # writes the same initial snow fields under either value. It remains
+    # part of the slab checkpoint identity.
+    "run.ifsnow",
+    # Turbine forcing attaches only in forecast initialize_physics; real
+    # initialization and boundary preparation never read these controls.
+    # Runtime overrides retain the original config bytes and record changes.
+    "run.wind_farm_scheme", "run.wind_farm_table", "run.wind_farm_max_dx_m", "run.wind_farms", "run.windfarm_tke_factor", "run.windfarm_ij",
+    "run.windfarm_fitch_version",
+    # The per-run smoke-off sentence (gpuwm/smoke_execution.py): launch
+    # metadata for the receipts; chem_sets carries the physics it
+    # describes, so one prepared bundle serves either value.  It rides the
+    # HRRR route as a forecast-TOML field (hrrr_route_inputs): a run whose
+    # card could not hold the smoke envelope was refused at emission for it,
+    # and its native tree authority did not reload (a 4090 host and a rented box, 2026-10-21).
+    "run.smoke_off_reason",
+    # Eclipse attenuation is evaluated at forecast UTC; preparation never reads it.
+    "run.ra_sw_eclipse",
+    # Snow light-absorbing particles (clean-snicar-lap) are read by the
+    # Noah-MP radiation stage only; preparation never reads them.
+    "run.snicar_lap_opt", "run.snicar_lap_table", "run.snicar_lap_series",
+    # The zero-layer sea ice model (gpuwm/ocean/seaice) is seeded by the
+    # forecast's initialize_physics from the restored surface state; nothing
+    # under gpuwm/ingest names it, so one prepared bundle serves either value.
+    # It stays in the restart identity (checkpoint_identity.SEAICE_RUN_KEYS).
+    "run.seaice_prognostic",
     # Stability policy is read only when the forecast advances: epssm by
     # core/acoustic.py and forecast-door acoustic_adaptation.py, and the
     # sixth-order selectors by core/dycore.py. initialize_real constructs
@@ -723,7 +1081,15 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # diffusion step (ingest/real.py). One verified preparation therefore
     # serves these policies. They remain strict restart/trajectory identity.
     "run.epssm", "run.diff_6th_opt", "run.diff_6th_factor",
+    "run.rain_mix6_off",
     "run.diff_6th_slopeopt",
+    # The horizontal scalar transport marker (2582c065c9): whether an
+    # order-2 run keeps the historical phi-2 / transport-5 path or runs
+    # WRF's native order 2.  Only the forecast's advection reads it
+    # (core/advection.py, core/dycore.py); preparation builds the same
+    # initial state and boundaries under either, and h_sca_adv_order itself
+    # stays compared.  It remains in the restart and trajectory identity.
+    "run._legacy_h_sca",
     # Prescribed LAI and background albedo are selected at forecast
     # physics initialization from the cached monthly static fields;
     # preparation writes those fields under either selector.
@@ -750,12 +1116,31 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.bl_mynn_version",
     "run.bl_mynn_gsd41_unsquared_qtke",
     "run.bl_mynn_cloud_tendency_form",
+    # Correct-mode MY2 (3.0.16), the column water of the same solver.
+    "run.mynn_column_mass",
+    # The other step-time correct-mode keys (gpuwm/correct_mode.py): each is
+    # compiled into, or read by, one forecast scheme (MYNN's length kernels
+    # and v6.1 fixes, the BouLac and k-epsilon PBL, New Tiedtke, the WSM/WDM
+    # sedimentation, Noah-MP's snowmelt reset); nothing under gpuwm/ingest
+    # reads any of them, so one prepared bundle serves either value, and the
+    # HRRR route can take them from the forecast's TOML
+    # (hrrr_route_inputs.ROUTE_FORECAST_TOML_FIELDS).  Until 3.0.17 they were
+    # DEFAULT_TOLERANT_IDENTITY_FIELDS, which compared a set value.  They
+    # stay in the restart and trajectory identity.
+    "run.mynn_boulac_down_sign", "run.mynn_fixes_v61", "run.pbl_boulac_down_sign",
+    "run.ntiedtke_dry_mass_coupling",
+    "run.wsm3_conservative_surface", "run.wsm5_conservative_surface",
+    "run.wsm6_conservative_surface", "run.wsm7_conservative_surface",
+    "run.wdm6_conservative_surface", "run.noahmp_melt_reset_esat",
     # cycling decides only what the first MYNN call keeps from the loaded
     # start; preparation computes nothing from it.
     "run.cycling",
     # Only the MYNN surface-layer column solver reads its generation;
     # preparation computes no surface exchange from it.
     "run.mynn_sfclay_variant",
+    "run.sf_mynn_sfcflux_land",
+    "run.sf_mynn_sfcflux_water",
+    "run.shalwater_z0",
     # MYNN's split number-species mixing keys select which of the PBL
     # solver's rates are coupled; preparation computes no PBL.
     "run.bl_mynn_mixaerosols",
@@ -764,6 +1149,29 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # calls only; prepared fields and boundary tables do not read them.
     "run.tempo_ml_for_bl_nc",
     "run.tempo_surface_emission_before",
+    # The TEMPO generation and its hail switch: read by the column kernel
+    # selection alone (gpuwm/core/tempo_runtime.py).
+    "run.tempo_version",
+    "run.tempo_hailhyperaware",
+    "run.tempo_rain_snow_limiter",
+    # The column arithmetic of SA-TKE-EDMF and GFS SAS (gpuwm/core/
+    # satmedmf_fast.py, gpuwm/core/sas.py): read only by the forecast.
+    "run.satmedmf_precision",
+    "run.satmedmf_options",
+    "run.gfs_sas_precision",
+    # TEMPO's arithmetic (gpuwm/core/tempo_mixed.py): read only by the forecast.
+    "run.tempo_precision",
+    # The phase-one physics order (gpuwm/core/gfs_physics_order.py): read only by the forecast.
+    "run.physics_order",
+    # TEMPO's inner step (gpuwm/core/tempo_substep.py): read only by the forecast.
+    "run.tempo_inner_seconds",
+    "run.tempo_sedi_semi",
+    "run.tempo_decfl",
+    "run.tempo_profile",
+    # GFS v17 photochemistry (gpuwm/core/gfs_photochem.py, column route): read only by the forecast.
+    "run.oz_phys_2015",
+    "run.h2o_phys",
+    "run.gfs_photochem_precision",
     # The sixth-order filter form and its second factor are read only by
     # the forecast's fixed tendencies (core/dycore.py), and mp_zero_out
     # only after the forecast's microphysics call (core/microphysics.py);
@@ -786,6 +1194,34 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # Only LSMRUC and SFCTMP read the snow lineage (core/ruc_tier.py, the
     # fused prologue and sfctmp); preparation computes no snow from it.
     "run.ruc_snow",
+    # The WRF 4.7/4.8 upstream-fix generations and the urban canopy
+    # controls are read by the forecast's physics alone: the solar
+    # generation by the radiation/LSM COSZEN calls (core/solar.py), the YSU
+    # generation by the PBL kernel selection (gpuwm/ysu_generations.py), the
+    # Noah-MP snow-age generation by the Noah-MP radiation/glacier units,
+    # and the urban water/canopy generations, tree and vegetation controls
+    # and table directory by the SLUCM/BEP column (core/urban_*); nothing
+    # under gpuwm/ingest reads any of them, so one prepared bundle serves
+    # every value.  Checkpoints still bind them (io/restart.py).
+    "run.solar_generation",
+    "run.ysu_version",
+    "run.cu_gf_version",
+    "run.noahmp_snow_age",
+    "run.urban_water_balance",
+    # WRF-480 L09: the Shin-Hong generation and its three WRF 4.8.0
+    # logicals select the PBL kernel alone (core/shinhong_generations.py).
+    "run.shinhong_version",
+    "run.shinhong_nonlocal_flux",
+    "run.shinhong_scu_mixing",
+    "run.shinhong_ke_dissipation",
+    # The NTU/UDM source generations select kernel statements alone.
+    "run.ntu_version",
+    "run.udm_version",
+    "run.urban_ucm_generation",
+    "run.urban_treeoption",
+    "run.urban_ttscheme",
+    "run.urban_fvg",
+    "run.urban_table_dir",
     # The vertical advection ladder and the (declaration-only) horizontal
     # momentum order are read by the flux-divergence launchers alone; no
     # initial field or boundary table depends on them, so one prepared
@@ -839,6 +1275,10 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # radiation and surface calls (gpuwm.core.topo_radiation), from the
     # prepared terrain; no prepared array depends on them.
     "run.slope_rad", "run.topo_shading", "run.shadlen",
+    # The experimental physics options (docs/physics-options.md): read by the
+    # forecast's surface layer and PBL, after its radiation calls and at its
+    # reflectivity output; no prepared array depends on them.
+    "run.pbl3d_opt", "run.cloud_shadow_3d", "run.p3_wet_ice_refl",
     # THE CHEM OPERATOR'S SWITCHES (smoke / GOCART-lite / CAMS program,
     # gpuwm/config.py after adaptive_nest_lattice).  Each is read by the
     # forecast's chem step or chem transport and by nothing that builds a
@@ -853,6 +1293,10 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.dust_alpha", "run.dust_gamma", "run.dust_smtune", "run.dust_ustune",
     "run.mynn_chem_vertmx", "run.fire_emission_mode",
     "run.plume_fire_properties", "run.aerosol_mp_coupling",
+    # simple_dir_fdb: read by the radiation factory (transported smoke into
+    # the aer_opt = 3 shortwave), by nothing that builds a prepared array.
+    "run.simple_dir_fdb", "run.enh_vermix", "run.flam_part",
+    "run.aer_drydep_opt",
     # THE SASE CLOSURE'S SELECTORS, out of the tolerant table above for
     # the same reason as the adaptive targets: they have to be forgiven at
     # any value.  No WRF namelist spells them, so an HRRR hierarchy
@@ -875,7 +1319,7 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # a Grell-Freitas root that runs clos_choice = 1, so binding them
     # refused a prepared domain for a key preparation never read.  They
     # stay in the experiment fingerprint and the restart identity.
-    "run.clos_choice", "run.ishallow",
+    "run.clos_choice", "run.ishallow", "run.cugd_avedx",
     # NOAH MOSAIC AND WHERE ITS URBAN CANOPY RUNS, on the same argument.
     # Preparation writes LANDUSEF whatever these say; the forecast's
     # initialization doors build the tiles from it after the cache is read
@@ -886,7 +1330,9 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # town rule alike; they stay in the experiment fingerprint and the
     # restart identity when on.
     "run.sf_surface_mosaic", "run.mosaic_cat", "run.mosaic_urban_canopy",
-    # THE TERRAIN-CLOCK MODE (lane/286-fixed-step-grid), on the adaptive
+    # UA changes forecast physics only; both arms use the same input.
+    "run.ua_phys",
+    # THE TERRAIN-CLOCK MODE (development branch), on the adaptive
     # controller's argument.  Preparation never reads it: the terrain
     # clock and the substep rule run at the forecast door, after the cache
     # is read, and bind their derivation through the terrain_clock
@@ -907,7 +1353,45 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # the prepared initial state and boundary tables are the same under
     # every value.  They stay in the experiment fingerprint and the
     # restart identity when moved.
-    "run.swint_opt", "run.aer_opt",
+    "run.swint_opt", "run.aer_opt", "run.couple_farms", "run.cu_rad_feedback", "run.rrtmg_aer3_source",
+    # The aer_opt = 2 user-aerosol controls (gpuwm/config.py
+    # AER_OPT2_RUN_KEYS), on the same argument: only the legacy RRTMG
+    # shortwave's aerosol optics read them, on each radiation call, and
+    # nothing under gpuwm/ingest names any of them, so the prepared initial
+    # state and boundary tables are the same under every value.  They stay
+    # in the experiment fingerprint and the restart identity.
+    "run.aer_type", "run.aer_aod550_opt", "run.aer_angexp_opt",
+    "run.aer_ssa_opt", "run.aer_asy_opt", "run.aer_aod550_val",
+    "run.aer_angexp_val", "run.aer_ssa_val", "run.aer_asy_val",
+    "run.aer_auxinput15", "run.aer_auxinput15_interval",
+    # WRF's lightning diagnostic package (lightning_option and its controls,
+    # cd75865eb6e): off by default, read only by the forecast's diagnostic
+    # driver on its own cadence, and nothing under gpuwm/ingest names any of
+    # them, so the prepared initial state and boundary tables are the same
+    # under every value.  They stay in the experiment fingerprint.
+    "run.lightning_option", "run.lightning_dt", "run.lightning_start_seconds",
+    "run.flashrate_factor", "run.iccg_method", "run.iccg_prescribed_num",
+    "run.iccg_prescribed_den", "run.cellcount_method", "run.cldtop_adjustment",
+    "run.do_radar_ref",
+    # WRF v4.8.0 dynamic lightning (dyn_lightning_option): its three scalars
+    # start at zero and carry no boundary data, so preparation writes the
+    # same state under every value.
+    "run.dyn_lightning_option", "run.coul_pos", "run.coul_neg", "run.coul_neu",
+    "run.j_pos", "run.j_neg", "run.j_neu",
+    # WRF's one-dimensional ocean mixed layer (sf_ocean_physics and its
+    # namelist values, 27c2bab6456): off by default and read only by the
+    # forecast's surface step from the live state; nothing under
+    # gpuwm/ingest names it, so preparation writes the same state under
+    # every value.  It stays in the experiment fingerprint and the restart
+    # identity.
+    # Wave/PWP attachment and analysis load occur only after atmosphere restore.
+    # Ingest never reads these fields. Keep original config hashes bound, while
+    # recording runtime changes through the existing validated override API.
+    "run.ocean_config", "run.ocean_analysis", "run.ocean_analysis_source",
+    "run.ocean_levels", "run.ocean_mld_climatology", "run.omdt",
+    "run.ocean_z", "run.ocean_t", "run.ocean_s",
+    "run.sf_ocean_physics", "run.oml_hml0", "run.oml_gamma",
+    "run.oml_relaxation_time",
     # Sun-angle albedo reads live solar geometry on radiation steps; it
     # changes no prepared state or boundary table.
     "run.alb_sol", "run.rrtmg_cloud_optics_form",
@@ -930,6 +1414,16 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # array depends on.  It stays in the experiment fingerprint and the
     # restart identity.
     "run.moist_cq",
+    # Placement rain history begins at forecast initialization. Neither
+    # prepared prognostics nor parent boundary tables depend on its policy.
+    # Forecast/restart identity still binds the policy and its archive.
+    "run.nest_accumulation_archive",
+    # TC closures consume live forecast fields only. Initial conditions and
+    # lateral forcing are identical across arms; restart identities retain
+    # these selectors because their subsequent trajectories differ.
+    "run.tc_flux_curve", "run.tc_spray", "run.tc_wave_roughness",
+    "run.tc_wave_source", "run.tc_fetch_m", "run.tc_horizontal_length_m",
+    "run.tc_spray_partition",
 })
 
 
@@ -994,6 +1488,23 @@ def effective_prepared_domain_config(document):
         run["radt"] = run["radt_minutes"]
     if run.get("cu_physics") == 0:
         run["cudt_minutes"] = 0.0
+    # The WIF selector pair is dead state outside the aerosol-aware
+    # Thompson family, exactly as ``cudt_minutes`` is with no cumulus
+    # scheme: preparation fills nwfa/nifa from the WIF climatology only
+    # for that family (gpuwm/ingest/real.py) and specifies aerosol
+    # boundaries only for it (gpuwm/boundary_fields.py), and the WRF
+    # importer drops both keys as inert for every other scheme.  Named
+    # breakage: a TEMPO TOML stating (aer_init_opt, wif_input_opt) =
+    # (1, 1) -- the HRRR recipe with mp_physics = "tempo" -- was refused
+    # by the HRRR route's round trip ("config 1 vs namelist 0") although
+    # both describe the same TEMPO forecast.
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+    mp_physics = run.get("mp_physics")
+    if (isinstance(mp_physics, int) and not isinstance(mp_physics, bool)
+            and mp_physics not in THOMPSON_AEROSOL_FAMILY):
+        for key in ("aer_init_opt", "wif_input_opt"):
+            if key in run:
+                run[key] = 0
     # The historical radiation aggregate is a SPELLING, not a different
     # selection: gpuwm/config.py documents ``ra_lw_physics = ra_sw_physics
     # = -1`` as preserving "the historical gpuwm ra_physics aggregate
@@ -1118,6 +1629,19 @@ def compare_prepared_domain_config(cached, live, *, not_in_use=None
                 continue
             if key not in live_node:
                 if path in RETIRED_INACTIVE_IDENTITY_FIELDS and cached_node[key] == RETIRED_INACTIVE_IDENTITY_FIELDS[path]:
+                    continue
+                # The mirror of the absent-in-cache rule above: a tolerable
+                # field the CACHE states at its not-in-use value and the
+                # live document omits (an identity that drops a default)
+                # describes the same prepared state.  A nested HRRR-recipe
+                # tree prepared from the namelists states the 2.9.4 sea-ice
+                # parameters at their defaults while the config's identity
+                # omits them, and the tree forecast refused its own fresh
+                # preparation (box D, 2026-10-21 21:16Z).
+                if (path in DEFAULT_TOLERANT_IDENTITY_FIELDS
+                        and path in not_in_use
+                        and cached_node[key] == not_in_use[path]):
+                    tolerated.append(path)
                     continue
                 differing.append(path)
                 continue
@@ -1478,6 +2002,54 @@ def read_manifest_array(directory, key: str, spec) -> np.ndarray:
     return array
 
 
+def verify_manifest_arrays(read, keys, specs) -> None:
+    """Read and hash-check every array in ``keys``, across the host's cores.
+
+    Each array is checked exactly as :func:`read_manifest_array` checks it,
+    on a thread pool whose bytes in flight are bounded, and the failure
+    raised is the one the sorted serial walk would raise first.  Breakage
+    this prevents: the end-of-run verify read and hashed a full HRRR cache
+    one array at a time on one thread while the forecast's cards waited
+    (test host, 8 x RTX 5090, 2026-10-21: finalize 6.7 min on one core).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    keys = sorted(keys)
+    if len(keys) <= 1:
+        for key in keys:
+            read(key)
+        return
+    workers = max(1, min(len(keys), (os.cpu_count() or 1), 32))
+    budget = max(1 << 30, int(os.environ.get(
+        "GPUWM_VERIFY_INFLIGHT_BYTES", 8 << 30)))
+    errors: dict[str, BaseException] = {}
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="cache-verify") as pool:
+        pending = []
+        inflight = 0
+
+        def settle(item):
+            key, future, size = item
+            try:
+                future.result()
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                errors[key] = error
+            return size
+
+        for key in keys:
+            size = int(specs[key].get("nbytes", 0) or 0)
+            while pending and inflight + size > budget:
+                inflight -= settle(pending.pop(0))
+            pending.append((key, pool.submit(
+                lambda key=key: (read(key), None)[1]), size))
+            inflight += size
+        for item in pending:
+            settle(item)
+    for key in keys:
+        if key in errors:
+            raise errors[key]
+
+
 class PreparedCacheReader:
     """Validated cache manifest with checked, one-array-at-a-time reads."""
 
@@ -1606,8 +2178,7 @@ class PreparedCacheReader:
         return read_manifest_array(self.path, key, spec)
 
     def verify_all(self) -> dict[str, object]:
-        for key in sorted(self.arrays):
-            self.read_array(key)
+        verify_manifest_arrays(self.read_array, self.arrays, self.arrays)
         return {
             "schema": PREPARED_CACHE_SCHEMA,
             "status": "PASS",
@@ -1689,8 +2260,7 @@ class PreparedHeadReader:
         return read_manifest_array(self.path, key, spec)
 
     def verify_all(self) -> dict[str, object]:
-        for key in sorted(self.arrays):
-            self.read_array(key)
+        verify_manifest_arrays(self.read_array, self.arrays, self.arrays)
         return {
             "schema": PREPARED_CACHE_SCHEMA,
             "status": "HEAD_PASS",
@@ -2096,6 +2666,14 @@ class PreparedCacheStream:
         if vertical_velocity_initialization.get("policy") == "carried-from-source":
             cache_metadata["vertical_velocity_initialization"] = (
                 vertical_velocity_initialization)
+        # The start's column assembly, by the same emptiness contract: the
+        # row is written only when a model-level source kept its levels near
+        # the surface, so an isobaric or exact-mode cache canonicalizes to the
+        # bytes it did before.
+        column_assembly = _json_copy(
+            getattr(initial_result, "vertical_column_assembly", {}) or {})
+        if column_assembly.get("zap_close_levels_pa", 500.0) != 500.0:
+            cache_metadata["vertical_column_assembly"] = column_assembly
         # The water surface's receipt, and the skin temperatures taken from
         # the other surface because the source held none of the target's
         # own, ride the bundle only when there is something to say, by the
@@ -2937,6 +3515,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
                            allow_nested_without_lbc: bool = False,
                            reader=None, boundary_source=None,
                            array_module=None,
+                           adopt_dynamics_carrier: bool = True,
                            scratch_arena=None, dycore_state_workspace=None,
                            ) -> RestoredPreparedCache:
     """Validate and restore an integration-ready GPU state.
@@ -2956,6 +3535,10 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
     whatever the machine has, and a CUDA import there refused every
     HRRR domain tree on a CPU-only install although nothing in it needs
     a card.  A NumPy state is never a valid forecast input.
+
+    ``adopt_dynamics_carrier=False`` is for preparation receipts that must
+    preserve the published array words. Forecast restoration keeps the
+    default conversion to the strict dynamics theta carrier.
 
     Optional scratch and dycore workspaces are the original tree builder's
     owners. Passing them keeps restored member roots on that same ledger;
@@ -2984,7 +3567,8 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
         attach_lateral_boundaries, record_built_end_frame,
     )
     from gpuwm.state_serialization_contract import (
-        lateral_boundary_prefix_identity, serialized_state_attrs,
+        lateral_boundary_prefix_identity, legacy_derived_map_setup_fingerprint,
+        serialized_state_attrs,
         setup_core_fingerprint, setup_fingerprint,
     )
 
@@ -3040,7 +3624,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
     state.set_map_coriolis(
         static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
         static["F"], static["E"], sina=static["SINALPHA"],
-        cosa=static["COSALPHA"])
+        cosa=static["COSALPHA"], msfv_inv=static.get("MF_VX_INV"))
     expected_state_names = [
         name for name in serialized_state_attrs(state)
         if getattr(state, name, None) is not None]
@@ -3054,6 +3638,19 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
                 f"prepared cache state/{name} shape or dtype differs from "
                 "the active config")
         target[...] = xp.asarray(host)
+    # Strict mode reads theta as WRF's t = theta - 300; a no-op otherwise.
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+    if adopt_dynamics_carrier:
+        adopt_wrf_theta_carrier(state)
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact:
+            # A strict store captures this immutable reference while each
+            # cold slab is restored. Capture the resident peer at the same
+            # boundary, before initial feedback or the first FORCE moves
+            # theta. Lazy capture in coordinate diffusion observes a later
+            # field and makes storage selection change the trajectory.
+            from gpuwm.core.streaming import prime_coordinate_reference
+            prime_coordinate_reference(state, cfg)
 
     lbc_meta = metadata["lbc"]
     streamed = boundary_source is not None
@@ -3096,6 +3693,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
             tuple(intervals), int(lbc_meta["spec_bdy_width"]),
             int(lbc_meta["spec_zone"]), int(lbc_meta["relax_zone"]))
         attach_lateral_boundaries(state, boundaries)
+    setup_compatibility = None
     if streamed:
         # The whole setup fingerprint needs every interval; at the head it
         # is checked on its immutable core, and the full fingerprint is
@@ -3125,8 +3723,16 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
     else:
         observed_setup = setup_fingerprint(state)
         if observed_setup != metadata["setup_fingerprint"]:
-            raise PreparedCacheMismatchError(
-                "prepared cache reconstructed a different setup fingerprint")
+            # A pre-inverse preparation carries no independent MF_VX_INV.
+            # Bind every old setup/forcing word and prove the new array is
+            # exactly derived before accepting the older digest layout.
+            if ("MF_VX_INV" not in static
+                    and legacy_derived_map_setup_fingerprint(state)
+                    == metadata["setup_fingerprint"]):
+                setup_compatibility = "derived-map-inverse-v1"
+            else:
+                raise PreparedCacheMismatchError(
+                    "prepared cache reconstructed a different setup fingerprint")
 
     met_fields = {
         name: reader.read_array(f"met/{name}")
@@ -3150,6 +3756,8 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
         "payload_bytes": reader.payload_bytes,
         "setup_fingerprint": observed_setup,
     }
+    if setup_compatibility is not None:
+        receipt["setup_fingerprint_compatibility"] = setup_compatibility
     return RestoredPreparedCache(
         initial_result=result,
         met=SimpleNamespace(fields=MappingProxyType(met_fields)),

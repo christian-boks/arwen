@@ -47,25 +47,46 @@ from gpuwm.source_frame import (
 
 
 EXPECTED_SOURCE_IDS = (
+    "aorc",
+    "era5-land",
+    "ngen-csv",
+    "nwm-retrospective-forcing",
     "hrrr",
     "hrrr-prs",
     "gem-gdps",
+    "gem-hrdps",
+    "gem-rdps",
     "icon-global",
     "icon-eu",
     "icon-d2",
     "hrrr-ak",
     "gfs",
+    "gfs-pressure",
+    "hafs-a",
+    "hafs-b",
     "gdas",
+    "gefs-v11-flat",
+    "gefs-reforecast",
+    "gefs-reforecast-weekly",
+    "gefs-reforecast-land",
+    "ncep-r1-seaice",
+    "gefs-v11",
     "gefs",
     "aigfs",
     "aigefs",
     "hgefs",
     "ecmwf-open-data",
+    "ecmwf-open-data-0p1",
     "ecmwf-ens",
     "aifs",
+    "earth2",
     "rap-native",
     "hrrr-native",
+    "nam218",
+    "narr",
     "rap",
+    "rap13",
+    "rap-native-na",
     "nam",
     "hiresw",
     "href",
@@ -75,6 +96,9 @@ EXPECTED_SOURCE_IDS = (
     "nbm",
     "rrfs",
     "rrfs-ens",
+    "rrfs-ens-ak",
+    "rrfs-ens-hi",
+    "rrfs-ens-pr",
     "rrfs-a",
     "rrfs-public",
     "refs",
@@ -84,9 +108,11 @@ EXPECTED_SOURCE_IDS = (
     "era5-l137",
     "20crv3",
     "20crv3-cf",
+    "hex-global",
     "mapped",
 )
 ROOT = Path(__file__).parents[1]
+EARTH2_MODELS = json.loads((ROOT / "gpuwm/authorities/earth2-models.v1.json").read_text())["models"]
 
 
 def test_source_cli_import_is_cpu_only():
@@ -120,35 +146,64 @@ def test_forecast_start_hour_is_absent_globally_and_defaults_only_in_hrrr():
     assert parsed.history_interval_seconds is None
 
 
-def test_registry_covers_bound_inventory_and_external_source_routes():
+def test_registry_covers_bound_inventory_and_external_source_routes_including_earth2():
     adapters = source_adapters()
-    assert tuple(adapter.source_id for adapter in adapters) == EXPECTED_SOURCE_IDS
-    assert len({adapter.source_id for adapter in adapters}) == len(EXPECTED_SOURCE_IDS)
-    assert [adapter.source_id for adapter in adapters if adapter.runnable] == [
+    from gpuwm.source_adapters import _model_table_rows
+    model_adapters = _model_table_rows(adapters)
+    base_adapters = tuple(adapter for adapter in adapters if adapter.model_key is None)
+    assert tuple(adapter.source_id for adapter in base_adapters) == EXPECTED_SOURCE_IDS
+    assert tuple(adapter.source_id for adapter in model_adapters) == tuple(
+        "earth2-" + key for key in EARTH2_MODELS)
+    assert len({adapter.source_id for adapter in adapters}) == len(adapters)
+    assert [adapter.source_id for adapter in base_adapters if adapter.runnable] == [
         "hrrr",
         "hrrr-prs",
         "gem-gdps",
+    "gem-hrdps",
+    "gem-rdps",
         "icon-global",
         "icon-eu",
         "icon-d2",
+        "hrrr-ak",
         "gfs",
+        "gfs-pressure",
+        "hafs-a",
+        "hafs-b",
         "gdas",
+        "gefs-v11-flat",
+        "gefs-reforecast",
+        "gefs-reforecast-weekly",
+        "gefs-v11",
         "gefs",
         "aigfs",
         "aigefs",
         "ecmwf-open-data",
+        "ecmwf-open-data-0p1",
         "ecmwf-ens",
         "aifs",
+        "earth2",
         "rap-native",
         "hrrr-native",
+        "nam218",
         "rap",
+        "rap13",
+        "rap-native-na",
+        "nam",
         "rrfs",
+        "rrfs-ens",
+        "rrfs-ens-ak",
+        "rrfs-ens-hi",
+        "rrfs-ens-pr",
+        "rrfs-public",
         "era5",
         "era5-l137",
         "20crv3",
         "20crv3-cf",
+        "hex-global",
         "mapped",
     ]
+    assert [adapter.source_id for adapter in model_adapters if adapter.runnable] == [
+        "earth2-" + key for key, row in EARTH2_MODELS.items() if row.get("profile")]
     # The arbitrary-acceptance seam, asserted as a property rather than as
     # a list: a source whose mapping ships is decoded through the generic
     # mapped runner, so it costs table rows and JSON, never a runner.
@@ -165,6 +220,12 @@ def test_registry_covers_bound_inventory_and_external_source_routes():
         if state == "pending_cross_source":
             assert adapter.runnable is False
             assert adapter.composition_requirement
+        elif adapter.source_id == "narr":
+            # The second narrowing (3.0.10): a profile that decodes but whose
+            # start is refused by name (NARR's fixed-file terrain), and its
+            # row says why.
+            assert adapter.runnable is False
+            assert "NARR starts are refused" in adapter.composition_requirement
         else:
             assert adapter.runnable is True
     hrrr = get_source_adapter("HRRR")
@@ -208,7 +269,7 @@ def test_manifest_binds_inventory_and_does_not_confuse_decode_with_readiness():
     assert manifest["runtime_forbidden"] == ["WPS", "real.exe"]
     assert manifest["rusty_weather_inventory"]["model_id_count"] == 23
     assert len(manifest["rusty_weather_inventory"]["head"]) == 40
-    assert manifest["source_count"] == len(EXPECTED_SOURCE_IDS)
+    assert manifest["source_count"] == len(source_adapters())
     assert manifest["runnable_source_count"] == sum(row.runnable for row in source_adapters())
     assert set(manifest["packaged_source_authorities"]) == set(
         packaged_profile_ids())
@@ -456,7 +517,7 @@ def test_interval_time_semantics_are_explicit():
 def test_cli_lists_machine_readable_inventory(capsys):
     assert main(["--list-sources"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["source_count"] == len(EXPECTED_SOURCE_IDS)
+    assert payload["source_count"] == len(source_adapters())
     assert (
         payload["canonical_source_frame"]["schema"] == "gpuwm-canonical-source-frame-v1"
     )
@@ -526,36 +587,58 @@ def test_cli_exposes_fail_closed_public_support_matrix(capsys):
 
 
 def test_cli_refuses_unimplemented_source_before_touching_files(capsys):
-    assert main(["--source", "nam"]) == EXIT_CONFIG
+    # `nam` was this example until 3.0.10 made it a runnable source; NARR
+    # is refused by name there (its terrain and surface pressure disagree).
+    assert main(["--source", "narr"]) == EXIT_CONFIG
     error = capsys.readouterr().err
-    assert "REFUSED source=nam" in error
+    assert "REFUSED source=narr" in error
+    assert "NARR starts are refused" in error
     # The refusal and the adapter's own reason print by default; the
     # certification-gate paragraph is the mechanism half.
     assert "stock-wrf evidence is a separate certification gate" not in error
     assert "--explain" in error
 
-    assert main(["--source", "nam", "--explain"]) == EXIT_CONFIG
+    assert main(["--source", "narr", "--explain"]) == EXIT_CONFIG
     explained = capsys.readouterr().err
-    assert "REFUSED source=nam" in explained
+    assert "REFUSED source=narr" in explained
     assert "stock-wrf evidence is a separate certification gate" in explained
 
 
-def test_a_refusal_with_nothing_to_add_does_not_echo_its_own_status(capsys):
+def test_a_refusal_with_nothing_to_add_does_not_echo_its_own_status(capsys, monkeypatch):
     """`status=adapter_mapping_required: adapter_mapping_required`.
 
     The reason fell back to the status value, which is already printed
     two tokens earlier, so an adapter carrying neither a composition
     requirement nor notes said the same thing twice -- and a doubled
-    token reads as a truncated message, which sent a node-8 pilot
+    token reads as a truncated message, which sent a test host 8 pilot
     looking for the rest of a sentence that was never there.  Fixed
     source-agnostically: bare rows (and every adapter added later
     with nothing yet to say) were still echoing.  `rap` and then
     `gdas` left this test when they became runnable packaged
-    profiles; `nam` and `rrfs-public` are the remaining bare
-    MAPPING_REQUIRED rows.
+    profiles; `nam` and `rrfs-public` were the last bare
+    MAPPING_REQUIRED rows until 3.0.10 made them sources, so the bare row
+    is now a registered row with its reasons taken off (the refusal path
+    is the same one every adapter takes).
     """
 
-    for source in ("nam", "rrfs-public"):
+    # The once-per-process provenance banner precedes the refusal in
+    # whichever test of this worker first runs a front door; this test is
+    # about the refusal line, so the banner is off here.
+    from dataclasses import replace
+    from gpuwm import source_adapters as registry
+    from gpuwm.provenance_gate import BANNER_ENV
+    monkeypatch.setenv(BANNER_ENV, "0")
+    bare = replace(get_source_adapter("narr"), composition_requirement=None,
+                   notes="")
+    real_get = registry.get_source_adapter
+    monkeypatch.setattr(
+        registry, "get_source_adapter",
+        lambda name, *a, **k: bare if name == "narr" else real_get(name, *a, **k))
+    import gpuwm.source_cli as source_cli
+    monkeypatch.setattr(
+        source_cli, "get_source_adapter",
+        lambda name, *a, **k: bare if name == "narr" else real_get(name, *a, **k))
+    for source in ("narr",):
         assert main(["--source", source]) == EXIT_CONFIG
         error = capsys.readouterr().err
         first = error.splitlines()[0]
@@ -571,12 +654,13 @@ def test_a_refusal_with_nothing_to_add_does_not_echo_its_own_status(capsys):
 
     # An adapter that has something to say still says it, on the same
     # line and in the same shape.
-    assert main(["--source", "hrrr-ak"]) == EXIT_CONFIG
+    # (hrrr-ak was the example until 3.0.10 gave it a packaged profile.)
+    assert main(["--source", "rrfs-a"]) == EXIT_CONFIG
     error = capsys.readouterr().err
     assert error.splitlines()[0].startswith(
-        "REFUSED source=hrrr-ak status="
-        f"{get_source_adapter('hrrr-ak').status.value}: ")
-    assert "Alaska grid/projection and field contract" in error
+        "REFUSED source=rrfs-a status="
+        f"{get_source_adapter('rrfs-a').status.value}: ")
+    assert "WRF state/soil mapping remains gated" in error
 
 
 def test_cli_reports_the_runnable_20crv3_netcdf_route(capsys):
@@ -703,9 +787,8 @@ def test_non_hrrr_sources_reject_explicit_zero_hrrr_only_flag(
         in capsys.readouterr().err
 
 
-def test_cli_20crv3_authors_create_only_member_manifest(
-    tmp_path: Path, capsys
-):
+def _twentycr_source(tmp_path):
+    """One two-time member inventory for the authoring door checks."""
     source = tmp_path / "member072"
     source.mkdir()
     for stamp in ("1932032100", "1932032103"):
@@ -714,6 +797,13 @@ def test_cli_20crv3_authors_create_only_member_manifest(
                 f"fixture:{stamp}:{role}".encode()
             )
     manifest = tmp_path / "member072.manifest.json"
+    return source, manifest
+
+
+def test_cli_20crv3_authors_create_only_member_manifest(
+    tmp_path: Path, capsys
+):
+    source, manifest = _twentycr_source(tmp_path)
 
     result = main([
         "--source",
@@ -746,14 +836,7 @@ def test_cli_20crv3_authoring_says_what_to_do_with_the_manifest(
     written still had to locate it and compute its SHA-256 by hand.
     """
 
-    source = tmp_path / "member072"
-    source.mkdir()
-    for stamp in ("1932032100", "1932032103"):
-        for role in ("pl", "sfc"):
-            (source / f"mem072_{stamp}_{role}.grb2").write_bytes(
-                f"fixture:{stamp}:{role}".encode()
-            )
-    manifest = tmp_path / "member072.manifest.json"
+    source, manifest = _twentycr_source(tmp_path)
 
     assert main([
         "--source", "20crv3",
@@ -822,14 +905,7 @@ def test_the_20crv3_handoff_runs_at_the_door_with_exactly_the_flags_it_names(
     from gpuwm.mapped_engine_bridge import ENGINE_ENV
 
     monkeypatch.delenv(ENGINE_ENV, raising=False)
-    source = tmp_path / "member072"
-    source.mkdir()
-    for stamp in ("1932032100", "1932032103"):
-        for role in ("pl", "sfc"):
-            (source / f"mem072_{stamp}_{role}.grb2").write_bytes(
-                f"fixture:{stamp}:{role}".encode()
-            )
-    manifest = tmp_path / "member072.manifest.json"
+    source, manifest = _twentycr_source(tmp_path)
     assert main([
         "--source", "20crv3",
         "--source-root", str(source),
@@ -1459,34 +1535,46 @@ def test_cli_validates_preprocess_options_before_authoring(
     assert "cpu-preprocess-bridge requires" in capsys.readouterr().err
 
 
+def _hrrr_args(*, cycle="2026-07-18_00:00:00",
+               static_cache="/case/static.npz", static_receipt="/case/static.json"):
+    """Fresh arguments for the cached-static HRRR preparation door."""
+    return [
+        "--source", "hrrr", "--source-root", "/source",
+        "--source-sha256s", "/source/SHA256SUMS",
+        "--source-sha256s-sha256", "abc123",
+        "--static-cache", static_cache, "--static-receipt", static_receipt,
+        "--namelist-input", "/case/namelist.input", "--valid-time", cycle,
+        "--output-root", "/output",
+    ]
+
+
+def _gfs_inputs():
+    """The common GFS series and decoder fixture."""
+    return [
+        "--gfs-series", "/source/gfs-series.tsv", "--cycle", "2026-07-20_00:00:00",
+        "--bridge", "/bin/gfs_grib2_bridge",
+    ]
+
+
+def _regular_args(*, experiment="/case/experiment.toml"):
+    """Fresh static and authority arguments shared by regular-grid source doors."""
+    return [
+        "--wps-namelist", "/case/namelist.wps",
+        "--static-input", "/case/static.npz", "--static-receipt", "/case/static-receipt.json",
+        "--experiment-config", experiment,
+        "--source-sha256s", "/source/input-manifest.json",
+        "--source-sha256s-sha256", "abc123", "--output-root", "/output",
+    ]
+
+
 def test_cli_hrrr_dry_run_routes_to_certified_internal_adapter(capsys):
     result = main(
         [
-            "--source",
-            "hrrr",
-            "--source-root",
-            "/source",
-            "--source-sha256s",
-            "/source/SHA256SUMS",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--static-cache",
-            "/static/cache.npz",
-            "--static-receipt",
-            "/static/receipt.json",
-            "--namelist-input",
-            "/case/namelist.input",
-            "--valid-time",
-            "2026-07-18_00:00:00",
-            "--output-root",
-            "/output",
-            "--pipeline-workers",
-            "8",
-            "--history-interval-seconds",
-            "3600",
-            "--prepare-workers",
-            "4",
-            "--dry-run",
+            *_hrrr_args(static_cache='/static/cache.npz', static_receipt='/static/receipt.json'),
+            '--pipeline-workers', '8',
+            '--history-interval-seconds', '3600',
+            '--prepare-workers', '4',
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -1514,17 +1602,9 @@ def test_cli_hrrr_relays_cpu_workers_under_the_preparers_auto_default(capsys):
     """
 
     result = main([
-        "--source", "hrrr",
-        "--source-root", "/source",
-        "--source-sha256s", "/source/SHA256SUMS",
-        "--source-sha256s-sha256", "abc123",
-        "--static-cache", "/static/cache.npz",
-        "--static-receipt", "/static/receipt.json",
-        "--namelist-input", "/case/namelist.input",
-        "--valid-time", "2026-07-18_00:00:00",
-        "--output-root", "/output",
-        "--preprocess-workers", "4",
-        "--dry-run",
+        *_hrrr_args(static_cache='/static/cache.npz', static_receipt='/static/receipt.json'),
+        '--preprocess-workers', '4',
+        '--dry-run',
     ])
     assert result == 0, capsys.readouterr().err
     command = capsys.readouterr().out
@@ -1536,27 +1616,9 @@ def test_cli_hrrr_relays_cpu_workers_under_the_preparers_auto_default(capsys):
 def test_cli_hrrr_rejects_invalid_history_interval(cadence, capsys):
     result = main(
         [
-            "--source",
-            "hrrr",
-            "--source-root",
-            "/source",
-            "--source-sha256s",
-            "/source/SHA256SUMS",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--static-cache",
-            "/static/cache.npz",
-            "--static-receipt",
-            "/static/receipt.json",
-            "--namelist-input",
-            "/case/namelist.input",
-            "--valid-time",
-            "2026-07-18_00:00:00",
-            "--output-root",
-            "/output",
-            "--history-interval-seconds",
-            cadence,
-            "--dry-run",
+            *_hrrr_args(static_cache='/static/cache.npz', static_receipt='/static/receipt.json'),
+            '--history-interval-seconds', cadence,
+            '--dry-run',
         ]
     )
     assert result == EXIT_USAGE
@@ -1573,20 +1635,12 @@ def test_cli_hrrr_rejects_invalid_history_interval(cadence, capsys):
 def test_cli_hrrr_routes_absolute_source_windows_and_thompson_profile(
         cycle, start, end, capsys):
     result = main([
-        "--source", "hrrr",
-        "--source-root", "/source",
-        "--source-sha256s", "/source/SHA256SUMS",
-        "--source-sha256s-sha256", "abc123",
-        "--static-cache", "/static/cache.npz",
-        "--static-receipt", "/static/receipt.json",
-        "--namelist-input", "/case/namelist.input",
-        "--valid-time", cycle,
-        "--output-root", "/output",
-        "--run-seconds", str(6 * 3600),
-        "--forecast-start-hour", start,
-        "--forecast-end-hour", end,
-        "--physics-profile", "thompson-mp8-ysu-mm5-noah-dudhia-daytime-v1",
-        "--dry-run",
+        *_hrrr_args(static_cache='/static/cache.npz', static_receipt='/static/receipt.json', cycle=cycle),
+        '--run-seconds', str(6 * 3600),
+        '--forecast-start-hour', start,
+        '--forecast-end-hour', end,
+        '--physics-profile', 'thompson-mp8-ysu-mm5-noah-dudhia-daytime-v1',
+        '--dry-run',
     ])
     assert result == 0
     command = capsys.readouterr().out
@@ -1598,19 +1652,11 @@ def test_cli_hrrr_routes_absolute_source_windows_and_thompson_profile(
 
 def test_cli_hrrr_rejects_source_window_beyond_standard_cycle(capsys):
     result = main([
-        "--source", "hrrr",
-        "--source-root", "/source",
-        "--source-sha256s", "/source/SHA256SUMS",
-        "--source-sha256s-sha256", "abc123",
-        "--static-cache", "/static/cache.npz",
-        "--static-receipt", "/static/receipt.json",
-        "--namelist-input", "/case/namelist.input",
-        "--valid-time", "2026-07-18_05:00:00",
-        "--output-root", "/output",
-        "--run-seconds", "3600",
-        "--forecast-start-hour", "18",
-        "--forecast-end-hour", "19",
-        "--dry-run",
+        *_hrrr_args(static_cache='/static/cache.npz', static_receipt='/static/receipt.json', cycle='2026-07-18_05:00:00'),
+        '--run-seconds', '3600',
+        '--forecast-start-hour', '18',
+        '--forecast-end-hour', '19',
+        '--dry-run',
     ])
     assert result == EXIT_USAGE
     assert "horizon f18" in capsys.readouterr().err
@@ -1822,25 +1868,8 @@ def test_cli_hrrr_refuses_mixed_static_modes(capsys):
 def test_cli_hrrr_refuses_non_hourly_cycle(capsys):
     result = main(
         [
-            "--source",
-            "hrrr",
-            "--source-root",
-            "/source",
-            "--source-sha256s",
-            "/source/SHA256SUMS",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--static-cache",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static.json",
-            "--namelist-input",
-            "/case/namelist.input",
-            "--valid-time",
-            "2026-07-18_00:30:00",
-            "--output-root",
-            "/output",
-            "--dry-run",
+            *_hrrr_args(cycle='2026-07-18_00:30:00'),
+            '--dry-run',
         ]
     )
     assert result == EXIT_USAGE
@@ -1850,27 +1879,9 @@ def test_cli_hrrr_refuses_non_hourly_cycle(capsys):
 def test_cli_hrrr_rejects_worker_count_above_decoder_limit(capsys):
     result = main(
         [
-            "--source",
-            "hrrr",
-            "--source-root",
-            "/source",
-            "--source-sha256s",
-            "/source/SHA256SUMS",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--static-cache",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static.json",
-            "--namelist-input",
-            "/case/namelist.input",
-            "--valid-time",
-            "2026-07-18_00:00:00",
-            "--output-root",
-            "/output",
-            "--pipeline-workers",
-            "65",
-            "--dry-run",
+            *_hrrr_args(),
+            '--pipeline-workers', '65',
+            '--dry-run',
         ]
     )
     assert result == EXIT_USAGE
@@ -1880,22 +1891,51 @@ def test_cli_hrrr_rejects_worker_count_above_decoder_limit(capsys):
 def test_cli_hrrr_accepts_64_decoder_hour_workers(capsys):
     result = main(
         [
-            "--source", "hrrr",
-            "--source-root", "/source",
-            "--source-sha256s", "/source/SHA256SUMS",
-            "--source-sha256s-sha256", "abc123",
-            "--static-cache", "/case/static.npz",
-            "--static-receipt", "/case/static.json",
-            "--namelist-input", "/case/namelist.input",
-            "--valid-time", "2026-07-18_00:00:00",
-            "--output-root", "/output",
-            "--pipeline-workers", "64",
-            "--dry-run",
+            *_hrrr_args(),
+            '--pipeline-workers', '64',
+            '--dry-run',
         ]
     )
 
     assert result == 0
     assert "--pipeline-workers 64" in capsys.readouterr().out
+
+
+def test_cli_hrrr_relays_no_stock_wrf_export_to_both_preparers(capsys):
+    """U-E6: `gpuwm prep --source hrrr --no-stock-wrf-export` reaches the
+    preparer instead of being refused as an ERA5-only flag.
+
+    The single-domain preparer's requested export is fail-closed, so a
+    door that refused the opt-out left an HRRR-recipe preparation whose
+    export cannot be written no way to finish (an ERA5 downscale lane,
+    2026-10-26).  It is spelled
+    --skip-stock-wrf-export there and --no-stock-wrf-export on the
+    hierarchy stage, which turns it into the "off" export mode.
+    """
+    from gpuwm import hrrr_hierarchy_direct
+
+    result = main([*_hrrr_args(), "--no-stock-wrf-export", "--dry-run"])
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    assert "is not used by --source hrrr" not in captured.err
+    assert "--skip-stock-wrf-export" in captured.out
+
+    args = gpuwm.source_cli._parser().parse_args([
+        "--source", "hrrr", "--root-preparation", "/root",
+        "--domain-spec", "/case/d01.json", "--wps-namelist", "/case/w",
+        "--namelist-input", "/case/n", "--stock-wrf-namelist-input",
+        "/case/s", "--geog-root", "/geog", "--source-sha256s", "/m",
+        "--source-sha256s-sha256", "abc", "--valid-time",
+        "2026-07-18_00:00:00", "--output-root", "/out",
+        "--no-stock-wrf-export"])
+    command = gpuwm.source_cli._hrrr_command(args)
+    assert command[2] == "gpuwm.hrrr_hierarchy_direct"
+    parsed = hrrr_hierarchy_direct._parser().parse_args(command[3:])
+    assert parsed.stock_wrf_export == "off"
+    args.no_stock_wrf_export = False
+    parsed = hrrr_hierarchy_direct._parser().parse_args(
+        gpuwm.source_cli._hrrr_command(args)[3:])
+    assert parsed.stock_wrf_export == "optional"
 
 
 def test_cli_hrrr_refuses_era5_only_arguments(capsys):
@@ -2013,35 +2053,13 @@ def test_cli_era5_refuses_hrrr_only_arguments(capsys):
 def test_cli_gfs_dry_run_routes_to_certified_internal_adapter(capsys):
     result = main(
         [
-            "--source",
-            "gfs",
-            "--gfs-series",
-            "/source/gfs-series.tsv",
-            "--cycle",
-            "2026-07-20_00:00:00",
-            "--bridge",
-            "/bin/gfs_grib2_bridge",
-            "--wps-namelist",
-            "/case/namelist.wps",
-            "--static-input",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static-receipt.json",
-            "--experiment-config",
-            "/case/experiment.toml",
-            "--source-sha256s",
-            "/source/input-manifest.json",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--output-root",
-            "/output",
-            "--preprocess-backend",
-            "cpu",
-            "--preprocess-workers",
-            "8",
-            "--cpu-preprocess-bridge",
-            "/bundle/libgpuwm_preprocess_cpu.so",
-            "--dry-run",
+            '--source', 'gfs',
+            *_gfs_inputs(),
+            *_regular_args(),
+            '--preprocess-backend', 'cpu',
+            '--preprocess-workers', '8',
+            '--cpu-preprocess-bridge', '/bundle/libgpuwm_preprocess_cpu.so',
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -2066,20 +2084,12 @@ def test_cli_gfs_dry_run_routes_to_certified_internal_adapter(capsys):
 def test_cli_gfs_accepts_every_newly_reachable_profile(
         profile, acknowledgement, capsys):
     arguments = [
-        "--source", "gfs",
-        "--preprocess-backend", "cpu",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--static-input", "/case/static.npz",
-        "--static-receipt", "/case/static-receipt.json",
-        "--experiment-config", "/case/experiment.toml",
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
-        "--physics-profile", profile,
-        "--dry-run",
+        '--source', 'gfs',
+        '--preprocess-backend', 'cpu',
+        *_gfs_inputs(),
+        *_regular_args(),
+        '--physics-profile', profile,
+        '--dry-run',
     ]
     if acknowledgement is not None:
         arguments[-1:-1] = [
@@ -2094,20 +2104,12 @@ def test_cli_gfs_accepts_every_newly_reachable_profile(
 
 def test_cli_gfs_noahmp_warns_without_expert_acknowledgement(capsys):
     result = main([
-        "--source", "gfs",
-        "--preprocess-backend", "cpu",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--static-input", "/case/static.npz",
-        "--static-receipt", "/case/static-receipt.json",
-        "--experiment-config", "/case/experiment.toml",
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
-        "--physics-profile", NOAHMP_PROFILE_ID,
-        "--dry-run",
+        '--source', 'gfs',
+        '--preprocess-backend', 'cpu',
+        *_gfs_inputs(),
+        *_regular_args(),
+        '--physics-profile', NOAHMP_PROFILE_ID,
+        '--dry-run',
     ])
     assert result == 0
     assert "noahmp-host-column-throughput-v1" in capsys.readouterr().err
@@ -2165,19 +2167,11 @@ def test_cli_gfs_accepts_noahmp_acknowledgement_from_experiment_toml(
     capsys.readouterr()
 
     result = main([
-        "--source", "gfs",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--static-input", "/case/static.npz",
-        "--static-receipt", "/case/static-receipt.json",
-        "--experiment-config", str(experiment),
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
-        "--physics-profile", NOAHMP_PROFILE_ID,
-        "--dry-run",
+        '--source', 'gfs',
+        *_gfs_inputs(),
+        *_regular_args(experiment=str(experiment)),
+        '--physics-profile', NOAHMP_PROFILE_ID,
+        '--dry-run',
     ])
 
     assert result == 0
@@ -2208,19 +2202,11 @@ def test_cli_gfs_names_an_undecodable_experiment_config_not_the_ack_it_holds(
     )
 
     result = main([
-        "--source", "gfs",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--static-input", "/case/static.npz",
-        "--static-receipt", "/case/static-receipt.json",
-        "--experiment-config", str(experiment),
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
-        "--physics-profile", NOAHMP_PROFILE_ID,
-        "--dry-run",
+        '--source', 'gfs',
+        *_gfs_inputs(),
+        *_regular_args(experiment=str(experiment)),
+        '--physics-profile', NOAHMP_PROFILE_ID,
+        '--dry-run',
     ])
 
     assert result == EXIT_USAGE
@@ -2249,21 +2235,13 @@ def test_cli_gfs_defers_a_decodable_but_invalid_experiment_config(
         '[experiment]\nname = "no-tables-at-all"\n', encoding="utf-8")
 
     result = main([
-        "--source", "gfs",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--static-input", "/case/static.npz",
-        "--static-receipt", "/case/static-receipt.json",
-        "--experiment-config", str(experiment),
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
         # A profile that needs no acknowledgement, so the only thing that
         # could refuse here is a diagnostic this door should not be giving.
-        "--physics-profile", WSM6_PROFILE_ID,
-        "--dry-run",
+        '--source', 'gfs',
+        *_gfs_inputs(),
+        *_regular_args(experiment=str(experiment)),
+        '--physics-profile', WSM6_PROFILE_ID,
+        '--dry-run',
     ])
 
     assert result == 0
@@ -2272,21 +2250,19 @@ def test_cli_gfs_defers_a_decodable_but_invalid_experiment_config(
 
 def test_cli_gfs_d06_hierarchy_routes_source_neutral_controls(capsys):
     result = main([
-        "--source", "gfs",
-        "--gfs-series", "/source/gfs-series.tsv",
-        "--cycle", "2026-07-20_00:00:00",
-        "--bridge", "/bin/gfs_grib2_bridge",
-        "--wps-namelist", "/case/namelist.wps",
-        "--experiment-config", "/case/experiment.toml",
-        "--source-sha256s", "/source/input-manifest.json",
-        "--source-sha256s-sha256", "abc123",
-        "--output-root", "/output",
-        "--geog-root", "/wps-geog",
-        "--hierarchy-workers", "6",
-        "--preprocess-backend", "cpu",
-        "--preprocess-workers", "8",
-        "--cpu-preprocess-bridge", "/bundle/libgpuwm_preprocess_cpu.so",
-        "--dry-run",
+        '--source', 'gfs',
+        *_gfs_inputs(),
+        '--wps-namelist', '/case/namelist.wps',
+        '--experiment-config', '/case/experiment.toml',
+        '--source-sha256s', '/source/input-manifest.json',
+        '--source-sha256s-sha256', 'abc123',
+        '--output-root', '/output',
+        '--geog-root', '/wps-geog',
+        '--hierarchy-workers', '6',
+        '--preprocess-backend', 'cpu',
+        '--preprocess-workers', '8',
+        '--cpu-preprocess-bridge', '/bundle/libgpuwm_preprocess_cpu.so',
+        '--dry-run',
     ])
     assert result == 0
     command = capsys.readouterr().out.replace("\\", "/")
@@ -2340,31 +2316,11 @@ def test_cli_named_source_refuses_parallel_cuda_hierarchy(source, capsys):
 def test_cli_hrrr_routes_explicit_cpu_backend_options(capsys):
     result = main(
         [
-            "--source",
-            "hrrr",
-            "--source-root",
-            "/source",
-            "--source-sha256s",
-            "/source/SHA256SUMS",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--static-cache",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static.json",
-            "--namelist-input",
-            "/case/namelist.input",
-            "--valid-time",
-            "2026-07-18_00:00:00",
-            "--output-root",
-            "/output",
-            "--preprocess-backend",
-            "cpu",
-            "--preprocess-workers",
-            "8",
-            "--cpu-preprocess-bridge",
-            "/bundle/libgpuwm_preprocess_cpu.so",
-            "--dry-run",
+            *_hrrr_args(),
+            '--preprocess-backend', 'cpu',
+            '--preprocess-workers', '8',
+            '--cpu-preprocess-bridge', '/bundle/libgpuwm_preprocess_cpu.so',
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -2380,18 +2336,10 @@ def test_cli_hrrr_routes_explicit_cpu_backend_options(capsys):
 def test_cli_hrrr_routes_auto_backend_workers(capsys):
     result = main(
         [
-            "--source", "hrrr",
-            "--source-root", "/source",
-            "--source-sha256s", "/source/SHA256SUMS",
-            "--source-sha256s-sha256", "abc123",
-            "--static-cache", "/case/static.npz",
-            "--static-receipt", "/case/static.json",
-            "--namelist-input", "/case/namelist.input",
-            "--valid-time", "2026-07-18_00:00:00",
-            "--output-root", "/output",
-            "--preprocess-backend", "auto",
-            "--preprocess-workers", "4",
-            "--dry-run",
+            *_hrrr_args(),
+            '--preprocess-backend', 'auto',
+            '--preprocess-workers', '4',
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -2409,18 +2357,10 @@ def test_cli_hrrr_forwards_cuda_host_workers(capsys):
     """
     result = main(
         [
-            "--source", "hrrr",
-            "--source-root", "/source",
-            "--source-sha256s", "/source/SHA256SUMS",
-            "--source-sha256s-sha256", "abc123",
-            "--static-cache", "/case/static.npz",
-            "--static-receipt", "/case/static.json",
-            "--namelist-input", "/case/namelist.input",
-            "--valid-time", "2026-07-18_00:00:00",
-            "--output-root", "/output",
-            "--preprocess-backend", "cuda",
-            "--preprocess-workers", "8",
-            "--dry-run",
+            *_hrrr_args(),
+            '--preprocess-backend', 'cuda',
+            '--preprocess-workers', '8',
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -2434,18 +2374,10 @@ def test_cli_hrrr_forwards_cuda_host_workers(capsys):
 def test_cli_hrrr_rejects_cpu_bridge_with_auto(capsys):
     result = main(
         [
-            "--source", "hrrr",
-            "--source-root", "/source",
-            "--source-sha256s", "/source/SHA256SUMS",
-            "--source-sha256s-sha256", "abc123",
-            "--static-cache", "/case/static.npz",
-            "--static-receipt", "/case/static.json",
-            "--namelist-input", "/case/namelist.input",
-            "--valid-time", "2026-07-18_00:00:00",
-            "--output-root", "/output",
-            "--preprocess-backend", "auto",
-            "--cpu-preprocess-bridge", "/bundle/libgpuwm_preprocess_cpu.so",
-            "--dry-run",
+            *_hrrr_args(),
+            '--preprocess-backend', 'auto',
+            '--cpu-preprocess-bridge', '/bundle/libgpuwm_preprocess_cpu.so',
+            '--dry-run',
         ]
     )
     assert result == EXIT_USAGE
@@ -2456,29 +2388,12 @@ def test_cli_gfs_uses_distribution_bridge_environment(monkeypatch, capsys):
     monkeypatch.setenv("GPUWM_GFS_GRIB2_BRIDGE", "/bundle/gfs_grib2_bridge")
     result = main(
         [
-            "--source",
-            "gfs",
-            "--preprocess-backend",
-            "cpu",
-            "--gfs-series",
-            "/source/gfs-series.tsv",
-            "--cycle",
-            "2026-07-20_00:00:00",
-            "--wps-namelist",
-            "/case/namelist.wps",
-            "--static-input",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static-receipt.json",
-            "--experiment-config",
-            "/case/experiment.toml",
-            "--source-sha256s",
-            "/source/input-manifest.json",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--output-root",
-            "/output",
-            "--dry-run",
+            '--source', 'gfs',
+            '--preprocess-backend', 'cpu',
+            '--gfs-series', '/source/gfs-series.tsv',
+            '--cycle', '2026-07-20_00:00:00',
+            *_regular_args(),
+            '--dry-run',
         ]
     )
     assert result == 0
@@ -2488,39 +2403,14 @@ def test_cli_gfs_uses_distribution_bridge_environment(monkeypatch, capsys):
 def test_cli_installed_distribution_rejects_explicit_decoder_substitution(
     tmp_path, monkeypatch, capsys
 ):
-    bridge_root = tmp_path / "libexec" / "bridges"
-    bridge_root.mkdir(parents=True)
-    inventory = bridge_root / "grib2_inventory"
-    dump = bridge_root / "grib2_dump"
-    for path, payload in ((inventory, b"inventory"), (dump, b"dump")):
-        path.write_bytes(payload)
-        path.chmod(0o755)
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(
-        json.dumps(
-            complete_runtime_manifest(
-                {
-                    f"libexec/bridges/{path.name}": {
-                        "bytes": path.stat().st_size,
-                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                        "executable": True,
-                    }
-                    for path in (inventory, dump)
-                }
-            )
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("GPUWM_NATIVE_DISTRIBUTION_MANIFEST", str(manifest))
-    monkeypatch.setenv("GPUWM_GRIB2_INVENTORY", str(inventory))
-    monkeypatch.setenv("GPUWM_GRIB2_DUMP", str(dump))
+    _installed_grib2_distribution(tmp_path, monkeypatch, clear_engine=False)
 
     assert main(_mapped_args() + ["--dry-run"]) == EXIT_CONFIG
     error = capsys.readouterr().err
     assert "--grib2-inventory differs from the decoder bound" in error
 
 
-def _installed_grib2_distribution(tmp_path, monkeypatch, suffix=""):
+def _installed_grib2_distribution(tmp_path, monkeypatch, suffix="", *, clear_engine=True):
     """A sealed installed runtime whose manifest binds both GRIB2 tools.
 
     This is the estate a wheel user has: a runtime manifest naming the
@@ -2555,7 +2445,8 @@ def _installed_grib2_distribution(tmp_path, monkeypatch, suffix=""):
     monkeypatch.setenv("GPUWM_NATIVE_DISTRIBUTION_MANIFEST", str(manifest))
     monkeypatch.setenv("GPUWM_GRIB2_INVENTORY", str(inventory))
     monkeypatch.setenv("GPUWM_GRIB2_DUMP", str(dump))
-    monkeypatch.delenv("GPUWM_MAPPED_ENGINE", raising=False)
+    if clear_engine:
+        monkeypatch.delenv("GPUWM_MAPPED_ENGINE", raising=False)
     return inventory, dump
 
 
@@ -2658,31 +2549,12 @@ def test_cli_installed_windows_distribution_uses_exe_decoders_on_python(
 def test_cli_gfs_rejects_common_options_that_it_does_not_apply(flag, value, capsys):
     result = main(
         [
-            "--source",
-            "gfs",
-            "--gfs-series",
-            "/source/gfs-series.tsv",
-            "--cycle",
-            "2026-07-20_00:00:00",
-            "--bridge",
-            "/bin/gfs_grib2_bridge",
-            "--wps-namelist",
-            "/case/namelist.wps",
-            "--static-input",
-            "/case/static.npz",
-            "--static-receipt",
-            "/case/static-receipt.json",
-            "--experiment-config",
-            "/case/experiment.toml",
-            "--source-sha256s",
-            "/source/input-manifest.json",
-            "--source-sha256s-sha256",
-            "abc123",
-            "--output-root",
-            "/output",
+            '--source', 'gfs',
+            *_gfs_inputs(),
+            *_regular_args(),
             flag,
             value,
-            "--dry-run",
+            '--dry-run',
         ]
     )
     assert result == EXIT_USAGE

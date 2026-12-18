@@ -37,7 +37,15 @@ def test_retained_clone_namelist_imports_the_fork(tmp_path, name):
 def test_unnamed_namelist_keeps_the_global_default(tmp_path):
     from gpuwm.namelist_import import import_namelists
     namelist = tmp_path / "namelist.input"
-    namelist.write_bytes((FIXTURE / "hrrr_wrf.nl.c18c").read_bytes())
+    # Unnamed and without fork-only keys this reads as a stock WRF 4
+    # namelist, and stock WRF stops on output_diagnostics = 1 with no
+    # auxhist3_interval (CLWRF, ported in 39c203139fb).  The climate
+    # statistics are not what this pin covers (its importer dropped them),
+    # so the request is left out rather than turned into the fork's.
+    source = (FIXTURE / "hrrr_wrf.nl.c18c").read_bytes()
+    marker = b" output_diagnostics                  = 1\n"
+    assert source.count(marker) == 1
+    namelist.write_bytes(source.replace(marker, b""))
     text, report = import_namelists(FIXTURE / "hrrr_namelist.wps.c18", namelist)
     # The staged sea-ice importer change predates this surface generation.
     # This pin was emitted by that committed importer, not this module.
@@ -55,7 +63,33 @@ def test_unnamed_namelist_keeps_the_global_default(tmp_path):
     emitted_lines = text.splitlines(keepends=True)
     assert emitted_lines.count(scalar_line) == 1
     historical = "".join(line for line in emitted_lines if line != scalar_line)
-    assert hashlib.sha256(historical.encode()).hexdigest() == baseline["namelist"]
+    # The pin also predates the capabilities campaign's three import lines.
+    from capability_campaign_import import without_campaign_import_lines
+    historical = without_campaign_import_lines(historical)
+    # The climate statistics request is left out above, so none is emitted.
+    climate = ("output_diagnostics = 1\n", "diag_int = 15\n", "wind_int = 5\n")
+    assert not any(line in historical for line in climate)
+    # 5c995111329 carries the namelist's do_radar_ref = 1.
+    assert historical.count("do_radar_ref = 1\n") == 1
+    historical = historical.replace("do_radar_ref = 1\n", "")
+    # A stock WRF 4 namelist that omits use_theta_m runs moist theta, its
+    # Registry default, since bfc7f4d09db ported it; the pinned importer
+    # integrated dry theta and booked that as a substitution.  Same pin,
+    # with the run's one setting and its header line put back.
+    assert historical.count("use_theta_m = 1\n") == 1
+    historical = historical.replace("use_theta_m = 1\n", "")
+    radiation = ("#   ra_lw_physics/ra_sw_physics 4 (RRTMG) -> ra_physics 4 "
+                 "(RTE+RRTMGP)\n")
+    assert historical.count(radiation) == 1
+    historical = historical.replace(radiation, radiation + (
+        "#   use_theta_m 1 (moist potential temperature (theta_m) "
+        "prognostic) -> use_theta_m 0 (dry potential temperature)\n"))
+    # The namelist omits &dynamics top_lid: the pinned importer resolved the
+    # rigid lid, this one reads WRF's open top (2026-10-12).  That one line
+    # put back, the pinned hash holds.
+    from operational_namelist_edits import with_parent_lid
+    assert hashlib.sha256(with_parent_lid(historical).encode()
+                          ).hexdigest() == baseline["namelist"]
     assert "mynn_sfclay_variant" not in document["shared"]
     run = build_experiment(document, source="unnamed import").root.run
     assert run.scalar_pblmix == 1
@@ -137,10 +171,25 @@ def test_native_recipe_builder_uses_the_same_table():
 
 def test_non_source_requests_keep_the_same_bytes_and_default():
     baseline = json.loads((FIXTURE / "identity-7260e48f4.json").read_text())
+    # The one attributed move since 7260e48f4: a RUC suite authored from any
+    # source writes the RUC air cold start (physics_source_defaults.
+    # AUTHORED_RUC_DEFAULTS, fix/ruc-qvg-authoring-air), and feat/uh-layers
+    # (3.0.0): the wizard writes the 0-1/0-2/0-3 km UH maxima on beside
+    # nwp_diagnostics = 1. Every other byte holds.
+    ruc_line = 'ruc_qvg_cold_start = "air"\n'
+    uh_line = "uh_layers = 1\n"
     for source in ("gfs", "era5", "rrfs"):
         assert recipe_physics_defaults(source) == {}
         text = _recipe(source)
-        assert hashlib.sha256(text.encode()).hexdigest() == baseline["recipes"][source]
+        assert text.count(ruc_line) == 1
+        assert text.count(uh_line) == 1
+        assert tomllib.loads(text)["shared"]["nwp_diagnostics"] == 1
+        # ... and door item 7 (3.0.2): a GFS-route recipe states its lake-ice
+        # choice in [ingest].
+        from test_audit_parent_generic_bytes import without_lake_ice_table
+        pinned = without_lake_ice_table(source, text).replace(
+            ruc_line, "", 1).replace(uh_line, "", 1)
+        assert hashlib.sha256(pinned.encode()).hexdigest() == baseline["recipes"][source]
         assert "mynn_sfclay_variant" not in tomllib.loads(text)["shared"]
         assert with_physics_defaults_text(text, recipe_physics_defaults(source)) is text
     assert namelist_physics_defaults("namelist.input") == {}
@@ -422,16 +471,61 @@ def test_the_loader_rule_carries_all_four_generation_selectors():
     fork Thompson with WRF v4.6.1's snow fall on every bare door (WOOF-FIX-PROGRAM-2026-10-06, hrrr-all-fixes)."""
     from gpuwm.physics_source_defaults import (GENERATION_SELECTORS, MP_SCOPED_RECIPE_SETTINGS,
                                                omitted_generation_selectors)
-    # The MYNN generation joined in lane/mynn-exact (tests/test_mynn_generation_door.py).
+    # The MYNN generation joined in development branch (tests/test_mynn_generation_door.py).
+    # RUC's snow scheme joined in 3.0.16 (the next test), scoped to RUC land, which none of these suites names.
     assert GENERATION_SELECTORS == ("mynn_sfclay_variant", "thompson_version", "thompson_fork_snow_fall",
-                                    "bl_mynn_version")
+                                    "bl_mynn_version", "ruc_snow")
     # both Thompson keys are read under the aerosol-aware scheme alone, so the fill scopes them alike
     assert MP_SCOPED_RECIPE_SETTINGS["thompson_fork_snow_fall"] == MP_SCOPED_RECIPE_SETTINGS["thompson_version"] == (28,)
     hrrr_suite = {"mp_physics": 28, "bl_pbl_physics": 5, "ra_physics": 4, "ra_rrtmg_variant": "rrtmg_legacy"}
     for source in ("hrrr", "hrrr-native", "hrrr-prs", "rap", "rap-native"):
         filled = omitted_generation_selectors(hrrr_suite, [{}], source)
-        assert set(filled) == set(GENERATION_SELECTORS), source
+        assert set(filled) == set(GENERATION_SELECTORS) - {"ruc_snow"}, source
         assert filled["bl_mynn_version"] == "gsd_41"
         filled = omitted_generation_selectors({"mp_physics": 28}, [{}], source)
-        assert set(filled) == set(GENERATION_SELECTORS) - {"bl_mynn_version"}, source
+        assert set(filled) == set(GENERATION_SELECTORS) - {"bl_mynn_version", "ruc_snow"}, source
         assert filled["thompson_fork_snow_fall"] == "wrf_39_noaa"
+
+
+def _without_ruc_keys(text):
+    """A hand-written HRRR file: RUC land, none of the ruc_* form keys."""
+    return "\n".join(line for line in text.splitlines()
+                     if not line.startswith("ruc_")) + "\n"
+
+
+@pytest.mark.parametrize("source", ("hrrr", "hrrr-native", "hrrr-prs"))
+def test_a_hand_written_hrrr_file_runs_hrrrs_snow_scheme(source):
+    """Breakage it prevents (18 Dec 2025 18Z Arctic front, 2.5 km, 480 x 480):
+    a file naming an HRRR source and RUC land with no ``ruc_snow`` ran WRF
+    v4.6.1's snow on HRRR's snow and soil, and the air behind the front came
+    out about 1 F too warm at the stations."""
+    from gpuwm.domain_wizard import experiment_from_text
+    from gpuwm.physics_source_defaults import omitted_generation_selectors
+    text = _without_ruc_keys(_recipe(
+        source, profile="thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1"))
+    assert "ruc_snow" not in tomllib.loads(text)["shared"]
+    run = experiment_from_text(text, source="hand-written").root.run
+    assert run.sf_surface_physics == 3
+    assert run.ruc_snow == "wrf_45"
+    # The 2 m form stays public WRF's: stations did not prefer HRRR's
+    # (3.0.16 contents 13), and only the authoring doors write it.
+    assert run.ruc_2m_diagnostic == "flux"
+    kept = experiment_from_text(
+        text.replace("[shared]\n", '[shared]\nruc_snow = "wrf_461"\n', 1),
+        source="written").root.run
+    assert kept.ruc_snow == "wrf_461"
+    # RUC on every domain, or no fill: the key is a [shared] one and no
+    # other land surface reads it.
+    ruc = {"sf_surface_physics": 3}
+    assert omitted_generation_selectors(ruc, [{}], source)["ruc_snow"] == "wrf_45"
+    assert omitted_generation_selectors({}, [ruc, ruc], source)["ruc_snow"] == "wrf_45"
+    for shared, domains in (({"sf_surface_physics": 2}, [{}]), ({}, [{}]),
+                            (ruc, [{}, {"sf_surface_physics": 2}]), ({}, [])):
+        assert "ruc_snow" not in omitted_generation_selectors(shared, domains, source)
+
+
+@pytest.mark.parametrize("source", ("rap", "rap-native", "gfs", "era5", "rrfs", None))
+def test_other_starts_keep_the_generic_snow_scheme(source):
+    from gpuwm.physics_source_defaults import omitted_generation_selectors
+    assert "ruc_snow" not in omitted_generation_selectors(
+        {"sf_surface_physics": 3}, [{}], source)

@@ -232,10 +232,23 @@ WATER_SPLIT_BY_BASELINE = "split-by-baseline"
 WATER_FROM_SOURCE = "from-source"
 WATER_RULES = (WATER_SPLIT_BY_BASELINE, WATER_FROM_SOURCE)
 
+#: NLCD 21, "Developed, Open Space", is under 20 % impervious and mostly
+#: lawn grass (parks, golf courses, airfield infields, large-lot homes,
+#: rural road margins), so without an urban canopy it is grassland, not
+#: ISURBAN.  As ISURBAN, Noah gave every such cell the bulk-urban soil
+#: (thermal conductivity 3.24 W/m/K, heat capacity 3e6 J/m3/K, 5 % green
+#: cover), and at 2.25 km the 21 pixels tipped airport, suburban and
+#: small-town cells into urban: on the 27 Oct 2026 12Z SF-template replay
+#: those cells held their surface at the lowest-level temperature all
+#: night, +5.4 F against ASOS at 03-12Z; as grassland, -0.3 F.
+#: With an urban
+#: canopy, ``landcover_legend`` still sends 21 to the low-density urban
+#: type and its area fraction comes from the impervious-class midpoint.
 NLCD_TO_MODIS21_INLAND = {
     11: 21,  # open water -> inland lake for the scoped CONUS pilot
     12: 15,  # perennial snow / ice
-    21: 13, 22: 13, 23: 13, 24: 13,  # developed intensity classes
+    21: 10,  # developed, open space (< 20 % impervious) -> grassland
+    22: 13, 23: 13, 24: 13,  # developed low / medium / high intensity
     31: 16,  # barren
     41: 4,   # deciduous broadleaf forest
     42: 1,   # evergreen needleleaf forest
@@ -305,6 +318,80 @@ def landcover_legend(source_id, *, sf_urban_physics=0, use_wudapt_lcz=0):
     if sf_urban_physics == 1:
         mapping = _SlucmFractionLegend(mapping)
     return mapping, load_landuse_table().lucats
+
+
+#: ``[static.highres] lcz_pervious``: what the unpaved part of a built
+#: Local Climate Zone pixel (CGLC-MODIS-LCZ 51-61) becomes when no urban
+#: canopy model runs.  ``"urban"`` (the default, and what WRF does): the
+#: whole pixel is ISURBAN, and plain Noah gives an ISURBAN tile no
+#: evaporation at all.  ``"split"``: the pixel's area goes FRC_URB of its
+#: LCZ type (URBPARM_LCZ.TBL) to ISURBAN and the rest to VEGPARM.TBL's
+#: NATURAL category, the class WRF's Noah driver runs the pervious part of
+#: a city cell as when an urban canopy is on (module_sf_noahdrv.F
+#: 964-990).  Under the Noah mosaic each part is its own tile: the paved
+#: tile keeps bulk-urban heat, the unpaved tile evaporates.  On the
+#: 28 Oct 2026 12Z NYC 750 m replay the "urban" legend left 51 % of the
+#: nest's land with zero latent heat at midday (HRRR 30-65 W/m2).
+LCZ_PERVIOUS_URBAN = "urban"
+LCZ_PERVIOUS_SPLIT = "split"
+LCZ_PERVIOUS_CHOICES = (LCZ_PERVIOUS_URBAN, LCZ_PERVIOUS_SPLIT)
+
+
+def lcz_pervious_split():
+    """``({raw LCZ class: built fraction}, natural category)``.
+
+    The built fractions are URBPARM_LCZ.TBL's FRC_URB rows, read through
+    the same table loader and category lookup the urban canopy uses, so
+    the split and SLUCM agree on how much of each LCZ type is paved.
+    """
+    from gpuwm.core.urban_tables import load_urban_params, urban_category_set
+
+    categories = urban_category_set(isurban=MODIS21_ISURBAN)
+    lcz_raw = tuple(range(51, 62))
+    if tuple(categories.lcz) != lcz_raw:
+        raise ValueError(
+            f"VEGPARM.TBL numbers LCZ_1..LCZ_11 {categories.lcz}, not the "
+            f"CGLC-MODIS-LCZ raster's {lcz_raw[0]}..{lcz_raw[-1]}: the split "
+            "would give one LCZ type another type's built fraction")
+    params = load_urban_params(1, 1)
+    lookup = categories.utype_lookup(1)
+    built = {raw: float(params.FRC_URB_TBL[int(lookup[raw]) - 1])
+             for raw in lcz_raw}
+    return built, int(categories.natural)
+
+
+def resample_lcz_pervious_split(
+        source: BoundRaster, grid: ProjectedGrid,
+        mapping: Mapping[int, int], *, category_count: int) -> np.ndarray:
+    """Area fractions with each built LCZ pixel split paved / unpaved.
+
+    The LCZ classes are resampled as their own temporary planes past
+    ``category_count`` (the same Rust area average every other class
+    takes), then each plane is folded: FRC_URB of it to ISURBAN, the rest
+    to NATURAL.  A cell's fractions still sum to one, and uncovered cells
+    stay NaN in every plane.
+    """
+    if dict(mapping) != CGLC_MODIS_LCZ_TO_MODIS21:
+        raise ValueError(
+            "lcz_pervious = \"split\" needs the CGLC-MODIS-LCZ legend of a "
+            "run with no urban canopy: an urban canopy already runs the "
+            "unpaved share of its cells as NATURAL from FRC_URB2D, so a "
+            "split land use would count that share twice, and a source "
+            "with no LCZ classes would change nothing while its receipt "
+            "said split")
+    built, natural = lcz_pervious_split()
+    extra = {raw: category_count + n
+             for n, raw in enumerate(sorted(built), start=1)}
+    planes = resample_mapped_categories(
+        source, grid, {**mapping, **extra},
+        category_count=category_count + len(extra))
+    fractions = np.array(planes[:category_count], dtype=np.float64,
+                         copy=True)
+    for raw, plane in extra.items():
+        share = np.asarray(planes[plane - 1], dtype=np.float64)
+        fractions[MODIS21_ISURBAN - 1] += built[raw] * share
+        fractions[natural - 1] += (1.0 - built[raw]) * share
+    return fractions
 
 
 def expand_landuse_baseline(baseline, category_count):
@@ -424,10 +511,6 @@ def _grid_crs(grid):
     return CRS.from_proj4(proj4)
 
 
-#: Backward-compatible name (predates the worldwide projections).
-_lambert_crs = _grid_crs
-
-
 def _raster_geometry(grid):
     """Return north-first raster geometry for WRF mass points."""
 
@@ -463,6 +546,31 @@ def _extended_grid(grid, halo: int):
         grid.e_we + 2 * halo, grid.e_sn + 2 * halo,
         known_x=grid.known_x + halo, known_y=grid.known_y + halo,
         moad_cen_lat=grid.moad_cen_lat, moad_cen_lon=grid.moad_cen_lon,
+    )
+
+
+def _wrap_lon(lon: float) -> float:
+    """``lon`` in [-180, 180)."""
+    return (float(lon) + 180.0) % 360.0 - 180.0
+
+
+def lon_rotated_grid(grid, degrees: float):
+    """``grid`` turned east by ``degrees`` about the pole: the same cells
+    in the same order, every longitude of the definition moved together.
+
+    Lambert, Mercator and polar stereographic depend on longitude only
+    through ``lon - lon_0``, so the turned grid samples a source turned by
+    the same angle exactly where the grid samples the source itself.  A
+    footprint continued past 180 degrees is built this way
+    (:func:`gpuwm.static.highres_fetch.dateline_rotation_deg`)."""
+    if not degrees:
+        return grid
+    return type(grid)(
+        grid.ref_lat, _wrap_lon(grid.ref_lon + degrees), grid.truelat1,
+        grid.truelat2, _wrap_lon(grid.stand_lon + degrees), grid.dx, grid.dy,
+        grid.e_we, grid.e_sn, known_x=grid.known_x, known_y=grid.known_y,
+        moad_cen_lat=grid.moad_cen_lat,
+        moad_cen_lon=_wrap_lon(grid.moad_cen_lon + degrees),
     )
 
 
@@ -837,11 +945,14 @@ def soilgrids_category_fractions(
             "depth_weights": [[str(depth), float(weight)]
                               for depth, weight in depth_weights.items()],
         })
+        # A footprint over open sea holds no SoilGrids pixel, and the
+        # library reports the range of none as null: no range, not a
+        # number (float(None) stopped such a grid with a TypeError).
         return fields["FRACTIONS"], {
             "raw_component_total_percent_min":
-                float(audit["raw_component_total_percent_min"]),
+                _percent_or_none(audit["raw_component_total_percent_min"]),
             "raw_component_total_percent_max":
-                float(audit["raw_component_total_percent_max"]),
+                _percent_or_none(audit["raw_component_total_percent_max"]),
             "valid_source_pixels": int(audit["valid_source_pixels"]),
         }
 
@@ -852,10 +963,17 @@ def soilgrids_category_fractions(
         category_count=category_count)
     totals = raw_total[valid]
     return fractions, {
-        "raw_component_total_percent_min": float(totals.min()),
-        "raw_component_total_percent_max": float(totals.max()),
+        "raw_component_total_percent_min":
+            float(totals.min()) if totals.size else None,
+        "raw_component_total_percent_max":
+            float(totals.max()) if totals.size else None,
         "valid_source_pixels": int(np.count_nonzero(valid)),
     }
+
+
+def _percent_or_none(value) -> float | None:
+    """A reported percentage, or ``None`` where no pixel reported one."""
+    return None if value is None else float(value)
 
 
 #: Cells over which a high-resolution field hands over to the
@@ -1177,6 +1295,7 @@ def build_highres_overrides(
         landcover_water: str = WATER_SPLIT_BY_BASELINE,
         category_count: int = MODIS21_CATEGORY_COUNT,
         soil_source: str = "soilgrids",
+        lcz_pervious: str = LCZ_PERVIOUS_URBAN,
         ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build terrain, land-use, and soil fields for one projected domain.
 
@@ -1208,6 +1327,10 @@ def build_highres_overrides(
     exactly, so water stays water there.  ``terrain`` or ``landcover`` is
     ``None`` when its source publishes nothing over the footprint.  The
     per-field counts and bounds are in ``audit["coverage"]``.
+
+    ``lcz_pervious`` is one of :data:`LCZ_PERVIOUS_CHOICES`; ``"split"``
+    divides every built LCZ pixel into its paved and unpaved parts
+    (:func:`resample_lcz_pervious_split`) and is recorded in the audit.
     """
 
     baseline = expand_landuse_baseline(baseline, category_count)
@@ -1232,10 +1355,20 @@ def build_highres_overrides(
         raise ValueError(
             f"landcover_water {landcover_water!r} is not one of "
             f"{list(WATER_RULES)}")
+    if lcz_pervious not in LCZ_PERVIOUS_CHOICES:
+        raise ValueError(
+            f"lcz_pervious {lcz_pervious!r} is not one of "
+            f"{list(LCZ_PERVIOUS_CHOICES)}")
     landcover_id = _source_id(landcover)
     if landcover is None:
         covered_ext = np.zeros((ny + 2 * halo, nx + 2 * halo), dtype=bool)
         luf = np.zeros((category_count, ny, nx))
+    elif lcz_pervious == LCZ_PERVIOUS_SPLIT:
+        luf_extended = resample_lcz_pervious_split(
+            landcover, extended, landcover_mapping,
+            category_count=category_count)
+        covered_ext = np.all(np.isfinite(luf_extended), axis=0)
+        luf = np.array(luf_extended[(slice(None),) + crop], copy=True)
     else:
         luf_extended = resample_mapped_categories(
             landcover, extended, landcover_mapping,
@@ -1366,6 +1499,15 @@ def build_highres_overrides(
             *[source.receipt() for _, source in sorted(soil_sources.items())],
         ],
     }
+    if lcz_pervious == LCZ_PERVIOUS_SPLIT and landcover is not None:
+        built, natural = lcz_pervious_split()
+        audit["lcz_pervious"] = {
+            "rule": "split",
+            "built_to_category": MODIS21_ISURBAN,
+            "unpaved_to_category": natural,
+            "built_fraction_by_class": {str(k): v for k, v in built.items()},
+            "table": "URBPARM_LCZ.TBL FRC_URB",
+        }
     if not terrain_smoothing.is_default:
         audit["method"] = audit["method"].replace("one WPS smooth-desmooth terrain pass",
             f"WPS terrain smoothing {terrain_smoothing.label()}")
@@ -1461,8 +1603,14 @@ def build_terrain_override(grid: ProjectedGrid, *,
                            halo: int = HALO,
                            terrain_smoothing=WPS_DEFAULT,
                            baseline: Mapping[str, np.ndarray] | None = None,
+                           lon_rotation_deg: float = 0.0,
                            ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build ONLY the terrain field for one domain, from one bound raster.
+
+    ``lon_rotation_deg``: the turn ``terrain`` was built in (a footprint
+    continued past 180 degrees, :func:`lon_rotated_grid`); the warp reads
+    it with the grid turned by the same angle, and everything else (the
+    coverage record's longitudes included) is the grid's own.
 
     This is the same terrain science :func:`build_highres_overrides` runs --
     area-average onto the halo-extended WPS grid, one WPS smooth-desmooth
@@ -1479,7 +1627,7 @@ def build_terrain_override(grid: ProjectedGrid, *,
     the source publishes no tile over the footprint).
     """
     latlon = _mass_latlon(grid)
-    extended = _extended_grid(grid, halo)
+    extended = _extended_grid(lon_rotated_grid(grid, lon_rotation_deg), halo)
     terrain_extended = (
         None if terrain is None
         else resample_continuous(terrain, extended, method="average"))
@@ -1656,6 +1804,38 @@ def _refuse_unusable_merged_statics(out, new_land) -> None:
                 "this footprint")
 
 
+def _water_where_nothing_donates(baseline, overrides, old_land):
+    """``overrides`` with the baseline's water kept where no land can donate.
+
+    A cell the high-resolution land cover makes land takes its
+    vegetation, albedo and deep-soil climatology from the nearest cell the
+    30-arc-second baseline calls land.  A grid whose baseline has no land
+    cell at all (a fine grid over open sea that the land cover finds an
+    islet or a reef in) has no such cell, so its new land has nothing to
+    take: it would reach the model with 0 K deep soil and no vegetation.
+    Those cells keep the baseline's water in every land-surface field the
+    overlay replaces (mask, land use, soil); the overlay's terrain stays.
+    Returns ``(overrides, cells kept as water)``.
+    """
+    new_land = np.asarray(overrides["LANDMASK"]) > 0.5
+    if old_land.any() or not new_land.any():
+        return overrides, 0
+    kept = dict(overrides)
+    for name, value in overrides.items():
+        if name == "HGT_M" or name not in baseline:
+            continue
+        water = np.asarray(baseline[name])
+        value = np.array(value, copy=True)
+        if water.shape != value.shape:
+            raise ValueError(
+                f"high-resolution {name} is {value.shape} and the baseline's "
+                f"is {water.shape}; the cells no land can donate to cannot "
+                "keep the baseline's water")
+        value[..., new_land] = water[..., new_land]
+        kept[name] = value
+    return kept, int(new_land.sum())
+
+
 def merge_highres_overrides(
         baseline: Mapping[str, np.ndarray],
         overrides: Mapping[str, np.ndarray]) -> tuple[dict[str, np.ndarray],
@@ -1677,9 +1857,21 @@ def merge_highres_overrides(
     if missing:
         raise KeyError(f"high-resolution overrides missing {missing}")
 
-    if all(np.asarray(value).ndim in (2, 3)
-           for source in (baseline, overrides)
-           for value in source.values()):
+    old_land = np.asarray(baseline["LANDMASK"]) > 0.5
+    overrides, kept_water = _water_where_nothing_donates(
+        baseline, overrides, old_land)
+
+    # A baseline with no land cell (a grid over open sea) has nothing to
+    # donate and needs no donor search: the merge is the water fills
+    # alone, done below.  It does not go to the static-fields library
+    # because the libraries shipped with 2.9.13 and 3.0.3 refuse it
+    # ("nearest-donor mask must be 2-D with a valid cell"): that refusal
+    # stopped a storm-following 96-cell 333 m grid over the sea off
+    # Florida on 2026-11-19, and this file alone carries the fix onto
+    # those installs.
+    if old_land.any() and all(np.asarray(value).ndim in (2, 3)
+                              for source in (baseline, overrides)
+                              for value in source.values()):
         bridge = _static_rust("merge_highres_overrides")
         if bridge is not None:
             merged, audit = _merge_via_rust(bridge, baseline, overrides,
@@ -1693,6 +1885,7 @@ def merge_highres_overrides(
                     int(audit["unchanged_land_water_cells"]),
                 "deep_soil_water_masked_cells":
                     int(audit["deep_soil_water_masked_cells"]),
+                "newly_land_without_donor_kept_water_cells": kept_water,
             }
 
     out = {name: np.array(value, copy=True)
@@ -1700,12 +1893,14 @@ def merge_highres_overrides(
     for name, value in overrides.items():
         out[name] = np.array(value, copy=True)
 
-    old_land = np.asarray(baseline["LANDMASK"]) > 0.5
     new_land = out["LANDMASK"] > 0.5
     newly_land = new_land & ~old_land
     newly_water = ~new_land & old_land
-    donor_y, donor_x = _nearest_donors(old_land)
-    yy, xx = donor_y[newly_land], donor_x[newly_land]
+    if newly_land.any():
+        donor_y, donor_x = _nearest_donors(old_land)
+        yy, xx = donor_y[newly_land], donor_x[newly_land]
+    else:
+        yy = xx = np.zeros(0, dtype=np.int32)
     fills = {
         "GREENFRAC": 0.0,
         "LAI12M": 0.0,
@@ -1756,12 +1951,14 @@ def merge_highres_overrides(
         # than a measurement.  Named so a reader of the receipt can tell
         # the 0.0 in SOILTEMP/TMN from a temperature.
         "deep_soil_water_masked_cells": water_masked,
+        "newly_land_without_donor_kept_water_cells": kept_water,
     }
     return out, audit
 
 
 __all__ = [
     "BoundRaster", "CGLC_MODIS_LCZ_TO_MODIS21", "COVERAGE_BLEND_CELLS",
+    "LCZ_PERVIOUS_CHOICES", "LCZ_PERVIOUS_SPLIT", "LCZ_PERVIOUS_URBAN",
     "MODIS21_CATEGORY_COUNT", "MODIS21_ISICE", "MODIS21_ISLAKE",
     "MODIS21_ISURBAN", "MODIS21_ISWATER",
     "NLCD_TO_MODIS21_INLAND", "SOILGRIDS_DEPTH_WEIGHTS",

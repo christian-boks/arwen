@@ -34,7 +34,8 @@ def write(tmp_path, document, name="candidate.normalization.json"):
 
 def test_the_shipped_inventory_is_closed_and_self_consistent():
     names = source_authorities.packaged_normalizer_ids()
-    assert names == ("icon-d2-gdt101-model-level-v1", "icon-gdt101-pressure-v1")
+    assert names == ("icon-d2-gdt101-model-level-v1", "icon-eu-gdt101-pressure-v1",
+                     "icon-gdt101-pressure-v1")
     for name in names:
         spec = norm.load_normalization(name)
         assert spec.name == name
@@ -212,7 +213,7 @@ def test_a_level_ladder_with_no_level_refuses_instead_of_guessing(tmp_path, ship
             spec.selector_for("T", level)
 
 
-def test_the_stage_reads_its_limits_from_the_document(tmp_path, shipped):
+def test_more_files_than_the_document_figure_load(tmp_path, shipped):
     document = copy.deepcopy(shipped)
     document["limits"]["max_input_files"] = 2
     spec = norm.load_document(write(tmp_path, document))
@@ -221,7 +222,9 @@ def test_the_stage_reads_its_limits_from_the_document(tmp_path, shipped):
         "icon_global_icosahedral_time-invariant_2026091500_CLON.grib2",
         "icon_global_icosahedral_time-invariant_2026091500_HSURF.grib2",
     ]
-    with pytest.raises(ValueError, match="bounded file count"):
+    # max_input_files named no breakage: more files than the document's figure are
+    # read on to the next check (here: the inventory's own completeness).
+    with pytest.raises(ValueError, match="missing coordinate/invariant objects"):
         norm.validate_inventory(spec, [tmp_path / n for n in names])
 
 
@@ -247,3 +250,29 @@ def test_a_cycle_hour_outside_the_declared_grid_is_named(tmp_path, shipped):
             "icon_global_icosahedral_time-invariant_2026091503_CLAT.grib2")
     with pytest.raises(ValueError, match="not 03"):
         spec.horizon_hours(3)
+
+
+def test_per_object_steps_run_side_by_side_in_object_order(monkeypatch):
+    """Named breakage (WOOF canary gate 2026-10-24, ICON 3-1-0.5 km): the stage
+    expanded, remapped and hashed ICON global's 234 objects one after another,
+    54 s on one core.  The per-object steps now run on the host's cores and
+    the rows still come back in object order."""
+
+    import threading
+    import time
+
+    monkeypatch.setattr(norm, "_stage_workers", lambda count: min(count, 4))
+    active = {"now": 0, "most": 0}
+    lock = threading.Lock()
+
+    def step(index):
+        with lock:
+            active["now"] += 1
+            active["most"] = max(active["most"], active["now"])
+        time.sleep(0.05)
+        with lock:
+            active["now"] -= 1
+        return index * index
+
+    assert norm._parallel_map(step, range(12)) == [i * i for i in range(12)]
+    assert active["most"] > 1

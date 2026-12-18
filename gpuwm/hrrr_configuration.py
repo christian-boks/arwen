@@ -39,7 +39,18 @@ def resolved_run_settings(cfg):
     resolved = asdict(cfg)
     resolved["ra_lw_physics"], resolved["ra_sw_physics"] = radiation_scheme_ids(cfg)
     resolved["radiation_scheme_ids"] = list(radiation_scheme_ids(cfg))
-    return resolved
+    # Wire form: tuples as JSON arrays.  The preparation report is JSON, so a
+    # tuple field (the ocean profiles became tuples to keep RunConfig hashable,
+    # development branch 1e5d77fbd3e) came back as a list and () != [] refused every
+    # HRRR preparation with "resolved physics differs from the request"
+    # (test host whole HRRR gate run on development branch, 2026-10-21).
+    def wire(value):
+        if isinstance(value, (tuple, list)):
+            return [wire(item) for item in value]
+        if isinstance(value, dict):
+            return {key: wire(item) for key, item in value.items()}
+        return value
+    return {key: wire(value) for key, value in resolved.items()}
 
 
 def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
@@ -184,12 +195,24 @@ def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
             raw["static"] = {**(raw.get("static") or {}),
                              "highres": static_highres_identity(default)}
     raw["domain"] = raw["domain"][:1]
+    for key in ('nudging','spectral_nudging'):
+        if isinstance(raw.get(key),dict) and 'domain' in raw[key]:
+            raw[key]['domain'] = {gid:control for gid,control in raw[key]['domain'].items()
+                                  if int(gid) == full.root.grid_id}
     from gpuwm.experiment import (drop_unreached_grell_selectors,
                                   drop_unreached_relocation,
                                   drop_unreached_sase_selectors)
     drop_unreached_sase_selectors(raw, [full.root.run])
     drop_unreached_grell_selectors(raw, [full.root.run])
     drop_unreached_relocation(raw, [full.root.grid_id])
+    # Rebuilding d01 must not ask the one-grid validator to place a nest.
+    # An implicit all-grid split already includes the root.
+    devices = raw.get("devices")
+    if devices is not None and "domains" in devices:
+        if full.root.grid_id in full.devices.domains:
+            devices["domains"] = [full.root.grid_id]
+        else:
+            del raw["devices"]
     raw["experiment"].update(name=target.name, feedback=0, smooth_option=0)
     if start_time is not None:
         raw["experiment"]["start_time"] = start_time
@@ -208,6 +231,9 @@ def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
     from gpuwm.case_data import resolved_case_data_paths
     from gpuwm.static.highres_production import parse_static_table
     base_dir = Path(authority).resolve().parent
+    from gpuwm.config import _anchor_config_file_paths
+    for table in [raw.get("shared", {}), *raw.get("domain", [])]:
+        _anchor_config_file_paths(table, Path(authority), keys=("wind_farm_table", "wind_farms"))
     if "case_data" in raw:
         raw["case_data"] = resolved_case_data_paths(
             raw["case_data"], base_dir=base_dir, source=authority)

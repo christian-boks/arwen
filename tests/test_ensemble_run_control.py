@@ -69,21 +69,41 @@ def live_sigint():
         signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
 
 
+def _send_interrupt():
+    """Ctrl-C to this process, as a terminal delivers it."""
+    if sys.platform == "win32":
+        import _thread
+        _thread.interrupt_main()
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 def _interrupt_soon(after=INTERRUPT_AFTER):
     """Send this process a SIGINT from another thread after ``after`` seconds."""
-    def send():
-        if sys.platform == "win32":
-            import _thread
-            _thread.interrupt_main()
-        else:
-            os.kill(os.getpid(), signal.SIGINT)
+    send = _send_interrupt
     timer = threading.Timer(after, send)
     timer.daemon = True
     timer.start()
     return timer
 
 
-def _stepping_member(adapter, member, record, *, seconds=MEMBER_SECONDS, step=0.02, run_seconds=60.0):
+def _interrupt_when_stepping(record, members):
+    """Ctrl-C, once, when each of ``members`` has taken ten steps: on the members' own steps, not on a wall clock.
+
+    A 0.5 s timer let a loaded host send it before a member had started (see the session test below); the timer
+    stays only as a backstop.
+    """
+    once = threading.Lock()
+
+    def on_step():
+        if (all(record.get(member, {}).get("steps", 0) >= 10 for member in members)
+                and once.acquire(blocking=False)):
+            _send_interrupt()
+    return on_step
+
+
+def _stepping_member(adapter, member, record, *, seconds=MEMBER_SECONDS, step=0.02, run_seconds=60.0,
+                     on_step=None):
     """A member that reports every step, as the forecast runners do."""
     callback = adapter.callback_for_member(member)
     steps = int(seconds / step)
@@ -93,6 +113,8 @@ def _stepping_member(adapter, member, record, *, seconds=MEMBER_SECONDS, step=0.
             time.sleep(step)
             callback(model_elapsed_seconds=run_seconds * index / steps, outer_step=index)
             record[member]["steps"] = index
+            if on_step is not None:
+                on_step()
     finally:
         record[member]["ended"] = time.monotonic()
     return {"status": "PASS", "steps": steps}
@@ -107,11 +129,12 @@ def test_interrupt_stops_the_running_member_and_cancels_the_queued_one(live_sigi
     control = MemberRunControl()
     adapter = EnsembleProgressAdapter(None, member_ids=(0, 1), run_seconds=60.0, control=control)
     record = {}
-    timer = _interrupt_soon()
+    interrupt = _interrupt_when_stepping(record, (0,))
+    timer = _interrupt_soon(after=30.0)
     try:
         with pytest.raises(KeyboardInterrupt) as caught:
             execute_member_packing(plan, lambda batch: _stepping_member(
-                adapter, batch.member_indices[0], record), control=control)
+                adapter, batch.member_indices[0], record, on_step=interrupt), control=control)
     finally:
         timer.cancel()
     assert not isinstance(caught.value, MemberStopRequested), "the user's own interrupt is what surfaces"
@@ -129,11 +152,12 @@ def test_interrupt_stops_every_card_and_joins_before_it_returns(live_sigint):
     control = MemberRunControl()
     adapter = EnsembleProgressAdapter(None, member_ids=(0, 1), run_seconds=60.0, control=control)
     record = {}
-    timer = _interrupt_soon()
+    interrupt = _interrupt_when_stepping(record, (0, 1))
+    timer = _interrupt_soon(after=30.0)
     try:
         with pytest.raises(KeyboardInterrupt):
             execute_member_packing(plan, lambda batch: _stepping_member(
-                adapter, batch.member_indices[0], record), control=control)
+                adapter, batch.member_indices[0], record, on_step=interrupt), control=control)
     finally:
         timer.cancel()
     assert sorted(record) == [0, 1]
@@ -150,7 +174,10 @@ def test_a_stop_raised_by_one_member_stops_the_others_and_surfaces_unchanged(sto
 
     def member(batch):
         if batch.member_indices[0] == 0:
-            time.sleep(0.2)
+            # Once the other member is stepping, not after a fixed 0.2 s a loaded host can spend before it starts.
+            deadline = time.monotonic() + 60
+            while not record.get(1, {}).get("steps") and time.monotonic() < deadline:
+                time.sleep(0.01)
             raise stop
         return _stepping_member(adapter, 1, record)
 
@@ -224,6 +251,7 @@ def _session(tmp_path, *, members=3, cards=1, **kwargs):
 
 def test_session_interrupt_ends_as_interrupted_with_no_aggregate_products(tmp_path, live_sigint, capsys):
     collector, record = Collector(), {}
+    sent = threading.Event()
 
     def runner(member_inputs, *, output_directory, first_products, progress_callback=None, **kw):
         member = current_capture().member_id
@@ -233,9 +261,16 @@ def test_session_interrupt_ends_as_interrupted_with_no_aggregate_products(tmp_pa
             time.sleep(0.02)
             progress_callback(model_elapsed_seconds=60.0 * index / steps, outer_step=index)
             record[member] = index
+            if index == 10 and not sent.is_set():
+                # The interrupt lands while the first member is running (0.2 s in), not on a wall clock:
+                # under a loaded Stage 1 (2.9.2 rehearsal, 2026-10-17 17:50Z, six workers beside a cut's
+                # native build) the 0.5 s timer fired before any member had started, so there was no run to
+                # record and ensemble-run.json never existed.  The timer below is only a backstop.
+                sent.set()
+                _send_interrupt()
         return {"status": "PASS"}
 
-    timer = _interrupt_soon()
+    timer = _interrupt_soon(after=30.0)
     try:
         with pytest.raises(KeyboardInterrupt):
             _session(tmp_path, collector=collector).run_prepared(runner, _inputs())

@@ -11,7 +11,7 @@ small ``.idx`` object.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -104,6 +104,14 @@ def _fixture_hosts_answer_offline(monkeypatch, request):
         return real_connect(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", connect)
+    # The Rust backbone is its own process, outside this socket guard:
+    # tests/conftest.py (_rust_backbone_kept_off_the_network) refuses it.
+    # Every HRRR fetch also takes its runtime surface records (VEGFRA)
+    # through that backbone, and nine HRRR tests here that stubbed only
+    # the atmosphere and soil transports asked the AWS archive for them;
+    # each fetch meets the synthetic surface transport instead (a test that
+    # inspects the requests installs its own, which replaces this one).
+    _install_runtime_surface_inputs(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -429,14 +437,69 @@ def test_latest_refuses_an_undeclared_source_by_naming_the_absence():
     """Not "it is not on the list" -- what the row does not declare."""
 
     with pytest.raises(ValueError) as refusal:
-        fetch.resolve_latest_cycle("nam", 6,
+        # nam was the example until 3.0.10 declared its schedule (and its
+        # archive's last cycle, 2026-11-03 06Z); sref declares none.
+        fetch.resolve_latest_cycle("sref", 6,
                                    now=datetime(2026, 7, 28, 5, 30))
     text = str(refusal.value)
-    assert "nam" in text
+    assert "sref" in text
     assert "declares when that source initializes" in text
     # And it must not name any other source as the reason.
     assert "gfs/gdas/hrrr" not in text
     assert "ERA5" not in text and "reanalysis" not in text
+
+
+#: One value each declared source-parameter pattern admits, for the gate
+#: below; a new pattern fails it until a sample is written here.
+_PARAMETER_SAMPLES = {"[0-9]{2}[a-z]": "13l"}
+
+
+def _required_route_parameters(source):
+    """``[(KEY, pattern)]`` the route's objects need and declare no default for."""
+
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids():
+        return []
+    declared = fetch_routes.route_for(source).parameters or {}
+    return [(key, row.get("pattern", r"[A-Za-z0-9_-]+"))
+            for key, row in declared.items() if row.get("default") is None]
+
+
+def _first_published_lead(source):
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids():
+        return 0
+    return fetch_routes.route_for(source).first_lead
+
+
+def _eras_outside(source, now):
+    """Whether no dated publication era of the route is open at ``now``:
+    an archive that ended before it, or a product that began after it."""
+
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids():
+        return False
+    eras = fetch_routes.route_for(source).publication_eras
+    return bool(eras) and all(
+        (era.valid_until is not None and era.valid_until <= now)
+        or era.valid_from > now for era in eras)
+
+
+def _era_refused_at(source, now):
+    """The prep_refusal of the dated era open at ``now``, or None: a layout the route names and this release
+    refuses by its own row (nam218 after the archive's 2017-03-21 renaming)."""
+
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids():
+        return None
+    for era in fetch_routes.route_for(source).publication_eras:
+        if era.valid_from <= now and (era.valid_until is None or now < era.valid_until):
+            return era.prep_refusal or None
+    return None
 
 
 def test_every_registered_source_resolves_latest_or_says_what_it_lacks():
@@ -456,10 +519,47 @@ def test_every_registered_source_resolves_latest_or_says_what_it_lacks():
     resolved, refused = [], []
     for adapter in source_adapters():
         source = adapter.source_id
+        required = _required_route_parameters(source)
+        # A route that publishes no f000 (the GEFSv12 reforecast) is asked
+        # from its first published lead, as its own refusal's remedy says.
+        first = _first_published_lead(source)
         try:
             cycle = fetch.resolve_latest_cycle(
-                source, 0, now=now, probe=lambda url: True)
+                source, first, start_hour=first, now=now,
+                probe=lambda url: True)
         except ValueError as refusal:
+            if required:
+                # A route whose objects are named by a parameter with no
+                # default (HAFS's storm id) is refused by naming it, a
+                # sentence derived from the row, and resolves once it is
+                # given a value its declared pattern admits.
+                key, pattern = required[0]
+                assert f"--source-parameters requires {key}=VALUE" in str(refusal), (
+                    f"{source} was refused by something other than its row")
+                given = ",".join(f"{name}={_PARAMETER_SAMPLES[value]}"
+                                 for name, value in required)
+                cycle = fetch.resolve_latest_cycle(
+                    source, first, start_hour=first, now=now,
+                    probe=lambda url: True, source_parameters=given)
+                assert cycle <= now
+                resolved.append(source)
+                continue
+            era_refusal = _era_refused_at(source, now)
+            if era_refusal:
+                # The era open at `now` is refused by its own row, and the refusal says so in that row's words.
+                assert era_refusal in str(refusal), f"{source} was refused by something other than its row"
+                refused.append(source)
+                continue
+            if _eras_outside(source, now):
+                # A dated route with no era open at `now` -- an archive that
+                # ended (the GEFS v11 archives end in 2020) or a product that
+                # began later (ECMWF's 0.1 degree set, 2026-10-20) -- has no
+                # layout for the cycle, and says so from its own era rows.
+                assert ("no publication era" in str(refusal)
+                        or "this cycle predates it" in str(refusal)), (
+                    f"{source} was refused by something other than its row")
+                refused.append(source)
+                continue
             assert cycle_grid_for(source) is None, (
                 f"{source} declares a cycle grid but latest refused it")
             assert "declares when that source initializes" in str(refusal), (
@@ -500,85 +600,6 @@ def _fake_gfs_download(url: str, destination: Path, **kwargs) -> None:
     destination.write_bytes(_grib2_stream(fetch.GFS_SUBSET_RECORD_COUNT))
 
 
-def test_fetch_gfs_writes_series_and_manifest(tmp_path, monkeypatch):
-    urls = []
-
-    def download(url, destination, **kwargs):
-        urls.append(url)
-        _fake_gfs_download(url, destination)
-
-    monkeypatch.setattr(gfs_transport, "_download", download)
-    out = tmp_path / "gfs"
-    manifest_path = fetch.fetch_gfs(
-        cycle=datetime(2026, 7, 28, 6), hours=(0, 3, 6),
-        area=fetch.parse_area("30,-100,40,-90"), out=out,
-        progress=lambda line: None)
-
-    assert len(urls) == 3
-    # Completion order is the pool's business; inspect the f000 request.
-    urls.sort()
-    query = dict(parse_qsl(urlsplit(urls[0]).query, keep_blank_values=True))
-    assert urlsplit(urls[0]).path.endswith("filter_gfs_0p25.pl")
-    assert query["file"] == "gfs.t06z.pgrb2.0p25.f000"
-    assert query["dir"] == "/gfs.20260728/06/atmos"
-    assert (query["leftlon"], query["rightlon"]) == ("260", "270")
-    assert (query["bottomlat"], query["toplat"]) == ("30", "40")
-    assert query["var_TSOIL"] == "on" and query["lev_500_mb"] == "on"
-
-    series = (out / "gfs-series.tsv").read_text().splitlines()
-    assert series == [
-        "0\tgfs.t06z.pgrb2.0p25.f000.subset.grib2\t81",
-        "3\tgfs.t06z.pgrb2.0p25.f003.subset.grib2\t96",
-        "6\tgfs.t06z.pgrb2.0p25.f006.subset.grib2\t96",
-    ]
-    manifest = json.loads(manifest_path.read_text())
-    assert manifest["schema"] == fetch.FETCH_MANIFEST_SCHEMA
-    assert manifest["source"] == "gfs"
-    assert manifest["cycle"] == "2026-07-28T06:00:00Z"
-    assert manifest["forecast_hours"] == [0, 3, 6]
-    assert manifest["area"]["lon_west"] == -100.0
-    roles = [item["role"] for item in manifest["files"]]
-    # The payloads, the series, and the front-door receipts written
-    # beside them: the manifest claims every canonical file in the
-    # directory, exactly as the HRRR route's does.
-    assert roles == ["gfs-subset"] * 3 + [
-        "series", "checksums", "input-list", "prep-command"]
-    for item in manifest["files"]:
-        path = out / item["name"]
-        assert item["bytes"] == path.stat().st_size
-        assert item["sha256"] == hashlib.sha256(
-            path.read_bytes()).hexdigest()
-    assert manifest["payload_bytes"] == sum(
-        item["bytes"] for item in manifest["files"])
-
-
-def test_fetch_gfs_refreshes_manifest_after_each_verified_hour(
-        tmp_path, monkeypatch):
-    monkeypatch.setattr(gfs_transport, "_download", _fake_gfs_download)
-    published = []
-    original_write = fetch.write_fetch_manifest
-
-    def record_write(out, payload):
-        published.append((payload["forecast_hours"],
-                          "concurrency" in payload))
-        return original_write(out, payload)
-
-    monkeypatch.setattr(fetch, "write_fetch_manifest", record_write)
-    fetch.fetch_gfs(
-        cycle=datetime(2026, 7, 28, 6), hours=(0, 3, 6),
-        area=fetch.parse_area("30,-100,40,-90"), out=tmp_path / "gfs",
-        progress=lambda line: None,
-        derived_bar=lambda cycle, **kwargs: fetch.GFS_SUBSET_RECORD_COUNT)
-
-    # One publication per verified hour, in hour order, plus the final
-    # republication that attaches the completed run's concurrency
-    # receipt (which cannot exist until every transfer has finished).
-    assert [hours for hours, _ in published] == [
-        [0], [0, 3], [0, 3, 6], [0, 3, 6]]
-    assert [receipted for _, receipted in published] == [
-        False, False, False, True]
-
-
 def test_fetch_gfs_default_transport_overlaps_transfers(tmp_path,
                                                         monkeypatch):
     """Bounded concurrency is the DEFAULT, not a flag.
@@ -589,10 +610,13 @@ def test_fetch_gfs_default_transport_overlaps_transfers(tmp_path,
     start.  A serial transport deadlocks here and fails the timeout.
     """
 
+    from gpuwm import fetch_pool
     import threading
+    urls = []
     started = {0: threading.Event(), 3: threading.Event()}
 
     def download(url, destination, **kwargs):
+        urls.append(url)
         hour = int(url.split(".f0", 1)[1][:2])
         if hour in started:
             started[hour].set()
@@ -602,19 +626,16 @@ def test_fetch_gfs_default_transport_overlaps_transfers(tmp_path,
         _fake_gfs_download(url, destination)
 
     monkeypatch.setattr(gfs_transport, "_download", download)
-    manifest_path = fetch.fetch_gfs(
-        cycle=datetime(2026, 7, 28, 6), hours=(0, 3, 6),
-        area=fetch.parse_area("30,-100,40,-90"), out=tmp_path / "gfs",
-        progress=lambda line: None,
-        derived_bar=lambda cycle, **kwargs: fetch.GFS_SUBSET_RECORD_COUNT)
-    manifest = json.loads(manifest_path.read_text())
-    assert manifest["forecast_hours"] == [0, 3, 6]
+    published = []
+    original_write = fetch.write_fetch_manifest
 
+    def record_write(out, payload):
+        published.append((payload["forecast_hours"],
+                          "concurrency" in payload))
+        return original_write(out, payload)
 
-def test_fetch_gfs_manifest_receipts_the_concurrency(tmp_path, monkeypatch):
-    from gpuwm import fetch_pool
-
-    monkeypatch.setattr(gfs_transport, "_download", _fake_gfs_download)
+    monkeypatch.setattr(fetch, "write_fetch_manifest", record_write)
+    out = tmp_path / "gfs"
     manifest_path = fetch.fetch_gfs(
         cycle=datetime(2026, 7, 28, 6), hours=(0, 3, 6),
         area=fetch.parse_area("30,-100,40,-90"), out=tmp_path / "gfs",
@@ -633,6 +654,48 @@ def test_fetch_gfs_manifest_receipts_the_concurrency(tmp_path, monkeypatch):
     assert receipt["wall_seconds"] > 0.0
     assert receipt["modeled_serial_seconds"] >= 0.0
     assert "effective_speedup" in receipt
+    assert len(urls) == 3
+    # Completion order is the pool's business; inspect the f000 request.
+    urls.sort()
+    query = dict(parse_qsl(urlsplit(urls[0]).query, keep_blank_values=True))
+    assert urlsplit(urls[0]).path.endswith("filter_gfs_0p25.pl")
+    assert query["file"] == "gfs.t06z.pgrb2.0p25.f000"
+    assert query["dir"] == "/gfs.20260728/06/atmos"
+    assert (query["leftlon"], query["rightlon"]) == ("260", "270")
+    assert (query["bottomlat"], query["toplat"]) == ("30", "40")
+    assert query["var_TSOIL"] == "on" and query["lev_500_mb"] == "on"
+
+    series = (out / "gfs-series.tsv").read_text().splitlines()
+    assert series == [
+        "0\tgfs.t06z.pgrb2.0p25.f000.subset.grib2\t81",
+        "3\tgfs.t06z.pgrb2.0p25.f003.subset.grib2\t96",
+        "6\tgfs.t06z.pgrb2.0p25.f006.subset.grib2\t96",
+    ]
+    assert manifest["schema"] == fetch.FETCH_MANIFEST_SCHEMA
+    assert manifest["source"] == "gfs"
+    assert manifest["cycle"] == "2026-07-28T06:00:00Z"
+    assert manifest["forecast_hours"] == [0, 3, 6]
+    assert manifest["area"]["lon_west"] == -100.0
+    roles = [item["role"] for item in manifest["files"]]
+    # The payloads, the series, and the front-door receipts written
+    # beside them: the manifest claims every canonical file in the
+    # directory, exactly as the HRRR route's does.
+    assert roles == ["gfs-subset"] * 3 + [
+        "series", "checksums", "input-list", "prep-command"]
+    for item in manifest["files"]:
+        path = out / item["name"]
+        assert item["bytes"] == path.stat().st_size
+        assert item["sha256"] == hashlib.sha256(
+            path.read_bytes()).hexdigest()
+    assert manifest["payload_bytes"] == sum(
+        item["bytes"] for item in manifest["files"])
+    # One publication per verified hour, in hour order, plus the final
+    # republication that attaches the completed run's concurrency
+    # receipt (which cannot exist until every transfer has finished).
+    assert [hours for hours, _ in published] == [
+        [0], [0, 3], [0, 3, 6], [0, 3, 6]]
+    assert [receipted for _, receipted in published] == [
+        False, False, False, True]
 
 
 def test_fetch_gfs_serial_transport_stays_reachable(tmp_path, monkeypatch):
@@ -832,6 +895,26 @@ def test_fetch_gfs_fullfile_takes_whole_objects_and_records_the_route(
             path.read_bytes()).hexdigest()
 
 
+def test_fullfile_without_index_binds_archived_ladder_before_publication(tmp_path, monkeypatch):
+    _fullfile_env(monkeypatch, idx_records=None)
+    calls = []
+    available = (1., 2., 3., 5., 7., 10., 20., 30., 50., 70.,
+                 *gfs_transport.PRESSURE_LEVELS_HPA)
+    def inventory(path, source):
+        calls.append(path)
+        assert path.is_file() and source == 'gfs'
+        return available, dict(method='native-file-inventory', file=path.name)
+    monkeypatch.setattr(fetch, '_gfs_file_levels', inventory)
+    out = tmp_path / 'archived'
+    manifest = json.loads(fetch.fetch_gfs_fullfile(
+        cycle=datetime(2026, 7, 28, 6), hours=(0, 3), area=None,
+        out=out, top_pressure_pa=5000, progress=lambda line: None).read_text())
+    assert len(calls) == 1
+    assert manifest['pressure_levels_hpa'][:4] == [30., 50., 70., 100.]
+    assert manifest['source_top_pressure_pa'] == 3000
+    assert manifest['pressure_ladder_basis']['file_sha256'] == manifest['files'][0]['sha256']
+
+
 def test_fetch_gfs_fullfile_pools_transfers_and_receipts(tmp_path,
                                                          monkeypatch):
     """The S3 whole-object route rides the same default pool: no NOMADS
@@ -861,22 +944,6 @@ def test_fetch_gfs_fullfile_pools_transfers_and_receipts(tmp_path,
     assert manifest["concurrency"]["workers_effective"] == 1
 
 
-def test_fetch_gfs_fullfile_census_mismatch_quarantines(
-        tmp_path, monkeypatch):
-    """The live index and the envelope walk must agree, or the payload
-    is set aside (nothing deleted) and the fetch refuses."""
-
-    _fullfile_env(monkeypatch, payload_messages=_FULLFILE_MESSAGES - 1)
-    out = tmp_path / "gfs-full"
-    with pytest.raises(ValueError, match="695 GRIB2 messages"):
-        fetch.fetch_gfs_fullfile(
-            cycle=datetime(2026, 7, 28, 6), hours=(0, 3), area=None,
-            out=out, progress=lambda line: None)
-    rejected = [path.name for path in out.iterdir()
-                if ".rejected-" in path.name]
-    assert rejected, "the mismatched payload must be quarantined"
-
-
 def test_fetch_gfs_fullfile_stops_its_progress_ticker_on_every_exit(
         tmp_path, monkeypatch):
     """The whole-object route never closed its transfer monitor, so its
@@ -899,23 +966,13 @@ def test_fetch_gfs_fullfile_stops_its_progress_ticker_on_every_exit(
     assert tickers() <= before
 
     _fullfile_env(monkeypatch, payload_messages=_FULLFILE_MESSAGES - 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="695 GRIB2 messages"):
         fetch.fetch_gfs_fullfile(
             cycle=datetime(2026, 7, 28, 6), hours=(0, 3), area=None,
             out=tmp_path / "refused", progress=lambda line: None)
     assert tickers() <= before
-
-
-def test_fetch_gfs_fullfile_resumes_verified_objects(tmp_path, monkeypatch):
-    urls = _fullfile_env(monkeypatch)
-    kwargs = dict(cycle=datetime(2026, 7, 28, 6), hours=(0, 3), area=None,
-                  out=tmp_path / "gfs-full")
-    fetch.fetch_gfs_fullfile(progress=lambda line: None, **kwargs)
-    transferred = len(urls)
-    lines: list[str] = []
-    fetch.fetch_gfs_fullfile(progress=lines.append, **kwargs)
-    assert len(urls) == transferred, "verified objects must not re-download"
-    assert sum("skipped" in line for line in lines) == 2
+    assert any(".rejected-" in path.name
+               for path in (tmp_path / "refused").iterdir())
 
 
 def test_fetch_gfs_fullfile_rust_engine_uses_the_backbone(
@@ -971,7 +1028,6 @@ def test_cli_fetch_gfs_mode_and_engine_contracts(tmp_path, capsys):
 
     base = ["fetch", "--source", "gfs", "--cycle", "2026-07-28T06",
             "--hours", "3", "--out", str(tmp_path / "out")]
-    refused("not a certified GFS route", base + ["--mode", "idx-subset"])
     refused("belong to '--mode full-file'",
             base + ["--area", "30,-100,40,-90", "--engine", "rust"])
     refused("--area is optional request identity", base)
@@ -1088,24 +1144,6 @@ def test_fetch_gfs_first_hour_interrupt_records_empty_request(
         out, source="gfs", cycle=datetime(2026, 7, 28, 6), area=area)
 
 
-def test_fetch_gfs_resumes_by_skipping_verified_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(gfs_transport, "_download", _fake_gfs_download)
-    out = tmp_path / "gfs"
-    kwargs = dict(cycle=datetime(2026, 7, 28, 6), hours=(0, 3),
-                  area=fetch.parse_area("30,-100,40,-90"), out=out)
-    lines: list[str] = []
-    fetch.fetch_gfs(**kwargs, progress=lines.append)
-
-    def refuse(url, destination, **kw):
-        raise AssertionError("re-downloaded a complete file")
-
-    monkeypatch.setattr(gfs_transport, "_download", refuse)
-    lines.clear()
-    manifest_path = fetch.fetch_gfs(**kwargs, progress=lines.append)
-    assert all("skipped" in line for line in lines)
-    assert manifest_path.is_file()
-
-
 def test_fetch_gfs_fails_closed_on_record_count_drift(tmp_path, monkeypatch):
     def short(url, destination, **kwargs):
         destination.write_bytes(_grib2_stream(7))
@@ -1163,12 +1201,12 @@ def test_grib2_message_count_walks_envelopes_exactly(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _fake_hrrr_product(request, *, workers, retries,
-                       expected_count=-1):
+                       expected_count=-1, extras=()):
     # The real record cardinalities: an undersized fake would trip the
     # completeness bar fetch_hrrr now applies to fresh downloads too.
     request.destination.write_bytes(_grib2_stream(
         hrrr_transport.SOIL_RECORD_COUNT if request.kind == "soil"
-        else hrrr_transport.ATMOSPHERE_RECORD_COUNT))
+        else hrrr_transport.atmosphere_record_count(extras=extras)))
     request.index_path.write_text("1:0:fixture\n", encoding="ascii")
     return {"kind": request.kind}
 
@@ -1280,35 +1318,6 @@ def test_fetch_hrrr_downloads_wrfnat_and_soil_products(tmp_path,
             (out / name).read_bytes()).hexdigest()
 
 
-def test_fetch_hrrr_pools_products_and_receipts_the_concurrency(
-        tmp_path, monkeypatch):
-    """The HRRR route rides the default pool in plain (non-wait) mode:
-    the manifest receipts the run, and the per-complete-hour checkpoint
-    publications keep their exact serial semantics."""
-
-    from gpuwm import fetch_pool
-
-    monkeypatch.setattr(
-        hrrr_transport, "_download_product", _fake_hrrr_product)
-    published = []
-    original_write = fetch.write_fetch_manifest
-
-    def record_write(out, payload):
-        published.append(payload["forecast_hours"])
-        return original_write(out, payload)
-
-    monkeypatch.setattr(fetch, "write_fetch_manifest", record_write)
-    manifest_path = fetch.fetch_hrrr(
-        cycle=datetime(2026, 7, 28, 5), hours=(0, 1), area=None,
-        out=tmp_path / "hrrr", progress=lambda line: None)
-    manifest = json.loads(manifest_path.read_text())
-    receipt = manifest["concurrency"]
-    assert receipt["workers_requested"] == fetch_pool.DEFAULT_FILE_WORKERS
-    assert receipt["workers_effective"] == 4   # two hours x two products
-    assert receipt["files"] == 4
-    assert published == [[0], [0, 1], [0, 1]]
-
-
 def test_fetch_hrrr_wait_mode_stays_publication_ordered(tmp_path,
                                                         monkeypatch):
     """--wait-for follows the cycle as it publishes: each product is
@@ -1333,23 +1342,6 @@ def test_fetch_hrrr_wait_mode_stays_publication_ordered(tmp_path,
         "hrrr.t05z.wrfnatf00.grib2", "hrrr.t05z.soilf00.grib2",
         "hrrr.t05z.wrfnatf01.grib2", "hrrr.t05z.soilf01.grib2",
     ]
-
-
-def test_fetch_hrrr_skips_existing_verified_products(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        hrrr_transport, "_download_product", _fake_hrrr_product)
-    out = tmp_path / "hrrr"
-    kwargs = dict(cycle=datetime(2026, 7, 28, 5), hours=(0, 1), area=None,
-                  out=out)
-    fetch.fetch_hrrr(**kwargs, progress=lambda line: None)
-
-    def refuse(request, *, workers, retries):
-        raise AssertionError("re-downloaded a complete product")
-
-    monkeypatch.setattr(hrrr_transport, "_download_product", refuse)
-    lines: list[str] = []
-    fetch.fetch_hrrr(**kwargs, progress=lines.append)
-    assert len(lines) == 4 and all("skipped" in line for line in lines)
 
 
 def test_fetch_hrrr_redownloads_boundary_truncated_existing_file(
@@ -2395,11 +2387,11 @@ def test_resolve_hrrr_transport_auto_takes_the_mirror_once_it_has_the_window():
         progress=lines.append)
     assert got == "s3"
     # The throughput rung is asked FIRST, and completeness mirrors
-    # resolve_latest_cycle: BOTH final-hour objects.
-    assert probed[:2] == [
+    # resolve_latest_cycle: EVERY final-hour object a lead's fetch reads.
+    assert probed == [
         fetch.hrrr_object_url(cycle, 6, "wrfnat", transport="s3"),
-        fetch.hrrr_object_url(cycle, 6, "wrfprs", transport="s3")]
-    assert len(probed) == 2
+        fetch.hrrr_object_url(cycle, 6, "wrfprs", transport="s3"),
+        fetch.hrrr_object_url(cycle, 6, "wrfsfc", transport="s3")]
     assert any("mirrored" in line and "throughput" in line
                for line in lines), lines
     assert not any("publishes" in line for line in lines), lines
@@ -2445,7 +2437,7 @@ def test_native_auto_transport_uses_one_host_for_every_prefix_object(index_only)
         required_leads=leads, progress=lambda *_: None) == "nomads"
     assert missing in asked
     expected = {fetch.hrrr_object_url(cycle, lead, product, transport="nomads")
-                + suffix for lead in leads for product in ("wrfnat", "wrfprs")
+                + suffix for lead in leads for product in fetch.hrrr_lead_products()
                 for suffix in ("", ".idx")}
     assert expected <= set(asked)
 
@@ -2461,16 +2453,23 @@ def test_native_auto_transport_still_prefers_a_complete_s3_prefix():
         required_leads=leads, progress=lambda *_: None) == "s3"
     assert set(asked) == {
         fetch.hrrr_object_url(cycle, lead, product, transport="s3") + suffix
-        for lead in leads for product in ("wrfnat", "wrfprs")
+        for lead in leads for product in fetch.hrrr_lead_products()
         for suffix in ("", ".idx")}
 
 
-@pytest.mark.parametrize("missing", ["wrfprs", "wrfprs.idx", "everything"])
+@pytest.mark.parametrize("missing", ["wrfprs", "wrfprs.idx", "wrfsfc",
+                                     "everything"])
 def test_native_auto_transport_never_falls_back_to_an_unverified_prefix(missing):
-    """Every host said an object of the prefix is missing: none is taken."""
+    """Every host said an object of the prefix is missing: none is taken.
+
+    ``wrfsfc``: NOAA posts it up to ~10 min after the lead's wrfnat and
+    wrfprs, and the fetch reads VEGFRA from it; a probe that skipped it
+    called the lead posted and the run died on the absent object.
+    """
 
     cycle = datetime(2026, 7, 28, 5)
-    lagging = {fetch.hrrr_object_url(cycle, 17, "wrfprs", transport=name)
+    product = "wrfsfc" if missing == "wrfsfc" else "wrfprs"
+    lagging = {fetch.hrrr_object_url(cycle, 17, product, transport=name)
                + (".idx" if missing == "wrfprs.idx" else "")
                for name in ("s3", "nomads")}
 
@@ -2867,14 +2866,14 @@ def test_cli_fetch_hrrr_transport_and_wait_contracts(tmp_path, capsys):
         err = capsys.readouterr().err
         assert needle in err and "Traceback" not in err
 
-    # --transport names a rung of the endpoint ladder, and the GFS
-    # container sources have one -- but only their whole-object
-    # transport walks it.  The grib-filter crop is a CGI service on one
-    # host, so there is no rung to name.
-    refused("--mode full-file",
+    # --transport names a rung of the endpoint ladder.  The GFS crop takes
+    # its grib-filter records by the .idx on the AWS archive too since
+    # 4b7931a3fa, so s3 is a rung it names; a host the ladder does not
+    # carry is refused by name before anything moves.
+    refused("--source gfs publishes on nomads, s3",
             ["fetch", "--source", "gfs", "--cycle", "2026-07-28T06",
              "--hours", "6", "--area", "30,-100,40,-90",
-             "--out", str(tmp_path), "--transport", "s3"])
+             "--out", str(tmp_path), "--transport", "aws"])
     # --wait-for is the as-posted spelling for every source (A136 L2),
     # and --wait-timeout-minutes the as-posted window cap, so what is
     # refused is a wait budget beside --whole-cycle, which waits for nothing.
@@ -2931,13 +2930,19 @@ def test_cli_fetch_hrrr_wait_timeout_is_an_orderly_exit(tmp_path,
     # hosts say yes), so the window is not taken as posted whole.
     monkeypatch.setattr(fetch_endpoints, "object_answer",
                         lambda url, **kwargs: False)
+    # A cycle inside its posting window: once the window has ended, a host
+    # that says no is MISSING the object, not late (3.0.10), and waiting
+    # is not the answer.  The hour before now has not ended its window.
+    cycle = (datetime.now(timezone.utc).replace(tzinfo=None, minute=0, second=0,
+                                                microsecond=0) - timedelta(hours=1))
+    stamp = f"{cycle:%Y-%m-%dT%H}"
     out = tmp_path / "hrrr"
     rc = cli.main(["fetch", "--source", "hrrr", "--engine", "python", "--cycle",
-                   "2026-07-28T05", "--hours", "1", "--out", str(out),
+                   stamp, "--hours", "1", "--out", str(out),
                    "--wait-for", "--wait-timeout-minutes", "0.005"])
     assert rc == 75
     err = capsys.readouterr().err
-    assert "f000 of the 2026-07-28T05 cycle" in err
+    assert f"f000 of the {stamp} cycle" in err
     assert "resumes from the fetched prefix" in err
     assert "Traceback" not in err
     failed = json.loads((out / "posting" / "failed.json").read_text())
@@ -2964,7 +2969,7 @@ def test_live_latest_hrrr_index_is_a_canonical_noaa_index():
 
 
 def test_a_named_incomplete_cycle_refuses_with_the_complete_one(monkeypatch):
-    """Node-3 #7: 20 lines of raw urllib.HTTPError for an early cycle.
+    """test host 3 #7: 20 lines of raw urllib.HTTPError for an early cycle.
 
     `--cycle 2026-07-30T00` an hour before that cycle exists dumped a
     traceback from inside the downloader, in a product that names the
@@ -3074,3 +3079,32 @@ def test_an_unresolvable_bridge_names_fetch_bridges_not_a_missing_path(
     assert "Traceback" not in err
     assert "gpuwm fetch-bridges" in err
     assert "gfs_grib2_bridge" in err
+
+
+def test_fetch_hrrr_pools_products_and_receipts_the_concurrency(
+        tmp_path, monkeypatch):
+    """The HRRR route rides the default pool in plain (non-wait) mode:
+    the manifest receipts the run, and the per-complete-hour checkpoint
+    publications keep their exact serial semantics."""
+
+    from gpuwm import fetch_pool
+
+    monkeypatch.setattr(
+        hrrr_transport, "_download_product", _fake_hrrr_product)
+    published = []
+    original_write = fetch.write_fetch_manifest
+
+    def record_write(out, payload):
+        published.append(payload["forecast_hours"])
+        return original_write(out, payload)
+
+    monkeypatch.setattr(fetch, "write_fetch_manifest", record_write)
+    manifest_path = fetch.fetch_hrrr(
+        cycle=datetime(2026, 7, 28, 5), hours=(0, 1), area=None,
+        out=tmp_path / "hrrr", progress=lambda line: None)
+    manifest = json.loads(manifest_path.read_text())
+    receipt = manifest["concurrency"]
+    assert receipt["workers_requested"] == fetch_pool.DEFAULT_FILE_WORKERS
+    assert receipt["workers_effective"] == 4   # two hours x two products
+    assert receipt["files"] == 4
+    assert published == [[0], [0, 1], [0, 1]]

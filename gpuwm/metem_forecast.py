@@ -53,37 +53,288 @@ class MetemDomainBundle:
     isoilwater: int
 
 
+def born_from_parent_state(domain, parent_node, *, coord, base, static, window=None,
+                           scratch_arena=None, dycore_state_workspace=None, array_module=None):
+    """WRF's ``fine_input_stream = 2`` atmosphere for a nest, on its own ground.
+
+    med_nest_initial (share/mediation_integrate.F) interpolates the whole nest
+    from its LIVE parent (gpuwm.ingest.nest_init.parent_only_init, the
+    full-parent SINT) and then adopts the nest's own terrain: adjust_tempqv
+    corrects theta and qv for the change of base column mass, and start_domain
+    re-derives the base state and the diagnostics.  The ground here is the one
+    the nest's preparation built from its met_em, ``coord``, ``base`` and the
+    map factors in ``static``, loaded as a cache restore loads them, because a
+    resumed run rebuilds the nest from that preparation before it reads the
+    checkpoint, and the setup fingerprint must then match.  Unlike wrf.exe the
+    rim terrain is not blended toward the parent: every nest of this door
+    stands on its unblended met_em HGT_M, at the run start too, so press_adj,
+    which corrects for blended minus own terrain, is zero.
+
+    ``window`` is a rectangle of the nest's mass cells (a row slab of a nest
+    that streams); ``base`` and ``static`` are then those rows.  Every step is
+    column-local and the rounding clamp of the number moments is sized by the
+    parent's own peak, which no slab changes, so a nest born in slabs is the
+    nest born whole, bit for bit.  ``array_module`` is
+    :class:`gpuwm.core.state.DomainState`'s setup seam (NumPy for a test).
+    Returns ``(state, receipt)``.
+    """
+    from gpuwm.core.diagnostics import update_diagnostics
+    from gpuwm.core.nest_interp import adjust_tempqv
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+    from gpuwm.ingest.nest_init import (POSITIVE_DEFINITE_MOMENTS, _clamp_one_moment,
+                                        parent_only_init, seed_rk_time_t_copies)
+    cfg = domain.run
+    if window is not None:
+        rows, columns = window
+        cfg = replace(cfg, ny=rows.stop - rows.start, nx=columns.stop - columns.start)
+    state = parent_only_init(
+        domain, parent_node, window=window, clamp_undershoot=False,
+        **({} if scratch_arena is None else {'scratch_arena': scratch_arena}),
+        **({} if dycore_state_workspace is None else
+           {'dycore_state_workspace': dycore_state_workspace}),
+        **({} if array_module is None else {'array_module': array_module})).state
+    clamped = {}
+    for name in POSITIVE_DEFINITE_MOMENTS:
+        donor = getattr(parent_node.state, name, None)
+        if donor is None:
+            # A moment the parent's scheme does not carry was diagnosed on the
+            # nest, not interpolated: its own field is the only scale there is.
+            donor = getattr(state, name, None)
+        entry = _clamp_one_moment(getattr(state, name, None), reference=donor)
+        if entry is not None:
+            clamped[name] = entry
+    def host64(value):
+        return np.asarray(value.get() if hasattr(value, 'get') else value, dtype=np.float64)
+    parent_ht, parent_mub = host64(state.ht), host64(state.mub2d)
+    use_theta_m = int(getattr(cfg, 'use_theta_m', 0))
+    theta_300 = (state.prognostic_theta() if use_theta_m else
+                 state.total_theta()) - np.float32(300.0)
+    save_mub = state.mub2d.copy()
+    pressure_perturbation = state.p - (state.pb if state.pb.ndim == 3 else state.pb[:, None, None])
+    state.load_base(coord, base)
+    state.set_map_coriolis(static['MAPFAC_M'], static['MAPFAC_U'], static['MAPFAC_V'],
+                           static['F'], static['E'], sina=static['SINALPHA'],
+                           cosa=static['COSALPHA'], msfv_inv=static.get('MF_VX_INV'))
+    adjust_tempqv(state.mub2d, save_mub, state.c3h, state.c4h, float(state.p_top),
+                  theta_300, pressure_perturbation, state.qv, use_theta_m=use_theta_m)
+    state.thp[...] = (theta_300 + np.float32(300.0)
+                      - (state.thb if state.thb.ndim == 3 else state.thb[:, None, None]))
+    update_diagnostics(state, cfg.hypsometric_opt)
+    # The cache door's own order: strict mode holds theta as WRF's t.
+    adopt_wrf_theta_carrier(state)
+    seeded = seed_rk_time_t_copies(state)
+    return state, {
+        'ground': "the nest's prepared own-grid terrain (met_em HGT_M)",
+        'adjustment': 'adjust_tempqv + start_domain base/EOS re-derivation; no rim blend',
+        'terrain_max_abs_shift_m': float(np.max(np.abs(host64(state.ht) - parent_ht))),
+        'mub_max_abs_shift_pa': float(np.max(np.abs(host64(state.mub2d) - parent_mub))),
+        'positive_definite_clamp': clamped, 'rk_seeds_refreshed': list(seeded)}
+
+
+def _merge_birth_slabs(rows):
+    """One nest's birth account from its slabs' (a resident birth has one)."""
+    merged = dict(rows[0], positive_definite_clamp={})
+    for key in ('terrain_max_abs_shift_m', 'mub_max_abs_shift_pa'):
+        merged[key] = max(row[key] for row in rows)
+    for row in rows:
+        for name, entry in row['positive_definite_clamp'].items():
+            held = merged['positive_definite_clamp'].get(name)
+            merged['positive_definite_clamp'][name] = entry if held is None else {
+                'cells': held['cells'] + entry['cells'], 'tolerance': entry['tolerance'],
+                'reference_peak': entry['reference_peak'],
+                'peak': max(held['peak'], entry['peak']),
+                'most_negative': min(held['most_negative'], entry['most_negative'])}
+    return merged
+
+
 class MetemInitialization:
-    """Only the restoration/physics seam varies; all stepping stays shared."""
-    def __init__(self, inputs):
+    """Only the restoration/physics seam varies; all stepping stays shared.
+
+    ``delayed_nests`` are the nests that start later than d01
+    (:class:`gpuwm.metem_door.DelayedNest`).
+    """
+
+    def __init__(self, inputs, *, delayed_nests=()):
         self.inputs = inputs
         self.lateral_boundaries = inputs.boundaries
         from gpuwm.case_data import trace_gas_overrides_from_config
         self.trace_gas_overrides = trace_gas_overrides_from_config(
             inputs.experiment_config,
             expected_sha256=inputs.authority_sha256["experiment_config"])
+        from gpuwm.metem_door import NEST_BIRTH_PARENT
+        #: The nests that start later than d01, by grid id.  Empty for a
+        #: tree whose domains start together.
+        self.delayed_nests = {int(nest.grid_id): nest for nest in delayed_nests}
+        #: The nests born from their live parent: they read no forcing
+        #: snapshot at their start, so the tree's clock does not hold them
+        #: to the forcing-seam rule (gpuwm.experiment.validate_boundary_timing).
+        self.live_born_children = tuple(
+            gid for gid, nest in sorted(self.delayed_nests.items())
+            if nest.birth == NEST_BIRTH_PARENT)
+        #: One receipt per delayed birth, in birth order (nest-births.json).
+        self.birth_receipts = []
 
-    def restore_domain(self, domain, grid, bundle, *, start_time,
-                       scratch_arena, dycore_state_workspace):
+    def _delayed_nest(self, node, bundle, start_time):
+        """The nest this door resolved for ``node``, checked at its birth."""
+        gid = int(node.cfg.grid_id)
+        nest = self.delayed_nests.get(gid)
+        if nest is None:
+            raise RuntimeError(f'd{gid:02d} activates after d01, but the met_em door resolved '
+                               'no delayed start for it')
+        if nest.start_time != start_time:
+            raise RuntimeError(f'd{gid:02d} activates at {start_time.isoformat()}, but its met_em '
+                               f'start is {nest.start_time.isoformat()}')
+        stamped = dict(bundle.cache_reader.metadata.get('user', {})).get('delayed_start')
+        if stamped != nest.receipt():
+            raise ValueError(f'd{gid:02d} prepared cache records delayed start {stamped!r}, not '
+                             f'{nest.receipt()!r}; prepare this nest from its met_em at its start')
+        return nest
+
+    def _record_birth(self, node, nest, slabs=None):
+        """Keep one birth's receipt and say at the terminal what it was."""
+        domain = node.cfg
+        gid, parent = int(domain.grid_id), int(domain.parent_id)
+        receipt = {'grid_id': gid, 'parent_grid_id': parent, **nest.receipt()}
+        when = f'{nest.start_time:%Y-%m-%d_%H:%M:%S}'
+        if slabs is None:
+            receipt['atmosphere_source'] = 'own met_em analysis at the nest start'
+            said = f'started at {when} from its own {nest.met_em.name} (fine_input_stream = 0)'
+        else:
+            from gpuwm.core.streamed_relocation import StreamedChildReconstruction
+            row = _merge_birth_slabs(slabs)
+            receipt.update(row, static_and_land_source=nest.met_em.name,
+                atmosphere_source=(f'd{parent:02d} live state at the nest start, full-parent SINT '
+                                   '(parent_only_init)'),
+                parent_state_sha256=StreamedChildReconstruction.state_digest(node.parent.state))
+            cells = sum(int(entry['cells']) for entry in row['positive_definite_clamp'].values())
+            said = (f'born at {when} from d{parent:02d} (fine_input_stream = 2): atmosphere from '
+                    f'the live parent, terrain, land use and land-surface state from '
+                    f'{nest.met_em.name}; rounding fix-ups in number fields: {cells} cells')
+        self.birth_receipts.append(receipt)
+        print(f'met_em: d{gid:02d} {said}.', flush=True)
+
+    def restore_delayed_domain(self, node, bundle, *, start_time, experiment,
+                               scratch_arena=None, dycore_state_workspace=None):
+        """Bring a resident nest that starts later than d01 to life at its start.
+
+        Called by the tree's activation once the parent has stepped to
+        ``start_time``.  ``fine_input_stream = 2`` takes the atmosphere from
+        the live parent (:func:`born_from_parent_state`) and everything else,
+        land use, soil, snow, skin and sea ice, from the nest's own met_em at
+        that time; ``fine_input_stream = 0`` takes every field from that met_em,
+        the cache as prepared.
+        """
         from gpuwm.ingest.prepared_cache import restore_prepared_cache
+        from gpuwm.metem_door import NEST_BIRTH_PARENT
+        domain = node.cfg
+        nest = self._delayed_nest(node, bundle, start_time)
+        born = nest.birth == NEST_BIRTH_PARENT
+        # For a parent-born nest the cache is restored on the HOST: of it the
+        # birth needs the ground and the land-surface inventory, and the
+        # atmosphere it holds is exactly what stream 2 does not take.
+        restored = restore_prepared_cache(
+            bundle.cache, expected_identity=bundle.cache_identity, cfg=domain.run,
+            static=bundle.static_fields, allow_nested_without_lbc=True,
+            **({'array_module': np} if born else {}))
+        result, slabs = restored.initial_result, None
+        if born:
+            from gpuwm.core.streamed_relocation import canonical_parent_node
+            from gpuwm.state_serialization_contract import setup_core_fingerprint
+            state, row = born_from_parent_state(
+                domain, canonical_parent_node(node.parent), coord=result.coord,
+                base=result.base, static=bundle.static_fields, scratch_arena=scratch_arena,
+                dycore_state_workspace=dycore_state_workspace)
+            here, prepared = setup_core_fingerprint(state), setup_core_fingerprint(result.state)
+            if here != prepared:
+                raise RuntimeError(
+                    f'd{int(domain.grid_id):02d} born on a setup that differs from its preparation '
+                    f'({here} != {prepared}); a checkpoint of it could not be resumed')
+            result, slabs = replace(result, state=state), [row]
+        self._record_birth(node, nest, slabs)
+        return DomainInitialization(result, self._physics(
+            domain, node.grid, bundle, result, restored.met, restored.surface, start_time,
+            simulation_start_time=experiment.start_time))
+
+    def restore_delayed_store(self, node, bundle, restore, *, start_time):
+        """:meth:`restore_delayed_domain` for a nest that streams.
+
+        ``restore(state_initializer)`` is the tree's slab-by-slab restore into
+        the nest's host store.  A parent-born nest builds each slab's
+        atmosphere from the live parent in place of the cache's own rows, so
+        no whole nest is held on the card.
+        """
+        from gpuwm.metem_door import NEST_BIRTH_PARENT
+        domain = node.cfg
+        nest = self._delayed_nest(node, bundle, start_time)
+        if nest.birth != NEST_BIRTH_PARENT:
+            restored = restore(None)
+            self._record_birth(node, nest)
+            return restored
+        from gpuwm.core.streamed_relocation import canonical_parent_node
+        parent, slabs = canonical_parent_node(node.parent), []
+        def slab_state(cfg_slab, coord, base, static, *, row_start):
+            state, row = born_from_parent_state(
+                domain, parent, coord=coord, base=base, static=static,
+                window=(slice(row_start, row_start + int(cfg_slab.ny)), slice(0, int(cfg_slab.nx))))
+            slabs.append(row)
+            return state
+        restored = restore(slab_state)
+        self._record_birth(node, nest, slabs)
+        return restored
+
+    def store_landuse_attrs(self, bundle):
+        """The land-use identity a store-direct restore builds physics on."""
+        return bundle.geog_selection.landuse_global_attrs()
+
+    def store_physics(self, cfg, domain, bundle):
+        """The physics arguments a store-direct restore adds for this door.
+
+        The ones :meth:`restore_domain`'s resident physics passes that the
+        native store route does not: the sea-ice and soil-water identity of
+        the met_em files.  Offering this is what lets the prepared tree
+        restore a streamed met_em domain straight into the host store
+        (``gpuwm run --met-em DIR --tiles``), as it restores a native one.
+        """
+        from gpuwm.metem_door import STREAMED_SST_UPDATE
+        if cfg.sst_update:
+            raise ValueError(f'd{int(domain.grid_id):02d} would stream: {STREAMED_SST_UPDATE}')
+        return {"fractional_seaice": bundle.fractional_seaice,
+                     "isoilwater": bundle.isoilwater}
+
+    def _physics(self, domain, grid, bundle, result, met, surface, valid_time, **extra):
         from gpuwm.ingest.hrrr_physics import initialize_prepared_physics
         from gpuwm.runtime import declared_constant_glw
-        restored = restore_prepared_cache(bundle.cache, expected_identity=bundle.cache_identity,
-            cfg=domain.run, static=bundle.static_fields, allow_nested_without_lbc=domain.parent_id != 0)
         def physics():
             from gpuwm.core.cam_ozone import cam_ozone_setup, ozone_parent_for
             cam = cam_ozone_setup(exp=self.inputs.experiment, dc=domain, grid=grid)
-            return initialize_prepared_physics(restored.initial_result, domain.run,
-                restored.met, restored.surface, bundle.static_fields,
-                bundle.geog_selection.landuse_global_attrs(), grid, start_time,
+            cfg = domain.run
+            if cfg.sst_update:
+                cfg = replace(cfg, surface_analysis=str(self.inputs.surface_analyses[domain.grid_id]))
+            return initialize_prepared_physics(result, cfg,
+                met, surface, bundle.static_fields,
+                bundle.geog_selection.landuse_global_attrs(), grid, valid_time,
                 constant_glw_wm2=declared_constant_glw(self.inputs.experiment),
                 fractional_seaice=bundle.fractional_seaice, isoilwater=bundle.isoilwater,
                 p_top=self.inputs.experiment.vertical.p_top,
                 column_chunk=self.inputs.experiment.column_chunk,
                 trace_gas_overrides=self.trace_gas_overrides,
                 **({"cam_ozone": cam, "ozone_parent": ozone_parent_for(cam)}
-                   if cam is not None else {}))
-        return DomainInitialization(restored.initial_result, physics)
+                   if cam is not None else {}), **extra)
+        return physics
+
+    def restore_domain(self, domain, grid, bundle, *, start_time,
+                       scratch_arena, dycore_state_workspace):
+        from gpuwm.ingest.prepared_cache import restore_prepared_cache
+        restored = restore_prepared_cache(bundle.cache, expected_identity=bundle.cache_identity,
+            cfg=domain.run, static=bundle.static_fields, allow_nested_without_lbc=domain.parent_id != 0)
+        # The startup build of a nest that starts later is dated at ITS start,
+        # with the radiation calendar on the run's, as its birth is, so a
+        # resume after the birth rebuilds the land climatology the birth did.
+        nest = self.delayed_nests.get(int(domain.grid_id))
+        return DomainInitialization(restored.initial_result, self._physics(
+            domain, grid, bundle, restored.initial_result, restored.met, restored.surface,
+            start_time if nest is None else nest.start_time,
+            **({} if nest is None else {"simulation_start_time": start_time})))
 
     def verify_inputs(self, inputs):
         for name, path in inputs.artifact_paths.items():
@@ -127,6 +378,9 @@ class MetemInitialization:
         return bundle.cache_reader.metadata
 
 
+from gpuwm.metem_door import metgrid_run_reads_lai12m  # noqa: E402  (the door owns it; see there)
+
+
 def metgrid_soil(case, cfg, *, fractional_seaice):
     """Bind the actual WPS soil coordinates to the existing soil remapper."""
     from gpuwm.config import soil_layer_count
@@ -136,11 +390,29 @@ def metgrid_soil(case, cfg, *, fractional_seaice):
     from gpuwm.static.build import deep_soil_temperature_at_terrain
 
     static = dict(case.statics)
+    reads_lai12m = metgrid_run_reads_lai12m(cfg)
     required = ('LANDSEA', 'SKINTEMP', 'LANDMASK', 'LU_INDEX', 'SCT_DOM',
-                'SOILTEMP', 'GREENFRAC', 'LAI12M', 'SNOALB')
+                'SOILTEMP', 'GREENFRAC', 'SNOALB') + (('LAI12M',) if reads_lai12m else ())
     missing = sorted(set(required)-set(static))
     if missing:
-        raise ValueError(f'{case.path.name}: land-surface initialization needs {missing}; retain these metgrid/geogrid fields')
+        why = (' (rdlai2d = .true. makes the land model read the monthly LAI12M field; '
+               'with rdlai2d = .false. it takes leaf area from VEGPARM.TBL)'
+               if missing == ['LAI12M'] else '')
+        raise ValueError(f'{case.path.name}: land-surface initialization needs {missing}{why}; retain these metgrid/geogrid fields')
+    if 'LAI12M' not in static:
+        # WPS output without LAI12M (metgrid before V3.6, or a GEOGRID.TBL
+        # that does not interpolate it), on a run that does not read it.
+        # real.exe leaves grid%lai12m zero-initialised and its
+        # monthly_interp_to_date (module_initialize_real.F, the LAI12M call
+        # beside GREENFRAC and ALBEDO12M) writes LAI = 0 to wrfinput; Noah
+        # and RUC with rdlai2d = .false. then take leaf area from VEGPARM.TBL
+        # (LAIMIN/LAIMAX) at every call.  Native WRF 4.7.1 on the WRF
+        # tutorial's January 2000 met_em (metgrid V3.5.1): wrfinput_d01 LAI
+        # is 0.0 at every cell.  The same zero field here keeps the start
+        # identical to it.
+        static['LAI12M'] = np.zeros_like(np.asarray(static['GREENFRAC']))
+        print(f'met_em: {case.path.name} carries no LAI12M; rdlai2d is off, so leaf area comes from '
+              'VEGPARM.TBL as in WRF (the start writes LAI = 0, as real.exe does).', flush=True)
     for name in ('LU_INDEX', 'SCT_DOM'):
         if not np.equal(static[name], np.rint(static[name])).all():
             raise ValueError(f'{name} must contain integer land/soil category identities')
@@ -149,6 +421,11 @@ def metgrid_soil(case, cfg, *, fractional_seaice):
         if static[name].shape != (12, *case.shape):
             raise ValueError(f'{name} must contain twelve monthly fields on the domain')
     static['TMN'] = deep_soil_temperature_at_terrain(static['SOILTEMP'], static['HGT_M'], static['LANDMASK'])
+    # WRF's adjust_soil_temp_new lapses TSK and the soil temperatures by
+    # the terrain difference only when flag_soilhgt is 1
+    # (share/module_soil_pre.F, "IF ( flag_toposoil .EQ. 1 )"); a met_em
+    # without SOILHGT keeps them as analysed, so neither terrain is passed.
+    adjust = case.attributes.get('FLAG_SOILHGT') == 1 and case.source_orography is not None
     contract, temperature, moisture = metgrid_soil_columns(case)
     fields = dict(case.snapshot.fields)
     fields.update({name:static[name] for name in ('LANDSEA','SKINTEMP','SST','SEAICE','XICE','SNOW','SNOWH') if name in static})
@@ -157,8 +434,10 @@ def metgrid_soil(case, cfg, *, fractional_seaice):
     prepared = preprocess_land_surface_soil(fields, sf_surface_physics=cfg.sf_surface_physics,
         num_soil_layers=soil_layer_count(cfg), soil_type=static['SCT_DOM'],
         deep_soil_temperature=static['TMN'], soil_layer_contract=contract,
-        landmask=static['LANDMASK'], terrain=static['HGT_M'], source_orography=case.source_orography,
-        water_temperature_policy='wrf_compat', fractional_seaice=fractional_seaice)
+        landmask=static['LANDMASK'], terrain=static['HGT_M'] if adjust else None,
+        source_orography=case.source_orography if adjust else None,
+        water_temperature_policy='wrf_compat', fractional_seaice=fractional_seaice,
+        seaice_threshold=float(getattr(cfg, 'seaice_threshold', 100.0)))
     return static, replace(case.snapshot, fields=fields), canonical_noah_surface(prepared), contract
 
 
@@ -496,6 +775,12 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
     sources = {'namelist_input':run.namelist_input, 'adapter_code':Path(__file__).resolve(),
                'field_adapter_code':Path(__file__).with_name('ingest')/'metem.py',
                **{f'met_em_d{gid:02d}_{index}':path for gid,files in run.paths.items() for index,path in enumerate(files)}}
+    if any(domain.run.sst_update for domain in exp.domains):
+        from gpuwm.surface_analysis import SOURCE_TABLE
+        sources['surface_source_table'] = SOURCE_TABLE
+        sources['surface_adapter'] = Path(__file__).with_name('surface_analysis.py')
+        from gpuwm.netcdf_bridge import resolve_netcdf_bin
+        sources['surface_producer'] = resolve_netcdf_bin()
     source_digests = {name:_sha(path) for name,path in sources.items()}
     # THE FIT, BEFORE ANYTHING IS INTERPOLATED.  The price is built from
     # the met_em files' own inventory: auto prepares on the CPU when the
@@ -571,6 +856,8 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
          for domain in exp.domains],
         announce=_announce_adaptation)
     bundles, domain_receipts = [], {}
+    delayed_by_id = {nest.grid_id: nest for nest in getattr(run, 'delayed_nests', ())}
+    surface_analyses = {}
     root_boundaries = None
     fractional = run.controls.get('physics', {}).get('fractional_seaice', [0])[0] == 1
     # Every forcing time is built before the forecast starts; say so, the
@@ -581,6 +868,22 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
         cfg = domain.run
         frames = StateBoundaryFrames(spec_bdy_width=cfg.spec_bdy_width, spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone)
         files = run.paths[domain.grid_id]
+        if cfg.sst_update:
+            from gpuwm.surface_analysis import prepare_analysis, produce_wrflowinp
+            stream = directory/f'wrflowinp_d{domain.grid_id:02d}'
+            manifest = directory/f'surface-d{domain.grid_id:02d}'/'manifest.json'
+            producer_receipt = directory/f'wrflowinp-d{domain.grid_id:02d}.json'
+            if not reused:
+                produced = produce_wrflowinp(files, stream, surface_physics=cfg.sf_surface_physics)
+                _json(producer_receipt, produced)
+                manifest = prepare_analysis(stream, [('wrf-lower-boundary',stream)],
+                    manifest.parent, interval_seconds=run.interval_seconds)
+            if not manifest.is_file() or not producer_receipt.is_file():
+                raise ValueError(f'incomplete stream-4 preparation: {stream}')
+            surface_analyses[domain.grid_id] = manifest
+            artifacts[f'surface_manifest_d{domain.grid_id:02d}'] = manifest
+            artifacts[f'surface_stream_d{domain.grid_id:02d}'] = stream
+            artifacts[f'surface_producer_d{domain.grid_id:02d}'] = producer_receipt
         series = {}
         coord = vertical_coord_for(exp.vertical, cfg.nz)
         # Children use parent runtime forcing; only their own initial state
@@ -594,6 +897,9 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
                 # every later time reuses that terrain (ht_smooth).
                 case = _smooth_cg_case(exp, case, root_blend)
             controls = metgrid_initialization_controls(case, run, cfg=cfg)
+            if controls.get('flag_soilhgt', True) is False and index == 0:
+                from gpuwm.ingest.metem import SOILHGT_ABSENT_NOTE
+                print(SOILHGT_ABSENT_NOTE.replace('met_em:', f'met_em d{domain.grid_id:02d}:', 1), flush=True)
             lat, lon = grid.latlon_mass()
             if max(np.max(np.abs(lat-case.statics['XLAT_M'])), np.max(np.abs((lon-case.statics['XLONG_M']+180)%360-180))) > .005:
                 raise ValueError(f'{case.path.name}: met_em coordinates disagree with the resolved domain-tree layout')
@@ -605,7 +911,8 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
             # latitudes/longitudes" while holding them.
             result = initialize_real(case.snapshot, cfg, coord, case.terrain,
                 grid={'XLAT_M': lat, 'XLONG_M': lon},
-                source_orography=case.source_orography, p_top=exp.vertical.p_top,
+                source_orography=(None if controls.get('flag_soilhgt', True) is False
+                                  else case.source_orography), p_top=exp.vertical.p_top,
                 preprocess_backend=backend, state_backend='preprocess',
                 boundary_only=index != 0,
                 landmask=case.statics.get('LANDMASK'), **controls)
@@ -646,6 +953,12 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
         receipt = {'soil_contract':soil_contract,'initialization_controls':controls,
             'field_map':dict(case.field_map),'field_units':dict(case.variable_units),
             'notes':list(case.notes),'landuse':dict(case.landuse),'fractional_seaice':fractional}
+        if domain.grid_id in delayed_by_id:
+            # Only a nest that starts later than d01 carries this, so every
+            # tree whose domains start together keeps its cache and receipt
+            # bytes.  It binds the birth into the cache identity and the
+            # checkpoint identity (preparation_receipt_sha256 reads it).
+            receipt['delayed_start'] = delayed_by_id[domain.grid_id].receipt()
         if not (reused and cache.exists()):
             write_prepared_cache(cache, identity=identity, initial_result=result, met=met,
                 boundaries=boundaries, surface=surface, metadata=receipt)
@@ -694,10 +1007,68 @@ def prepare_metem_run(run, directory, *, run_seconds=None, preprocess_backend=No
     return WrfTreeInputs(directory,config_path,exp,grids,tuple(bundles),
         tuple((parse_met_em_name(path)[1]-exp.start_time).total_seconds()/3600 for path in run.paths[1]),
         run.interval_seconds,MappingProxyType({'handoff':'WPS metgrid','forcing_origin':'not declared by input files'}),
-        resolve_execution_plan(exp),MappingProxyType(hashes),MappingProxyType(artifacts),root_boundaries,source='met_em')
+        resolve_execution_plan(exp),MappingProxyType(hashes),MappingProxyType(artifacts),root_boundaries,source='met_em',surface_analyses=MappingProxyType(surface_analyses))
 
 
 DOOR = 'gpuwm run --met-em'
+
+
+def refuse_nest_after_window(run, run_seconds):
+    """A shortened run must still reach every nest's start (plan review)."""
+    end = run.experiment.start_time + timedelta(seconds=float(run_seconds))
+    for nest in getattr(run, 'delayed_nests', ()):
+        if nest.start_time >= end:
+            raise ValueError(
+                f'--run-seconds {float(run_seconds):g} ends the run at {end:%Y-%m-%d %H:%M:%S}, '
+                f'at or before d{nest.grid_id:02d} starts ({nest.start_time:%Y-%m-%d %H:%M:%S}, '
+                'its namelist start_*); a nest must start inside the run. Run longer, or start '
+                'the nest earlier')
+
+
+def write_nest_birth_receipts(outdir, initialization):
+    """``nest-births.json``: what each late nest was born from, when it was.
+
+    Written only by a run in which a nest that starts later than d01 was
+    born, so every other run's output folder is unchanged.  A resumed run
+    rewrites it with the births that happened in that process.
+    """
+    receipts = list(getattr(initialization, 'birth_receipts', ()) or ())
+    if not receipts:
+        return
+    path = Path(outdir)/'nest-births.json'
+    path.write_text(json.dumps({'schema': 'gpuwm-metem-nest-births-v1', 'births': receipts},
+                               sort_keys=True, indent=2, allow_nan=False)+'\n', encoding='utf-8')
+
+
+def announce_ocean(run, run_seconds=None):
+    """The plan states the ocean (door item 6): a WRF namelist with no
+    sf_ocean_physics runs none, as WRF does, and a long run hears the offer."""
+    from gpuwm.surface_ocean import domains_ocean_lines
+    for line in domains_ocean_lines((dc.run for dc in run.experiment.domains),
+                                    prefix=f'{DOOR}: ocean: ', run_seconds=run_seconds):
+        print(line, flush=True)
+
+
+def lake_plan_lines(run, *, restart=None):
+    """What each domain's lakes will start from, for this door's plan review.
+
+    Each domain's first met_em file holds its lake mask (``LU_INDEX ==
+    ISLAKE``, what ``initialize_landuse`` makes the run's ``lakemask``), so
+    with ``lake_state_source = "auto"`` each line is the run's own decision
+    on that domain's lake cells
+    (:func:`gpuwm.ingest.lake_state.input_plan_sentences`).  The resolved
+    run is read as ``gpuwm.wrfinput_forecast.lake_plan_lines`` reads its
+    own: a stand-in with no domains or no files has nothing to plan.
+    """
+    from gpuwm.ingest.lake_state import input_plan_sentences
+    experiment = getattr(run, 'experiment', None)
+    if not getattr(experiment, 'domains', None):
+        return []
+    paths = getattr(run, 'paths', None)
+    if restart is None and not paths:
+        return []
+    return input_plan_sentences(experiment, {gid: files[0] for gid, files in (paths or {}).items()},
+                                latitude='XLAT_M', longitude='XLONG_M', restart=restart)
 
 
 def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
@@ -705,7 +1076,9 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
                        exclusive_gpu=True, rrtmg_variant=None, vertical_grid=None,
                        render_products=None, render_dir=None, progress_options=None,
                        relaunched=False, vertical_levels=None, allow_shared_gpu=False,
-                       output_owner=None, ensemble_request=None, history_vars=None):
+                       output_owner=None, ensemble_request=None,
+                       lake_state=None, lake_state_path=None, tiles=None, tiles_vram_gib=None,
+                       history_vars=None):
     import os
     import subprocess
     import sys
@@ -718,7 +1091,23 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
     request = request_for_inputs(override=ensemble_request)
     from gpuwm.ensemble.calibration_admission import refuse_native_random
     refuse_native_random(directory)
-    run = resolve_metem_run(directory, rrtmg_variant=rrtmg_variant)
+    run = resolve_metem_run(directory, rrtmg_variant=rrtmg_variant,
+                            lake_state=lake_state, lake_state_path=lake_state_path,
+                            **({} if tiles is None else {'tiles': tiles}),
+                            **({} if tiles_vram_gib is None else {'tiles_vram_gib': tiles_vram_gib}))
+    lake_state_note = getattr(run, 'lake_state_note', None)
+    if lake_state_note is not None and not relaunched:
+        print(f'{DOOR}: {lake_state_note}.', flush=True)
+    if not relaunched:
+        for nest in getattr(run, 'delayed_nests', ()):
+            print(f'{DOOR}: {nest.sentence(run.experiment.start_time)}.', flush=True)
+        if tiles is not None:
+            print(f'{DOOR}: --tiles {tiles}: [tiles] mode = "{tiles}" '
+                  + ('' if tiles_vram_gib is None else
+                     f'within {float(tiles_vram_gib):g} GiB of card memory (--tiles-vram-gib) ')
+                  + ('(every domain streams through host memory a tile at a time).' if tiles == 'on'
+                     else '(a domain the card cannot hold streams through host memory; one that fits runs resident).'),
+                  flush=True)
     # PLAN REVIEW, and it happens HERE.  Both of these used to fire inside
     # the spawned worker, after select_gpu, after the GPU file lock and
     # after outdir.mkdir: a refusal raised once the run had started.  The
@@ -727,6 +1116,7 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
     # from the same bytes and gets the same answer.
     if run_seconds is not None:
         metem_window_seconds(run, run_seconds)
+        refuse_nest_after_window(run, run_seconds)
     resolve_metem_vertical(run, run.toml_text, vertical_grid=vertical_grid,
                            vertical_levels=vertical_levels)
     # And the analyzed-field capability question, for the same reason and
@@ -740,6 +1130,24 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
     # unknown variable name is a sentence now rather than a refusal from
     # the history writer after the forecast has run.
     history_selection = metem_history_selection(history_vars)
+    if not relaunched:
+        if restart is not None:
+            from gpuwm.parent_strip import review_strip_restart
+            review_strip_restart(run.experiment, outdir, restart, run_seconds)
+        announce_ocean(run, run_seconds)
+        # What the lakes will start from, at plan review (defect 5 of the
+        # 2026-11-12 runner list); the forecast prints what it got.  A
+        # --lake-state forcing or ROW choice already printed its own line
+        # above and gets no second one.  An explicit auto gets this one
+        # too: the flag's line names no source, and this one says which
+        # source this domain's lakes are asked of, or that none is.  The
+        # met_em files hold the lake mask, so the line is the run's own
+        # decision on each domain's lake cells, not a condition.
+        if lake_state_note is None or lake_state == 'auto':
+            for line in lake_plan_lines(run, restart=restart):
+                print(f'{DOOR}: {line}', flush=True)
+    from gpuwm.tables import _ensure_for_load as ensure
+    ensure(run.experiment)
     # Plan review, and before the card: a refused --outdir used to be
     # an errno raised inside the worker child, minutes after this
     # process had reserved a GPU for it.
@@ -762,6 +1170,10 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
                        '--outdir',str(outdir),'--io-mode',io_mode,'--_worker',
                        '--_output-owner',output_claim.token]
             if rrtmg_variant is not None: command += ['--rrtmg-variant',rrtmg_variant]
+            if tiles is not None: command += ['--tiles',tiles]
+            if tiles_vram_gib is not None: command += ['--tiles-vram-gib',repr(float(tiles_vram_gib))]
+            if lake_state is not None: command += ['--lake-state',lake_state]
+            if lake_state_path is not None: command += ['--lake-state-path',str(Path(lake_state_path).resolve())]
             if vertical_grid is not None: command += ['--vertical-grid',vertical_grid]
             if vertical_levels is not None: command += ['--vertical-levels',str(int(vertical_levels))]
             if run_seconds is not None: command += ['--run-seconds',str(run_seconds)]
@@ -807,18 +1219,22 @@ def run_metem_forecast(directory, outdir, *, run_seconds=None, restart=None,
         announce_wrf_substitutions(run, inputs.prepared_root/'metgrid-import.json')
         plan = door_render_plan(worker_output, render_products=render_products,
                                 render_dir=None if render_dir is None else io_path(render_dir),
-                                init=inputs.experiment.start_time, can_draw=missing is None)
-        with production_run_scope(request, output_directory=worker_output):
+                                init=inputs.experiment.start_time, can_draw=missing is None,
+                                restart=None if restart is None else io_path(restart))
+        initialization = MetemInitialization(inputs, delayed_nests=getattr(run, 'delayed_nests', ()))
+        with production_run_scope(request, output_directory=worker_output, render_products=render_products):
             first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
             try:
                 run_prepared_tree(inputs,output_directory=worker_output,io_mode=io_mode,
                     restart=None if restart is None else io_path(restart),
                     health_debug=health_debug,progress_options=progress_options,
-                    initialization=MetemInitialization(inputs),
+                    initialization=initialization,
                     **({} if first_products is None else {'first_products': first_products}))
             except BaseException as error:
                 stop_door_renders(first_products, error)
                 raise
+            finally:
+                write_nest_birth_receipts(worker_output, initialization)
             try:
                 draw_door_products(plan, first_products=first_products, door=DOOR)
             except GoStageFailed as failure:
@@ -841,6 +1257,8 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--met-em',type=Path,required=True)
     parser.add_argument('--rrtmg-variant',choices=('rrtmg_legacy','rte-rrtmgp'),default=None)
+    from gpuwm.ingest.lake_state import add_lake_state_arguments
+    add_lake_state_arguments(parser)
     parser.add_argument('--vertical-grid',metavar='SELECTOR',
         help='vertical ladder selector: '+', '.join(METEM_VERTICAL_LADDERS)+
              '. The explicit ladder is spelled explicit:PATH, a TOML file carrying an '
@@ -851,6 +1269,14 @@ def build_parser():
              'in place of the producing namelist e_vert. wrf-auto and native '
              'generate N levels; explicit:PATH takes its count from the file and '
              'refuses a different N')
+    from gpuwm.metem_door import METEM_TILES_MODES
+    parser.add_argument('--tiles',choices=METEM_TILES_MODES,default=None,
+        help="write [tiles] mode into the run's configuration: 'on' always streams each "
+             "domain through host memory a tile at a time, 'auto' streams a domain only "
+             'when tilestream.autoplan says the card cannot hold it. Absent: no [tiles] table')
+    parser.add_argument('--tiles-vram-gib',type=float,default=None,metavar='GIB',
+        help="with --tiles: the card memory the tile planner may use (the table's "
+             'vram_budget_bytes), for a card shared with other work; absent, all of its free memory')
     parser.add_argument('--outdir',type=Path,required=True)
     parser.add_argument('--run-seconds',type=float)
     parser.add_argument('--restart',type=Path)
@@ -872,6 +1298,11 @@ def build_parser():
     add_progress_arguments(parser)
     parser.add_argument('--allow-shared-gpu',action='store_true',
         help='proceed when another CUDA compute process holds the selected GPU. The requested configuration is retained')
+    # As on `gpuwm run --met-em`: without it this door could not skip the priced envelope.
+    parser.add_argument('--no-memory-gate',action='store_true',dest='no_memory_gate',
+        help="run a case whose priced peak envelope exceeds this card's free memory anyway, as "
+             '`gpuwm run --no-memory-gate` does: the envelope is an upper bound and the card\'s own '
+             'allocation then decides')
     parser.add_argument('--_worker',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--_output-owner',help=argparse.SUPPRESS)
     return parser
@@ -890,13 +1321,18 @@ def main(argv=None):
         request = request_for_inputs(
             override=None if args.ensemble_request is None else json.loads(args.ensemble_request),
             members=args.members, keep_member_files=args.keep_member_files)
-        return run_metem_forecast(args.met_em,args.outdir,run_seconds=args.run_seconds,
+        from gpuwm.core.resident_admission import memory_gate_override, shared_gpu_scope
+        with memory_gate_override(args.no_memory_gate), shared_gpu_scope(args.allow_shared_gpu):
+          return run_metem_forecast(args.met_em,args.outdir,run_seconds=args.run_seconds,
             restart=args.restart,io_mode=args.io_mode,health_debug=args.health_debug,
             exclusive_gpu=not args._worker,rrtmg_variant=args.rrtmg_variant,vertical_grid=args.vertical_grid,
             render_products=args.render_products,render_dir=args.render_dir,
             progress_options=ProgressOptions.from_args(args),relaunched=args._worker,
             vertical_levels=args.vertical_levels,allow_shared_gpu=args.allow_shared_gpu,
             output_owner=args._output_owner,history_vars=args.history_vars,
+            lake_state=args.lake_state,lake_state_path=args.lake_state_path,
+            **({} if args.tiles is None else {"tiles": args.tiles}),
+            **({} if args.tiles_vram_gib is None else {"tiles_vram_gib": args.tiles_vram_gib}),
             **({} if request is None else {"ensemble_request": request.receipt()}))
     except (ValueError,OSError) as error:
         print(f'{DOOR}: {error}',file=sys.stderr)
@@ -950,10 +1386,5 @@ def _smooth_cg_case(exp, case, held: dict):
     return replace(case, terrain=terrain, statics=MappingProxyType(statics))
 
 
-# Last in the module, deliberately: the supervised worker runs this file as
-# ``python -m gpuwm.metem_forecast``, which executes it top to bottom, so a
-# guard above a helper calls main() before that helper is defined.  2.8.9 had
-# ``_smooth_cg_case`` below the guard, and every supervised met_em run died
-# with NameError at its first root-domain time.
 if __name__ == '__main__':
     raise SystemExit(main())

@@ -1,8 +1,9 @@
 """RUC fork choices belong to the requested model configuration.
 
 An operational-fork namelist and the shipped full HRRR recipes select
-the fork snow, irrigation, humidity and diagnostic forms. A filename or a meteorological data
-source alone does not select them.
+the fork snow, irrigation, humidity and diagnostic forms. A filename does not select them, and
+a meteorological data source alone selects one: an HRRR start is HRRR's snow, so its file runs
+HRRR's snow scheme when it names none (gpuwm.physics_source_defaults, 3.0.16).
 """
 
 from pathlib import Path
@@ -45,7 +46,7 @@ def test_actual_v4121_hrrr_wrf_namelist_selects_the_fork_ruc_forms():
 
 
 def _ruc_input(*, fork=False):
-    text = INPUT_TEXT.replace('mp_physics = 55, 55', 'mp_physics = 8, 8').replace(
+    text = INPUT_TEXT.replace('mp_physics = 10, 10', 'mp_physics = 8, 8').replace(
         'sf_sfclay_physics = 91, 91', 'sf_sfclay_physics = 5, 5').replace(
         'sf_surface_physics = 2, 2', 'sf_surface_physics = 3, 3').replace(
         'bl_pbl_physics = 11, 11', 'bl_pbl_physics = 5, 5').replace(
@@ -91,22 +92,31 @@ def test_actual_hrrr_ruc_setting_vectors_import_through_the_supported_door(tmp_p
         assert domain.run.ruc_irrigation == domain.run.ruc_snow == 'wrf_45'
         assert domain.run.ruc_qvg_cold_start == 'air'
         assert domain.run.ruc_2m_diagnostic == 'log_profile'
-    assert any(entry.key == 'gsd_diagnostics' for entry in report.dropped)
+    assert all(domain.run.gsd_diagnostics == 0 for domain in experiment.domains)
+    assert any(entry.key == 'gsd_diagnostics' for entry in report.translated)
+    assert not any(entry.key == 'gsd_diagnostics' for entry in report.dropped)
 
 
 def test_actual_hrrr_active_diagnostics_are_not_silently_imported(tmp_path):
     source = _actual_hrrr_sections()
     assert source['time_control']['gsd_diagnostics'] == [1]
     text = _supported_actual_ruc_input().replace('gsd_diagnostics = 0', 'gsd_diagnostics = 1')
-    # Output only, so it imports -- but as a declared difference the
-    # report and the emitted TOML both print, never silently.
-    _assert_declared_diagnostics(*import_namelists(*_pair(tmp_path, inp=text)))
+    # The ported output package must survive both the TOML and load doors.
+    _assert_declared_diagnostics(tmp_path, *import_namelists(*_pair(tmp_path, inp=text)))
 
 
-def _assert_declared_diagnostics(toml_text, report):
-    declared = {s.key: s for s in report.substitutions if s.reason}
-    assert 'not written' in declared['gsd_diagnostics'].reason
-    assert '#   gsd_diagnostics 1' in toml_text
+def _assert_declared_diagnostics(tmp_path, toml_text, report):
+    # This used to be an unported output difference. The output lane ports
+    # it, so keep the same regression IDs and witness its preserved setting.
+    raw = tomllib.loads(toml_text)
+    assert raw['shared']['gsd_diagnostics'] == 1
+    path = tmp_path / 'diagnostics.toml'
+    path.write_text(toml_text, encoding='utf-8')
+    experiment = load_experiment(path)
+    assert all(domain.run.gsd_diagnostics == 1 for domain in experiment.domains)
+    assert any(entry.key == 'gsd_diagnostics' for entry in report.translated)
+    assert not any(entry.key == 'gsd_diagnostics' for entry in report.dropped)
+    assert not any(entry.key == 'gsd_diagnostics' for entry in report.substitutions)
     assert 'gsd_diagnostics' in report.format()
 
 
@@ -159,7 +169,7 @@ def test_the_fork_signature_does_not_change_a_non_ruc_configuration():
 
 def test_enabled_unported_fork_diagnostics_are_declared(tmp_path):
     text = _ruc_input(fork=True).replace('gsd_diagnostics = 0', 'gsd_diagnostics = 1')
-    _assert_declared_diagnostics(*import_namelists(*_pair(tmp_path, inp=text)))
+    _assert_declared_diagnostics(tmp_path, *import_namelists(*_pair(tmp_path, inp=text)))
 
 
 @pytest.mark.parametrize('recipe', RECIPES, ids=lambda p: p.stem)
@@ -211,7 +221,7 @@ def test_go_front_door_reads_the_shipped_hrrr_configuration_recipe(recipe, tmp_p
     assert recipe.read_bytes() == before
 
 
-def test_a_custom_hrrr_data_configuration_keeps_generic_ruc_lineages(tmp_path):
+def test_a_custom_hrrr_data_configuration_takes_hrrrs_snow_and_keeps_the_other_generic_forms(tmp_path):
     raw = RECIPES[0].read_text(encoding='utf-8')
     for key, value in (('ruc_soilprop', 'wrf_45'), ('ruc_irrigation', 'wrf_45'), ('ruc_snow', 'wrf_45'),
                        ('ruc_qvg_cold_start', 'air'), ('ruc_2m_diagnostic', 'log_profile')):
@@ -219,7 +229,8 @@ def test_a_custom_hrrr_data_configuration_keeps_generic_ruc_lineages(tmp_path):
     path = tmp_path / 'custom.toml'
     path.write_text(raw, encoding='utf-8')
     cfg = load_experiment(path).root.run
-    assert cfg.ruc_irrigation == cfg.ruc_snow == 'wrf_461'
+    assert cfg.ruc_snow == 'wrf_45'
+    assert cfg.ruc_irrigation == 'wrf_461'
     assert cfg.ruc_soilprop == 'wrf_45'
     assert cfg.ruc_qvg_cold_start == 'wrf'
     assert cfg.ruc_2m_diagnostic == 'flux'

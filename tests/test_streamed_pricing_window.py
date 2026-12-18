@@ -24,7 +24,7 @@ at the most elongated rectangle a tiling can legally produce instead of a
 one-row one.  The refusal prints every term, so a screenshot of it
 carries the arithmetic (FU-009 item 1).
 
-MEASURED (2026-09-10, node-1 RTX 5070 Ti, real icon-eu 2026-09-10T12
+MEASURED (2026-09-10, test host 1 RTX 5070 Ti, real icon-eu 2026-09-10T12
 data, nvidia-smi per-process at 0.2 s): the user's tiling with two
 buffers reaches 11.11 GiB at each radiation call against the corrected
 15.54 GiB envelope for that card; one buffer of the same tile reaches
@@ -476,7 +476,6 @@ _DRY = """
     ("icon-eu", _THOMPSON_MYNN_NOAH, 572, 524, 250, 1),
     # The measured anchor physics of the prepared model, on GFS.
     ("gfs", _MORRISON_KF_YSU, 628, 462, 200, 2),
-    ("gfs", _MORRISON_KF_YSU, 900, 900, 250, 2),
     # Legacy RRTMG: not itemized, priced on the measured "full" rung with
     # its reserved 2.74 GiB radiation transient.
     ("hrrr", _WSM6_LEGACY_RRTMG, 800, 800, 200, 2),

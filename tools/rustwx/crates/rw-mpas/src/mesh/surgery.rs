@@ -67,7 +67,8 @@ use crate::mesh::density::DensityField;
 use crate::mesh::derive::Rings;
 use crate::mesh::geom::{EARTH_RADIUS_M, V3, add, arc, circumcenter, cross, scale, tri_area, unit};
 use crate::mesh::hull::{
-    TriangulationMode, delaunay_rings, delaunay_triangulation, repair_or_rebuild,
+    Triangulation, TriangulationMode, apply_edits_or_rebuild, delaunay_rings,
+    delaunay_triangulation, repair_rings,
 };
 
 use serde::Serialize;
@@ -141,6 +142,21 @@ pub fn for_each_quad(points: &[V3], rings: &Rings, mut visit: impl FnMut(QuadRea
             }
         }
     }
+}
+
+/// Every quad reading below `floor`, in exactly the order [`for_each_quad`]
+/// visits them, computed in parallel (rayon's `collect` keeps order). THE
+/// BREAKAGE: the drain scanned every edge of the mesh on one thread, twice
+/// per round.
+pub fn quads_below(points: &[V3], rings: &Rings, floor: f64) -> Vec<QuadReading> {
+    (0..points.len())
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            (0..rings.degree(i))
+                .filter_map(move |k| quad_reading(points, rings, i, k))
+                .filter(move |r| r.q < floor)
+        })
+        .collect()
 }
 
 /// The reading for cell `i`'s ring slot `k`, or `None` where the serial
@@ -327,7 +343,7 @@ pub struct SurgeryOptions {
     /// the fill ratio, then one with the op type FORCED to swap.
     pub site_op_cap: usize,
     /// Which arm keeps the triangulation across the polish sweeps. Defaults
-    /// to [`TriangulationMode::Rebuild`]; see that type.
+    /// to [`TriangulationMode::Maintained`]; see that type.
     pub triangulation: TriangulationMode,
 }
 
@@ -350,7 +366,7 @@ impl Default for SurgeryOptions {
             local_radius: 3,
             polish_sweeps: 8,
             site_op_cap: 3,
-            triangulation: TriangulationMode::Rebuild,
+            triangulation: TriangulationMode::Maintained,
         }
     }
 }
@@ -397,6 +413,10 @@ pub struct StubbornSite {
 pub struct SurgeryLedger {
     pub rounds: usize,
     pub flagged_initial: usize,
+    /// Quads repaired per round and the round cap this drain ran with (they
+    /// follow the flagged count above 2,047; see `drain`).
+    pub batch_cap_used: usize,
+    pub max_rounds_used: usize,
     pub inserted: usize,
     pub deleted: usize,
     pub cavity_resamples: usize,
@@ -424,6 +444,96 @@ pub struct SurgeryLedger {
     /// The smallest cell coordination in the mesh at exit. Below
     /// [`MIN_COORDINATION`] is unreachable -- `drain` refuses instead.
     pub min_coordination_after: usize,
+    /// The first drain's stubborn-site refusal, when [`drain_with_retry`]
+    /// drained again at the ship floor and that second drain held. Absent
+    /// (and absent from every receipt) on a drain that held first time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retried_at_ship_floor: Option<String>,
+    /// Edges opened in place, with no change of count, when both drains left a
+    /// stubborn site ([`drain_with_retry`]). Absent on every other drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_in_place: Option<usize>,
+}
+
+/// The words a stubborn-site refusal starts with, so [`drain_with_retry`]
+/// can tell that refusal from every other one without a second spelling.
+pub const STUBBORN_REFUSAL: &str = "surgery leaves ";
+
+/// [`drain`], and when it leaves a stubborn site, ONE more drain from the
+/// same points with the flag floor lowered to the ship floor.
+///
+/// THE BREAKAGE THIS PREVENTS (hex shapes study, 2026-10-23). A 60 km global
+/// VR spec with a 100-vertex ellipse core was refused after 202 s: "surgery
+/// leaves 1 stubborn site(s) ... dv/dc = 3.289e-2 ... this drain's own floor
+/// is 0.03". Traced: the site entered the drain at dv/dc 0.031, ALREADY above
+/// the 0.03 ship floor, and was flagged only because it was under the 0.04
+/// hysteresis flag floor. Three operations took it to 0.011, its cavity
+/// resample left a 4-coordinated neighbour and a 2.5e-4 quad beside it, and
+/// the drain then refused a site it had made worse than it found it. The
+/// same ellipse at 48 vertices rolled no such site and built.
+///
+/// The second drain leaves alone every quad that already clears the floor
+/// the mesh is held to, so a site like that one is never touched; every
+/// other floor, budget and gate is the first drain's, the level gate after
+/// it still asserts the ship floor on the whole level, and a second
+/// refusal is reported with the first. Only a drain that REFUSED takes this
+/// path, so every mesh that built before builds to the same bytes.
+///
+/// AND WHEN THAT LEAVES ONE TOO (2026-12-15), the pinched edges are opened
+/// where they are ([`crate::mesh::pinch`]) and the drain runs once more on
+/// what is left. THE BREAKAGE: the 24-to-3 km globe of 2.38 million cells was
+/// refused at its last level over ONE site at dv/dc 0.033, which four
+/// insertions and deletions and a cavity resample had not cured. A quad like
+/// that is not short of a cell or over by one; its four centres share a
+/// circle, and moving them a few percent of a cell apart is the whole repair.
+pub fn drain_with_retry<F: DensityField + Sync>(
+    points: &mut Vec<V3>,
+    field: &F,
+    opts: &SurgeryOptions,
+    drift_budget_points: usize,
+) -> MpasResult<(Rings, SurgeryLedger)> {
+    let before = points.clone();
+    match drain(points, field, opts, drift_budget_points) {
+        Err(MpasError::Refusal(first))
+            if first.starts_with(STUBBORN_REFUSAL) && opts.flag_floor > opts.ship_floor =>
+        {
+            points.clone_from(&before);
+            let at_ship_floor = SurgeryOptions {
+                flag_floor: opts.ship_floor,
+                ..*opts
+            };
+            match drain(points, field, &at_ship_floor, drift_budget_points) {
+                Ok((rings, mut ledger)) => {
+                    ledger.retried_at_ship_floor = Some(first);
+                    Ok((rings, ledger))
+                }
+                Err(MpasError::Refusal(second)) => {
+                    *points = before;
+                    let rings = delaunay_rings(points)?;
+                    let open = crate::mesh::pinch::PinchOptions {
+                        floor: opts.repair_floor,
+                        ..Default::default()
+                    };
+                    let (_, opened) =
+                        crate::mesh::pinch::finish_edge_ratio(points, &rings, field, &open, |_| {})?;
+                    match drain(points, field, &at_ship_floor, drift_budget_points) {
+                        Ok((rings, mut ledger)) => {
+                            ledger.retried_at_ship_floor = Some(first);
+                            ledger.opened_in_place = Some(opened.edges_below_floor_before);
+                            Ok((rings, ledger))
+                        }
+                        Err(MpasError::Refusal(third)) => Err(MpasError::Refusal(format!(
+                            "{first}. Drained once more from the same points with the flag floor at the {} ship floor, so quads that already clear it are left alone, and that drain refused too: {second}. Its {} pinched edges were then opened in place and the rest drained, and that refused as well: {third}",
+                            opts.ship_floor, opened.edges_below_floor_before
+                        ))),
+                        Err(other) => Err(other),
+                    }
+                }
+                Err(other) => Err(other),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Site bookkeeping across rounds. Sites are POSITIONS, not indices: an
@@ -459,7 +569,8 @@ impl SiteTracker {
     }
 }
 
-/// Index of the generator nearest `to`, by great-circle arc.
+/// Index of the generator nearest `to`, by great-circle arc, asked of every
+/// generator: the referee [`walk_to_nearest`] is held against.
 ///
 /// The TIE RULE IS THE CONTRACT: the lowest index among equal distances, which
 /// is what a `d < best` linear scan from index 0 returns. Surgery keys sites,
@@ -467,15 +578,8 @@ impl SiteTracker {
 /// tie is a different repair and a different mesh. The reduction below is
 /// therefore written to that rule explicitly rather than left to whatever
 /// order rayon happens to join in -- `min_by` alone would not be enough.
+#[cfg(test)]
 fn nearest_generator(points: &[V3], to: V3) -> usize {
-    crate::mesh::profile::timed(
-        &crate::mesh::profile::NEAREST,
-        points.len() as u64,
-        || nearest_generator_inner(points, to),
-    )
-}
-
-fn nearest_generator_inner(points: &[V3], to: V3) -> usize {
     points
         .par_iter()
         .enumerate()
@@ -494,6 +598,59 @@ fn nearest_generator_inner(points: &[V3], to: V3) -> usize {
         .min(points.len().saturating_sub(1))
 }
 
+/// The index of the generator nearest `to`, walked: from `start`, always to the neighbour
+/// nearest `to`, until none is nearer. `rings` is the Delaunay of `points`, on
+/// which that descent has no false floor.
+///
+/// THE BREAKAGE THIS REMOVES (measured 2026-12-15, a 24-to-3 km globe of 1.0
+/// to 2.4 million cells): the drain asked the scan above for every site of
+/// every polish sweep, 127,967 times over the whole mesh, 274 s of a 522 s
+/// build.
+///
+/// Same answer, same tie rule: the order is (distance, index), and the walk
+/// ends only when nothing within two rings comes before where it stands, which
+/// covers centres that tie without being neighbours (the far corners of a
+/// cocircular quad).
+fn walk_to_nearest(points: &[V3], rings: &Rings, to: V3, start: usize) -> usize {
+    let before = |a: (f64, usize), b: (f64, usize)| a.0 < b.0 || (a.0 == b.0 && a.1 < b.1);
+    let mut at = (arc(to, points[start]), start);
+    loop {
+        let mut next = at;
+        for &j in rings.ring(at.1) {
+            let c = (arc(to, points[j as usize]), j as usize);
+            if before(c, next) {
+                next = c;
+            }
+        }
+        if next.1 == at.1 {
+            for &j in rings.ring(at.1) {
+                for &k in rings.ring(j as usize) {
+                    let c = (arc(to, points[k as usize]), k as usize);
+                    if before(c, next) {
+                        next = c;
+                    }
+                }
+            }
+            if next.1 == at.1 {
+                return at.1;
+            }
+        }
+        at = next;
+    }
+}
+
+/// The nearest generator of every position, each walked from its own last
+/// answer (`from`, updated in place); all cores, since the first walk of a
+/// round starts from wherever the round before left off.
+fn nearest_of_each(points: &[V3], rings: &Rings, to: &[V3], from: &mut Vec<usize>) {
+    crate::mesh::profile::timed(&crate::mesh::profile::NEAREST, to.len() as u64, || {
+        from.resize(to.len(), 0);
+        from.par_iter_mut().zip(to.par_iter()).for_each(|(at, &p)| {
+            *at = walk_to_nearest(points, rings, p, (*at).min(points.len() - 1));
+        });
+    })
+}
+
 /// Local Lloyd polish: only cells within `radius` ring hops of the given
 /// positions move; everything else is pinned. Plain Lloyd (omega 1.0),
 /// exactly re-triangulated after every sweep.
@@ -503,30 +660,26 @@ fn local_polish<F: DensityField + Sync>(
     seeds: &[V3],
     radius: usize,
     sweeps: usize,
-    mode: TriangulationMode,
+    tri: &mut Option<Triangulation>,
 ) -> MpasResult<Rings> {
     let _polish_timer = crate::mesh::profile::Span::new(
         &crate::mesh::profile::SURGERY_POLISH,
         points.len() as u64,
     );
     // The point set has just been EDITED by the operators above -- inserted,
-    // deleted, swap-removed -- so the entry triangulation is a build on both
-    // arms. What the maintained arm saves is the `sweeps` rebuilds after it,
-    // and the default `polish_sweeps` is 8: nine builds become one.
-    let mut tri = if mode.is_maintained() {
-        Some(delaunay_triangulation(points)?)
-    } else {
-        None
-    };
-    let mut rings = match &tri {
+    // deleted, swap-removed. On the maintained arm the caller has already
+    // applied that edit to `tri` (hull::apply_edits_or_rebuild), so no hull
+    // is built here at all; the rebuild arm builds one per sweep.
+    let mut rings = match &*tri {
         Some(t) => t.rings()?,
         None => delaunay_rings(points)?,
     };
+    let mut nearest_of: Vec<usize> = Vec::new();
     for _ in 0..sweeps {
         // Nearest cell to each seed position, then BFS out `radius` hops.
         let mut active = vec![false; points.len()];
-        for &s in seeds {
-            let nearest = nearest_generator(points, s);
+        nearest_of_each(points, &rings, seeds, &mut nearest_of);
+        for &nearest in &nearest_of {
             let mut frontier = vec![nearest];
             active[nearest] = true;
             for _ in 0..radius {
@@ -543,19 +696,19 @@ fn local_polish<F: DensityField + Sync>(
             }
         }
         let moves: Vec<(usize, V3)> = (0..points.len())
+            .into_par_iter()
             .filter(|&i| active[i])
             .map(|i| (i, polish_step(points, &rings, field, i)))
             .collect();
         for (i, c) in moves {
             points[i] = c;
         }
-        rings = match &mut tri {
+        match tri.as_mut() {
             Some(t) => {
-                repair_or_rebuild(points, t)?;
-                t.rings()?
+                repair_rings(points, t, &mut rings)?;
             }
-            None => delaunay_rings(points)?,
-        };
+            None => rings = delaunay_rings(points)?,
+        }
     }
     Ok(rings)
 }
@@ -662,32 +815,55 @@ pub fn drain<F: DensityField + Sync>(
     // operator takes over, and `max_rounds` bounds the whole thing, so the
     // clause halts by counting exactly like the rest of this loop.
     let mut coord_stall = 0usize;
-    let mut rings = delaunay_rings(points)?;
+    // One hull for the whole drain on the maintained arm: every round's edit
+    // is applied to it rather than rebuilt (see hull::apply_edits_or_rebuild).
+    let mut tri: Option<Triangulation> = if opts.triangulation.is_maintained() {
+        Some(delaunay_triangulation(points)?)
+    } else {
+        None
+    };
+    let mut rings = match &tri {
+        Some(t) => t.rings()?,
+        None => delaunay_rings(points)?,
+    };
     let (q0, _) = min_dv_over_dc(points, &rings);
     ledger.min_q_before = q0;
     {
-        let mut n = 0usize;
-        for_each_quad(points, &rings, |r| {
-            if r.q < opts.flag_floor {
-                n += 1;
-            }
-        });
-        ledger.flagged_initial = n;
+        ledger.flagged_initial = quads_below(points, &rings, opts.flag_floor).len();
     }
+    // THE BUDGET FOLLOWS THE WORK (2026-11-17). `max_rounds` x `batch_cap` =
+    // 40 x 64 = 2,560 operations was the whole budget whatever the mesh, and
+    // the work is proportional to the flagged quads, which is proportional to
+    // the cells in the transition bands. MEASURED on V76: a 2.5 km / 80 km
+    // CONUS ladder drains level 3 (455 k cells; 524 flagged) in 24 to 26
+    // rounds and about 1,100 operations, and then refuses level 4 (1.5 M
+    // cells) in five of five builds with 1 to 3 cells still below five edges
+    // after all 40 rounds -- not a stubborn site, an unfinished queue.
+    //
+    // So the first `max_rounds` rounds run exactly as they always have (every
+    // mesh that builds today builds to the same bytes, because it never
+    // reaches the lines below), and a drain that is still working after them
+    // gets OVERTIME: up to nine times as many rounds again, each taking a
+    // quarter of what is still flagged when that is more than `batch_cap`.
+    // The halting argument is unchanged -- rounds are still capped, sites
+    // still run out of operations, drift is still bounded -- and a queue that
+    // overtime does not finish is still a refusal.
+    // RW_MPAS_SURGERY_BATCH and RW_MPAS_SURGERY_ROUNDS state either number
+    // outright (the batch then holds from round 0).
+    let env_usize = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let batch_env = env_usize("RW_MPAS_SURGERY_BATCH").map(|b| b.max(1));
+    let max_rounds = env_usize("RW_MPAS_SURGERY_ROUNDS")
+        .unwrap_or(10 * opts.max_rounds)
+        .max(1);
+    ledger.batch_cap_used = batch_env.unwrap_or(opts.batch_cap);
+    ledger.max_rounds_used = max_rounds;
 
-    for round in 0..opts.max_rounds {
+    for round in 0..max_rounds {
         // ---- detect, worst first, canonical order ------------------------
-        let mut flagged: Vec<QuadReading> = Vec::new();
-        crate::mesh::profile::timed(
+        let mut flagged: Vec<QuadReading> = crate::mesh::profile::timed(
             &crate::mesh::profile::QUAD_SCAN,
             points.len() as u64,
-            || {
-                for_each_quad(points, &rings, |r| {
-                    if r.q < opts.flag_floor {
-                        flagged.push(r);
-                    }
-                });
-            },
+            || quads_below(points, &rings, opts.flag_floor),
         );
         // THE OTHER HALF OF "REPAIRED", AND THE HALF THIS LOOP USED TO MISS.
         // Every operator here is a point-set edit followed by exact
@@ -739,6 +915,12 @@ pub fn drain<F: DensityField + Sync>(
         });
 
         // ---- batch selection: worst-first, non-overlapping ---------------
+        let batch_cap = match batch_env {
+            Some(b) => b,
+            None if round < opts.max_rounds => opts.batch_cap,
+            None => opts.batch_cap.max(flagged.len() / 4),
+        };
+        ledger.batch_cap_used = ledger.batch_cap_used.max(batch_cap);
         let mut used = vec![false; points.len()];
         let mut batch: Vec<QuadReading> = Vec::new();
         for r in &flagged {
@@ -750,7 +932,7 @@ pub fn drain<F: DensityField + Sync>(
                 used[c] = true;
             }
             batch.push(*r);
-            if batch.len() >= opts.batch_cap {
+            if batch.len() >= batch_cap {
                 break;
             }
         }
@@ -889,7 +1071,7 @@ pub fn drain<F: DensityField + Sync>(
                 .min_by(|x, y| x.q.total_cmp(&y.q))
                 .expect("non-empty");
             return Err(MpasError::Refusal(format!(
-                "surgery leaves {} stubborn site(s): the worst, at unit vector [{:.6}, {:.6}, {:.6}], still reads dv/dc = {:.3e} after {} operations and its one cavity resample. The TRiSK tangential weights divide by dvEdge, so shipping this site would amplify the wind term across its edge by dc/dv = {:.0}x; the admission gate refuses below 0.02 and this drain's own floor is {}. A stubborn site is a refusal, not a waiver",
+                "{STUBBORN_REFUSAL}{} stubborn site(s): the worst, at unit vector [{:.6}, {:.6}, {:.6}], still reads dv/dc = {:.3e} after {} operations and its one cavity resample. The TRiSK tangential weights divide by dvEdge, so shipping this site would amplify the wind term across its edge by dc/dv = {:.0}x; the admission gate refuses below 0.02 and this drain's own floor is {}. A stubborn site is a refusal, not a waiver",
                 ledger.stubborn.len(),
                 worst.site[0],
                 worst.site[1],
@@ -964,6 +1146,7 @@ pub fn drain<F: DensityField + Sync>(
         }
         removed_set.sort_unstable();
         removed_set.dedup();
+        let before: Option<Vec<V3>> = tri.as_ref().map(|_| points.clone());
         for &idx in removed_set.iter().rev() {
             points.swap_remove(idx);
         }
@@ -972,6 +1155,9 @@ pub fn drain<F: DensityField + Sync>(
         // numbering is re-derived from positions at emit time.
         points.extend(cavity_new.iter().copied());
         points.extend(insert.iter().copied());
+        if let (Some(t), Some(old)) = (tri.as_mut(), before.as_ref()) {
+            apply_edits_or_rebuild(old, &removed_set, points, t)?;
+        }
 
         // Ledger drift accounting: S1 deletions and S2 insertions only.
         ledger.deleted = ledger
@@ -1016,7 +1202,7 @@ pub fn drain<F: DensityField + Sync>(
             &polish_seeds,
             opts.local_radius,
             opts.polish_sweeps,
-            opts.triangulation,
+            &mut tri,
         )?;
     }
 
@@ -1027,7 +1213,7 @@ pub fn drain<F: DensityField + Sync>(
         let (lat, lon) = crate::mesh::geom::lat_lon(points[c]);
         return Err(MpasError::Refusal(format!(
             "surgery used its whole budget of {} rounds and {} cell(s) are still below {MIN_COORDINATION} edges -- the first is cell {c} with {} edges at lat/lon ({:.3}, {:.3}) deg. A Goldberg mesh has pentagons, hexagons and heptagons; a quadrilateral is not a cell of this family, and no closure identity catches one because the same operation makes two heptagons and sum(6 - nEdgesOnCell) still reads 12. MEASURED COST OF SHIPPING ONE (2026-08-26, gpuwm-hex evidence/graded-blowup-20260826/): the single 4-coordinated cell in v16.66.195630 was the worst-shaped and stiffest cell in that mesh, carried a ~197 K standing potential-temperature error at the model top that a 5x smaller timestep did not remove, and ended the forecast in a vertical-velocity runaway at that cell -- 38 minutes of model time at dt 100 s, 2 h 45 m at dt 20 s. {} re-anneal round(s) and {} coordination deletion(s) were spent trying. Refused, never shipped",
-            opts.max_rounds,
+            max_rounds,
             left.len(),
             rings.ring(c).len(),
             lat.to_degrees(),
@@ -1038,7 +1224,7 @@ pub fn drain<F: DensityField + Sync>(
     }
     Err(MpasError::Refusal(format!(
         "surgery used its whole budget of {} rounds and the mesh still reads min dv/dc = {qf:.3e} at edge ({}, {}) against a ship floor of {}. {} operations were spent ({} deletions, {} insertions, {} cavity resamples). The repair loop is not converging on this configuration; shipping it would hand the TRiSK operators a {:.0}x tangential amplification, and an oscillating repair is the D2 limit-cycle class relocated into surgery -- it is refused, not waited out",
-        opts.max_rounds,
+        max_rounds,
         we.0,
         we.1,
         opts.ship_floor,
@@ -1054,7 +1240,7 @@ pub fn drain<F: DensityField + Sync>(
 /// site is re-measured after its indices have changed.
 fn site_quality(points: &[V3], rings: &Rings, site: V3) -> f64 {
     // Nearest generator, then the worst quad touching its 2-ring.
-    let nearest = nearest_generator(points, site);
+    let nearest = walk_to_nearest(points, rings, site, 0);
     let mut zone = vec![nearest];
     for &nb in rings.ring(nearest) {
         zone.push(nb as usize);
@@ -1064,13 +1250,30 @@ fn site_quality(points: &[V3], rings: &Rings, site: V3) -> f64 {
     }
     zone.sort_unstable();
     zone.dedup();
+    // Only the edges touching the zone, each read from its canonical end
+    // (`i < j`) exactly as `for_each_quad` reads it. THE BREAKAGE: this used
+    // to scan every edge of the mesh on one thread for every tracked site.
+    // `min` is exact and order-free, so the value is the one the full scan
+    // gave.
     let mut worst = f64::INFINITY;
-    for_each_quad(points, rings, |r| {
-        if zone.binary_search(&(r.i as usize)).is_ok() || zone.binary_search(&(r.j as usize)).is_ok()
-        {
-            worst = worst.min(r.q);
+    for &c in &zone {
+        let ring = rings.ring(c);
+        for (k, &nb) in ring.iter().enumerate() {
+            let nb = nb as usize;
+            let reading = if c < nb {
+                quad_reading(points, rings, c, k)
+            } else {
+                rings
+                    .ring(nb)
+                    .iter()
+                    .position(|&x| x as usize == c)
+                    .and_then(|k2| quad_reading(points, rings, nb, k2))
+            };
+            if let Some(r) = reading {
+                worst = worst.min(r.q);
+            }
         }
-    });
+    }
     worst
 }
 
@@ -1124,6 +1327,31 @@ mod tests {
                 e, edge,
                 "{n} generators: the parallel monitor named edge {e:?} where the serial scan named {edge:?}; surgery keys its sites off this edge"
             );
+        }
+    }
+
+    /// THE BREAKAGE: the walk replaced a scan of every generator, and surgery
+    /// keys its sites, its polish and its cured count off the index. A walk
+    /// that stopped early, or broke a tie another way, is a different mesh.
+    #[test]
+    fn the_walk_finds_the_generator_the_scan_finds() {
+        let pts = crate::mesh::icosa::seed(9, 4).unwrap();
+        let rings = delaunay_rings(&pts).unwrap();
+        // Scattered places, and the places that tie: the generators
+        // themselves, the midpoints of edges, the corners of triangles.
+        let mut at: Vec<V3> = (0..400).map(|k| crate::mesh::density::fibonacci_point(400, k)).collect();
+        for i in (0..pts.len()).step_by(7) {
+            let ring = rings.ring(i);
+            let (a, b) = (pts[ring[0] as usize], pts[ring[1] as usize]);
+            at.push(pts[i]);
+            at.push(unit(add(pts[i], a)).unwrap());
+            at.push(circumcenter(pts[i], a, b).unwrap());
+        }
+        for (k, &p) in at.iter().enumerate() {
+            let want = nearest_generator(&pts, p);
+            for start in [0, k % pts.len(), pts.len() - 1] {
+                assert_eq!(walk_to_nearest(&pts, &rings, p, start), want, "place {k} from {start}");
+            }
         }
     }
 
@@ -1268,6 +1496,40 @@ mod tests {
         assert_eq!(rings.n_cells(), pts.len());
         let (q_final, _) = min_dv_over_dc(&pts, &rings);
         assert!(q_final >= 0.03);
+    }
+
+    /// THE DEFECT: one site two drains could not cure refused a 2.38 million
+    /// cell globe at its last level. Here the operators are tied down until
+    /// they cannot cure anything (no operation but the bare cavity resample,
+    /// and no polish after it), so the drain refuses the site by name; the
+    /// retry then opens the edge where it is and hands back the same number of
+    /// cells, with nothing under the ship floor.
+    #[test]
+    fn a_site_no_drain_can_cure_is_opened_in_place() {
+        let (pts0, spec, worst) = mesh_with_forced_dislocation();
+        // Floors the fixture's edge is under, so the ship-floor retry sees it too.
+        let opts = SurgeryOptions {
+            site_op_cap: 0,
+            polish_sweeps: 0,
+            ship_floor: 0.06,
+            flag_floor: 0.07,
+            repair_floor: 0.08,
+            ..SurgeryOptions::default()
+        };
+        assert!(worst.q < opts.ship_floor);
+        let refused = drain(&mut pts0.clone(), &spec, &opts, 10).unwrap_err().to_string();
+        assert!(refused.contains(STUBBORN_REFUSAL), "{refused}");
+        let mut pts = pts0.clone();
+        let (rings, ledger) =
+            drain_with_retry(&mut pts, &spec, &opts, 10).unwrap_or_else(|e| panic!("still refused: {e}"));
+        assert!(ledger.opened_in_place.is_some_and(|n| n >= 1));
+        assert_eq!(pts.len(), pts0.len());
+        let (q, _) = min_dv_over_dc(&pts, &rings);
+        assert!(q > worst.q && q >= opts.ship_floor, "{q:.3e}");
+        assert!(cells_below_coordination(&rings).is_empty());
+        // A drain that cures its own sites never takes this road.
+        let (_, ledger) = drain_with_retry(&mut pts0.clone(), &spec, &SurgeryOptions::default(), 10).unwrap();
+        assert!(ledger.opened_in_place.is_none());
     }
 
     #[test]
@@ -1430,6 +1692,10 @@ pub struct SurgerySummary {
     pub coordination_reanneal_rounds: usize,
     pub coordination_deletions: usize,
     pub min_coordination_after: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retried_at_ship_floor: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_in_place: Option<usize>,
 }
 
 impl From<&SurgeryLedger> for SurgerySummary {
@@ -1448,6 +1714,8 @@ impl From<&SurgeryLedger> for SurgerySummary {
             coordination_reanneal_rounds: l.coordination_reanneal_rounds,
             coordination_deletions: l.coordination_deletions,
             min_coordination_after: l.min_coordination_after,
+            retried_at_ship_floor: l.retried_at_ship_floor.is_some(),
+            opened_in_place: l.opened_in_place,
         }
     }
 }

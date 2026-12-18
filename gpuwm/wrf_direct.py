@@ -275,6 +275,17 @@ def _direct_export_soil_geometry(
 
     scheme = int(sf_surface_physics)
     count = int(num_soil_layers)
+    if scheme == 0:
+        # NOLSMSCHEME never calls init_soil_depth_* (module_soil_pre.F).
+        # The supplied axis is inactive; zeros state that absence without
+        # assigning another land scheme's depths to it.
+        return np.zeros(count, np.float64), np.zeros(count, np.float64)
+    if scheme == 1:
+        from gpuwm.core.slab import NUM_SOIL_LAYERS, soil_depths
+        if count != NUM_SOIL_LAYERS:
+            raise ValueError(f"slab direct export requires five soil layers, got {count}; a different count would mislabel TSLB depths")
+        zs, dzs = soil_depths()
+        return np.asarray(zs, np.float64), np.asarray(dzs, np.float64)
     if scheme in {2, 4}:
         if count != 4:
             raise ValueError(
@@ -289,10 +300,17 @@ def _direct_export_soil_geometry(
             np.asarray(depths, dtype=np.float64),
             np.asarray(thicknesses, dtype=np.float64),
         )
+    from gpuwm.physics_registry import column_surface_contract
+    ingest = (column_surface_contract(scheme) or {}).get("soil_ingest")
+    if ingest is not None:
+        if count != len(ingest["depths_m"]):
+            raise ValueError("direct-export soil count differs from the registered geometry")
+        return (np.asarray(ingest["depths_m"], dtype=np.float64),
+                np.asarray(ingest["thickness_m"], dtype=np.float64))
     raise ValueError(
         f"sf_surface_physics={scheme} has no source-driven direct-export "
         "soil geometry; gpuwm/ingest/ruc_soil.py:"
-        "preprocess_land_surface_soil implements selectors 2, 3, and 4")
+        "preprocess_land_surface_soil implements selectors 0, 1, 2, 3, and 4")
 
 
 @dataclass(frozen=True)
@@ -365,6 +383,26 @@ _FROZEN_CONTRACT_MOIST_MEMBERS = frozenset({
 })
 
 _PACKAGE_FIELD_METADATA = {
+    # WRF 4.6.1 Registry.EM_COMMON: CN and multi-moment ice scalars.
+    "QDCN": ("Mass mixing ratio for dry CN ", "kg kg-1"),
+    "QTCN": ("Mass mixing ratio for total CN", "kg kg-1"),
+    "QCCN": ("Mass mixing ratio for cloud CN", "kg kg-1"),
+    "QRCN": ("Mass mixing ratio for rain CN", "kg kg-1"),
+    "QNIN": ("Potential ice nuclei number mixing ratio", "# kg-1"),
+    "FI": ("Shape moment mixing ratio for pristine ice", "m^3 kg-1"),
+    "FS": ("Shape moment mixing ratio for snow-aggregates", "m^3 kg-1"),
+    "VI": ("Volume moment mixing ratio for pristine ice", "m^3 kg-1"),
+    "VS": ("Volume moment mixing ratio for snow-aggragates", "m^3 kg-1"),
+    "VG": ("Volume moment mixing ratio for rimed ice", "m^3 kg-1"),
+    "AI": ("Second moment mixing ratio for pristine ice", "m^2 kg-1"),
+    "AS": ("Second moment mixing ratio for snow-aggregates", "m^2 kg-1"),
+    "AG": ("Second moment mixing ratio for rimed ice", "m^2 kg-1"),
+    "AH": ("Second moment mixing ratio for hail", "m^2 kg-1"),
+    "I3M": ("Third moment mixing ratio for pristine ice", "m^3 kg-1"),
+    "CWM": ("Total condensate mixing ratio", "kg kg-1"),
+    # Registry.EM_COMMON:491: input/restart/history state, no boundary flags.
+    "RIMI": ("riming intensity", "fraction"),
+    "QRIMEF": ("rime factor * qi", "kg kg-1"),
     "QHAIL": ("Hail mixing ratio", "kg kg-1"),
     "QNDROP": ("Droplet number mixing ratio", "# kg-1"),
     "QNICE": ("Ice Number concentration", "# kg-1"),
@@ -386,6 +424,22 @@ _PACKAGE_FIELD_METADATA = {
     # failure mode the mp=28 row's docstring names as a known downstream gap.
     "QIR": ("Rime ice mass-1 mixing ratio", "kg kg(-1)"),
     "QIB": ("Rime ice volume-1 mixing ratio", "m(3) kg(-1)"),
+    # P3 second category, Registry.EM_COMMON:559-562.
+    "QICE2": ("Ice mixing ratio-2", "kg kg-1"),
+    "QNICE2": ("Ice Number concentration-2", "# kg-1"),
+    "QIR2": ("Rime ice mass-2 mixing ratio", "kg kg(-1)"),
+    "QIB2": ("Rime ice volume-2 mixing ratio", "m(3) kg(-1)"),
+    # P3 three-moment ice, Registry.EM_COMMON:563-564.
+    "QZI": ("Sq root of sixth moment ice mixing ratio times number mixing ratio",
+            "m(3) kg(-1)"),
+    "QICE3": ("Ice mixing ratio cat 3", "kg kg-1"),
+    "QNICE3": ("Ice Number concentration cat 3", "  kg-1"),
+    "QVOLI": ("Ice volume-1 mixing ratio", "m(3) kg(-1)"),
+    "QAOLI": ("Ice volume-1 times aspect ratio mixing ratio", "m(3) kg(-1)"),
+    "QVOLI2": ("Ice volume-2 mixing ratio", "m(3) kg(-1)"),
+    "QAOLI2": ("Ice volume-2 times aspect ratio mixing ratio", "m(3) kg(-1)"),
+    "QVOLI3": ("Ice volume-3 mixing ratio", "m(3) kg(-1)"),
+    "QAOLI3": ("Ice volume-3 times aspect ratio mixing ratio", "m(3) kg(-1)"),
     # Thompson aerosol-aware (mp_physics=28, Registry.EM_COMMON:3036 for
     # the scalars and :492-493 for the two 2-D emission members).  These
     # six rows are audit R-054: without them an mp=28 stock export wrote 8
@@ -409,6 +463,10 @@ _PACKAGE_FIELD_METADATA.update({
     for name in _FSBM_BIN_SPECIES
 })
 
+
+# NTU scalars, WRF v4.7.1 Registry.EM_COMMON:636-665.
+_PACKAGE_FIELD_METADATA.update({'AG': ('Second moment mixing ratio for rimed ice', 'm^2 kg-1'), 'AH': ('Second moment mixing ratio for hail', 'm^2 kg-1'), 'AI': ('Second moment mixing ratio for pristine ice', 'm^2 kg-1'), 'AS': ('Second moment mixing ratio for snow-aggregates', 'm^2 kg-1'), 'FI': ('Shape moment mixing ratio for pristine ice', 'm^3 kg-1'), 'FS': ('Shape moment mixing ratio for snow-aggregates', 'm^3 kg-1'), 'I3M': ('Third moment mixing ratio for pristine ice', 'm^3 kg-1'), 'QCCN': ('Mass mixing ratio for cloud CN', 'kg kg-1'), 'QDCN': ('Mass mixing ratio for dry CN ', 'kg kg-1'), 'QNIN': ('Potential ice nuclei number mixing ratio', '# kg-1'), 'QRCN': ('Mass mixing ratio for rain CN', 'kg kg-1'), 'QTCN': ('Mass mixing ratio for total CN', 'kg kg-1'), 'VG': ('Volume moment mixing ratio for rimed ice', 'm^3 kg-1'), 'VI': ('Volume moment mixing ratio for pristine ice', 'm^3 kg-1'), 'VS': ('Volume moment mixing ratio for snow-aggragates', 'm^3 kg-1')})
+
 #: Inventoried wrfinput members ``_PACKAGE_FIELD_METADATA`` has NO row for,
 #: each with the defect that leaves it out.  ``_physics_contract_bundle``
 #: skips an inventoried member this dict does not name WITHOUT A WORD, so a
@@ -420,6 +478,10 @@ _PACKAGE_FIELD_METADATA.update({
 #: registry's inventory and the metadata, so the truncation cannot come
 #: back unnamed: a new package member with no row fails at import.
 _PACKAGE_FIELDS_NOT_YET_EXPORTED: dict[str, str] = {}
+
+from gpuwm.core.passive_tracer_contract import input_fields as _tracer_input_fields
+from gpuwm.core.passive_tracer_contract import TRACER_INPUT_NAMES
+_PACKAGE_FIELD_METADATA.update({name: (name, "Dimensionless") for name in TRACER_INPUT_NAMES.values()})
 
 
 def _require_agreement_with_the_registry() -> None:
@@ -464,6 +526,7 @@ _require_agreement_with_the_registry()
 
 def _physics_contract_bundle(
         contract_bundle: Mapping[str, object], mp_physics: int,
+        run_config: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Extend the frozen WSM6 NetCDF declarations for one WRF package.
 
@@ -520,7 +583,13 @@ def _physics_contract_bundle(
         for field in inventory.wrfinput_fields
         if field.netcdf_name in _PACKAGE_FIELD_METADATA
     ]
-    extension_names = [field.netcdf_name for field in extensions]
+    extensions.extend(_tracer_input_fields(run_config or {}))
+    # Registry state fields may be input/restart/history only. Boundary
+    # arrays belong to advected moisture and scalar collections.
+    boundary_extension_names = [
+        field.netcdf_name for field in extensions
+        if field.collection in ("moist", "scalar")
+    ]
     input_names = {item["name"] for item in input_contract["variables"]}
     input_prototype = next(
         item for item in input_contract["variables"]
@@ -553,12 +622,25 @@ def _physics_contract_bundle(
         spec["attributes"]["units"] = units
         input_contract["variables"].append(spec)
 
+    # WRF Registry.EM_COMMON:91,1181-1210: the selected drag scheme
+    # reads these real-valued mass-grid statistics from wrfinput.
+    from gpuwm.static.orographic import required_static_fields
+    cfg = run_config or {}
+    for name in required_static_fields(cfg.get("topo_wind", 0), cfg.get("gwd_opt", 0)):
+        if name not in input_names:
+            spec = copy.deepcopy(surface_prototype)
+            spec["name"] = name
+            spec["attributes"]["description"] = f"Subgrid orographic statistic {name}"
+            spec["attributes"]["units"] = (
+                "m2" if name == "VAR_SSO" else "m" if name.startswith("VAR") else "")
+            input_contract["variables"].append(spec)
+
     bdy_names = {item["name"] for item in bdy_contract["variables"]}
     bdy_prototypes = [
         item for item in bdy_contract["variables"]
         if item["name"].startswith("QCLOUD_B")
     ]
-    for name in extension_names:
+    for name in boundary_extension_names:
         if name in two_dimensional:
             # A 2-D surface emission member has no lateral boundary arrays
             # in WRF's Registry either: there is nothing to force on the
@@ -575,11 +657,43 @@ def _physics_contract_bundle(
             spec["attributes"]["description"] = description
             spec["attributes"]["units"] = units
             bdy_contract["variables"].append(spec)
+    if cfg.get("traj_opt",0) == 1:
+        from gpuwm.core.trajectory_contract import COORDINATES
+        input_contract["dimensions"].append({"name":"num_traj_stag","length":int(cfg.get("num_traj",1000)),"unlimited":False})
+        for name in COORDINATES:
+            spec=copy.deepcopy(input_prototype)
+            spec.update(name=name.upper(),dimensions=["Time","num_traj_stag"])
+            spec["attributes"].update(description=name,units="degrees" if name in ("traj_long","traj_lat") else "dimensionless",MemoryOrder="C",stagger="")
+            input_contract["variables"].append(spec)
     return result
 
 
 def _contract_payload_sha256(contract: Mapping[str, object]) -> str:
     return hashlib.sha256(_canonical(contract).encode("utf-8")).hexdigest()
+
+
+def resolved_physics_contract_sha256(mp_physics: int) -> str:
+    """The ``resolved_physics_contract_sha256`` an export manifest records.
+
+    The digest of the frozen contract resolved for one microphysics
+    package, and nothing else: the exporters write it and the forecast's
+    preflight (:func:`gpuwm.prepared_single_domain_forecast.
+    _resolved_wrf_direct_contract_sha256`) recomputes it from mp_physics
+    alone, so both call this one function.  What the written files add to
+    that contract from the run configuration -- the terrain-drag
+    statistics ``topo_wind`` / ``gwd_opt`` read (``run_config`` of
+    :func:`_physics_contract_bundle`) and the land categories the static
+    has (:func:`_land_category_contract`) -- stays out of it; the export
+    binds those through ``prepared_header_sha256``, whose cache identity
+    records the run configuration.  Breakage this prevents: a digest taken
+    over the drag-extended contract made every forecast whose run has
+    ``gwd_opt`` 1 or 3 (the HRRR recipes' gwd_opt = 3) finish and then
+    exit rc=1 at the seal's preflight with "proof export source hashes
+    differ from preparation" (2.9.10, hrrr_v4_gsd41 on hrrr-native).
+    """
+
+    return _contract_payload_sha256(
+        _physics_contract_bundle(_load_contract(), int(mp_physics)))
 
 
 def _load_static_geometry_receipt(
@@ -883,17 +997,11 @@ def write_domain_artifacts_manifest(
 
 
 def _interp_nodes(nodes: np.ndarray) -> np.ndarray:
-    output = []
-    for depth in _NOAH_LAYER_MIDPOINTS_M:
-        lower = int(np.searchsorted(_HRRR_SOIL_NODE_DEPTHS_M, depth) - 1)
-        weight = (
-            (depth - _HRRR_SOIL_NODE_DEPTHS_M[lower])
-            / (_HRRR_SOIL_NODE_DEPTHS_M[lower + 1]
-               - _HRRR_SOIL_NODE_DEPTHS_M[lower])
-        )
-        output.append(
-            nodes[lower] + weight * (nodes[lower + 1] - nodes[lower]))
-    return np.stack(output)
+    # One soil blend for every start route: real.exe's float32 order.
+    from gpuwm.ingest.soil import _interp_nodes as wrf_soil_blend
+
+    return wrf_soil_blend(nodes, _HRRR_SOIL_NODE_DEPTHS_M,
+                          _NOAH_LAYER_MIDPOINTS_M)
 
 
 def _wrf_noah_landuse(raw_lu: np.ndarray, *, iswater: int = 17,
@@ -958,8 +1066,16 @@ def _date_text(value: datetime) -> str:
 
 
 def _dimensions(contract: Mapping[str, object], *, nx: int, ny: int,
-                nz: int, num_soil_layers: int = 4
+                nz: int, num_soil_layers: int = 4,
+                bdy_width: int | None = None,
                 ) -> dict[str, int | None]:
+    """The file's dimension extents: the frozen contract's, resized.
+
+    ``bdy_width`` is the run's ``spec_bdy_width``, the wrfbdy strip
+    width (real.exe sizes ``bdy_width`` from it).  ``None`` keeps the
+    contract's own extent, which is what a wrfinput (no such dimension)
+    and the tools that rebuild the frozen file ask for.
+    """
     overrides = {
         "Time": None,
         "west_east": nx,
@@ -970,10 +1086,61 @@ def _dimensions(contract: Mapping[str, object], *, nx: int, ny: int,
         "bottom_top_stag": nz + 1,
         "soil_layers_stag": num_soil_layers,
     }
+    if bdy_width is not None:
+        overrides["bdy_width"] = int(bdy_width)
     return {
         item["name"]: overrides.get(item["name"], int(item["length"]))
         for item in contract["dimensions"]
     }
+
+
+def _land_category_contract(
+        input_contract: Mapping[str, object],
+        fields: Mapping[str, np.ndarray],
+) -> tuple[Mapping[str, object], dict[str, object]]:
+    """The wrfinput contract and global attributes for the land use written.
+
+    ``fields`` are the wrfinput fields (:func:`_wrfinput_fields`), whose
+    LANDUSEF is the prepared static's own.
+
+    real.exe sizes ``land_cat_stag`` and states ``NUM_LAND_CAT`` from
+    ``num_land_cat``, the category count of the met_em land use, so a
+    stock wrfinput holds exactly the LANDUSEF planes its land use has.
+    The frozen contract is the 21-category MODIS reference file.  An
+    urban canopy run prepares MODIS plus WRF's built types 51-61
+    (``gpuwm.static.highres.landcover_legend``: 61 planes, the
+    NUM_LAND_CAT the forecast's own history files state), and the
+    15 arc-second MODIS set has 20 planes and no lake class
+    (ISLAKE = -1, :func:`gpuwm.native_wrf_contract.native_landuse_identity`).
+    Writing either into the frozen 21 stopped the companion export after
+    the forecast had run ("LANDUSEF source shape (61, 170, 170) !=
+    (21, 170, 170)").  A 21-category static gets the contract back
+    unchanged and no attribute, so its files keep their bytes; so do
+    fields with no LANDUSEF, which the writer fills at the contract's own
+    shape.  The resolved physics contract, whose digest the preparation
+    records and checks, stays as it is: land use is not physics.
+    """
+    landusef = fields.get("LANDUSEF")
+    if landusef is None:
+        return input_contract, {}
+    categories = int(np.shape(landusef)[0])
+    frozen = {
+        item["name"]: int(item["length"])
+        for item in input_contract["dimensions"]
+    }["land_cat_stag"]
+    if categories == frozen:
+        return input_contract, {}
+    from gpuwm.native_wrf_contract import native_landuse_identity
+
+    contract = copy.deepcopy(dict(input_contract))
+    for item in contract["dimensions"]:
+        if item["name"] == "land_cat_stag":
+            item["length"] = categories
+    attributes = {"NUM_LAND_CAT": categories}
+    islake = native_landuse_identity(fields)["ISLAKE"]
+    if islake != contract["global_attributes"]["ISLAKE"]:
+        attributes["ISLAKE"] = islake
+    return contract, attributes
 
 
 def _prepared_vertical_contract(
@@ -1067,8 +1234,10 @@ def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
                     dx: float, dy: float, dt: float,
                     geometry: Mapping[str, object],
                     physics_selection: Mapping[str, object] | None = None,
+                    run_config: Mapping[str, object] | None = None,
                     ) -> dict[str, object]:
     stamp = _date_text(valid_time)
+    cfg = dict(run_config or {})
     updates = {
         # WRF's input gate recognizes versioned initial data from the TITLE
         # token itself.  Preserve an accurate producer label while retaining
@@ -1076,7 +1245,7 @@ def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
         "TITLE": " OUTPUT FROM GPUWM NATIVE WRF V4.6.1-COMPAT DIRECT EXPORTER",
         # The representation the fields below are written in; WRF's input
         # gate compares it with the namelist (EXPORT_USE_THETA_M).
-        "USE_THETA_M": EXPORT_USE_THETA_M,
+        "USE_THETA_M": int(cfg.get("use_theta_m", EXPORT_USE_THETA_M)),
         "START_DATE": stamp,
         "SIMULATION_START_DATE": stamp,
         "WEST-EAST_GRID_DIMENSION": nx + 1,
@@ -1097,6 +1266,12 @@ def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
         "DY": dy,
         "DT": dt,
         "GHG_INPUT": 0,
+        # These are this run's choices, never the prototype file's values.
+        # GHG_INPUT remains 0: the engine uses analytic year-dependent gas
+        # concentrations, not WRF's optional CAMtr file (ghg_input=1).
+        "SURFACE_INPUT_SOURCE": 3,
+        "DIFF_OPT": int(cfg.get("diff_opt", 2)),
+        "DIFF_6TH_SLOPEOPT": int(cfg.get("diff_6th_slopeopt", 0)),
         "CEN_LAT": geometry["center_lat"],
         "CEN_LON": geometry["center_lon"],
         "TRUELAT1": geometry["truelat1"],
@@ -1120,6 +1295,10 @@ def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
         "JULYR": valid_time.year,
         "JULDAY": valid_time.timetuple().tm_yday,
     }
+    if cfg.get("tracer_opt", 0) == 2:
+        updates["TRACER_OPT"] = 2
+    if cfg.get("traj_opt",0) == 1:
+        updates["TRAJ_OPT"] = 1
     if physics_selection is not None:
         selectors = physics_selection.get("selectors")
         if not isinstance(selectors, Mapping):
@@ -1522,6 +1701,103 @@ def _require_rebuilt_footprint(geometry: Mapping[str, object],
             f"geometry receipt recorded: {drift}")
 
 
+def _terrain_drag_export_fields(static, cfg, shape):
+    """Carry required prepared statistics without inventing missing values."""
+    from gpuwm.static.orographic import required_static_fields
+    result = {}
+    for name in required_static_fields(cfg.get("topo_wind", 0), cfg.get("gwd_opt", 0)):
+        if name not in static:
+            raise ValueError(f"WRF export missing required terrain-drag statistic {name}")
+        value = np.asarray(static[name], dtype=np.float32)
+        if value.shape != shape or not np.isfinite(value).all():
+            raise ValueError(f"WRF export invalid terrain-drag statistic {name}: {value.shape}, expected {shape}")
+        result[name] = value
+    if "VAR_SSO" in result:
+        result["GOT_VAR_SSO"] = np.asarray(1, dtype=np.int32)
+    return result
+
+
+def _lake_export_fields(static, cfg, mask):
+    """Preserve prepared bathymetry and its WRF presence flag."""
+    depth = static.get("LAKE_DEPTH")
+    if depth is None:
+        if cfg.get("sf_lake_physics", 0) and cfg.get("use_lakedepth", 0) and np.any(mask):
+            raise ValueError("WRF export missing required lake bathymetry LAKE_DEPTH")
+        return {}
+    depth = np.asarray(depth, dtype=np.float32)
+    if depth.shape != mask.shape or not np.isfinite(depth).all():
+        raise ValueError("WRF export invalid lake bathymetry LAKE_DEPTH")
+    return {"LAKE_DEPTH": depth, "LAKE_DEPTH_FLAG": np.asarray(1, dtype=np.int32)}
+
+
+def _real_exe_extrapolation_constants(dn, dnw, fnp, fnm) -> dict[str, np.ndarray]:
+    """CF1, CF2, CF3, CFN and CFN1 as real.exe writes them for THIS column.
+
+    ``module_initialize_real.F:3734-3742`` (v4.6.1), FP32 in Fortran's
+    left-to-right order; Fortran index ``k`` is ``[k - 1]`` here.  wrf.exe
+    never recomputes them: the surface (CF1-3) and model-top (CFN/CFN1)
+    extrapolations of every step read the file's words.  The writer used to
+    leave all five to the contract's prototype, a template's values for some
+    other vertical grid (the nested 44-level export carried CFN 1.4764977 where
+    its own DN/DNW give 1.4612311), so wrf.exe ran a different top boundary
+    than the levels it was handed.
+    """
+    f32 = np.float32
+    dn = np.asarray(dn, dtype=f32).reshape(-1)
+    dnw = np.asarray(dnw, dtype=f32).reshape(-1)
+    fnp = np.asarray(fnp, dtype=f32).reshape(-1)
+    fnm = np.asarray(fnm, dtype=f32).reshape(-1)
+    dn2, dn3, dnw1 = dn[1], dn[2], dnw[0]
+    cof1 = f32(f32(f32(f32(f32(2.0) * dn2) + dn3) / f32(dn2 + dn3)) * dnw1)
+    cof1 = f32(cof1 / dn2)
+    cof2 = f32(f32(f32(dn2 / f32(dn2 + dn3)) * dnw1) / dn3)
+    top_dn, top_dnw = dn[-1], dnw[-1]
+    return {
+        "CF1": np.asarray(f32(fnp[1] + cof1)),
+        "CF2": np.asarray(f32(f32(fnm[1] - cof1) - cof2)),
+        "CF3": np.asarray(cof2),
+        "CFN": np.asarray(f32(f32(f32(f32(0.5) * top_dnw) + top_dn) / top_dn)),
+        "CFN1": np.asarray(f32(-f32(f32(f32(0.5) * top_dnw) / top_dn))),
+    }
+
+
+def runtime_wrfinput_fields(initial_result, met, soil, static, grid, cfg, valid_time):
+    """Apply the same input contract to an in-process real initialization.
+
+    DFI can start from a live case without a prepared cache on disk. Capture
+    its input-only fields before startup, so the filtered output preserves
+    the actual geography, vertical coordinate and surface initialization.
+    """
+    from dataclasses import asdict, fields
+    from types import SimpleNamespace
+    from gpuwm.config import soil_layer_count
+    from gpuwm.native_wrf_contract import (canonical_noah_surface, native_geometry_contract,
+                                          native_static_export_fields)
+    from gpuwm.state_serialization_contract import serialized_state_attrs
+
+    def host(value):
+        return value.get() if hasattr(value, '__cuda_array_interface__') else value
+
+    arrays = {f'state/{name}': value for name in serialized_state_attrs(initial_result.state)
+              if (value := getattr(initial_result.state, name, None)) is not None}
+    for prefix, owner in (('coord', initial_result.coord), ('base', initial_result.base)):
+        arrays.update((f'{prefix}/{field.name}', getattr(owner, field.name))
+                      for field in fields(owner)
+                      if isinstance(getattr(owner, field.name), np.ndarray))
+    arrays.update((f'met/{name}', value) for name, value in met.fields.items())
+    arrays.update((f'surface/{name}', value)
+                  for name, value in canonical_noah_surface(soil).items())
+    arrays.update({'result/surface_pressure': initial_result.surface_pressure,
+                   'result/surface_qv': initial_result.surface_qv})
+    view = SimpleNamespace(_arrays=arrays, array=lambda name: host(arrays[name]))
+    geometry = native_geometry_contract(grid, cfg)
+    values = _wrfinput_fields(view, native_static_export_fields(static, grid), geometry, valid_time,
+        p_top=float(initial_result.base.p_top), mp_physics=cfg.mp_physics,
+        sf_surface_physics=cfg.sf_surface_physics, num_soil_layers=soil_layer_count(cfg),
+        run_config=asdict(cfg))
+    return geometry, {name: np.array(value, copy=True) for name, value in values.items()}
+
+
 def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
                      geometry: Mapping[str, object],
                      valid_time: datetime, *,
@@ -1570,7 +1846,15 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         np.asarray(cache.array("base/thb"), dtype=np.float32)
         + np.asarray(cache.array("state/thp"), dtype=np.float32)
     ) - np.float32(_THETA_OFFSET_K)
-    theta_m = theta * (1.0 + _RVOVRD * qv)
+    prognostic_perturbation = dry_theta_perturbation
+    if int((run_config or {}).get("use_theta_m", 0)):
+        theta_m = theta
+        dry_theta_perturbation = (
+            (prognostic_perturbation + np.float32(_THETA_OFFSET_K))
+            / (np.float32(1.0) + np.float32(_RVOVRD) * qv.astype(np.float32))
+            - np.float32(_THETA_OFFSET_K))
+    else:
+        theta_m = theta * (1.0 + _RVOVRD * qv)
     pressure_perturbation, total_pressure = _moist_pressure(cache)
     alpha = (_RD * theta_m * (total_pressure / _P0) ** _RCP
              / total_pressure)
@@ -1605,6 +1889,15 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
     # (module_initialize_real.F:3108-3131): a land column whose soil map
     # says water carries silty clay loam, never water soil under land.
     soil = _wrf_soil_category(static["SCT_DOM"], lu)
+    # Match the model's existing WRF sea-ice category rule, including the
+    # fractional-ice threshold when that policy is selected.
+    from types import SimpleNamespace
+    from gpuwm.core.landuse import ruc_fractional_seaice
+    fractional_ice = ruc_fractional_seaice(SimpleNamespace(**dict(run_config or {})))
+    ice = np.asarray(surface["SEAICE"]) >= (0.02 if fractional_ice else 0.5)
+    lu = np.where(ice, 15, lu).astype(np.int32)
+    soil = np.where(ice, 16, soil).astype(np.int32)
+    surface["SNOALB"] = np.where(ice, 0.75, surface["SNOALB"])
     landmask = surface["LANDMASK"]
     snow = np.asarray(
         surface["SNOW"] if "SNOW" in surface else cache.array("met/SNOW"),
@@ -1632,10 +1925,9 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "PH": cache.array("state/php"),
         "PHB": cache.array("base/phb"),
         "T": dry_theta_perturbation,
-        # WRF's prognostic record.  Under use_theta_m = 0 it is the dry
-        # perturbation itself, equal to T (EXPORT_USE_THETA_M); theta_m
+        # WRF's selected prognostic record. At 0 this equals dry T; theta_m
         # above still enters the equation of state, as it does in WRF.
-        "THM": dry_theta_perturbation,
+        "THM": prognostic_perturbation,
         # T_INIT is not trajectory-active after input.  The prepared cache
         # retains the final dry-theta state but not real.exe's pre-adjustment
         # diagnostic, so bind it to the final dry theta explicitly.
@@ -1661,9 +1953,12 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "C4H": cache.array("coord/c4h"),
         "C3F": cache.array("coord/c3f"),
         "C4F": cache.array("coord/c4f"),
+        **_real_exe_extrapolation_constants(
+            cache.array("coord/dn"), cache.array("coord/dnw"),
+            cache.array("coord/fnp"), cache.array("coord/fnm")),
         "Q2": cache.array("result/surface_qv"),
         "T2": t2,
-        "TH2": t2 * (_P0 / psfc) ** _RCP,
+        "TH2": t2 * (_P0 / total_pressure[0]) ** _RCP,
         "PSFC": psfc,
         "U10": 0.5 * (u10_face[:, :-1] + u10_face[:, 1:]),
         "V10": 0.5 * (v10_face[:-1, :] + v10_face[1:, :]),
@@ -1673,7 +1968,8 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "QVAPOR": cache.array("state/qv"),
         "QCLOUD": cache.array("state/qc"),
         "QRAIN": cache.array("state/qr"),
-        "QICE": cache.array("state/qi"),
+        **({"QICE": cache.array("state/qi")}
+           if mp_physics not in (1, 95) else {}),  # Kessler and Ferrier carry no qi
         "SHDMAX": surface["SHDMAX"],
         "SHDMIN": surface["SHDMIN"],
         "SHDAVG": surface["SHDAVG"],
@@ -1700,7 +1996,12 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "MAPFAC_UY": static["MAPFAC_U"],
         "MAPFAC_VX": static["MAPFAC_V"],
         "MAPFAC_VY": static["MAPFAC_V"],
-        "MF_VX_INV": 1.0 / np.asarray(static["MAPFAC_V"], dtype=np.float64),
+        # real.exe's word: 1./msfvx in FP32 of the stored FP32 map factor
+        # (module_initialize_real.F:580).  wrf.exe couples v with this array
+        # (couple_momentum, calc_ww_cp, rk_addtend_dry, the emdiv filter);
+        # the float64 reciprocal rounded once differed from it in 4,560 of
+        # 12,120 nested d01 words and moved every coupled v flux.
+        "MF_VX_INV": np.float32(1.0) / np.asarray(static["MAPFAC_V"], dtype=np.float32),
         "F": static["F"],
         "E": static["E"],
         "SINALPHA": static["SINALPHA"],
@@ -1711,7 +2012,7 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "ALBBCK": surface["ALBBCK"],
         "TMN": surface["TMN"],
         "XLAND": surface["XLAND"],
-        "SNOWC": (snow > 0.0).astype(np.float64),
+        "SNOWC": (snow >= 10.0).astype(np.float64),
         "LANDMASK": landmask,
         "LAKEMASK": lake_mask.astype(np.float64),
         "SST": surface["TSK"],
@@ -1721,6 +2022,15 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
     # members to zero.  Preserve any explicitly prepared scheme state and
     # otherwise materialize zeros so the stock-WRF file is complete and its
     # package choice is auditable.
+    if (run_config or {}).get("traj_opt",0) == 1:
+        from gpuwm.core.trajectory_contract import COORDINATES
+        coordinates=(cache.array("state/traj_coordinates")
+                     if "state/traj_coordinates" in cache._arrays else None)
+        capacity=int(run_config.get("num_traj",1000))
+        if coordinates is None:
+            coordinates=np.full((5,capacity),-9999.,np.float32)
+        if coordinates.shape != (5,capacity):raise ValueError("trajectory export allocation differs from num_traj")
+        result.update((name.upper(),coordinates[j]) for j,name in enumerate(COORDINATES))
     inventory = stock_wrf_physics_inventory(mp_physics)
     # QSNOW/QGRAUP used to be listed unconditionally beside QCLOUD above.
     # They are package members like any other, and mp_physics=50 declares
@@ -1729,7 +2039,7 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
     # below already handles every declared member -- prepared state when the
     # cache carries it, real.exe's zeros when it does not -- so the two
     # species simply join it.
-    for field in inventory.wrfinput_fields:
+    for field in (*inventory.wrfinput_fields, *_tracer_input_fields(run_config or {})):
         if field.netcdf_name in result:
             continue
         # The key is DECLARED, not guessed.  It used to be
@@ -1753,6 +2063,8 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
             if state_key is not None and state_key in cache._arrays
             else np.zeros(shape, dtype=np.float32)
         )
+    result.update(_terrain_drag_export_fields(static, run_config or {}, (ny, nx)))
+    result.update(_lake_export_fields(static, run_config or {}, lake_mask))
     return result
 
 
@@ -1817,8 +2129,140 @@ def _wrfbdy_export_fields(cache: PreparedCache, inventory,
     return fields
 
 
+#: The wrfbdy global attribute that says what the export's hydrometeor
+#: boundary arrays hold (:func:`_wrfbdy_hydrometeor_plan`).
+WRFBDY_HYDROMETEOR_ATTRIBUTE = "GPUWM_LBC_HYDROMETEORS"
+
+
+def _wrfbdy_hydrometeor_plan(cache: PreparedCache, inventory,
+                             contract: Mapping[str, object],
+                             run_config: Mapping[str, object]) -> dict:
+    """What the export writes into the wrfbdy hydrometeor arrays.
+
+    THE DEFECT.  The export wrote every hydrometeor boundary array as zeros
+    whatever the prepared boundary carried, and its limitations said only
+    that they were zero; a reader of the stock-WRF file concluded the run
+    was fed no cloud or precipitation at its edge, while the forecast was
+    fed the tables :func:`gpuwm.ingest.lateral_bc.hold_ring_tables` serves.
+
+    Now: every hydrometeor mass and paired number the prepared boundary
+    carries and the wrfbdy contract has a table for is written as the ring
+    SERVES it -- the same function, at the cache's own
+    ``lbc_hydrometeor_envelope_km`` and grid spacing (held: each frame
+    capped at its stretch's median, linear between them; at 0 the linear
+    table).  Stock WRF reads them only under ``&bdy_control have_bcs_moist
+    = .true.`` (masses) and ``have_bcs_scalar = .true.`` (numbers); at its
+    default ``.false.`` it ignores them (WRF run/README.namelist).  The
+    returned ``statement`` is written as the file's
+    :data:`WRFBDY_HYDROMETEOR_ATTRIBUTE` and into the manifest's
+    limitations, so the file says what it carries and what it does not.
+    """
+    from types import SimpleNamespace
+
+    from gpuwm.boundary_fields import BOUNDARY_HYDROMETEOR_MASSES
+    from gpuwm.ingest.lateral_bc import (
+        _HYDROMETEOR_RING_FIELDS, ring_cell_radius, ring_envelope_km)
+
+    by_state = {field.state_key: field.netcdf_name
+                for field in inventory.wrfinput_fields
+                if field.state_key is not None}
+    declared = {item["name"] for item in contract["variables"]}
+    carried = [name for name in sorted(_HYDROMETEOR_RING_FIELDS)
+               if f"lbc/0/{name}/west/value" in cache._arrays]
+    fields: dict[str, str] = {}
+    uncarried: list[str] = []
+    for logical in carried:
+        wrf_name = by_state.get(logical)
+        if wrf_name is None or f"{wrf_name}_BXS" not in declared:
+            uncarried.append(logical)
+            continue
+        fields[wrf_name] = logical
+    masses = [name for name in fields.values()
+              if name in BOUNDARY_HYDROMETEOR_MASSES]
+    if not masses:
+        statement = (
+            "hydrometeor LBC arrays are not carried (zero): the prepared "
+            "boundary holds water vapour only, so the forecast's ring gives "
+            "cloud, rain, ice, snow and graupel a flow-dependent boundary")
+        return {"fields": {}, "radius": 0, "envelope_km": None,
+                "statement": statement, "not_carried": uncarried}
+    cfg = SimpleNamespace(**dict(run_config))
+    km = ring_envelope_km(cfg)
+    radius = ring_cell_radius(cfg)
+    names = " ".join(sorted(fields))
+    rule = ("the linear table as prepared (lbc_hydrometeor_envelope_km = 0)"
+            if radius == 0 else
+            f"held as the forecast serves them (lbc_hydrometeor_envelope_km = "
+            f"{km:g}: each bracketing frame capped at the median, over {radius} "
+            "columns either way along the edge, of the two frames' mean; linear "
+            "between them)")
+    # The key is preparation-inert (prepared_cache), so one cache serves
+    # forecasts at any envelope; this file is written once, from the
+    # cache's own value, and says so (item 10 review: it claimed to be what
+    # every forecast's ring is fed).
+    statement = (
+        f"hydrometeor LBC arrays {names} carry the tables a forecast at "
+        f"lbc_hydrometeor_envelope_km = {km:g} (the value this cache was "
+        f"prepared with) is fed, {rule}; a forecast run against this cache "
+        "at another value is fed differently, and its run record "
+        "(lateral_boundary_hydrometeors) states its own; stock WRF reads them "
+        "only with &bdy_control have_bcs_moist = .true. (and "
+        "have_bcs_scalar = .true. for numbers)")
+    if uncarried:
+        statement += (f"; carried by the forecast but with no wrfbdy table "
+                      f"here, so not written: {' '.join(uncarried)}")
+    return {"fields": fields, "radius": radius, "envelope_km": km,
+            "statement": statement, "not_carried": uncarried}
+
+
+def _held_wrfbdy_fields(cache: PreparedCache, interval_index: int,
+                        plan: Mapping[str, object],
+                        duration_seconds: float) -> dict[str, np.ndarray]:
+    """One record's hydrometeor arrays, as the forecast ring serves them."""
+    from gpuwm.ingest.lateral_bc import hold_ring_tables
+
+    fields = plan["fields"]
+    if not fields:
+        return {}
+    radius = int(plan["radius"])
+    sides = tuple(_WRFBDY_SUFFIX_SIDES.values())
+    if radius and any(
+            f"lbc/{interval_index}/{logical}/{side}/quadratic" in cache._arrays
+            for logical in fields.values() for side in sides):
+        raise RuntimeError(
+            "a hydrometeor ring table carries a nonlinear time law; its two "
+            "frames cannot be read off value + tendency * duration")
+    tables = {(logical, side, item): np.array(
+                  cache.array(f"lbc/{interval_index}/{logical}/{side}/{item}"),
+                  dtype=np.float32)
+              for logical in fields.values() for side in sides
+              for item in ("value", "tendency")}
+    hold_ring_tables(tables, tuple(fields.values()), float(duration_seconds), radius)
+    result: dict[str, np.ndarray] = {}
+    for wrf_name, logical in fields.items():
+        for suffix, side in _WRFBDY_SUFFIX_SIDES.items():
+            result[f"{wrf_name}_B{suffix}"] = _side_to_wrf(
+                tables[(logical, side, "value")], logical, side)
+            result[f"{wrf_name}_BT{suffix}"] = _side_to_wrf(
+                tables[(logical, side, "tendency")], logical, side)
+    return result
+
+
+def _with_hydrometeor_attribute(contract: Mapping[str, object],
+                                statement: str) -> dict[str, object]:
+    """The wrfbdy contract with :data:`WRFBDY_HYDROMETEOR_ATTRIBUTE`."""
+    result = copy.deepcopy(dict(contract))
+    result["global_attributes"] = {
+        **result["global_attributes"], WRFBDY_HYDROMETEOR_ATTRIBUTE: statement}
+    result["global_attribute_types"] = {
+        **result["global_attribute_types"],
+        WRFBDY_HYDROMETEOR_ATTRIBUTE: {"kind": "str"}}
+    return result
+
+
 def _initial_boundary_head(wrfinput_fields: Mapping[str, np.ndarray],
-                           export_fields: Mapping[str, str]
+                           export_fields: Mapping[str, str], *,
+                           use_theta_m: int = 0
                            ) -> dict[str, np.ndarray]:
     """real.exe's first wrfbdy record for the wrfinput this export writes.
 
@@ -1835,8 +2279,9 @@ def _initial_boundary_head(wrfinput_fields: Mapping[str, np.ndarray],
              "MAPFAC_M", "MAPFAC_U", "MAPFAC_V", *export_fields}
     raw = {name: np.asarray(wrfinput_fields[name], dtype=np.float32)
            for name in names}
-    return wrf_initial_boundary_head(
-        raw, layouts, moist_theta=EXPORT_USE_THETA_M == 1)
+    if use_theta_m:
+        raw["T"] = np.asarray(wrfinput_fields["THM"], dtype=np.float32)
+    return wrf_initial_boundary_head(raw, layouts, moist_theta=False)
 
 
 def _wrfbdy_fields(cache: PreparedCache, interval_index: int, *,
@@ -1938,10 +2383,13 @@ def _write_wrfbdy(path: Path, contract: Mapping[str, object],
                   engine: str | None = None, *,
                   initial_head: Mapping[str, np.ndarray] | None = None,
                   export_fields: Mapping[str, str] | None = None,
+                  hydrometeor_plan: Mapping[str, object] | None = None,
                   ) -> None:
     """``initial_head`` (:func:`_initial_boundary_head` of the wrfinput
     written beside this file) makes record 0 that file's own coupling;
-    every export passes it, with the ``export_fields`` it was built for."""
+    every export passes it, with the ``export_fields`` it was built for.
+    ``hydrometeor_plan`` (:func:`_wrfbdy_hydrometeor_plan`) adds the
+    hydrometeor arrays as the forecast ring serves them, every record."""
     dataset = _create_dataset(path, contract, dimensions, global_updates,
                               engine)
     try:
@@ -1953,6 +2401,10 @@ def _write_wrfbdy(path: Path, contract: Mapping[str, object],
                           cache, 0, initial_head=initial_head,
                           duration_seconds=boundary_interval_seconds,
                           export_fields=export_fields))
+            if hydrometeor_plan is not None:
+                fields.update(_held_wrfbdy_fields(
+                    cache, time_index, hydrometeor_plan,
+                    boundary_interval_seconds))
             stamp = _date_text(boundary_time)
             next_stamp = _date_text(
                 boundary_time
@@ -2029,6 +2481,9 @@ def _domain_global_attributes(updates: Mapping[str, object]) \
             "MP_PHYSICS", "RA_LW_PHYSICS", "RA_SW_PHYSICS",
             "SF_SFCLAY_PHYSICS", "SF_SURFACE_PHYSICS",
             "BL_PBL_PHYSICS", "CU_PHYSICS",
+            # Stated only when the static's land use is not the frozen
+            # 21 categories (:func:`_land_category_contract`).
+            "NUM_LAND_CAT", "ISLAKE",
         )
         if name in updates
     )
@@ -2060,7 +2515,8 @@ def _open_for_validation(path: Path, engine: str):
         with netcdf_bridge.open_dataset(path) as dataset:
             yield dataset
     else:
-        with netCDF4.Dataset(path) as dataset:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), netCDF4.Dataset(path) as dataset:
             yield dataset
 
 
@@ -2093,7 +2549,8 @@ def _nonfinite_variables(path: Path, contract: Mapping[str, object],
 
         return list(nc_writer_bridge.scan_nonfinite(path))
     nonfinite = []
-    with netCDF4.Dataset(path) as dataset:
+    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+    with netcdf4_session(), netCDF4.Dataset(path) as dataset:
         for name, variable in dataset.variables.items():
             if np.dtype(variable.dtype).kind == "f":
                 if not np.isfinite(variable[:]).all():
@@ -2106,7 +2563,8 @@ def _validate_file(path: Path, contract: Mapping[str, object], *,
                    num_soil_layers: int = 4,
                    expected_global_attributes: Mapping[str, object]
                    | None = None,
-                   engine: str | None = None) -> dict[str, object]:
+                   engine: str | None = None,
+                   bdy_width: int | None = None) -> dict[str, object]:
     """Read the published file back and check it against the contract.
 
     The header half -- global attributes, variable inventory and order,
@@ -2118,7 +2576,7 @@ def _validate_file(path: Path, contract: Mapping[str, object], *,
     engine = resolve_wrfinput_engine(engine)
     expected_dimensions = _dimensions(
         contract, nx=nx, ny=ny, nz=nz,
-        num_soil_layers=num_soil_layers)
+        num_soil_layers=num_soil_layers, bdy_width=bdy_width)
     attribute_types = contract["global_attribute_types"]
     with _open_for_validation(path, engine) as dataset:
         if expected_global_attributes is not None:
@@ -2261,7 +2719,9 @@ def validate_stock_wrf_export_config(
 
     Prepared arrays still receive every existing identity, shape and value
     check when exported. This only answers configuration representability.
-    Historical profile-free export keeps its original fixed physics slice.
+    Profile-free surface export still requires the Noah state layout.
+    PBL and surface-layer selectors are stamped from the prepared settings;
+    their cold-start inputs use that same Noah layout.
     """
     from dataclasses import asdict, is_dataclass
 
@@ -2273,17 +2733,56 @@ def validate_stock_wrf_export_config(
             f"unsupported {label} microphysics: {error}",
             unsupported={"mp_physics": (cfg.get("mp_physics"), None)},
         ) from None
+    # spec_bdy_width is NOT pinned (U-E6).  It was required to be 5, the
+    # width of the frozen v4.6.1 file the contract was read from, so every
+    # HRRR-recipe preparation (spec_bdy_width = 10, spec_zone 1 +
+    # relax_zone 9, as the operational HRRR namelist) had its companion
+    # export refused.  The wrfbdy strip width is just the bdy_width
+    # dimension: real.exe sizes it from spec_bdy_width, and the export
+    # sizes it from the prepared boundary tables (_prepared_bdy_width).
     required = {"hybrid_opt": 2, "hypsometric_opt": 2,
-                "specified": root, "nested": not root, "spec_bdy_width": 5}
+                "specified": root, "nested": not root}
     if not configured_suite:
-        required.update({"bl_pbl_physics": 1, "sf_sfclay_physics": 91,
-                         "sf_surface_physics": 2})
+        # The old PBL=1/surface-layer=91 pins described the frozen proof
+        # file, not an array-layout restriction. They refused a complete
+        # km_opt=5/Noah preparation even though the exporter stamps its real
+        # selectors and already writes their common cold-start fields.
+        required.update({"sf_surface_physics": 2})
     mismatch = {name: (cfg.get(name), expected)
                 for name, expected in required.items() if cfg.get(name) != expected}
+    width = cfg.get("spec_bdy_width")
+    zones = (cfg.get("spec_zone", 1), cfg.get("relax_zone", 4))
+    if (isinstance(width, bool) or not isinstance(width, int) or width < 1
+            or not all(isinstance(zone, int) for zone in zones)
+            or width < zones[0] + zones[1]):
+        # The strip must hold the specified and relaxation zones, the
+        # rule gpuwm.config.validate_run_config applies to every run.
+        mismatch["spec_bdy_width"] = (
+            width, f">= spec_zone + relax_zone = {zones[0]} + {zones[1]}")
     if mismatch:
         raise StockWrfExportUnsupported(
             f"unsupported {label} configuration: {mismatch}", unsupported=mismatch)
     return inventory
+
+
+def _prepared_bdy_width(cache: PreparedCache, cfg: Mapping[str, object],
+                        interval_index: int) -> int:
+    """The wrfbdy strip width: the prepared tables', which must be the run's.
+
+    One width, read off the first boundary record's theta west strip
+    (gpuwm side layout ``(z, y, width)``), and refused if it is not the
+    ``spec_bdy_width`` the cache's configuration records: a stock WRF
+    namelist states that number, and a file sized from anything else is
+    one wrf.exe would read with the wrong strip.
+    """
+    prefix = f"lbc/{interval_index}/theta/west/value"
+    shape = cache._arrays[prefix]["shape"]
+    width = int(shape[-1])
+    if width != int(cfg["spec_bdy_width"]):
+        raise ValueError(
+            f"prepared boundary tables are {width} rows wide but the cache "
+            f"records spec_bdy_width = {cfg['spec_bdy_width']}")
+    return width
 
 
 def _prepared_domain_context(artifact: PreparedDomainArtifacts, domain,
@@ -2364,6 +2863,7 @@ def _hierarchy_global_updates(*, valid_time: datetime, cfg,
         geometry=geometry,
         physics_selection={"selectors": recorded_physics_selectors(
             cfg, label=f"d{domain.grid_id:02d} direct-export")},
+        run_config=cfg,
     )
     updates.update({
         "GRID_ID": domain.grid_id,
@@ -2479,13 +2979,10 @@ def export_prepared_wrf_hierarchy(
             physics_inventory = stock_wrf_physics_inventory(
                 int(cfg["mp_physics"]))
             domain_contract_bundle = _physics_contract_bundle(
-                contract_bundle, physics_inventory.mp_physics)
+                contract_bundle, physics_inventory.mp_physics, cfg)
             input_contract = domain_contract_bundle["wrfinput"]
             name = f"wrfinput_d{domain.grid_id:02d}"
             if domain.grid_id != 1:
-                dimensions = _dimensions(
-                    input_contract, nx=int(cfg["nx"]), ny=int(cfg["ny"]),
-                    nz=int(cfg["nz"]))
                 updates = _hierarchy_global_updates(
                     valid_time=domain_valid_time, cfg=cfg, geometry=geometry,
                     domain=domain)
@@ -2494,6 +2991,12 @@ def export_prepared_wrf_hierarchy(
                         cache, static, geometry, domain_valid_time, p_top=p_top,
                         mp_physics=physics_inventory.mp_physics,
                         run_config=cfg)
+                    input_contract, land_attributes = \
+                        _land_category_contract(input_contract, fields)
+                    updates.update(land_attributes)
+                    dimensions = _dimensions(
+                        input_contract, nx=int(cfg["nx"]), ny=int(cfg["ny"]),
+                        nz=int(cfg["nz"]))
                     _write_wrfinput(
                         staging / name, input_contract, dimensions,
                         updates, fields, _date_text(domain_valid_time),
@@ -2513,8 +3016,11 @@ def export_prepared_wrf_hierarchy(
                 "mp_physics": physics_inventory.mp_physics,
                 "microphysics": physics_inventory.scheme,
                 "start_time": _date_text(domain_valid_time),
+                # The package's contract, not the drag-extended one the
+                # file was written to (resolved_physics_contract_sha256).
                 "resolved_physics_contract_sha256":
-                    _contract_payload_sha256(domain_contract_bundle),
+                    resolved_physics_contract_sha256(
+                        physics_inventory.mp_physics),
             }
 
         hierarchy = [{
@@ -2537,13 +3043,14 @@ def export_prepared_wrf_hierarchy(
             "forcing_offsets_seconds"
             if "forcing_offsets_seconds" in root_manifest
             else "forcing_hours")
+        root_lbc_hydrometeors = root_manifest["lbc_hydrometeors"]
         manifest = {
             "schema": HIERARCHY_EXPORT_SCHEMA,
             "status": "READY",
             "valid_time": _date_text(valid_time),
             # What a stock namelist must say to run these files, for a
             # consumer that reads only the manifest (EXPORT_USE_THETA_M).
-            "use_theta_m": EXPORT_USE_THETA_M,
+            "use_theta_m": int(getattr(root_domain.run, "use_theta_m", 0)),
             "boundary_interval_seconds": boundary_interval_seconds,
             "boundary_record_count": root_manifest["boundary_record_count"],
             "boundary_times": root_manifest["boundary_times"],
@@ -2570,9 +3077,11 @@ def export_prepared_wrf_hierarchy(
                 "WSM6/Thompson/Morrison/NSSL-2 "
                 "microphysics with YSU+classic-MM5+Noah only",
                 "T_INIT is bound to final dry theta and is diagnostic-only",
-                "hydrometeor/W/HT_SHAD/PC external root LBC arrays are zero",
+                "W/HT_SHAD/PC external root LBC arrays are zero",
+                "root " + root_lbc_hydrometeors["statement"],
                 "root forcing must be uniformly spaced and begin at f00",
             ],
+            "lbc_hydrometeors": root_lbc_hydrometeors,
         }
         (staging / "manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False)
@@ -2654,9 +3163,9 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
       equality check proves the prepared physics came from this config
       under this registry.  Expert tuples retain their registry-owned
       acknowledgement here too.
-    - Neither: the historical v2 contract, pinned to the stock
-      YSU+classic-MM5+Noah slice with any inventoried microphysics; see
-      test_the_profile_free_export_gate_keeps_its_exact_v2_stock_slice.
+    - Neither: the profile-free Noah input layout with any inventoried
+      microphysics and its recorded PBL and surface-layer selectors; see
+      test_profile_free_export_refuses_a_surface_without_the_noah_input_contract.
       Its global physics attributes are the cache's own recorded ones
       (:func:`recorded_physics_selectors`), so an mp_physics=8 cache
       states MP_PHYSICS = 8.
@@ -2693,7 +3202,7 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
     physics_inventory = validate_stock_wrf_export_config(
         cfg, configured_suite=physics_selection is not None)
     contract_bundle = _physics_contract_bundle(
-        _load_contract(), physics_inventory.mp_physics)
+        _load_contract(), physics_inventory.mp_physics, cfg)
     interval_indices = _forcing_interval_indices(
         cache, boundary_interval_seconds)
     _forcing_offsets, forcing_key = _forcing_offsets_from_identity(identity)
@@ -2747,6 +3256,7 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
         dx=float(cfg["dx"]), dy=float(cfg["dy"]), dt=float(cfg["dt"]),
         geometry=geometry,
         physics_selection=selection_selectors,
+        run_config=cfg,
     )
     num_soil_layers = int(cfg.get("num_soil_layers", 4))
     sf_surface_physics = int(cfg["sf_surface_physics"])
@@ -2760,7 +3270,9 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                 mp_physics=physics_inventory.mp_physics,
                 sf_surface_physics=sf_surface_physics,
                 num_soil_layers=num_soil_layers, run_config=cfg)
-            input_contract = contract_bundle["wrfinput"]
+            input_contract, land_attributes = _land_category_contract(
+                contract_bundle["wrfinput"], wrfinput_fields)
+            updates.update(land_attributes)
             input_dimensions = _dimensions(
                 input_contract, nx=nx, ny=ny, nz=nz,
                 num_soil_layers=num_soil_layers)
@@ -2768,17 +3280,23 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                 staging / "wrfinput_d01", input_contract, input_dimensions,
                 updates, wrfinput_fields, stamp, engine)
         bdy_contract = contract_bundle["wrfbdy"]
+        bdy_width = _prepared_bdy_width(cache, cfg, interval_indices[0])
         bdy_dimensions = _dimensions(
             bdy_contract, nx=nx, ny=ny, nz=nz,
-            num_soil_layers=num_soil_layers)
+            num_soil_layers=num_soil_layers, bdy_width=bdy_width)
         export_fields = _wrfbdy_export_fields(
             cache, physics_inventory, bdy_contract)
+        hydrometeor_plan = _wrfbdy_hydrometeor_plan(
+            cache, physics_inventory, bdy_contract, cfg)
+        bdy_contract = _with_hydrometeor_attribute(
+            bdy_contract, hydrometeor_plan["statement"])
         _write_wrfbdy(
             staging / "wrfbdy_d01", bdy_contract, bdy_dimensions,
             updates, cache, boundary_times, boundary_interval_seconds,
             engine, export_fields=export_fields,
+            hydrometeor_plan=hydrometeor_plan,
             initial_head=_initial_boundary_head(
-                wrfinput_fields, export_fields))
+                wrfinput_fields, export_fields, use_theta_m=int(cfg.get("use_theta_m", 0))))
         files = {
             "wrfinput_d01": _validate_file(
                 staging / "wrfinput_d01", input_contract,
@@ -2793,7 +3311,7 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                 num_soil_layers=num_soil_layers,
                 expected_global_attributes=_domain_global_attributes(
                     updates),
-                engine=engine),
+                engine=engine, bdy_width=bdy_width),
         }
         limitations = [
             "single specified projected domain only (lambert stock-WRF-gated; mercator/polar exports oracle-gated, not yet stock-WRF-gated)",
@@ -2807,7 +3325,8 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                  "contract")
             ),
             "T_INIT is bound to final dry theta and is diagnostic-only",
-            "hydrometeor/W/HT_SHAD/PC external LBC arrays are zero",
+            "W/HT_SHAD/PC external LBC arrays are zero",
+            hydrometeor_plan["statement"],
             "forcing must be uniformly spaced and begin at f00",
         ]
         if not any(
@@ -2823,7 +3342,7 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
             "valid_time": stamp,
             # What a stock namelist must say to run these files, for a
             # consumer that reads only the manifest (EXPORT_USE_THETA_M).
-            "use_theta_m": EXPORT_USE_THETA_M,
+            "use_theta_m": int(cfg.get("use_theta_m", EXPORT_USE_THETA_M)),
             "next_boundary_time": next_boundary_stamps[0],
             "boundary_interval_seconds": boundary_interval_seconds,
             "boundary_record_count": len(boundary_times),
@@ -2837,11 +3356,24 @@ def export_prepared_wrf(prepared_cache, static_cache, geometry_receipt,
                 "static_cache_sha256": actual_static_sha256,
                 "geometry_receipt_sha256": _sha256(geometry_path),
                 "contract_sha256": _sha256(_CONTRACT_PATH),
+                # The package's contract, not the drag-extended one the
+                # files were written to (resolved_physics_contract_sha256).
                 "resolved_physics_contract_sha256":
-                    _contract_payload_sha256(contract_bundle),
+                    resolved_physics_contract_sha256(
+                        physics_inventory.mp_physics),
             },
             "files": files,
             "limitations": limitations,
+            # What the wrfbdy hydrometeor arrays hold, as data for a
+            # consumer (the file's own GPUWM_LBC_HYDROMETEORS attribute says
+            # the same in words).
+            "lbc_hydrometeors": {
+                "wrfbdy_fields": sorted(hydrometeor_plan["fields"]),
+                "envelope_km": hydrometeor_plan["envelope_km"],
+                "radius_columns": hydrometeor_plan["radius"],
+                "not_carried": list(hydrometeor_plan["not_carried"]),
+                "statement": hydrometeor_plan["statement"],
+            },
         }
         if physics_selection is not None:
             manifest["physics"] = physics_selection

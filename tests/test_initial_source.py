@@ -15,6 +15,123 @@ from gpuwm.source_authorities import (
 )
 
 
+def test_recipe_analysis_clock_and_lagged_boundary_window():
+    from datetime import datetime
+    import tomllib
+    from gpuwm.fetch import validate_fetch_hints
+    from gpuwm.fetch_routes import resolve_request
+    from gpuwm.go_cli import config_fetch_request, checked_config_fetch_cycle
+    from gpuwm.initial_source import initial_fetch_request
+    root = Path(__file__).resolve().parents[1]
+    raw = tomllib.loads((root / "gpuwm/data/recipes/hrrr_v4_gsd41.toml").read_text())
+    raw["fetch"].update(cycle="2026-10-21T00", hours=48)
+    validate_fetch_hints(raw["fetch"], source="recipe")
+    boundary = config_fetch_request(raw)
+    assert boundary["cycle"] == "2026-10-20T21"
+    assert boundary["forecast_start_hour"] == 3
+    assert boundary["hours"] == 48
+    checked_config_fetch_cycle(raw["fetch"], start_time=datetime(2026, 10, 21))
+    request = resolve_request(boundary["source"], cycle=datetime(2026, 10, 20, 21),
+                              hours=48, cadence=1, start_hour=3)
+    assert tuple(request.leads) == tuple(range(3, 52))
+    initial = initial_fetch_request(raw["fetch"])
+    assert initial == {"source": "hrrr-native", "cycle": "2026-10-21T00",
+                       "hours": 0, "as_posted": False}
+    raw["fetch"]["initial_source"] = "rap-native"
+    assert initial_fetch_request(raw["fetch"])["source"] == "rap-native"
+
+
+@pytest.mark.parametrize("hour, boundary, start", [
+    ("00", "2026-10-20T21", 3), ("03", "2026-10-21T03", 0),
+    ("05", "2026-10-21T03", 2), ("18", "2026-10-21T15", 3)])
+def test_boundary_lag_is_only_as_long_as_the_window_needs(hour, boundary, start):
+    """A 48 h recipe run takes the nominal RAP cycle when it reaches f048 and
+    the previous extended cycle only where needed. Breakage this prevents: a
+    fixed -3 h lag sent 03/09/15/21Z runs to a cycle that ends at f021."""
+    import tomllib
+    from gpuwm.go_cli import config_fetch_request
+    root = Path(__file__).resolve().parents[1]
+    raw = tomllib.loads((root / "gpuwm/data/recipes/hrrr_v4_gsd41.toml").read_text())
+    raw["fetch"].update(cycle=f"2026-10-21T{hour}", hours=48)
+    request = config_fetch_request(raw)
+    assert (request["cycle"], request["forecast_start_hour"]) == (boundary, start)
+
+
+def test_latest_cycle_follows_initial_source_for_both_doors(tmp_path, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    import tomllib
+    from gpuwm import fetch, go_cli, runplan
+    source = Path(__file__).resolve().parents[1] / "gpuwm/data/recipes/hrrr_v4_gsd41.toml"
+    config = tmp_path / "recipe.toml"
+    config.write_bytes(source.read_bytes())
+    raw = tomllib.loads(config.read_text())
+    seen = []
+
+    def latest(source_id, last_hour, **options):
+        seen.append((source_id, last_hour))
+        return datetime(2026, 10, 21)
+
+    monkeypatch.setattr(fetch, "resolve_latest_cycle", latest)
+    args = SimpleNamespace(outdir=tmp_path / "go", transport=None, whole_cycle=False)
+    _, moved = go_cli._at_flag_cycle(args, config, raw, "latest")
+    assert moved["fetch"]["cycle"] == "2026-10-21T00"
+    plan = runplan.build_plan({"schema": runplan.PLAN_SCHEMA, "name": "clock",
+        "route": "prepared", "config": {"path": str(config)},
+        "output_root": str(tmp_path / "run"), "run_options": {"cycle": "latest"}},
+        source="test", base_dir=tmp_path, sha256="0" * 64)
+    moved_plan = runplan.plan_at_cycle(plan, tmp_path / "plan")
+    assert moved_plan.run_options["cycle"] == "2026-10-21T00"
+    assert seen == [("hrrr-native", 0), ("hrrr-native", 0)]
+
+
+@pytest.mark.parametrize("changes", [
+    {"boundary_cycle_offset_hours": -2},
+    {"boundary_lead_offset_hours": -3},
+    {"boundary_cycle_offset_hours": True},
+    {"initial_source": "missing-source"},
+])
+def test_invalid_initial_pairing_refuses_before_acquisition(changes):
+    from gpuwm.initial_source import boundary_fetch_request
+    table = dict(source="rap-native", cycle="2026-10-21T00",
+                 boundary_cycle_offset_hours=-3, boundary_lead_offset_hours=3)
+    with pytest.raises(ValueError):
+        boundary_fetch_request(table | changes)
+
+
+def test_acquired_analysis_uses_all_table_declared_land_supplements(tmp_path):
+    from gpuwm.fetch_routes import PREP_ARGUMENTS_NAME, PREP_ARGUMENTS_SCHEMA
+    from gpuwm.initial_source import initial_inputs_from_fetch
+    paths = [tmp_path / name for name in ("native.grib2", "soil.grib2", "vegetation.grib2")]
+    for path in paths:
+        path.write_bytes(b"GRIB fixture")
+    listing = tmp_path / "inputs.txt"
+    listing.write_text(str(paths[0]) + "\n")
+    (tmp_path / PREP_ARGUMENTS_NAME).write_text(json.dumps({
+        "schema": PREP_ARGUMENTS_SCHEMA, "source": "hrrr-native",
+        "argv": ["--source", "hrrr-native", "--input-list", str(listing),
+                 "--supplement", f"soil_surface_data={paths[1]}",
+                 "--supplement", f"vegetation_surface_data={paths[2]}"]}))
+    result = initial_inputs_from_fetch("hrrr-native", tmp_path, tmp_path / "ic.json")
+    request = read_initial_inputs(result)
+    assert request["primary"] == (paths[0],)
+    assert request["supplements"] == {"soil_surface_data": (paths[1],),
+                                      "vegetation_surface_data": (paths[2],)}
+
+
+@pytest.mark.parametrize("fields,enabled,uses_boundary", [
+    ({"QNWFA": None, "QNIFA": None}, True, False),
+    ({}, True, True), ({"QNWFA": None}, True, True), ({}, False, False),
+])
+def test_initial_aerosol_pair_has_priority_over_boundary(fields, enabled, uses_boundary):
+    from types import SimpleNamespace
+    from gpuwm.initial_source import initial_aerosol_donor
+    donor = SimpleNamespace(fields={"QNWFA": None, "QNIFA": None})
+    actual = initial_aerosol_donor(SimpleNamespace(fields=fields), donor,
+                                    SimpleNamespace(use_rap_aero_icbc=enabled))
+    assert actual is (donor if uses_boundary else None)
+
+
 def _request(tmp_path, **changes):
     (tmp_path / "analysis.grib2").write_bytes(b"test input")
     request = {"schema": REQUEST_SCHEMA, "source": "hrrr-prs",
@@ -46,18 +163,18 @@ def test_bad_initial_inventory_refuses_before_decode(tmp_path, change, message):
         read_initial_inputs(_request(tmp_path, **change))
 
 
-def _bound_evidence(tmp_path):
-    authorities = packaged_authorities("hrrr-prs-grib2-v1")
+def _bound_evidence(tmp_path, *, source="hrrr-prs", profile="hrrr-prs-grib2-v1", **changes):
+    authorities = packaged_authorities(profile)
     evidence = {f"{role}.json": Path(authorities[role]).read_bytes()
                 for role in ("mapping", "composition", "provenance")}
-    evidence["request.json"] = _request(tmp_path).read_bytes()
+    evidence["request.json"] = _request(tmp_path, source=source, **changes).read_bytes()
     # Contributor authorities are evidence exactly as decode_initial_analysis
     # writes them: hrrr-prs-grib2-v1 gained the vegetation_surface contributor
     # in 6a69b356f and its own contributor provenance in 533939492.
     for index, (_, value) in enumerate(sorted(
-            packaged_contributing_mappings("hrrr-prs-grib2-v1").items())):
+            packaged_contributing_mappings(profile).items())):
         evidence[f"contributing-{index}.json"] = Path(value).read_bytes()
-    for role, value in sorted(packaged_provenance_files("hrrr-prs-grib2-v1").items()):
+    for role, value in sorted(packaged_provenance_files(profile).items()):
         if value != authorities["provenance"]:
             evidence[f"{role}.json"] = Path(value).read_bytes()
     manifest = {f"{role}_sha256": hashlib.sha256(evidence[f"{role}.json"]).hexdigest()
@@ -72,7 +189,7 @@ def _bound_evidence(tmp_path):
                     primary_files=[{"path": "analysis.grib2", "sha256": "1" * 64}],
                     supplements={},
                     provenance={role: {"sha256": hashlib.sha256(Path(value).read_bytes()).hexdigest()}
-                                for role, value in packaged_provenance_files("hrrr-prs-grib2-v1").items()},
+                                for role, value in packaged_provenance_files(profile).items()},
                     decoders={"mapped_engine": {"sha256": "2" * 64}})
     evidence["input-manifest.json"] = json.dumps(manifest).encode()
     composed = {role: {"sha256": hashlib.sha256(evidence[name]).hexdigest()}
@@ -88,7 +205,7 @@ def _bound_evidence(tmp_path):
     root = tmp_path / "prepared"
     (root / "source-evidence").mkdir(parents=True)
     write_initial_evidence(root / "source-evidence", evidence)
-    receipt = {"schema": RECEIPT_SCHEMA, "source": "hrrr-prs",
+    receipt = {"schema": RECEIPT_SCHEMA, "source": source,
                "valid_time": "2026-01-01T00:00:00", "aerosol_source": "boundary-analysis",
                "evidence": {name: hashlib.sha256(data).hexdigest()
                             for name, data in evidence.items()}}
@@ -383,3 +500,105 @@ def test_manifest_must_bind_every_role_to_its_pinned_provenance(tmp_path, rows):
     _manifest_with(root, receipt, **rows)
     with pytest.raises(ValueError, match="input manifest binds different provenance"):
         validate_initial_evidence(root, receipt, valid_time=receipt["valid_time"])
+
+
+@pytest.mark.parametrize("start, cycle, lead", [
+    ("2026-12-12T04", "2026-12-12T03", 1), ("2026-12-12T03", "2026-12-12T03", 0),
+    ("2026-12-12T05", "2026-12-12T03", 2), ("2026-12-12T00", "2026-12-12T00", 0)])
+def test_rrfs_start_comes_from_the_latest_rrfs_cycle(start, cycle, lead):
+    """An RRFS start at an hour RRFS does not run is its latest cycle's forecast.
+    Breakage this prevents: a 04Z RRFS start with RRFS edges was refused,
+    "04Z is not a cycle this producer runs" (VKTJ streak work, 12 Dec 2026)."""
+    from gpuwm.fetch import validate_fetch_hints
+    from gpuwm.initial_source import initial_fetch_request
+    table = {"source": "rrfs", "initial_source": "rrfs-gfs", "cadence": 1,
+             "boundary_cycle_offset_hours": -lead, "boundary_lead_offset_hours": lead,
+             "boundary_cycle_fixed": True, "cycle": start, "hours": 12}
+    validate_fetch_hints(table, source="test")
+    request = initial_fetch_request(table)
+    assert request["source"] == "rrfs" and request["cycle"] == cycle
+    assert request.get("forecast_start_hour", 0) == lead
+    validate_fetch_hints(request, source="test")
+
+
+def test_hourly_start_source_keeps_its_own_hour():
+    from gpuwm.initial_source import initial_fetch_request
+    table = {"source": "hrrr-prs", "initial_source": "hrrr-native", "cadence": 1,
+             "boundary_cycle_offset_hours": 0, "boundary_lead_offset_hours": 0,
+             "boundary_cycle_fixed": True, "cycle": "2026-12-12T04", "hours": 12}
+    assert initial_fetch_request(table) == {"source": "hrrr-native", "cycle": "2026-12-12T04",
+                                            "hours": 0, "as_posted": False}
+def test_rrfs_initial_state_selects_condensate_by_default(tmp_path):
+    state = "rrfs-prslev-2dfld-state-grib2-v1"
+    rrfs = dict(source="rrfs", blend="rrfs-gfs")
+    plain = read_initial_inputs(_request(tmp_path, **rrfs))
+    assert plain["profile"] == state
+    full = read_initial_inputs(_request(tmp_path, **rrfs, initial_profile=state))
+    assert full["profile"] == state
+    fields = json.loads(packaged_authorities(full["profile"])["mapping"].read_text())["fields"]
+    assert {"rain_water_mixing_ratio", "snow_mixing_ratio", "graupel_or_hail_mixing_ratio",
+            "cloud_water_mixing_ratio", "cloud_ice_mixing_ratio"} <= fields.keys()
+    for source, profile in (("hrrr-prs", state), ("rrfs", "hrrr-prs-grib2-v1"), ("rrfs", None)):
+        with pytest.raises(ValueError, match="profile"):
+            read_initial_inputs(_request(tmp_path, source=source, initial_profile=profile))
+
+
+def test_rrfs_initial_state_evidence_must_match_the_request(tmp_path):
+    state = "rrfs-prslev-2dfld-state-grib2-v1"
+    root, receipt = _bound_evidence(tmp_path, source="rrfs", profile="rrfs-prslev-2dfld-grib2-v1")
+    valid = receipt["valid_time"]
+    assert validate_initial_evidence(root, receipt, valid_time=valid) == receipt
+    path = root / "source-evidence" / "initial" / "request.json"
+    doc = json.loads(path.read_text())
+    doc["initial_profile"] = state
+    path.write_text(json.dumps(doc))
+    receipt["evidence"]["request.json"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="profile"):
+        validate_initial_evidence(root, receipt, valid_time=valid)
+
+
+REFS_CONDENSATE = "rrfs-ens-member-companion-condensate-grib2-v1"
+
+
+def test_a_refs_member_start_borrows_the_companion_condensate_by_default(tmp_path):
+    """Breakage: every ArWen REFS start (its own, or refs-gfs inside GFS) began with no cloud or rain.  The f00 map
+    was empty under the 14 Dec 2026 storms, and on 17 Dec 00Z FSS20 (27 km) at +1 h was 0.10 against 0.51 for the
+    """
+    from gpuwm.initial_source import initial_state_profile
+    assert initial_state_profile("rrfs-ens") == initial_state_profile("rrfsens") == REFS_CONDENSATE
+    # Alaska, Hawaii and Puerto Rico have no condensate profile: their members keep their own.
+    for source in ("rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr"):
+        assert initial_state_profile(source) is None
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens", blend="refs-gfs"))["profile"] == REFS_CONDENSATE
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens"))["profile"] == REFS_CONDENSATE
+    assert read_initial_inputs(_request(tmp_path, source="rrfs-ens",
+                                        initial_profile=REFS_CONDENSATE))["profile"] == REFS_CONDENSATE
+    with pytest.raises(ValueError, match="profile"):
+        read_initial_inputs(_request(tmp_path, source="rrfs-ens",
+                                     initial_profile="rrfs-ens-member-companion-grib2-v1"))
+
+
+def test_a_refs_member_start_fetch_takes_the_companion_condensate_records():
+    """The start fetch asks the companion's file for the five condensates; the member's own files stay the member's."""
+    from datetime import datetime
+    from gpuwm import fetch_routes
+    from gpuwm.fetch import record_profile_plan
+    from gpuwm.initial_source import initial_state_profile
+    plan = fetch_routes.resolve_request("rrfs-ens", cycle=datetime(2026, 12, 14, 12), hours=0, member="m003")
+    state = record_profile_plan(plan, initial_state_profile("rrfs-ens"))
+    roles = {obj.role: obj for obj in state.objects}
+    assert "/m003/" in roles["prslevnomads"].key and "/m003/" in roles["2dfldnomads"].key
+    companion = json.dumps(roles["companion_prslev"].record_index["select"])
+    assert all(name in companion for name in ("CLMR", "ICMR", "RWMR", "SNMR", "GRLE"))
+    member = json.dumps(roles["prslevnomads"].record_index["select"])
+    assert not any(name in member for name in ("CLMR", "ICMR", "RWMR", "SNMR", "GRLE"))
+
+
+def test_a_refs_members_own_start_is_that_member():
+    """Breakage: a run whose boundary source is a REFS member (no initial_source) took its start from the route's
+    default member, so m002-m005 would have started from m001 under their own edges."""
+    from gpuwm.initial_source import own_start_request
+    hints = {"source": "rrfs-ens", "member": "m003", "cycle": "2026-12-14T12", "hours": 6, "cadence": 1}
+    assert own_start_request(hints) == {"source": "rrfs-ens", "cycle": "2026-12-14T12", "hours": 0,
+                                        "as_posted": False, "member": "m003"}
+    assert own_start_request({**hints, "cycle": "latest"}) is None

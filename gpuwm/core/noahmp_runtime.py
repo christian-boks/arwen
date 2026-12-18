@@ -75,9 +75,13 @@ will meet at hour three of a forecast.
 from __future__ import annotations
 
 import os
+import sys
+import threading
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -167,9 +171,16 @@ STAGED_COLUMNS_ENV = "GPUWM_NOAHMP_STAGED_COLUMNS"
 #: allocation-inventory rows demand: every device transient in the slab
 #: composition is ``chunk x stride``, never ``nx*ny x stride``, so VRAM cost
 #: is decided here rather than discovered at nest width.
+def _parse_slab_column_chunk(default: int = 65536) -> int:
+    raw = os.environ.get("GPUWM_NOAHMP_SLAB_CHUNK", "").strip()
+    if not raw:
+        return default
+    return max(1, int(raw))
+
+
 #: ``gpuwm/core/preflight.py`` prices ``SLAB_COLUMN_CHUNK x
 #: SLAB_TRANSIENT_BYTES_PER_COLUMN``; change one and the other moves with it.
-SLAB_COLUMN_CHUNK = 65536
+SLAB_COLUMN_CHUNK = _parse_slab_column_chunk()
 
 #: Peak device transient per column of one slab chunk, in bytes.  Measured
 #: on the RTX 5090: 2,723 B of peak allocator demand for one
@@ -194,6 +205,67 @@ SLAB_TRANSIENT_BYTES_PER_COLUMN = 4096
 #: growth minus the chunk term's 172.0 MiB = 407 B per grid column.
 SLAB_GRID_TRANSIENT_BYTES_PER_COLUMN = 512
 
+#: Most columns the Noah-MP CUDA graph takes, all in its one chunk.  Decoupled
+#: from SLAB_COLUMN_CHUNK, the eager path's per-launch bound: a domain or rank
+#: wider than one eager chunk (127,000 to 142,000 columns per rank on a
+#: 1130 x 800 grid over eight cards) still gets the graph.  Column results do
+#: not depend on the chunk (tests/test_noahmp_runtime.py's chunk-inertness
+#: gate), so the graph's one chunk writes the eager chunks' words.
+GRAPH_COLUMN_LIMIT = 262144
+
+#: Card memory the graph's private pool keeps between calls, per column it
+#: solves: the slab's working set and its whole-grid residue, which the eager
+#: path hands back to the shared pool after each call and the graph keeps for
+#: its replays.  The pool holds what the capture allocated with the reuse the
+#: capture's order allowed, which is not the demand: held bytes per grid column
+#: measured on a 24 GB card of compute capability 8.9 ranged from 3,121 (256 x
+#: 256) to 6,133 (400 x 283) on the compacted layout and reached 6,453 (400 x
+#: 283) on the whole-grid one, against a demand of
+#: SLAB_TRANSIENT_BYTES_PER_COLUMN + SLAB_GRID_TRANSIENT_BYTES_PER_COLUMN =
+#: 4,608.  Twice the slab demand covers every measured shape.
+#: gpuwm/core/preflight.py prices it (``noahmp_lsm/cuda_graph_pool``) whenever
+#: the graph can run; tests/test_noahmp_cuda_graph.py holds the bound on the
+#: smallest and the worst measured shape.
+GRAPH_POOL_BYTES_PER_COLUMN = 2 * SLAB_TRANSIENT_BYTES_PER_COLUMN
+
+GRAPH_ENV = "GPUWM_NOAHMP_CUDA_GRAPH"
+_GRAPH_OFF = frozenset(("0", "false", "off", "no"))
+_GRAPH_ON = frozenset(("", "1", "true", "on", "yes"))
+
+
+def graph_columns(cfg) -> int:
+    """Columns the Noah-MP CUDA graph solves for ``cfg``'s grid, 0 where it cannot run.
+
+    The configuration half of ``_lsm_step_slab``'s gate (the switch, the
+    column bound and the options the graph leaves to the eager slab); what the
+    runtime adds (the device surface, the step after the first, a ledger, no
+    LSM cadence, no capture already open) can only turn the graph off, so the
+    price errs on the side of the card.
+    """
+    columns = int(cfg.ny) * int(cfg.nx)
+    if (not graph_requested() or not 0 < columns <= GRAPH_COLUMN_LIMIT
+            or getattr(cfg, "opt_alb", 2) == 3 or getattr(cfg, "opt_crop", 0)
+            or getattr(cfg, "opt_irr", 0) or getattr(cfg, "wetland", 0)
+            or getattr(cfg, "opt_scf", 1) == 2
+            or int(getattr(cfg, "sf_urban_physics", 0) or 0)):
+        return 0
+    return columns
+
+
+def graph_requested() -> bool:
+    """Whether ``GPUWM_NOAHMP_CUDA_GRAPH`` leaves the graph on (the default).
+
+    ``0``, ``false``, ``off`` and ``no`` turn it off; unset, ``1``, ``true``,
+    ``on`` and ``yes`` leave it on.  Any other value is refused by name: read
+    as on, ``disable`` or a typo would run the graph a user meant to stop.
+    """
+    raw = os.environ.get(GRAPH_ENV, "").strip().lower()
+    if raw in _GRAPH_OFF:
+        return False
+    if raw in _GRAPH_ON:
+        return True
+    raise ValueError(f"{GRAPH_ENV}={raw!r}: use 0 (off) or 1 (on, the default)")
+
 #: The surface-layout cache ``NoahmpRuntimeParameters.surface_layout`` keeps
 #: between calls, in bytes per nx*ny column, as a bound: byte snapshots of
 #: xland, xice, ivgtyp and isltyp (4 + 4 + 8 + 8, the integer grids priced
@@ -203,27 +275,54 @@ SLAB_GRID_TRANSIENT_BYTES_PER_COLUMN = 512
 SLAB_LAYOUT_CACHE_BYTES_PER_COLUMN = 50
 
 
-def slab_cache_bytes_per_column() -> int:
+def slab_cache_bytes_per_column(*, opt_alb=2, opt_rsf=1) -> int:
     """Device bytes the slab caches hold between calls, per nx*ny column.
 
     The layout cache above plus the parameter slabs
     ``NoahmpRuntimeParameters.slab_parameter_chunks`` keeps for every
     ordinary land column (4 bytes for each field of
-    ``noahmp_column_slab.PARAMETER_WIDTHS`` and ``PARAMETER_INTS``: 472 B),
+    ``noahmp_column_slab.PARAMETER_WIDTHS`` and ``PARAMETER_INTS``: 472 B
+    for CLASS/RSF1, plus 28 B for BATS and 4 B for snow resistance),
     every column priced as land.  Unlike the per-call transients above they
     stay allocated for the domain's life, so ``gpuwm/core/preflight.py``
     prices them as resident physics.
     """
-    from gpuwm.core.noahmp_column_slab import PARAMETER_INTS, PARAMETER_WIDTHS
+    from gpuwm.core.noahmp_column_slab import PARAMETER_INTS, slab_parameter_widths
 
+    widths = slab_parameter_widths(opt_alb=opt_alb, opt_rsf=opt_rsf)
     return (SLAB_LAYOUT_CACHE_BYTES_PER_COLUMN
-            + 4 * (sum(PARAMETER_WIDTHS.values()) + len(PARAMETER_INTS)))
+            + 4 * (sum(widths.values()) + len(PARAMETER_INTS)))
 
 
 def _resolve_leaf_evaluator():
     if os.environ.get(HOST_LEAVES_ENV, "") == "1":
         return evaluate_leaf_batch_on_host
     return LEAF_BATCH_EVALUATOR
+
+
+def _melt_reset_leaves(evaluator):
+    """The staged seam's leaf evaluator for a run with correct-mode SN1 on.
+
+    The device leaf batches compile VEGE_FLUX/BARE_FLUX with the snowmelt
+    reset correction while one batch is answered.  The host authority
+    (noahmp_vegeflux.py / noahmp_bareflux.py) is WRF's arithmetic only, so it
+    is refused rather than run: it would differ from the forecast route at
+    every sunlit melting snow column without saying so."""
+    if evaluator is evaluate_leaf_batch_on_host:
+        raise ValueError(
+            "noahmp_melt_reset_esat = true (correct-mode SN1) is implemented "
+            "in the device leaves only; the host Noah-MP leaves carry WRF's "
+            "stale-ESTG snowmelt reset. Set noahmp_melt_reset_esat = false "
+            "(or physics.mode = 'exact') for a host-authority run.")
+    from gpuwm.core.noahmp_kernel_sources import STAGED_MELT_RESET
+
+    def evaluate(leaf, calls):
+        token = STAGED_MELT_RESET.set(True)
+        try:
+            return evaluator(leaf, calls)
+        finally:
+            STAGED_MELT_RESET.reset(token)
+    return evaluate
 
 
 def _slab_path_selected() -> bool:
@@ -277,7 +376,7 @@ def _glacier_execution_provenance(evaluator) -> str:
 
 
 def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
-                      dt, dzs, evaluator) -> None:
+                      dt, dzs, evaluator, noahmp_snow_age="wrf_470") -> None:
     """Run NOAHMP_GLACIER over the masked columns and write the driver's
     glacier arm back into ``fields``.
 
@@ -302,12 +401,32 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
     if count == 0:
         return
     at = (gj, gi)
+    # The input deck copies 51 four-byte values per full-domain column.
+    # Gather sparse columns on-device only when this avoids at least 16 MiB:
+    # smaller calls lose to advanced-index launch overhead. The threshold
+    # affects transport only; CPU conversions and physical arithmetic stay.
+    gather_inputs = (mask_host.size - count) * (51 * 4) >= 16 * 1024 * 1024
+    device_at = (cp.asarray(gj), cp.asarray(gi)) if gather_inputs else None
+
+    def read2(value):
+        if gather_inputs:
+            return cp.asnumpy(value[device_at])
+        return cp.asnumpy(value)[at]
+
+    def read_layers(name):
+        if gather_inputs:
+            return cp.asnumpy(fields[name][:, device_at[0], device_at[1]])
+        return cp.asnumpy(fields[name])[:, gj, gi]
+
     dt32 = f32(dt)
 
     def host2(name):
-        return cp.asnumpy(fields[name])[at].astype(np.float32, copy=False)
+        return read2(fields[name]).astype(np.float32, copy=False)
 
     def forcing(name, level=0):
+        if gather_inputs:
+            return cp.asnumpy(atmosphere[name][level][device_at]).astype(
+                np.float32, copy=False)
         return cp.asnumpy(
             atmosphere[name][level]).astype(np.float32, copy=False)[at]
 
@@ -326,12 +445,12 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
     rainbl = host2("rainbl")
     prcp = rainbl / np.float32(dt32)             # :765
     tbot = np.minimum(host2("tmn"), np.float32(263.15))   # :1050
-    cosz = cp.asnumpy(cp.asarray(coszen, dtype=cp.float32))[at]
+    cosz = read2(cp.asarray(coszen, dtype=cp.float32))
 
-    isnow = cp.asnumpy(fields["isnowxy"])[at].astype(np.int32, copy=False)
-    snice = cp.asnumpy(fields["snicexy"])[:, gj, gi].T.astype(
+    isnow = read2(fields["isnowxy"]).astype(np.int32, copy=False)
+    snice = read_layers("snicexy").T.astype(
         np.float32, copy=False)
-    snliq = cp.asnumpy(fields["snliqxy"])[:, gj, gi].T.astype(
+    snliq = read_layers("snliqxy").T.astype(
         np.float32, copy=False)
     # FICEOLD (:1026-1029): live slots divide unguarded, the rest stay 0.
     slot = np.arange(NSNOW, dtype=np.int32)[None, :]
@@ -340,8 +459,8 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
     with np.errstate(divide="ignore", invalid="ignore"):
         np.divide(snice, snice + snliq, out=ficeold, where=live)
 
-    tslb = cp.asnumpy(fields["tslb"])[:, gj, gi].T
-    tsno = cp.asnumpy(fields["tsnoxy"])[:, gj, gi].T
+    tslb = read_layers("tslb").T
+    tsno = read_layers("tsnoxy").T
     inputs = {
         "cosz": cosz, "sfctmp": temperature, "sfcprs": p_ml, "uu": u,
         "vv": v, "q2": q_ml, "soldn": host2("swdown"), "prcp": prcp,
@@ -352,14 +471,20 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
         "snowh": host2("snowh"), "tg": host2("tgxy"),
         "tauss": host2("taussxy"), "qsfc": host2("qsfc"),
         "isnow": isnow, "ficeold": ficeold,
-        "smc": cp.asnumpy(fields["smois"])[:, gj, gi].T,
-        "sh2o": cp.asnumpy(fields["sh2o"])[:, gj, gi].T,
-        "zsnso": cp.asnumpy(fields["zsnsoxy"])[:, gj, gi].T,
+        "smc": read_layers("smois").T,
+        "sh2o": read_layers("sh2o").T,
+        "zsnso": read_layers("zsnsoxy").T,
         "stc": np.concatenate((tsno, tslb), axis=1),
         "snice": snice, "snliq": snliq,
         "zsoil": zsoil_from_dzs(dzs),
     }
+    inputs["noahmp_snow_age"] = noahmp_snow_age
     r = evaluator(inputs, count, float(dt32))
+
+    # Host gathering is finished. Reuse these device indices throughout
+    # write-back instead of uploading both NumPy indices for each carrier.
+    gj, gi = device_at if gather_inputs else (cp.asarray(gj), cp.asarray(gi))
+    at = (gj, gi)
 
     # ---- write-back: the glacier arm (:1065-1150) + shared (:1223-1400)
     def dev(name):
@@ -400,8 +525,9 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
     fields["acsnow"][at] = (fields["acsnow"][at]
                             + cp.asarray(rainbl) * dev("fpice"))
     ponding = (dev("ponding") + dev("ponding1")) + dev("ponding2")
-    fields["acsnom"][at] = (fields["acsnom"][at]
-                            + (dev("qmelt") * dt32f + ponding))
+    fields["acsnom"][at] = acsnom_accumulate(
+        fields["acsnom"][at], dev("qmelt"), dt32f, dev("ponding"),
+        dev("ponding1"), dev("ponding2"))
     fields["pondingxy"][at] = ponding
     put2("emiss", "emissi")
     put2("qsfc", "qsfc")
@@ -438,6 +564,8 @@ def _glacier_lsm_step(fields, atmosphere, glacier_mask, *, params, coszen,
     fields["fvegxy"][at] = zero
     fields["runsfxy"][at] = runsf_mm
     fields["runsbxy"][at] = runsb_mm
+    if "soldrain" in fields:
+        fields["soldrain"][at] = zero  # glacier has no soil bottom drainage
     fields["ecanxy"][at] = zero
     put2("edirxy", "edir")
     fields["etranxy"][at] = zero
@@ -572,6 +700,24 @@ UNDEFINED_VALUE = -1.0e36
 #: ``FOLN``, :1031 -- "for now, set to nitrogen saturation".
 FOLN = 1.0
 
+
+def acsnom_accumulate(acsnom, qmelt, dt, ponding, ponding1, ponding2):
+    """``ACSNOM = ACSNOM + QMELT*DT + PONDING + PONDING1 + PONDING2``
+    (module_sf_noahmpdrv.F:1243), in Fortran's left-to-right order.
+
+    Each ``+`` is one binary32 rounding applied to the running total, so the
+    sum is ``((((ACSNOM + QMELT*DT) + PONDING) + PONDING1) + PONDING2)``.
+    Grouping the ponding terms first (as ``PONDINGXY`` is grouped at :1296)
+    rounds differently: the WRF v4.6.1 column oracle
+    (tools/noahmp_wrf461_oracle/column) measured 1 ULP on 8 snowmelt column
+    values before this order was restored.  Works on NumPy and CuPy alike;
+    every operand is binary32 and every operation is a separate rounding.
+    """
+    total = acsnom + qmelt * dt
+    total = total + ponding
+    total = total + ponding1
+    return total + ponding2
+
 #: Carried per-column scalars, in WRF's Registry spelling lower-cased so a
 #: restart manifest and a wrfout carry the identifiers WRF writes.  Every one
 #: is read by :func:`gpuwm.core.noahmp_sflx.sflx` and written back by it; the
@@ -585,10 +731,36 @@ NOAHMP_STATE_2D = (
     "qsnowxy", "qrainxy", "wslakexy", "waxy", "xsaixy", "taussxy",
 )
 
+NOAHMP_GROUNDWATER_2D=("zwtxy","wtxy")
+
+def _runoff_carrier(options):
+    """The opt_run whose groundwater carriers a (possibly split) pair needs."""
+    from gpuwm.core.noahmp_runoff_split import carrier_run
+    return carrier_run(options.get("opt_run", 3), options.get("opt_runsub", 0))
+
+
+def state_fields_2d(opt_run=3,dveg=4,opt_tdrn=0,opt_irr=0,opt_crop=0):
+    """Exact active native state inventory; the option-off tuple is unchanged."""
+    from gpuwm.core.noahmp_carbon_slab import CARBON_STATE_2D,dynamic
+    from gpuwm.core.noahmp_tile_drain import FIELDS
+    from gpuwm.core.noahmp_irrigation_slab import STATE,STATIC
+    from gpuwm.core.noahmp_crop_slab import STATE as CROP_STATE,STATIC as CROP_STATIC
+    from gpuwm.core.noahmp_gecros_slab import STATE as GECROS_STATE
+    from gpuwm.core.noahmp_groundwater_slab import CARRIERS as GROUNDWATER_STATE
+    return tuple(dict.fromkeys(NOAHMP_STATE_2D+(NOAHMP_GROUNDWATER_2D if int(opt_run) in (1,2) else GROUNDWATER_STATE if int(opt_run)==5 else ())+ (CARBON_STATE_2D if dynamic(dveg) or opt_crop else ())+(FIELDS if int(opt_tdrn)>0 else ())+((*STATE,*STATIC) if int(opt_irr)>0 else ())+((*CROP_STATE,*CROP_STATIC) if opt_crop else ())+(GECROS_STATE if opt_crop==2 else ())))
+
+def diagnostic_fields_2d(dveg=4,opt_crop=0):
+    from gpuwm.core.noahmp_carbon_slab import CARBON_DIAGNOSTICS_2D,dynamic
+    return NOAHMP_DIAGNOSTICS_2D+(CARBON_DIAGNOSTICS_2D if dynamic(dveg) or opt_crop else ())
+
 #: Carried integer per-column state.  ``pgsxy`` is Registry INOUT and is
 #: pass-through under ``opt_crop=0``; it is carried because the column solver
 #: takes it and refuses a nonzero crop stage.
 NOAHMP_STATE_INT_2D = ("isnowxy", "pgsxy")
+
+def state_int_fields_2d(opt_irr=0,opt_crop=0):
+    from gpuwm.core.noahmp_irrigation_slab import COUNTERS
+    return NOAHMP_STATE_INT_2D+(COUNTERS if int(opt_irr)>0 else ())+( ("cropcat",) if opt_crop else ())
 
 #: Carried snow-stack state, ``(NSNOW, ny, nx)``, WRF's ``-NSNOW+1:0``.
 NOAHMP_STATE_SNOW_3D = ("tsnoxy", "snicexy", "snliqxy")
@@ -691,15 +863,6 @@ NOAHMP_RUNTIME_RESTRICTIONS: tuple[tuple[str, str, str], ...] = (
         "fills the same Registry field with a mixing ratio.  That "
         "inconsistency is WRF's, it is fully defined, and gpuwm reproduces "
         "it rather than inserting a conversion WRF does not have.",
-    ),
-    (
-        "accumulator_reset",
-        "the ten ACC_* carriers are zero on entry to every call",
-        "soiltstep=0 makes soil_update_steps=1, and :649-660 zeroes all ten "
-        "before the column loop, so no cross-step accumulator exists to "
-        "carry.  gpuwm therefore does not allocate them.  Admitting "
-        "soiltstep>0 means allocating them AND carrying them through "
-        "restart.",
     ),
 )
 
@@ -812,12 +975,104 @@ class NoahmpRuntimeParameters:
     returns as strict JSON.
     """
 
+    #: Caches derived from carrier fields and compared with them on every
+    #: read (a change refuses): the compacted land list of
+    #: ``noahmp_surface_device._compact_layout``, keyed there as
+    #: ``_COMPACT_CACHE``.  tilestream's geography walk passes them by,
+    #: because the per-tile gather reaches their inputs as carriers.
+    carrier_checked_caches = ("_compact_surface_layout",)
+
     def __init__(self, bundle=None, *,
                  dataset_identifier: str = DEFAULT_VEGETATION_DATASET,
                  xice_threshold: float = XICE_THRESHOLD,
-                 glacier_path: bool = True):
+                 glacier_path: bool = True,
+                 opt_gla: int = 1, opt_alb: int = 2, opt_stc: int = 1, opt_rsf: int = 1,
+                 opt_btr: int = 1, opt_snf: int = 1, dveg: int = 4,
+                 opt_inf: int = 1, opt_run: int = 3, opt_runsub: int = 0, opt_rad: int = 3, opt_frz: int = 1, opt_tbot: int = 2, opt_crs: int = 1, opt_sfc: int = 1, opt_soil: int = 1, opt_infdv: int = 0, opt_tdrn: int = 0, opt_irr: int = 0, opt_irrm: int = 0, opt_crop: int = 0, opt_tksno: int = 1, snow_tinit: int = 1, wtddt: float = 30.0, soiltstep: float = 0.0, noahmp_output: int = 1, noahmp_acc_dt: float = 0.0,
+                 tanh_profile: str = "glibc_2_39", atan_profile: str = "glibc_2_39",
+                 log10_profile: str = "glibc_2_39", snicar_options=None,
+                 opt_snow_compact: int = 1,
+                 opt_scf: int = 1,
+                 melt_reset_esat: bool = False, wetland: int = 0):
         # Keyword-only with no **kwargs: a misspelled keyword refuses with
         # its name (house convention), never lands as an ignored attribute.
+        from gpuwm.core.noahmp_column_slab import _selected_options
+
+        _selected_options(opt_alb, opt_stc, opt_rsf, opt_btr, opt_snf, dveg, opt_inf, opt_run, opt_rad, opt_frz, opt_tbot, opt_crs, opt_sfc, opt_soil, opt_infdv,opt_tdrn,opt_irr,opt_irrm)
+        if type(opt_scf) is not int or opt_scf not in (1, 2):
+            raise ValueError("Noah-MP opt_scf must be 1 (Niu-Yang table) or 2 "
+                             "(scale-aware, re-implemented from published "
+                             "descriptions, not bitwise to upstream)")
+        if opt_run==8 and opt_infdv==0:
+            raise ValueError("RUN8 requires opt_infdv=1,2,3: native FSUR is unassigned at zero")
+        if type(opt_snow_compact) is not int or opt_snow_compact not in (1, 2):
+            raise ValueError("opt_snow_compact must be 1 (WRF fixed C_bd) or 2 "
+                             "(C_bd(T_air, p_sfc), re-implemented from published "
+                             "descriptions, not bitwise to upstream)")
+        # opt_runsrf/opt_runsub split, re-implemented from published
+        # descriptions, not bitwise to upstream. 0 is the stock pair, which
+        # leaves every land option and every downstream decision unchanged.
+        from gpuwm.core import noahmp_runoff_split as _runoff_split
+        if type(opt_runsub) is not int or opt_runsub not in (0, *_runoff_split.RUNOFF_OPTIONS):
+            raise ValueError(f"opt_runsub must be 0 or in {_runoff_split.RUNOFF_OPTIONS}, got {opt_runsub!r}")
+        opt_runsub = _runoff_split.canonical(opt_run, opt_runsub or opt_run)[1]
+        _runoff_split.validate(opt_run, opt_runsub or opt_run, opt_tdrn=opt_tdrn, opt_infdv=opt_infdv)
+        if log10_profile not in ("glibc_2_39","glibc_2_43"):
+            raise ValueError("unknown Noah-MP native LOG10 profile")
+        from gpuwm.core.noahmp_kernel_sources import validate_vege_atan_profile
+        validate_vege_atan_profile(atan_profile)
+        if tanh_profile not in ("glibc_2_39", "glibc_2_43"):
+            raise ValueError("unknown Noah-MP tanh profile")
+        if type(melt_reset_esat) is not bool:
+            raise ValueError("melt_reset_esat must be a bool (correct-mode SN1)")
+        from gpuwm.core.noahmp_soil_cadence import validate
+        validate(soiltstep)
+        from gpuwm.core.noahmp_tksno import validate as tksno_validate
+        tksno_validate(opt_tksno)
+        from gpuwm.core.noahmp_snow_tinit import validate as snow_tinit_validate
+        #: Cold-start snow-layer temperatures (gpuwm.core.noahmp_snow_tinit):
+        #: 1 WRF (every layer at TGXY), 2 conduction profile.  Read only by
+        #: noahmp_cold_start, kept out of land_options so option-1 runs carry
+        #: the same option mapping as before.
+        self.snow_tinit = snow_tinit_validate(snow_tinit)
+        from gpuwm.core.noahmp_output import validate as output_validate
+        output_validate(noahmp_acc_dt)
+        from gpuwm.core.noahmp_groundwater_slab import validate as groundwater_validate
+        groundwater_validate(wtddt)
+        from gpuwm.core.noahmp_wetland import validate as wetland_validate
+        wetland_validate(wetland=wetland, sf_surface_physics=4, opt_run=opt_run,
+                         soiltstep=soiltstep)
+        self._land_options = MappingProxyType(dict(
+            **(dict(wetland=int(wetland)) if wetland else {}),
+            **(dict(wtddt=wtddt) if _runoff_split.carrier_run(opt_run, opt_runsub)==5 else {}),
+            **(dict(noahmp_output=noahmp_output,noahmp_acc_dt=noahmp_acc_dt) if noahmp_output!=1 or noahmp_acc_dt!=0.0 else {}),
+            **({"soiltstep":soiltstep} if soiltstep>0 else {}),
+            **(dict(opt_crop=opt_crop) if opt_crop else {}),
+            **(dict(opt_gla=opt_gla) if opt_gla != 1 else {}),
+            opt_alb=opt_alb, opt_stc=opt_stc, opt_rsf=opt_rsf, opt_btr=opt_btr,
+            **({"opt_snf": opt_snf} if opt_snf != 1 else {}),
+            **({"dveg": dveg} if dveg != 4 else {}),
+            **({"opt_inf": opt_inf} if opt_inf != 1 else {}),
+            **({"opt_run": opt_run} if opt_run != 3 else {}),
+            **({"opt_runsub": opt_runsub} if opt_runsub else {}),
+            **({"opt_tdrn":opt_tdrn} if opt_tdrn else {}),
+            **({"opt_snow_compact": opt_snow_compact} if opt_snow_compact != 1 else {}),
+            **(dict(opt_irr=opt_irr,opt_irrm=opt_irrm) if opt_irr or opt_irrm else {}),
+            **({"opt_infdv":opt_infdv} if opt_infdv else {}),
+            **({"opt_rad": opt_rad} if opt_rad != 3 else {}),
+            **({"opt_frz": opt_frz} if opt_frz != 1 else {}),
+            **({"opt_scf": opt_scf} if opt_scf != 1 else {}),
+            **({"snicar_options": dict(snicar_options)} if opt_alb == 3 and snicar_options else {}),
+            **({"opt_tbot": opt_tbot} if opt_tbot != 2 else {}),
+            **({"opt_crs": opt_crs} if opt_crs != 1 else {}),
+            **({"opt_sfc": opt_sfc} if opt_sfc != 1 else {}),
+            **({"opt_soil": opt_soil} if opt_soil != 1 else {}),
+            **({"opt_tksno": opt_tksno} if opt_tksno != 1 else {}),
+            **({"log10_profile": log10_profile} if log10_profile != "glibc_2_39" else {}),
+            **({"tanh_profile": tanh_profile} if tanh_profile != "glibc_2_39" else {}),
+            **({"atan_profile": atan_profile} if atan_profile != "glibc_2_39" else {}),
+            # Correct-mode SN1; absent is WRF's arithmetic.
+            **({"melt_reset_esat": True} if melt_reset_esat else {})))
         threshold = float(xice_threshold)
         if not np.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError(
@@ -848,6 +1103,16 @@ class NoahmpRuntimeParameters:
         )
         self._transfer_cache: dict[tuple, object] = {}
         self._handle_cache: dict[tuple, SflxParameters] = {}
+
+    @property
+    def land_options(self):
+        """Immutable land-slab selectors, not full forecast admission.
+
+        Selected runtime branches still require native replay. The staged
+        column and glacier driver paths retain their original identity and
+        refuse these selectors rather than silently substituting defaults.
+        """
+        return self._land_options
 
     # -- TRANSFER_MP_PARAMETERS, memoised on its own argument tuple ---------
     def transferred(self, *, vegtyp: int, soiltyp: tuple[int, ...],
@@ -903,6 +1168,39 @@ class NoahmpRuntimeParameters:
             row = parameter_row(self.handle(
                 vegtyp=key[0], soiltyp=key[1], slopetype=key[2],
                 soilcolor=key[3], nsoil=key[4]))
+            if self.land_options.get("opt_runsub", 0):
+                from gpuwm.core.noahmp_runoff_split import transferred_names
+                transferred = self.transferred(vegtyp=key[0], soiltyp=key[1],
+                    slopetype=key[2], soilcolor=key[3])
+                row.update({name.lower(): np.float32(transferred.scalar(name))
+                            for name in transferred_names(self.land_options.get("opt_run", 3), self.land_options["opt_runsub"])})
+            elif self.land_options.get("opt_run", 3) in (1, 2, 5, 6, 7, 8):
+                transferred = self.transferred(vegtyp=key[0], soiltyp=key[1],
+                    slopetype=key[2], soilcolor=key[3])
+                names = (("FSATMX","TIMEAN") if self.land_options["opt_run"] in (1,2) else ("FSATMX",) if self.land_options["opt_run"]==5 else ("BVIC",) if self.land_options["opt_run"] == 6 else ("BBVIC","BDVIC","GDVIC") if self.land_options["opt_run"] == 8 else ("AXAJ", "BXAJ", "XXAJ"))
+                row.update({name.lower(): np.float32(transferred.scalar(name)) for name in names})
+            if self.land_options.get("opt_tdrn",0):
+                from gpuwm.core.noahmp_tile_drain import PARAMETERS
+                transferred=self.transferred(vegtyp=key[0],soiltyp=key[1],slopetype=key[2],soilcolor=key[3])
+                row.update({name:np.float32(transferred.scalar(name.upper())) for name in PARAMETERS})
+            if self.land_options.get("opt_rad", 3) == 1:
+                transferred = self.transferred(vegtyp=key[0], soiltyp=key[1],
+                    slopetype=key[2], soilcolor=key[3])
+                row["rc"] = np.float32(transferred.scalar("RC"))
+            if self.land_options.get("opt_crs",1)==2:
+                transferred=self.transferred(vegtyp=key[0],soiltyp=key[1],slopetype=key[2],soilcolor=key[3])
+                row.update({name:np.float32(transferred.scalar(name)) for name in ("RGL","RSMIN","RSMAX","TOPT","HS")})
+            if self.land_options.get("opt_sfc",1)==2:
+                transferred=self.transferred(vegtyp=key[0],soiltyp=key[1],slopetype=key[2],soilcolor=key[3])
+                row["CZIL"]=np.float32(transferred.scalar("CZIL"))
+            if self.land_options.get("dveg",4) in (2,5,6) or self.land_options.get("opt_crop",0):
+                from gpuwm.core.noahmp_carbon_slab import CARBON_PARAMETERS
+                transferred=self.transferred(vegtyp=key[0],soiltyp=key[1],slopetype=key[2],soilcolor=key[3])
+                row.update({name:np.float32(transferred.scalar(name.upper())) for name in CARBON_PARAMETERS})
+            if self.land_options.get("opt_irr",0):
+                from gpuwm.core.noahmp_irrigation_slab import PARAMETERS
+                irrigation=self.bundle.mptable["noahmp_irrigation_parameters"]
+                row.update({name:np.float32(irrigation.scalar(name.upper())) for name in PARAMETERS})
             cache[key] = row
         return row
 
@@ -931,6 +1229,18 @@ class NoahmpRuntimeParameters:
             previous = cached[1]
             sizes = tuple(array.size for array in current)
             changed = _surface_identity_changed(cp, current, previous, sizes)
+            if getattr(self, "static_surface_identity", False):
+                from gpuwm.core.health_ledger import read_status
+                status = changed.astype(cp.uint32).reshape(1)
+
+                def fail(flags):
+                    raise RuntimeError(
+                        "Noah-MP static surface identity changed after binding; "
+                        "rebuild the domain physics for the changed footprint")
+                if read_status(status, site="noahmp_static_surface_identity",
+                               describe=fail):
+                    fail(1)
+                return cached[2]
             if not bool(cp.asnumpy(changed)):
                 return cached[2]
         # Old coordinates and masks are discarded before constructing replacements.
@@ -964,7 +1274,86 @@ class NoahmpRuntimeParameters:
         self._surface_layout_cache = (key, copies, layout)
         return layout
 
-    def slab_parameter_chunks(self, keys, inverse, *, nsoil, chunk_width):
+    def uses_device_surface_layout(self) -> bool:
+        """The selection _lsm_step_slab makes: always the device-resident
+        layout (noahmp_surface_device).
+
+        Until 2.9.14 the default options took the host-classified layout and
+        host-built parameter chunks, and only a selected option took the
+        resident one.  Same words either way (2026-11-09, RTX 5090: 0 of
+        338,307,610 history words on a 3 km 150x120 9 h case and 0 of
+        24,142,130 on a 12 km 90x72 case), and the resident route's land
+        call is the faster one (one-off synced probe, 12 h 90x72 case, 482
+        calls: 8.84 and 6.14 ms against 9.43 and 8.24 ms per call)."""
+        return True
+
+    def prepare_surface_footprint(self, token, fields, *, nsoil,
+                                  sf_urban_physics=0):
+        """Classify a tile once during setup, retaining pinned 2-D metadata.
+
+        Full soil/column state and expanded parameter slabs remain bounded by
+        the number of GPU buffers. A buffer binding uploads immutable sparse
+        indices and table selections; it never reads classification to host.
+        The device-resident layout needs no footprint and is left alone.
+        """
+        if self.uses_device_surface_layout():
+            return False
+        import cupy as cp
+        from gpuwm.core.noahmp_column_slab import parameter_fields
+
+        self.__dict__.pop("_surface_layout_cache", None)
+        layout = self.surface_layout(fields, nsoil=nsoil,
+                                     chunk_width=SLAB_COLUMN_CHUNK,
+                                     sf_urban_physics=sf_urban_physics)
+        key, copies, _ = self._surface_layout_cache
+
+        def pinned(array):
+            host = np.ndarray(array.shape, dtype=array.dtype,
+                              buffer=cp.cuda.alloc_pinned_memory(array.nbytes))
+            array.get(out=host)
+            return host
+
+        saved = {name: pinned(value) if isinstance(value, cp.ndarray) else value
+                 for name, value in layout.items()}
+        saved_copies = tuple(pinned(value) for value in copies)
+        keys = layout["keys"]
+        table_key = (int(nsoil), tuple(int(k) for k in keys))
+        tables = self.__dict__.setdefault("_footprint_parameter_tables", {})
+        if table_key not in tables:
+            rows = [self.slab_row(vegtyp=int(k // 1000),
+                                  soiltyp=(int(k % 1000),) * nsoil,
+                                  slopetype=1, soilcolor=4, nsoil=nsoil)
+                    for k in keys]
+            tables[table_key] = (parameter_fields(rows, np.arange(len(rows)))
+                                 if rows else {})
+        # Inverse is immutable input for a GPU table gather in each slab.
+        inverse = cp.asarray(layout["inverse"], dtype=cp.int64)
+        saved["device_inverse_host"] = pinned(inverse)
+        footprints = self.__dict__.setdefault("_surface_footprints", {})
+        footprints[token] = (key, saved_copies, saved, tables[table_key])
+        self.__dict__.pop("_surface_layout_cache", None)
+        self.__dict__.pop("_slab_parameter_cache", None)
+        self.__dict__.pop("_bound_surface_footprint", None)
+        return True
+
+    def bind_surface_footprint(self, token):
+        """Upload prepared metadata on the tile gather stream, without D2H."""
+        import cupy as cp
+
+        if self.__dict__.get("_bound_surface_footprint") == token:
+            return
+        key, copies, saved, table = self._surface_footprints[token]
+        layout = {name: cp.asarray(value) if isinstance(value, np.ndarray)
+                  and name not in ("keys", "inverse") else value
+                  for name, value in saved.items()}
+        layout["parameter_table"] = table
+        layout["device_inverse"] = layout.pop("device_inverse_host")
+        self._surface_layout_cache = (key, tuple(cp.asarray(v) for v in copies),
+                                      layout)
+        self._bound_surface_footprint = token
+
+    def slab_parameter_chunks(self, keys, inverse, *, nsoil, chunk_width,
+                              opt_alb=2, opt_rsf=1):
         """Reuse read-only parameter slabs for the current ordered identities.
 
         Surface identity inputs are byte-checked every step. Their complete
@@ -973,9 +1362,26 @@ class NoahmpRuntimeParameters:
         the same lifetime and read-only contract as the memoised handles.
         """
         import cupy as cp
-        from gpuwm.core.noahmp_column_slab import parameter_fields
+        from gpuwm.core.noahmp_column_slab import (parameter_fields,
+                                                   slab_parameter_widths)
+
+        # Validate before cache lookup, and include selectors even when the
+        # land identities themselves have not changed. ALB1/RSF4 add genuine
+        # parameter carriers that a CLASS/RSF1 cache cannot supply.
+        opt_rad = self.land_options.get("opt_rad", 3)
+        opt_run = self.land_options.get("opt_run", 3)
+        opt_runsub = self.land_options.get("opt_runsub", 0)
+        opt_crs = self.land_options.get("opt_crs", 1)
+        opt_sfc = self.land_options.get("opt_sfc", 1)
+        dveg = self.land_options.get("dveg", 4)
+        opt_tdrn=self.land_options.get("opt_tdrn",0)
+        opt_irr=self.land_options.get("opt_irr",0)
+        opt_crop=self.land_options.get("opt_crop",0)
+        slab_parameter_widths(opt_alb=opt_alb, opt_rsf=opt_rsf, opt_run=opt_run, opt_rad=opt_rad, opt_crs=opt_crs, opt_sfc=opt_sfc, dveg=dveg,opt_tdrn=opt_tdrn,opt_irr=opt_irr,opt_crop=opt_crop,**({"opt_runsub": opt_runsub} if opt_runsub else {}))
 
         signature = (cp.cuda.runtime.getDevice(), int(nsoil), int(chunk_width),
+                     opt_alb, opt_rsf, opt_run, opt_rad, opt_crs, opt_sfc, dveg,opt_tdrn,opt_irr,opt_crop,
+                     *(("opt_runsub", opt_runsub) if opt_runsub else ()),
                      keys.dtype.str, keys.tobytes(), inverse.dtype.str,
                      inverse.tobytes())
         cached = self.__dict__.get("_slab_parameter_cache")
@@ -988,7 +1394,8 @@ class NoahmpRuntimeParameters:
                               soiltyp=(int(key % 1000),) * nsoil,
                               slopetype=1, soilcolor=4, nsoil=nsoil)
                 for key in keys]
-        chunks = [parameter_fields(rows, inverse[start:start + chunk_width])
+        chunks = [parameter_fields(rows, inverse[start:start + chunk_width],
+                                   opt_alb=opt_alb, opt_rsf=opt_rsf, opt_run=opt_run, opt_rad=opt_rad, opt_crs=opt_crs, opt_sfc=opt_sfc, dveg=dveg,opt_tdrn=opt_tdrn,opt_irr=opt_irr,opt_crop=opt_crop,**({"opt_runsub": opt_runsub} if opt_runsub else {}))
                   for start in range(0, len(inverse), chunk_width)]
         self._slab_parameter_cache = (signature, chunks)
         return chunks
@@ -1048,6 +1455,10 @@ class NoahmpRuntimeParameters:
         """Strict-JSON identity: the table bytes plus the dataset choice."""
         receipt = self.bundle.receipt
         tables = receipt.get("tables", receipt)
+        # The canonical loader publishes an asset sequence, not a tables map.
+        # Reading the whole receipt as a map silently discarded every table.
+        if "assets" in receipt:
+            tables = {entry["filename"]: entry for entry in receipt["assets"]}
         payload = {}
         if isinstance(tables, Mapping):
             for name, entry in sorted(tables.items()):
@@ -1056,7 +1467,9 @@ class NoahmpRuntimeParameters:
                         "bytes": int(entry.get("bytes", 0)),
                         "sha256": str(entry.get("sha256", "")),
                     }
-        return {
+        if not payload:
+            raise ValueError("Noah-MP restart identity requires parameter table seals")
+        identity = {
             "algorithm": "noahmp-lsm-wrf-v4.6.1-v1",
             "wrf_source": "phys/module_sf_noahmpdrv.F:noahmplsm + "
                           "phys/module_sf_noahmplsm.F:NOAHMP_SFLX",
@@ -1076,6 +1489,14 @@ class NoahmpRuntimeParameters:
             },
             "tables": payload,
         }
+        # Preserve the established default restart identity byte for byte.
+        # Selected trajectories must never resume under a different branch.
+        if dict(self.land_options) != dict(opt_alb=2, opt_stc=1, opt_rsf=1, opt_btr=1):
+            identity["land_options"] = dict(self.land_options)
+        if self.land_options.get("opt_alb") == 3:
+            from gpuwm.core.snow_papers import identity as snow_identity
+            identity["snow_papers"] = snow_identity(self.land_options.get("snicar_options"))
+        return identity
 
 
 class NoahmpSolarGeometry:
@@ -1088,9 +1509,12 @@ class NoahmpSolarGeometry:
     every column on the equator at New Year and produce a plausible forecast.
     """
 
-    def __init__(self, start_time: datetime, latitude_deg, longitude_deg):
+    def __init__(self, start_time: datetime, latitude_deg, longitude_deg, *, generation="wrf_480"):
         if not isinstance(start_time, datetime):
             raise TypeError("Noah-MP start_time must be a datetime")
+        from gpuwm.core.solar import solar_generation
+        solar_generation(generation)
+        self.solar_generation = generation
         self.start_time = start_time
         self.latitude_deg = np.ascontiguousarray(
             np.asarray(latitude_deg, dtype=np.float32))
@@ -1102,6 +1526,22 @@ class NoahmpSolarGeometry:
         if not np.isfinite(self.latitude_deg).all():
             raise ValueError("Noah-MP latitude must be finite")
 
+    def device_static_fields(self, shape, dzs):
+        """Prepare immutable slab geometry once on the current parent card.
+
+        Call during setup to prewarm; repeated LSM calls reuse the same device
+        latitude and soil depths. Scalar configuration latitude broadcasts to
+        the actual parent grid before the gather kernel sees it.
+        """
+        import cupy as cp
+        key = (cp.cuda.Device().id, tuple(shape), id(dzs))
+        cache = self.__dict__.setdefault("_device_static_cache", {})
+        if key not in cache:
+            latitude = np.broadcast_to(self.latitude_deg, shape)
+            radians = np.ascontiguousarray(np.deg2rad(latitude), dtype=np.float32)
+            cache[key] = (cp.asarray(radians), cp.asarray(zsoil_from_dzs(dzs)), dzs)
+        return cache[key][:2]
+
     def valid_time(self, elapsed_seconds: float) -> datetime:
         return self.start_time + timedelta(seconds=float(elapsed_seconds))
 
@@ -1111,7 +1551,9 @@ class NoahmpSolarGeometry:
 
         mu, _solcon = wrf_solar_geometry(
             self.valid_time(elapsed_seconds),
-            self.latitude_deg, self.longitude_deg, hour_offset_seconds=0.0)
+            self.latitude_deg, self.longitude_deg, hour_offset_seconds=0.0,
+            generation=self.solar_generation, start_time=self.start_time,
+            elapsed_seconds=elapsed_seconds)
         return np.asarray(mu, dtype=np.float32)
 
     def julian(self, elapsed_seconds: float) -> float:
@@ -1166,6 +1608,7 @@ def zsoil_from_dzs(dzs) -> np.ndarray:
 #: forecast seeded from an uninitialised array.
 _COLD_START_SLAB = ("snow", "snowh", "canwat", "tslb", "smois", "sh2o",
                     "tsk", "xice", "ivgtyp", "isltyp", "lai",
+                    "t2mvxy", "t2mbxy",
                     *NOAHMP_STATE_2D, *NOAHMP_STATE_INT_2D,
                     *NOAHMP_STATE_SNOW_3D, *NOAHMP_STATE_SNOWSOIL_3D)
 
@@ -1181,6 +1624,7 @@ COLD_START_WRITES = (
     "tvxy", "tgxy", "canicexy", "canliqxy", "eahxy", "tahxy",
     "cmxy", "chxy", "fwetxy", "sneqvoxy", "alboldxy",
     "qsnowxy", "qrainxy", "wslakexy", "waxy", "xsaixy",
+    "t2mvxy", "t2mbxy",
 )
 
 #: Setting this to ``1`` forces the paired numpy authority for the one-time
@@ -1223,7 +1667,7 @@ def _column_sla(params, identity, vegtyp: int) -> float:
 
 
 def noahmp_cold_start(fields, *, params: NoahmpRuntimeParameters,
-                      dzs, sf_urban_physics: int = 0) -> None:
+                      dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """``NOAHMP_INIT`` + ``SNOW_INIT`` over the whole slab.
 
     Runs once, at driver construction, exactly where WRF runs it
@@ -1248,7 +1692,7 @@ def noahmp_cold_start(fields, *, params: NoahmpRuntimeParameters,
     import cupy as cp
 
     slab = {name: np.ascontiguousarray(cp.asnumpy(fields[name]))
-            for name in _COLD_START_SLAB}
+            for name in dict.fromkeys((*_COLD_START_SLAB,*state_fields_2d(_runoff_carrier(params.land_options),params.land_options.get("dveg",4),params.land_options.get("opt_tdrn",0),params.land_options.get("opt_irr",0),params.land_options.get("opt_crop",0))))}
     nsoil = slab["tslb"].shape[0]
     if nsoil != NSOIL:
         raise ValueError(
@@ -1258,16 +1702,55 @@ def noahmp_cold_start(fields, *, params: NoahmpRuntimeParameters,
     # vegetated branch with SLA_TABLE(NATURAL_TABLE) (module_sf_noahmpdrv.F
     # 2164-2187).  Passed only when set, so an evaluator bound for the
     # admitted sf_urban_physics = 0 identity is called exactly as before.
-    _resolve_cold_start()(slab, params=params, dzs=dzs,
-                          **({"sf_urban_physics": int(sf_urban_physics)}
-                             if int(sf_urban_physics) else {}))
+    evaluator = _resolve_cold_start()
+    evaluator(slab, params=params, dzs=dzs,
+              **({"sf_urban_physics": int(sf_urban_physics)}
+                 if int(sf_urban_physics) else {}))
+    on_host = evaluator is cold_start_on_host
+    if on_host and getattr(params, "snow_tinit", 1) == 2:
+        # The host arm keeps the whole cold start on the host.
+        from gpuwm.core.noahmp_snow_tinit import apply_conduction_profile_on_host
+        apply_conduction_profile_on_host(slab, xice_threshold=params.xice_threshold)
 
     for name, array in slab.items():
         fields[name][...] = cp.asarray(array)
 
+    if not on_host and getattr(params, "snow_tinit", 1) == 2:
+        from gpuwm.core.noahmp_snow_tinit import apply_conduction_profile
+        apply_conduction_profile(fields, xice_threshold=params.xice_threshold)
+
+    if params.land_options.get("opt_crop",0)==2:
+        if latitude is None:raise ValueError("GECROS cold start requires actual latitude")
+        from gpuwm.core.noahmp_gecros_slab import initialize
+        initialize(fields,params,latitude)
+    elif params.land_options.get("opt_crop",0)==1:
+        from gpuwm.core.noahmp_crop_slab import initialize
+        initialize(fields,params)
+
+    if _runoff_carrier(params.land_options)==5:
+        from gpuwm.core.noahmp_groundwater_slab import initialize
+        initialize(fields,params,dzs,params.land_options["wtddt"])
+
+    if params.land_options.get("wetland",0):
+        from gpuwm.core.noahmp_wetland import initialize_store
+        initialize_store(fields, params)
+
+    # NOAHMP_INIT also seeds the two 2-m temperature diagnostics
+    # (module_sf_noahmpdrv.F:2129-2132) with exactly the expression it uses
+    # for TVXY and TGXY: TSK, or 273.15 over snow when TSK is warmer.  On a
+    # land column noahmplsm overwrites them at the first step; on open water
+    # and sea ice noahmplsm never writes them, so this seed is what WRF
+    # carries and publishes there for the whole run (T2MV/T2MB in wrfout).
+    # Leaving them at the allocation's zero published 0 K over every water
+    # and sea-ice column; the WRF v4.6.1 column oracle
+    # (tools/noahmp_wrf461_oracle/column) found it.
+    for diagnostic, source in (("t2mvxy", "tvxy"), ("t2mbxy", "tgxy")):
+        if diagnostic in fields:
+            fields[diagnostic][...] = fields[source]
+
 
 def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
-                         dzs, sf_urban_physics: int = 0) -> None:
+                         dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """``NOAHMP_INIT`` + ``SNOW_INIT`` for the whole slab, on the GPU.
 
     One thread per column through ``noahmp_driver_noahmp_init``, whose
@@ -1411,8 +1894,16 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
                           ("fwetxy", "fwet"), ("sneqvoxy", "sneqvo"),
                           ("alboldxy", "albold"), ("qsnowxy", "qsnow"),
                           ("qrainxy", "qrain"), ("wslakexy", "wslake"),
-                          ("waxy", "wa"), ("xsaixy", "xsai")):
+                          ("waxy", "wa"), ("xsaixy", "xsai"),
+                          ("t2mvxy", "t2mv"), ("t2mbxy", "t2mb")):
             slab[name].reshape(ncol)[span] = y[:, NI_OUT[out]]
+        if _runoff_carrier(params.land_options) in (1,2) or params.land_options.get("opt_tdrn",0):
+            for name,out in (("zwtxy","zwt"),("wtxy","wt")):
+                if name in slab:slab[name].reshape(ncol)[span]=y[:,NI_OUT[out]]
+        if params.land_options.get("dveg",4) in (2,5,6) or params.land_options.get("opt_crop",0):
+            from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
+            for name in CARBON_POOLS:
+                slab[name+"xy"].reshape(ncol)[span]=y[:,NI_OUT[name]]
         # ISNOWXY is the integer carrier; the kernel returns it as a float
         # over -3..0, which every integer dtype in the tree holds exactly.
         slab["isnowxy"].reshape(ncol)[span] = y[:, NI_OUT["isnow"]]
@@ -1429,7 +1920,7 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
 
 
 def cold_start_on_host(slab, *, params: NoahmpRuntimeParameters,
-                       dzs, sf_urban_physics: int = 0) -> None:
+                       dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """The same cold start, column by column, on the unmodified CPython port.
 
     This is the paired scalar authority: the routine
@@ -1491,6 +1982,8 @@ def cold_start_on_host(slab, *, params: NoahmpRuntimeParameters,
             slab["canliqxy"][j, i] = cold.canliq
             slab["eahxy"][j, i] = cold.eah
             slab["tahxy"][j, i] = cold.tah
+            slab["t2mvxy"][j, i] = cold.t2mv
+            slab["t2mbxy"][j, i] = cold.t2mb
             slab["cmxy"][j, i] = cold.cm
             slab["chxy"][j, i] = cold.ch
             slab["fwetxy"][j, i] = cold.fwet
@@ -1500,6 +1993,12 @@ def cold_start_on_host(slab, *, params: NoahmpRuntimeParameters,
             slab["qrainxy"][j, i] = cold.qrain
             slab["wslakexy"][j, i] = cold.wslake
             slab["waxy"][j, i] = cold.wa
+            if _runoff_carrier(params.land_options) in (1,2) or params.land_options.get("opt_tdrn",0):
+                slab["zwtxy"][j,i]=cold.zwt
+                if "wtxy" in slab:slab["wtxy"][j,i]=cold.wt
+            if params.land_options.get("dveg",4) in (2,5,6) or params.land_options.get("opt_crop",0):
+                from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
+                for name in CARBON_POOLS:slab[name+"xy"][j,i]=getattr(cold,name)
             slab["xsaixy"][j, i] = cold.xsai
             # TAUSSXY and PGSXY are not NOAHMP_INIT arguments; their WRF
             # Registry cold state is 0, which initialize_physics already set.
@@ -1532,6 +2031,7 @@ def noahmp_lsm_step(
     opt_tdrn: int,
     opt_soil: int,
     sf_urban_physics: int = 0,
+    noahmp_snow_age: str = "wrf_470",
 ) -> dict[str, int]:
     """One ``noahmplsm`` call.  Mutates ``fields`` in place.
 
@@ -1546,26 +2046,29 @@ def noahmp_lsm_step(
     """
     import cupy as cp
 
+    from gpuwm.noahmp_generation import snow_age_generation
+    snow_age_generation(noahmp_snow_age)
     if int(itimestep) < 1:
         raise ValueError("noahmplsm itimestep is one-based and starts at 1")
-    if int(dveg) != SFLX_DVEG:
-        # The column solver transcribes only the DVEG == 4 arm of
-        # module_sf_noahmplsm.F:857-870, so a different dveg would silently
-        # take the FVEG = SHDMAX branch under another option's name.
+    if int(dveg) not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        raise ValueError(f"dveg={dveg}: vegetation requires 1,2,3,4,5,6,7,8,9")
+    if int(dveg) != int(params.land_options.get("dveg",4)):
+        raise ValueError("Noah-MP DVEG differs from its sealed runtime parameters")
+    if int(opt_soil) not in (1,2,3,4):
+        raise ValueError(f"opt_soil={opt_soil}: no active native soil-property contract")
+    if int(opt_soil) != int(params.land_options.get("opt_soil",1)):
+        raise ValueError("Noah-MP OPT_SOIL differs from sealed runtime parameters")
+    if int(opt_crop) not in (0,1,2):
+        raise ValueError("opt_crop must be 0, 1 or 2")
+    if int(opt_irr)!=int(params.land_options.get("opt_irr",0)):
+        raise ValueError("Noah-MP OPT_IRR differs from sealed runtime parameters")
+    if int(opt_tdrn)!=int(params.land_options.get("opt_tdrn",0)):
+        raise ValueError("Noah-MP OPT_TDRN differs from sealed runtime parameters")
+    if int(opt_run) not in (1, 2, 3, 4, 5, 6, 7, 8):
         raise ValueError(
-            f"dveg={dveg}: gpuwm transcribes the dveg={SFLX_DVEG} arm only")
-    if int(opt_soil) != 1:
-        raise ValueError(
-            f"opt_soil={opt_soil}: only the uniform-column soil-type branch "
-            "(module_sf_noahmpdrv.F:737-746, iopt_soil=1) is ported")
-    if int(opt_crop) != 0 or int(opt_irr) != 0 or int(opt_tdrn) != 0:
-        raise ValueError(
-            "opt_crop/opt_irr/opt_tdrn must be 0; their branches are proved "
-            "dead under the admitted identity, not transcribed")
-    if int(opt_run) == 5:
-        raise ValueError(
-            "opt_run=5 needs GROUNDWATER/SHALLOWWATERTABLE, which is not "
-            "ported")
+            f"opt_run={opt_run} needs its unported soil/groundwater consumer")
+    if int(opt_run) != int(params.land_options.get("opt_run", 3)):
+        raise ValueError("Noah-MP OPT_RUN differs from sealed runtime parameters")
 
     # ---- the whole-slab orchestration, unless a caller opted out ----------
     # This is the forecast path.  The per-column staging below remains the
@@ -1574,12 +2077,21 @@ def noahmp_lsm_step(
     # GPUWM_NOAHMP_STAGED_COLUMNS=1 asks for it by name, and the six-step
     # digest gate in tests/test_noahmp_runtime.py is what says the two paths
     # are the same function.
-    if _slab_path_selected():
+    slab_path = _slab_path_selected()
+    staged_options = {k: v for k, v in params.land_options.items()
+                      if k != "melt_reset_esat"}
+    if (not slab_path and staged_options
+            != dict(opt_alb=2, opt_stc=1, opt_rsf=1, opt_btr=1)):
+        raise ValueError(
+            "selected Noah-MP land options require the resident slab; "
+            "the staged column path only implements ALB2/STC1/RSF1/BTR1")
+    if slab_path:
         census = _lsm_step_slab(
             fields, atmosphere, params=params, geometry=geometry,
             precipitation=precipitation, coszen=coszen,
             dt=dt, dx=dx, dzs=dzs, itimestep=itimestep,
             elapsed_seconds=elapsed_seconds,
+            noahmp_snow_age=noahmp_snow_age,
             **({"sf_urban_physics": int(sf_urban_physics)}
                if int(sf_urban_physics) else {}))
         _noahmp_post_lsm_diagnostics(fields, params=params)
@@ -1747,6 +2259,8 @@ def noahmp_lsm_step(
             "for it")
 
     evaluator = _resolve_leaf_evaluator()
+    if params.land_options.get("melt_reset_esat", False):
+        evaluator = _melt_reset_leaves(evaluator)
     staged: list[_StagedColumn] = []
 
     def flush() -> None:
@@ -1832,7 +2346,8 @@ def noahmp_lsm_step(
         # call that has a device batch, is answered there, and continues
         # in the same frame; nothing is replayed and no partially mutated
         # state is ever observed.
-        steps = sflx_steps(handle, col, column_smc, **sflx_kwargs)
+        steps = sflx_steps(handle, col, column_smc,
+                           noahmp_snow_age=noahmp_snow_age, **sflx_kwargs)
         try:
             first = steps.send(None)
         except StopIteration:
@@ -1856,7 +2371,8 @@ def noahmp_lsm_step(
         glacier_evaluator = _resolve_glacier_evaluator()
         _glacier_lsm_step(fields, atmosphere, glacier, params=params,
                           coszen=coszen, dt=dt32, dzs=dzs,
-                          evaluator=glacier_evaluator)
+                          evaluator=glacier_evaluator,
+                          noahmp_snow_age=noahmp_snow_age)
         census["glacier_path"] = _glacier_execution_provenance(
             glacier_evaluator)
     _noahmp_post_lsm_diagnostics(fields, params=params)
@@ -1897,13 +2413,17 @@ def _noahmp_post_lsm_diagnostics(fields, *,
         | ((vegtyp == int(identity.isice))
            & (xice >= f32(params.xice_threshold)))
     )
-    urban_categories = cp.asarray(
-        np.asarray((identity.isurban, *identity.lcz), dtype=np.int32))
+    if dict(params.land_options) != dict(opt_alb=2, opt_stc=1, opt_rsf=1, opt_btr=1):
+        urban = vegtyp == identity.isurban
+        for category in identity.lcz:
+            urban |= vegtyp == category
+    else:
+        urban_categories = cp.asarray(
+            np.asarray((identity.isurban, *identity.lcz), dtype=np.int32))
+        urban = cp.isin(vegtyp, urban_categories)
     urban_or_partial_ice = (
-        cp.isin(vegtyp, urban_categories)
-        | ((vegtyp == int(identity.isice))
-           & (xice < f32(params.xice_threshold)))
-    )
+        urban | ((vegtyp == int(identity.isice))
+                 & (xice < f32(params.xice_threshold))))
 
     rho = fields["psfc"] / (f32(287.0) * fields["tsk"])
     q_guard = fields["cqs2"] < f32(1.0e-5)
@@ -1945,6 +2465,191 @@ def _noahmp_post_lsm_diagnostics(fields, *,
     ).astype(cp.float32)
 
 
+_CENSUS_COUNTS = ("land", "water", "sea_ice", "glacier")
+
+
+def published_noahmp_census(census):
+    """A step census as the receipt a caller reads (``last_noahmp_census``).
+
+    The resident route keeps its column counts on the device, so the step
+    itself makes no host read and stays capturable.  The receipt is JSON
+    and is compared with the caller's executed layout, so here, outside the
+    step, the counts become host integers and ``glacier_path`` is kept only
+    when glacier columns ran, as the host route publishes it.
+    THE BREAKAGE THIS PREVENTS (gpuwm 3.0.4 and 3.0.5 at e8d7c8098d): every
+    hex forecast on the ArWen physics route with Noah-MP stopped at step 0,
+    on a glacier path named with no glacier column and then on counts that
+    could not be written to the step receipt.
+    """
+    if census is None:
+        return None
+    published = {key: int(value) if key in _CENSUS_COUNTS else value
+                 for key, value in census.items()}
+    if not published.get("glacier"):
+        published.pop("glacier_path", None)
+    return published
+
+
+#: One graph per (health ledger, card).  The ledger is the step scope of one
+#: domain on one rank (``model.py`` builds one per grid, ``tilestream/ranks.py``
+#: one per rank), so keying on it gives two ranks sharing a card, or a parent
+#: and its nest, a graph each.  Keyed on the card alone, those callers
+#: replaced each other's entry on every call, so no graph was ever replayed
+#: and every call built a fresh private pool.  Weak keys: an entry (and its
+#: pool) goes with its ledger.
+_NOAHMP_GRAPH_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+#: Held while an entry warms its pool and captures, never while it replays.
+#: The breakage it prevents: two rank threads of one process warming or
+#: capturing at the same moment, one growing pools and loading kernels while
+#: the other's capture is open, which on free-threaded Python with one rank
+#: per card broke the one-time captures of a multi-card adaptive-dt run.  It
+#: is taken twice per entry (warm, capture), so a step never waits on it.
+_NOAHMP_GRAPH_BUILD_LOCK = threading.Lock()
+
+#: CUDA's stream-capture refusals (cudaErrorStreamCaptureUnsupported through
+#: cudaErrorStreamCaptureWrongThread).  A capture that ends in one of these
+#: recorded work that never ran, so the step is run eagerly instead.
+_CAPTURE_REFUSALS = frozenset(range(900, 909))
+
+#: A graph entry that has been refused this many captures runs eagerly from
+#: then on.  The breakage it prevents: a capture that can never succeed
+#: costing a failed capture plus an eager run on every step of the forecast.
+_CAPTURE_ATTEMPTS = 3
+
+
+class _NoahmpSlabGraph:
+    """Single-chunk Noah-MP slab CUDA Graph with private memory pool and staged inputs.
+
+    Everything that changes from one call to the next is staged into buffers
+    the graph owns -- the forcing, COSZ, the six precipitation rates, the
+    Julian day, the year length, the step ``dt`` and the surface layout's
+    index and mask arrays -- so a replay reads the current call's values.
+    ``dt`` lives on the device for the adaptive time step: baked into the
+    capture, a changed step forced a new entry (and a new private pool) on
+    almost every call.  The layout is rebuilt from the fields on every call
+    (``noahmp_surface_device.layout``) at whatever addresses the allocator
+    hands out; read in place, a move of any of its arrays forced a new entry
+    too.  Every array of the layout is staged, not only those the body reads
+    today, so a new read cannot replay a stale address.
+    """
+
+    def __init__(self, cp, ny: int, nx: int, m: int, layout=None):
+        self.cp = cp
+        self.pool = cp.cuda.MemoryPool()
+        self.graph = None
+        self.capture_stream = None
+        self.saved_describes: dict = {}
+        self.last_yearlen: int | None = None
+        self.last_dt: float | None = None
+        self.warmed = False
+        self.refused_captures = 0
+        with cp.cuda.using_allocator(self.pool.malloc):
+            self.atm_temp = cp.empty((1, ny, nx), dtype=cp.float32)
+            self.atm_qv = cp.empty((1, ny, nx), dtype=cp.float32)
+            self.atm_u = cp.empty((1, ny, nx), dtype=cp.float32)
+            self.atm_v = cp.empty((1, ny, nx), dtype=cp.float32)
+            self.atm_dz = cp.empty((1, ny, nx), dtype=cp.float32)
+            self.atm_pint = cp.empty((2, ny, nx), dtype=cp.float32)
+            self.cosz = cp.empty((ny, nx), dtype=cp.float32)
+            self.precip = {
+                k: cp.empty((ny, nx), dtype=cp.float32)
+                for k in ("prcpconv", "prcpnonc", "prcpshcv", "prcpsnow", "prcpgrpl", "prcphail")
+            }
+            self.julian = cp.empty(m, dtype=cp.float32)
+            self.dt = cp.empty(m, dtype=cp.float32)
+            self.yearlen = cp.empty(m, dtype=cp.int32)
+            self.layout = {key: cp.empty_like(value)
+                           for key, value in (layout or {}).items()
+                           if hasattr(value, "data") and hasattr(value.data, "ptr")}
+
+    def staged_layout(self, layout, stream) -> dict:
+        """``layout`` with every one of its arrays copied into the graph's own buffers."""
+        with stream:
+            for key, buffer in self.layout.items():
+                buffer[...] = layout[key]
+        return {**layout, **self.layout}
+
+    def release(self) -> None:
+        """Drop the graph and hand the private pool's memory back.
+
+        Called when an entry is replaced.  Without it a dropped entry's
+        private pool kept its card memory even after the entry itself was
+        collected: a 1,200-column test domain gained about 4 MiB of card
+        memory per replaced entry, still held after ``gc.collect()``, and an
+        adaptive-dt forecast of a 200 x 160 x 49 3 km case, which replaced its
+        entry on most calls, stopped on an out-of-memory error at step 369
+        with 28 GB of card memory in use.  ``free_all_blocks`` returns only
+        blocks nothing holds, so it is safe while the caller's arrays live on.
+        """
+        self.graph = None
+        self.saved_describes = {}
+        for name in ("atm_temp", "atm_qv", "atm_u", "atm_v", "atm_dz",
+                     "atm_pint", "cosz", "precip", "julian", "dt", "yearlen",
+                     "layout"):
+            self.__dict__.pop(name, None)
+        self.pool.free_all_blocks()
+
+    def stage_inputs(self, temperature, qv, u, v, dz1, p_int0, p_int1, cosz,
+                     precip_rates, julian32, yearlen, dt32f, stream):
+        cp = self.cp
+        with stream:
+            self.atm_temp[0][...] = temperature
+            self.atm_qv[0][...] = qv
+            self.atm_u[0][...] = u
+            self.atm_v[0][...] = v
+            self.atm_dz[0][...] = dz1
+            self.atm_pint[0][...] = p_int0
+            self.atm_pint[1][...] = p_int1
+            self.cosz[...] = cosz
+            for k, buf in self.precip.items():
+                buf[...] = precip_rates[k]
+            self.julian.fill(julian32)
+            if self.last_dt != float(dt32f):
+                self.dt.fill(np.float32(dt32f))
+                self.last_dt = float(dt32f)
+            if self.last_yearlen != int(yearlen):
+                self.yearlen.fill(np.int32(yearlen))
+                self.last_yearlen = int(yearlen)
+
+    def staged_atmosphere(self) -> dict:
+        return {
+            "temperature": self.atm_temp,
+            "qv": self.atm_qv,
+            "u": self.atm_u,
+            "v": self.atm_v,
+            "dz": self.atm_dz,
+            "p_interface": self.atm_pint,
+        }
+
+
+def _noahmp_graph_key(fields, layout, ledger, n_land, ny, nx, dx32f,
+                      options, noahmp_snow_age, dev_id):
+    """What a captured graph baked in: shapes, pointers, options, the cell size.
+
+    Not ``dt`` and not the layout's addresses: the graph reads both from its
+    own staged buffers (:class:`_NoahmpSlabGraph`), so only the layout's
+    shapes and types are part of what it baked in.
+    """
+    fptrs = tuple(
+        (k, int(v.data.ptr))
+        for k, v in sorted(fields.items())
+        if hasattr(v, "data") and hasattr(v.data, "ptr")
+    )
+    lptrs = tuple(
+        (k, tuple(v.shape), str(v.dtype))
+        for k, v in sorted(layout.items())
+        if hasattr(v, "data") and hasattr(v.data, "ptr")
+    )
+    opts_key = tuple(sorted((k, repr(v)) for k, v in options.items()))
+    return (
+        int(dev_id), int(ny), int(nx), int(n_land),
+        float(dx32f), str(noahmp_snow_age),
+        int(id(ledger)), int(ledger.slots.data.ptr),
+        fptrs, lptrs, opts_key,
+    )
+
+
 def _lsm_step_slab(
     fields,
     atmosphere: Mapping[str, object],
@@ -1959,6 +2664,7 @@ def _lsm_step_slab(
     itimestep: int,
     elapsed_seconds: float,
     sf_urban_physics: int = 0,
+    noahmp_snow_age: str = "wrf_470",
 ) -> dict[str, int]:
     """One ``noahmplsm`` call through the whole-slab orchestration.
 
@@ -1991,6 +2697,33 @@ def _lsm_step_slab(
     if nsoil != NSOIL:
         raise ValueError(f"Noah-MP is four-layer only, got nsoil={nsoil}")
 
+    # Classify before the first field write. In particular, a selected land
+    # branch must not partly advance a mixed domain and then run its glacier
+    # cells through the old host-marshalled/default-option driver.
+    options = dict(params.land_options)
+    output_level=options.pop("noahmp_output",1)
+    options.pop("noahmp_acc_dt",0.0)
+    options.pop("wtddt",30.0)
+    soil_interval=options.pop("soiltstep",0.0)
+    cadence_on=soil_interval>0
+    if cadence_on:
+        from gpuwm.core.noahmp_soil_cadence import ACCUMULATORS,cadence
+        steps,calculate,reset=cadence(soil_interval,dt,itimestep)
+        if reset:
+            for name in ACCUMULATORS.values():fields[name].fill(0)
+        options.update(soil_update_steps=steps,calculate_soil=calculate,carry_soil_accumulators=True)
+    # Every option set takes the device-resident layout and parameter pool
+    # (uses_device_surface_layout); the host-classified layout stays only for
+    # the staged per-column seam below the slab.
+    device_surface = params.uses_device_surface_layout()
+    if device_surface:
+        from gpuwm.core.noahmp_surface_device import layout as device_layout
+        layout = device_layout(params, fields, nsoil=nsoil,
+                               sf_urban_physics=int(sf_urban_physics))
+    else:
+        layout = params.surface_layout(fields, nsoil=nsoil,
+                                       chunk_width=SLAB_COLUMN_CHUNK,
+                                       sf_urban_physics=int(sf_urban_physics))
     one = np.float32(1.0)
     half = np.float32(0.5)
     zero32f = np.float32(0.0)
@@ -2015,8 +2748,7 @@ def _lsm_step_slab(
             f"{cosz.shape} for a {(ny, nx)} slab")
     julian32 = f32(geometry.julian(elapsed_seconds))
     yearlen = year_length(geometry.year(elapsed_seconds))
-    latitude = cp.asarray(np.deg2rad(geometry.latitude_deg).astype(np.float32))
-    zsoil_row = cp.asarray(zsoil_from_dzs(dzs))
+    latitude, zsoil_row = geometry.device_static_fields((ny, nx), dzs)
     identity = params.land_use
     foln32 = np.float32(f32(FOLN))
     undefined32 = np.float32(f32(UNDEFINED_VALUE))
@@ -2042,21 +2774,271 @@ def _lsm_step_slab(
         fields["smstot"][...] = cp.where(seaice1, one, fields["smstot"])
         fields["smois"][...] = cp.where(seaice1[None], one, fields["smois"])
 
+    census = layout["census"].copy()
+    precip_rates = noahmp_six_precipitation_rates(
+        fields["rainbl"], fields["sr"], precipitation, dt32f, arrays=cp)
+
+    # The single-chunk CUDA graph, on by default: one capture per (ledger,
+    # card), replayed on every later call.  History and checkpoint bytes are
+    # the eager slab's, under default and strict numerics, fixed and adaptive
+    # dt.  GPUWM_NOAHMP_CUDA_GRAPH=0 runs every call eagerly.
+    from gpuwm.core import health_ledger as _hl_mod
+    _ledger = _hl_mod.active()
+    _land_j_all = layout["land_j"]
+    _n_land_all = int(_land_j_all.size)
+    _want_graph = (
+        graph_requested()
+        and device_surface
+        and int(itimestep) >= 2
+        and 0 < _n_land_all <= GRAPH_COLUMN_LIMIT
+        and _ledger is not None
+        and not cadence_on
+        and options.get("opt_alb", 2) != 3
+        and options.get("opt_crop", 0) == 0
+        and options.get("opt_irr", 0) == 0
+        and options.get("wetland", 0) == 0
+        and options.get("opt_scf", 1) != 2
+        and int(sf_urban_physics) == 0
+        and not cp.cuda.get_current_stream().is_capturing()
+    )
+    if _want_graph:
+        _dev_id = int(cp.cuda.Device().id)
+        _gkey = _noahmp_graph_key(
+            fields, layout, _ledger, _n_land_all, ny, nx, dx32f,
+            options, noahmp_snow_age, _dev_id,
+        )
+        _per_card = _NOAHMP_GRAPH_CACHE.setdefault(_ledger, {})
+        _entry = _per_card.get(_dev_id)
+        if _entry is None or _entry[0] != _gkey:
+            if _entry is not None:
+                _entry[1].release()
+            _entry = (_gkey, _NoahmpSlabGraph(cp, ny, nx, _n_land_all, layout))
+            _per_card[_dev_id] = _entry
+        _ng = _entry[1]
+        _caller_stream = cp.cuda.get_current_stream()
+        _use_aux = (_caller_stream.ptr == cp.cuda.Stream.null.ptr)
+        if _use_aux:
+            if _ng.capture_stream is None:
+                # Non-blocking: the events either side order it against the
+                # caller.  A blocking capture stream is implicitly ordered
+                # against every thread's legacy-stream work, so one copy from
+                # another thread during the capture failed that thread's call
+                # (cudaErrorStreamCaptureImplicit) and spoiled the capture.
+                _ng.capture_stream = cp.cuda.Stream(non_blocking=True)
+            _run_stream = _ng.capture_stream
+            _ev_in = cp.cuda.Event(disable_timing=True)
+            _ev_in.record(_caller_stream)
+            _run_stream.wait_event(_ev_in)
+        else:
+            _run_stream = _caller_stream
+
+        _ng.stage_inputs(
+            temperature, qv, u, v, dz1, p_int0, p_int1, cosz,
+            precip_rates, julian32, yearlen, dt32f, _run_stream,
+        )
+        # The glacier columns run eagerly, outside the graph: their driver
+        # takes dt as a launch argument, which a capture would bake in.  The
+        # glacier and land column sets are disjoint (glacier = land && veg ==
+        # ISICE, active = land && !glacier in noahmp_surface_device._classify)
+        # and the sea-ice skip touches neither, so running it before the
+        # graph rather than inside it moves no value; the eager slab path
+        # below also runs glacier before land.  It is launched on every call,
+        # as the eager path launches it: the glacier set follows XICE, which
+        # is written in place, so a count kept with the entry could miss a
+        # column that turns from sea ice to glacier after the capture.
+        # A compacted layout (static surface identity: nothing writes XICE in
+        # place, so the glacier set cannot change) counts its glacier columns
+        # once; with none, the unit is not launched, as on the eager path.
+        from gpuwm.core.noahmp_glacier_slab import run_glacier_slab
+        if layout.get("glacier_columns") != 0:
+            with _run_stream:
+                run_glacier_slab(
+                    fields, _ng.staged_atmosphere(), layout["glacier"], coszen=_ng.cosz,
+                    zsoil=zsoil_row, dt=float(dt32f),
+                    opt_alb=options["opt_alb"], opt_gla=options.get("opt_gla", 1),
+                    opt_stc=options["opt_stc"], opt_tbot=options.get("opt_tbot", 2),
+                    snicar_options=options.get("snicar_options"),
+                    noahmp_snow_age=noahmp_snow_age,
+                    opt_tksno=options.get("opt_tksno", 1),
+                )
+        _gl = _ng.staged_layout(layout, _run_stream)
+        if _ng.graph is not None:
+            _ng.graph.launch(_run_stream)
+            for _site, _desc in _ng.saved_describes.items():
+                _ledger._describe[_site] = _desc
+                _ledger.records += 1
+            if _use_aux:
+                _ev_out = cp.cuda.Event(disable_timing=True)
+                _ev_out.record(_run_stream)
+                _caller_stream.wait_event(_ev_out)
+            census["glacier_path"] = _glacier_execution_provenance(_glacier_evaluate_on_device)
+            return census
+
+        def _exec_graph_body():
+            _sea_ice = _gl["sea_ice"]
+            fields["sh2o"][...] = cp.where(_sea_ice[None], one, fields["sh2o"])
+            fields["lai"][...] = cp.where(_sea_ice, np.float32(0.01), fields["lai"])
+            _t = _ng.atm_temp[0]
+            _q = _ng.atm_qv[0]
+            _u = _ng.atm_u[0]
+            _v = _ng.atm_v[0]
+            _dz = _ng.atm_dz[0]
+            _p0 = _ng.atm_pint[0]
+            _p1 = _ng.atm_pint[1]
+            _cz = _ng.cosz
+            _qml = _q / (one + _q)
+            _zml = half * _dz
+            _pml = (_p1 + _p0) * half
+            _fvgmax = fields["shdmax"] / np.float32(100.0)
+            _co2 = co2_fraction * _pml
+            _o2 = o2_fraction * _pml
+            _snow_slot = cp.arange(NSNOW, dtype=cp.int32)[:, None, None]
+            _live_snow = _snow_slot >= (fields["isnowxy"].astype(cp.int32) + NSNOW)
+            _snice = fields["snicexy"]
+            _ficeold = cp.where(_live_snow, _snice / (_snice + fields["snliqxy"]), zero32f).astype(cp.float32)
+            _jc = _gl["land_j"]
+            _ic = _gl["land_i"]
+            _m = int(_jc.size)
+            _g2d = {
+                "canliq": "canliqxy", "canice": "canicexy", "sneqv": "snow",
+                "wa": "waxy", "snowh": "snowh", "tv": "tvxy", "tg": "tgxy",
+                "lwdn": "glw", "eah": "eahxy", "tah": "tahxy",
+                "sneqvo": "sneqvoxy", "albold": "alboldxy", "cm": "cmxy",
+                "ch": "chxy", "tauss": "taussxy", "qsfc": "qsfc", "tbot": "tmn",
+                "soldn": "swdown", "wslake": "wslakexy",
+            }
+            if _runoff_carrier(options) in (1, 2):
+                _g2d.update(zwt="zwtxy", wt="wtxy")
+            if _runoff_carrier(options) == 5:
+                _g2d.update(zwt="zwtxy", smcwtd="smcwtdxy", deeprech="deeprechxy", rech="rechxy")
+            if options.get("opt_tdrn", 0):
+                _g2d.update(zwt="zwtxy", tdfracmp="td_fraction")
+            if options.get("dveg", 4) in (2, 5, 6, 7, 8, 9):
+                _g2d["lai"] = "lai"
+            if options.get("dveg", 4) in (2, 5, 6):
+                from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
+                _g2d.update({name: name + "xy" for name in CARBON_POOLS})
+                _g2d["sai"] = "xsaixy"
+            _gloc = {
+                "lat": latitude, "shdmax": _fvgmax, "uu": _u, "vv": _v,
+                "zlvl": _zml, "co2air": _co2, "o2air": _o2, "dz8w": _dz,
+                "psfc": _p0, "sfcprs": _pml, "sfctmp": _t, "q2": _qml,
+                "cosz": _cz,
+                **_ng.precip,
+            }
+            if options.get("dveg", 4) in (1, 6, 7):
+                _gloc["shdfac"] = fields["vegfra"] / np.float32(100.0)
+            _g3d = {
+                "smc": fields["smois"], "sh2o": fields["sh2o"],
+                "zsnso": fields["zsnsoxy"], "snice": fields["snicexy"],
+                "snliq": fields["snliqxy"], "ficeold": _ficeold,
+            }
+            if _runoff_carrier(options) == 5:
+                _g3d["smceq"] = fields["smoiseq"]
+            if options.get("opt_soil", 1) == 3:
+                _g3d["soilcomp"] = fields["soilcomp"]
+            if options.get("opt_soil", 1) == 4:
+                from gpuwm.core.noahmp_soil_options import DIRECT_SOIL_INPUTS
+                _g3d.update({name.lower(): fields[name.lower()] for name in DIRECT_SOIL_INPUTS})
+            _srcs = {name: fields[carrier] for name, carrier in _g2d.items()}
+            _srcs.update(_gloc)
+            _srcs.update(_g3d)
+            _srcs.update({
+                "_snow_temperature": fields["tsnoxy"],
+                "_soil_temperature": fields["tslb"],
+                "isnow": fields["isnowxy"],
+                "vegtyp": _gl["vegtyp"],
+            })
+            _chunk = gather_slab_fields(_gl["gather_j"], _gl["gather_i"], _srcs, (ny, nx))
+            _chunk["stc"] = cp.concatenate((_chunk.pop("_snow_temperature"),
+                                            _chunk.pop("_soil_temperature")), axis=1)
+            _chunk["zsoil"] = cp.broadcast_to(zsoil_row[None, :], (_m, nsoil))
+            _chunk["isnow"] = _chunk["isnow"].astype(cp.int32)
+            _zeros = cp.zeros(_m, dtype=cp.float32)
+            _chunk["acc_ssoil"] = _zeros
+            _chunk.update({
+                "julian": _ng.julian,
+                "dt": _ng.dt,
+                "dx": cp.full(_m, dx32f, dtype=cp.float32),
+                "foln": cp.full(_m, foln32, dtype=cp.float32),
+                "qc": cp.full(_m, undefined32, dtype=cp.float32),
+                "yearlen": _ng.yearlen,
+                "ist": cp.ones(_m, dtype=cp.int32),
+                "ice": cp.zeros(_m, dtype=cp.int32),
+                "croptype": cp.zeros(_m, dtype=cp.int32),
+            })
+            from gpuwm.core.noahmp_slab_libm import take_slab_rows
+            from gpuwm.core.noahmp_surface_device import active_columns
+            _pool = _gl["pool"]
+            _chunk.update(take_slab_rows(_gl["row"], _pool, next(iter(_pool.values())).shape[0]))
+            from gpuwm.core.noahmp_soil_options import select_soil_parameters
+            select_soil_parameters(params, fields, _gl, _chunk, 0, _m)
+            _mask = _gl["active"]
+            with active_columns(_mask):
+                _out = evaluate_sflx_slab(_chunk, _m, noahmp_snow_age=noahmp_snow_age, **options)
+            _write_back_slab(fields, _jc, _ic, _out, nsoil=nsoil, dt=_ng.dt, active=_mask)
+
+        if _ng.refused_captures >= _CAPTURE_ATTEMPTS:
+            with _run_stream, cp.cuda.using_allocator(_ng.pool.malloc):
+                _exec_graph_body()
+        else:
+            with _NOAHMP_GRAPH_BUILD_LOCK, _run_stream, \
+                    cp.cuda.using_allocator(_ng.pool.malloc):
+                if not _ng.warmed:
+                    # One eager call grows the private pool to everything the
+                    # body allocates, so the capture on the next call is served
+                    # from blocks the pool already holds.  No host wait after
+                    # it: the pool hands a freed block back to the same stream
+                    # at once, and the next call's staging and capture are
+                    # queued on that stream behind this call's kernels.
+                    _exec_graph_body()
+                    _ng.warmed = True
+                else:
+                    _before_desc = set(_ledger._describe.keys())
+                    _run_stream.begin_capture(mode=cp.cuda.runtime.streamCaptureModeThreadLocal)
+                    try:
+                        _exec_graph_body()
+                        _graph = _run_stream.end_capture()
+                    except Exception as _exc:
+                        try:
+                            _run_stream.end_capture()
+                        except Exception:
+                            pass
+                        if getattr(_exc, "status", None) not in _CAPTURE_REFUSALS:
+                            raise
+                        # Nothing recorded in the refused capture ran, so this
+                        # call's step is still owed: run it eagerly, and try the
+                        # capture again on a later call.
+                        _ng.refused_captures += 1
+                        if _ng.refused_captures >= _CAPTURE_ATTEMPTS:
+                            print(f"gpuwm: Noah-MP CUDA graph capture refused "
+                                  f"{_ng.refused_captures} times ({_exc}); this "
+                                  "domain's Noah-MP runs without the graph",
+                                  file=sys.stderr, flush=True)
+                        _exec_graph_body()
+                    else:
+                        _ng.graph = _graph
+                        _ng.saved_describes = {
+                            k: v for k, v in _ledger._describe.items()
+                            if k.startswith("noahmp.") or k not in _before_desc
+                        }
+                        _ng.graph.launch(_run_stream)
+        if _use_aux:
+            _ev_out = cp.cuda.Event(disable_timing=True)
+            _ev_out.record(_run_stream)
+            _caller_stream.wait_event(_ev_out)
+        census["glacier_path"] = _glacier_execution_provenance(_glacier_evaluate_on_device)
+        return census
+
     # ---- :715-725, the two CYCLE ILOOP skips -------------------------------
-    layout = params.surface_layout(fields, nsoil=nsoil,
-                                   chunk_width=SLAB_COLUMN_CHUNK,
-                                   sf_urban_physics=int(sf_urban_physics))
     sea_ice = layout["sea_ice"]
     fields["sh2o"][...] = cp.where(sea_ice[None], one, fields["sh2o"])
     fields["lai"][...] = cp.where(sea_ice, np.float32(0.01), fields["lai"])
-    census = layout["census"].copy()
 
     # ---- :729-796, 2-D to 1-D, evaluated once for the slab -----------------
     q_ml = qv / (one + qv)
     z_ml = half * dz1
     p_ml = (p_int1 + p_int0) * half
-    precip_rates = noahmp_six_precipitation_rates(
-        fields["rainbl"], fields["sr"], precipitation, dt32f, arrays=cp)
     fvgmax = fields["shdmax"] / np.float32(100.0)
     co2air = co2_fraction * p_ml
     o2air = o2_fraction * p_ml
@@ -2069,9 +3051,12 @@ def _lsm_step_slab(
         # sf_urban_physics) with FVGMAX = 0.96.  At sf_urban_physics = 0 the
         # layout maps urban and LCZ categories to ISURBAN_TABLE and FVGMAX is
         # the field's, exactly as before the urban models.
-        urban_categories = cp.asarray(
-            np.asarray((identity.isurban, *identity.lcz), dtype=np.int64))
-        urban = cp.isin(fields["ivgtyp"].astype(cp.int64), urban_categories)
+        if device_surface:
+            urban = layout["urban"]
+        else:
+            urban_categories = cp.asarray(
+                np.asarray((identity.isurban, *identity.lcz), dtype=np.int64))
+            urban = cp.isin(fields["ivgtyp"].astype(cp.int64), urban_categories)
         fvgmax = cp.where(urban, np.float32(0.96),
                           fvgmax).astype(cp.float32)
 
@@ -2088,7 +3073,27 @@ def _lsm_step_slab(
     # column sets are disjoint, so the order between them cannot matter.
     glacier = layout["glacier"]
     n_glacier = census["glacier"]
-    if n_glacier:
+    if device_surface:
+        from gpuwm.core.noahmp_glacier_slab import run_glacier_slab
+        # A compacted layout (noahmp_surface_device._compact_layout) counted
+        # its glacier columns once: with none, the masked grid launch would
+        # write no word and record a zero balance flag, so it is skipped.
+        if layout.get("glacier_columns") != 0:
+            run_glacier_slab(fields, atmosphere, glacier, coszen=cosz,
+                             zsoil=zsoil_row, dt=float(dt32f),
+                             opt_alb=options["opt_alb"], opt_gla=options.get("opt_gla",1),
+                             opt_stc=options["opt_stc"], opt_tbot=options.get("opt_tbot", 2),
+                             snicar_options=options.get("snicar_options"),
+                             noahmp_snow_age=noahmp_snow_age,
+                             opt_tksno=options.get("opt_tksno", 1))
+        # run_glacier_slab runs the compiled glacier unit of
+        # kernels/noahmp_glacier.cu (glacier_module), so the census names it
+        # by the token the device evaluator publishes; a caller that checks
+        # the token against the CUDA glacier unit stopped at step 0 on any
+        # mesh with glacier columns on the old "noahmp-glacier/resident-cuda".
+        census["glacier_path"] = _glacier_execution_provenance(
+            _glacier_evaluate_on_device)
+    elif n_glacier:
         if not params.glacier_path:
             gj, gi = (int(w[0]) for w in np.nonzero(cp.asnumpy(glacier)))
             raise NoahmpGlacierColumnError(
@@ -2100,7 +3105,8 @@ def _lsm_step_slab(
         glacier_evaluator = _resolve_glacier_evaluator()
         _glacier_lsm_step(fields, atmosphere, glacier, params=params,
                           coszen=cosz, dt=float(dt32f), dzs=dzs,
-                          evaluator=glacier_evaluator)
+                          evaluator=glacier_evaluator,
+                          noahmp_snow_age=noahmp_snow_age)
         census["glacier_path"] = _glacier_execution_provenance(
             glacier_evaluator)
 
@@ -2108,9 +3114,12 @@ def _lsm_step_slab(
     n_land = int(land_j.size)
     if n_land == 0:
         return census
-    parameter_chunks = params.slab_parameter_chunks(
-        layout["keys"], layout["inverse"], nsoil=nsoil,
-        chunk_width=SLAB_COLUMN_CHUNK)
+    parameter_table = None if device_surface else layout.get("parameter_table")
+    if not device_surface and parameter_table is None:
+        parameter_chunks = params.slab_parameter_chunks(
+            layout["keys"], layout["inverse"], nsoil=nsoil,
+            chunk_width=SLAB_COLUMN_CHUNK,
+            opt_alb=options["opt_alb"], opt_rsf=options["opt_rsf"])
 
     gather_2d = {
         "canliq": "canliqxy", "canice": "canicexy", "sneqv": "snow",
@@ -2120,6 +3129,19 @@ def _lsm_step_slab(
         "ch": "chxy", "tauss": "taussxy", "qsfc": "qsfc", "tbot": "tmn",
         "soldn": "swdown", "wslake": "wslakexy",
     }
+    if _runoff_carrier(options) in (1,2):
+        gather_2d.update(zwt="zwtxy",wt="wtxy")
+    if _runoff_carrier(options)==5:
+        gather_2d.update(zwt="zwtxy",smcwtd="smcwtdxy",deeprech="deeprechxy",rech="rechxy")
+    if options.get("opt_tdrn",0):gather_2d.update(zwt="zwtxy",tdfracmp="td_fraction")
+    if options.get("wetland",0):
+        gather_2d.update(wetstore="wetstorexy",wetfsatmx="wetfsatmx",wetcap="wetcap")
+    if options.get("opt_irr",0):
+        from gpuwm.core.noahmp_irrigation_slab import GATHER
+        gather_2d.update(GATHER)
+        if options["opt_irr"]==2:gather_2d.update(pltday="planting",hsday="harvest")
+    if cadence_on:
+        gather_2d.update({formal:name for formal,name in ACCUMULATORS.items() if formal!="acc_etrani"})
     gather_local = {
         "lat": latitude, "shdmax": fvgmax, "uu": u, "vv": v,
         "zlvl": z_ml, "co2air": co2air, "o2air": o2air, "dz8w": dz1,
@@ -2132,11 +3154,58 @@ def _lsm_step_slab(
         "prcphail": precip_rates["prcphail"],
         "cosz": cosz,
     }
-    gather_3d = {
+    if options.get("dveg",4) in (1, 6, 7):
+        if "vegfra" not in fields: raise ValueError("dveg=1/7 requires VEGFRA")
+        gather_local["shdfac"] = fields["vegfra"] / np.float32(100.)
+    if options.get("dveg",4) in (2, 5, 6, 7, 8, 9):
+        gather_2d["lai"] = "lai"
+    if options.get("dveg",4) in (2,5,6) or options.get("opt_crop",0):
+        from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
+        gather_2d.update({name:name+"xy" for name in CARBON_POOLS})
+        gather_2d["sai"]="xsaixy"
+    if options.get("opt_crop",0):
+        gather_2d.update(lai="lai",sai="xsaixy",croptype="cropcat",pgs="pgsxy",grain="grainxy",gdd="gddxy",planting="planting",harvest="harvest",season_gdd="season_gdd",t2m="t2")
+    if options.get("opt_crop",0)==2:
+        from gpuwm.core.noahmp_gecros_slab import STATE
+        gather_2d.update({name:name for name in STATE})
+    gather_3d = {}
+    if _runoff_carrier(options)==5:gather_3d["smceq"]=fields["smoiseq"]
+    if cadence_on:gather_3d["acc_etrani"]=fields["acc_etrani"]
+    if options.get("opt_soil",1)==3:
+        gather_3d["soilcomp"]=fields["soilcomp"]
+    if options.get("opt_soil",1)==4:
+        from gpuwm.core.noahmp_soil_options import DIRECT_SOIL_INPUTS
+        gather_3d.update({name.lower():fields[name.lower()] for name in DIRECT_SOIL_INPUTS})
+    gather_3d.update({
         "smc": fields["smois"], "sh2o": fields["sh2o"],
         "zsnso": fields["zsnsoxy"], "snice": fields["snicexy"],
         "snliq": fields["snliqxy"], "ficeold": ficeold,
-    }
+    })
+
+    if options["opt_alb"] == 3:
+        from gpuwm.core.snow_papers import STATE_FIELD
+        gather_3d["snicar_state"] = fields[STATE_FIELD]
+        lap_options = options.get("snicar_options") or {}
+        if int(lap_options.get("snicar_lap_opt", 0) or 0):
+            from gpuwm.core.snow_papers import LAP_FIELD, LAP_DEPOSITION_FIELD, lap_provider
+            provider = lap_provider(fields[LAP_FIELD], lap_options, (ny, nx), geometry.start_time)
+            fields[LAP_DEPOSITION_FIELD][...] = provider.at(geometry.valid_time(elapsed_seconds))
+            gather_3d["snicar_lap"] = fields[LAP_FIELD]
+            gather_3d["snicar_lapdep"] = fields[LAP_DEPOSITION_FIELD]
+    # Scale-aware SCF reads each column's own grid spacing when the caller
+    # carries one (a hex variable-resolution mesh); otherwise the domain dx.
+    # The spacing is checked once per source, never per step (one host
+    # read-back for a device field, on its first step).
+    if options.get("opt_scf", 1) == 2:
+        from gpuwm.core.noahmp_scf import check_spacing
+        if "noahmp_cell_dx" in fields:
+            gather_2d["scf_dx"] = "noahmp_cell_dx"
+            checked = params.__dict__.setdefault("_scf_spacing_checked", set())
+            if id(fields["noahmp_cell_dx"]) not in checked:
+                check_spacing(fields["noahmp_cell_dx"])
+                checked.add(id(fields["noahmp_cell_dx"]))
+        else:
+            check_spacing(float(dx))
 
     for start in range(0, n_land, SLAB_COLUMN_CHUNK):
         stop = min(start + SLAB_COLUMN_CHUNK, n_land)
@@ -2151,15 +3220,24 @@ def _lsm_step_slab(
         sources.update({"_snow_temperature": fields["tsnoxy"],
                         "_soil_temperature": fields["tslb"],
                         "isnow": fields["isnowxy"], "vegtyp": vegtyp})
-        chunk = gather_slab_fields(jc, ic, sources, (ny, nx))
+        gj = layout["gather_j"][start:stop] if device_surface else jc
+        gi = layout["gather_i"][start:stop] if device_surface else ic
+        chunk = gather_slab_fields(gj, gi, sources, (ny, nx))
         chunk["stc"] = cp.concatenate((chunk.pop("_snow_temperature"),
                                        chunk.pop("_soil_temperature")), axis=1)
         chunk["zsoil"] = cp.broadcast_to(zsoil_row[None, :], (m, nsoil))
         chunk["isnow"] = chunk["isnow"].astype(cp.int32)
 
         zeros = cp.zeros(m, dtype=cp.float32)
+        if options.get("opt_irr",0):
+            from gpuwm.core.noahmp_irrigation_slab import cropland
+            chunk["croplu"]=cropland(chunk["vegtyp"],params.dataset_identifier).astype(cp.int32)
+            for name in ("pltday","hsday"):
+                # Native dates are integer parameters, supplied by WPS only
+                # in the crop-season trigger. Other triggers never read them.
+                chunk[name]=chunk[name].astype(cp.int32).astype(cp.float32) if name in chunk else zeros
+        if not cadence_on:chunk["acc_ssoil"]=zeros
         chunk.update({
-            "acc_ssoil": zeros,
             "julian": cp.full(m, julian32, dtype=cp.float32),
             "dt": cp.full(m, dt32f, dtype=cp.float32),
             "dx": cp.full(m, dx32f, dtype=cp.float32),
@@ -2168,17 +3246,40 @@ def _lsm_step_slab(
             "yearlen": cp.full(m, yearlen, dtype=cp.int32),
             "ist": cp.ones(m, dtype=cp.int32),
             "ice": cp.zeros(m, dtype=cp.int32),
-            "croptype": cp.zeros(m, dtype=cp.int32),
+            "croptype": chunk["croptype"].astype(cp.int32) if options.get("opt_crop",0) else cp.zeros(m, dtype=cp.int32),
         })
-        chunk.update(parameter_chunks[start // SLAB_COLUMN_CHUNK])
-
-        out = evaluate_sflx_slab(chunk, m)
-        _write_back_slab(fields, jc, ic, out, nsoil=nsoil, dt=dt32f)
+        if device_surface:
+            from gpuwm.core.noahmp_slab_libm import take_slab_rows
+            from gpuwm.core.noahmp_surface_device import active_columns
+            pool = layout["pool"]
+            chunk.update(take_slab_rows(layout["row"][start:stop], pool,
+                                       next(iter(pool.values())).shape[0]))
+            from gpuwm.core.noahmp_soil_options import select_soil_parameters
+            select_soil_parameters(params,fields,layout,chunk,start,stop)
+            if options.get("opt_crop",0):
+                from gpuwm.core.noahmp_crop_slab import apply_parameters
+                apply_parameters(params,chunk)
+            mask = layout["active"][start:stop]
+            with active_columns(mask):
+                out = evaluate_sflx_slab(
+                    chunk, m, noahmp_snow_age=noahmp_snow_age, **options)
+            _write_back_slab(fields, jc, ic, out, nsoil=nsoil, dt=dt32f,
+                             active=mask)
+        else:
+            if parameter_table is None:
+                chunk.update(parameter_chunks[start // SLAB_COLUMN_CHUNK])
+            else:
+                from gpuwm.core.noahmp_slab_libm import take_slab_rows
+                chunk.update(take_slab_rows(layout["device_inverse"][start:stop],
+                                            parameter_table, len(layout["keys"])))
+            out = evaluate_sflx_slab(
+                chunk, m, noahmp_snow_age=noahmp_snow_age, **options)
+            _write_back_slab(fields, jc, ic, out, nsoil=nsoil, dt=dt32f)
 
     return census
 
 
-def _write_back_slab(fields, j, i, r, *, nsoil, dt) -> None:
+def _write_back_slab(fields, j, i, r, *, nsoil, dt, active=None) -> None:
     """``module_sf_noahmpdrv.F:1223-1400`` on the device, for one slab chunk.
 
     The identical statements as :func:`_write_back_batch` -- same operator
@@ -2199,7 +3300,37 @@ def _write_back_slab(fields, j, i, r, *, nsoil, dt) -> None:
     one = np.float32(1.0)
 
     scatter_slab_fields(j, i, [(fields[carrier], r[name])
-                               for carrier, name in _WRITE_BACK_DIRECT])
+                               for carrier, name in _WRITE_BACK_DIRECT], active=active)
+    if "acsagv" in fields:
+        scatter_slab_fields(j,i,[(fields[key],r[name]) for key,name in (('sagxy', 'sag'), ('irgxy', 'irg'), ('shgxy', 'shg'), ('evgxy', 'evg'), ('ghvxy', 'ghv'), ('pahgxy', 'pahg'), ('irbxy', 'irb'), ('shbxy', 'shb'), ('evbxy', 'evb'), ('ghbxy', 'ghb'), ('pahbxy', 'pahb'), ('savxy', 'sav'), ('ircxy', 'irc'), ('shcxy', 'shc'), ('evcxy', 'evc'), ('trxy', 'tr'), ('pahvxy', 'pahv'), ('qintsxy', 'qints'), ('qintrxy', 'qintr'), ('qdripsxy', 'qdrips'), ('qdriprxy', 'qdripr'), ('qthrosxy', 'qthros'), ('qthrorxy', 'qthror'), ('qsnsubxy', 'qsnsub'), ('qsnfroxy', 'qsnfro'), ('qsubcxy', 'qsubc'), ('qfrocxy', 'qfroc'), ('qevacxy', 'qevac'), ('qdewcxy', 'qdewc'), ('qfrzcxy', 'qfrzc'), ('qmeltcxy', 'qmeltc'), ('rainlsm', 'rainin'), ('snowlsm', 'snowin'))],active=active)
+    if "zwt" in r:
+        scatter_slab_fields(j, i, [(fields[carrier], r[name]) for carrier, name in
+            (("zwtxy", "zwt"), ("waxy", "wa"), ("wtxy", "wt"),("smcwtdxy","smcwtd"),("deeprechxy","deeprech"),("rechxy","rech")) if carrier in fields and name in r], active=active)
+    if "acc_ssoil" in r:
+        from gpuwm.core.noahmp_soil_cadence import ACCUMULATORS
+        scatter_slab_fields(j,i,[(fields[name],r[formal]) for formal,name in ACCUMULATORS.items()],active=active)
+    if "lfmass" in r:
+        from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
+        scatter_slab_fields(j,i,[(fields[name+"xy"],r[name]) for name in (*CARBON_POOLS,"nee","gpp","npp")],active=active)
+    if "qtdrain" in fields and "qtldrn" in r:
+        scatter_slab_fields(j,i,[(fields["qtdrain"],fields["qtdrain"][j,i]+r["qtldrn"])],active=active)
+    if "eirr" in r:
+        from gpuwm.core.noahmp_irrigation_slab import GATHER
+        scatter_slab_fields(j,i,[(fields[carrier],r[name]) for name,carrier in GATHER.items() if name.startswith(("ircnt","iramt"))],active=active)
+        scatter_slab_fields(j,i,[(fields[carrier],fields[carrier][j,i]+r[name]*np.float32(1000.)) for carrier,name in (("irsivol","irsirate"),("irmivol","irmirate"),("irfivol","irfirate"))]+[(fields[carrier],fields[carrier][j,i]+r[name]*dt) for carrier,name in (("ireloss","eirr"),("irrsplh","firr"))],active=active)
+    if "gecros01xy" in r:
+        from gpuwm.core.noahmp_gecros_slab import STATE
+        scatter_slab_fields(j,i,[(fields[name],r[name])for name in STATE],active=active)
+    if "grain" in r:
+        scatter_slab_fields(j,i,[(fields[carrier],r[name])for carrier,name in (("grainxy","grain"),("gddxy","gdd"),("pgsxy","pgs"))],active=active)
+    if "snicar_state" in r:
+        from gpuwm.core.snow_papers import STATE_FIELD
+        scatter_slab_fields(j, i, [(fields[STATE_FIELD], r["snicar_state"])], active=active)
+    if "snicar_lap" in r:
+        from gpuwm.core.snow_papers import LAP_FIELD
+        scatter_slab_fields(j, i, [(fields[LAP_FIELD], r["snicar_lap"])], active=active)
+    if "soldrain" in fields:
+        scatter_slab_fields(j, i, [(fields["soldrain"], r["soldrain"])], active=active)
 
     # ---- the column itself -------------------------------------------------
     scatter_slab_fields(j, i, [
@@ -2209,13 +3340,27 @@ def _write_back_slab(fields, j, i, r, *, nsoil, dt) -> None:
         (fields["zsnsoxy"], r["zsnso"]), (fields["snicexy"], r["snice"]),
         (fields["snliqxy"], r["snliq"]), (fields["snow"], r["sneqv"]),
         (fields["snowh"], r["snowh"]), (fields["isnowxy"], r["isnow"]),
-    ])
+    ], active=active)
 
-    if write_slab_arithmetic(fields, j, i, r, nsoil=nsoil, dt=dt):
+    if "wetland_dlh" in r:
+        scatter_slab_fields(j, i, [(fields["wetstorexy"], r["wetstore"]),
+                                   (fields["wetfsatxy"], r["wetfsat"]),
+                                   (fields["wetlhxy"], r["wetlh"])], active=active)
+    if write_slab_arithmetic(fields, j, i, r, nsoil=nsoil, dt=dt, active=active):
+        if "eirr" in r:
+            scatter_slab_fields(j,i,[(fields["qfx"],fields["qfx"][j,i]+r["eirr"]),(fields["lh"],fields["lh"][j,i]+r["firr"])],active=active)
+        if "wetland_dlh" in r:
+            # Zhang et al. (2022) Eq. 11: the open-water share of LH and QFX.
+            scatter_slab_fields(j,i,[(fields["qfx"],fields["qfx"][j,i]+r["wetland_dqfx"]),(fields["lh"],fields["lh"][j,i]+r["wetland_dlh"])],active=active)
         return
 
+    if active is not None:
+        raise TypeError("resident selected Noah-MP requires contiguous float32 carriers")
     fields["qfx"][at] = (r["ecan"] + r["edir"]) + r["etran"]           # :1206
     fields["lh"][at] = (r["fcev"] + r["fgev"]) + r["fctr"]             # :1207
+    if "eirr" in r:
+        fields["qfx"][at]+=r["eirr"]
+        fields["lh"][at]+=r["firr"]
     fields["smstav"][at] = zero                                        # :1227
     fields["smstot"][at] = zero
     fields["sfcrunoff"][at] = fields["sfcrunoff"][at] + r["runsrf"]
@@ -2227,46 +3372,18 @@ def _write_back_slab(fields, j, i, r, *, nsoil, dt) -> None:
     fields["acsnow"][at] = (fields["acsnow"][at]
                             + fields["rainbl"][at] * r["fpice"])
     ponding = (r["ponding"] + r["ponding1"]) + r["ponding2"]
-    fields["acsnom"][at] = fields["acsnom"][at] + (r["qmelt"] * dt + ponding)
+    fields["acsnom"][at] = acsnom_accumulate(
+        fields["acsnom"][at], r["qmelt"], dt, r["ponding"], r["ponding1"],
+        r["ponding2"])
     fields["pondingxy"][at] = ponding
 
     # :1285-1286, specific humidity back to mixing ratio.
     fields["q2mvxy"][at] = r["q2v"] / (one - r["q2v"])
     fields["q2mbxy"][at] = r["q2b"] / (one - r["q2b"])
 
-    # ---- :1305-1314, the canopy conductance inverse --------------------------
-    laisun = cp.where(zero > r["laisun"], zero, r["laisun"])
-    laisha = cp.where(zero > r["laisha"], zero, r["laisha"])
-    rb = cp.where(zero > r["rb"], zero, r["rb"])
-    closed = ((r["rssun"] <= zero) | (r["rssha"] <= zero)
-              | (laisun == zero) | (laisha == zero))
-    inverse = ((one / (r["rssun"] + rb)) * laisun
-               + (one / (r["rssha"] + rb)) * laisha)
-    fields["rs"][at] = cp.where(closed, zero, one / inverse)
-
-    # ---- :1381-1394, the two column-energy integrals -------------------------
-    stc = r["stc"]
-    zsnso = r["zsnso"]
-    hcpct = r["hcpct"]
-    isnow = r["isnow"].astype(cp.int32)
-    count = int(j.size)
-    soil_energy = cp.zeros(count, dtype=cp.float32)
-    snow_energy = cp.zeros(count, dtype=cp.float32)
-    for k in range(-NSNOW + 1, nsoil + 1):
-        slot = k + NSNOW - 1
-        live = k >= isnow + 1
-        top = k == isnow + 1
-        above = zsnso[:, slot - 1] if slot > 0 else zero
-        thickness = cp.where(top, -zsnso[:, slot], above - zsnso[:, slot])
-        term = ((thickness * hcpct[:, slot])
-                * (stc[:, slot] - np.float32(273.16))) * np.float32(0.001)
-        contribution = cp.where(live, term, zero)
-        if k >= 1:
-            soil_energy = soil_energy + contribution
-        else:
-            snow_energy = snow_energy + contribution
-    fields["soilenergy"][at] = soil_energy
-    fields["snowenergy"][at] = snow_energy
+    _write_back_canopy_and_energy(
+        fields, at, r, r["stc"], r["zsnso"], r["isnow"].astype(cp.int32),
+        r["hcpct"], nsoil=nsoil, arrays=cp)
 
 
 #: The ``SflxResult`` scalars the write-back reads, in one tuple so they can
@@ -2290,7 +3407,7 @@ _WRITE_BACK_DIRECT = (
     ("snowc", "fsno"), ("emiss", "emissi"), ("qsfc", "qsfc"),
     ("tvxy", "tv"), ("tgxy", "tg"), ("canliqxy", "canliq"),
     ("canicexy", "canice"), ("eahxy", "eah"), ("tahxy", "tah"),
-    ("cmxy", "cm"), ("chxy", "ch"), ("fwetxy", "fwet"),
+                          ("cmxy", "cm"), ("chxy", "ch"), ("fwetxy", "fwet"),
     ("sneqvoxy", "sneqvo"), ("alboldxy", "albold"), ("qsnowxy", "qsnow"),
     ("qrainxy", "qrain"), ("wslakexy", "wslake"),
     # WAXY is deliberately absent: opt_run=3 kills GROUNDWATER, so nothing in
@@ -2357,7 +3474,9 @@ def _write_back_batch(host, host_3d, staged, *, nsoil, dt) -> None:
     host["canwat"][at] = r["canliq"] + r["canice"]                    # :1241
     host["acsnow"][at] = host["acsnow"][at] + host["rainbl"][at] * r["fpice"]
     ponding = (r["ponding"] + r["ponding1"]) + r["ponding2"]
-    host["acsnom"][at] = host["acsnom"][at] + (r["qmelt"] * dt + ponding)
+    host["acsnom"][at] = acsnom_accumulate(
+        host["acsnom"][at], r["qmelt"], dt, r["ponding"], r["ponding1"],
+        r["ponding2"])
     host["pondingxy"][at] = ponding
 
     # :1285-1286, specific humidity back to mixing ratio.
@@ -2386,42 +3505,53 @@ def _write_back_batch(host, host_3d, staged, *, nsoil, dt) -> None:
                                     dtype=np.float32, count=count)
     host["isnowxy"][at] = isnow
 
-    # ---- :1305-1314, the canopy conductance inverse -----------------------
+    _write_back_canopy_and_energy(
+        host, at, r, stc, zsnso, isnow,
+        np.array([x.hcpct for x in results], dtype=np.float32),
+        nsoil=nsoil, arrays=np)
+
+
+def _write_back_canopy_and_energy(fields, at, r, stc, zsnso, isnow, hcpct,
+                                  *, nsoil, arrays) -> None:
+    """Shared host/device arithmetic from ``module_sf_noahmpdrv.F:1305-1394``.
+
+    Keep gfortran's signed-zero MAX spelling and layer-order FP32 sums.
+    The host skips wholly dead layers; the device masks their exact +0.0
+    contribution without synchronizing to the host.
+    """
     zero = np.float32(0.0)
-    laisun = np.where(zero > r["laisun"], zero, r["laisun"])
-    laisha = np.where(zero > r["laisha"], zero, r["laisha"])
-    rb = np.where(zero > r["rb"], zero, r["rb"])
+    one = np.float32(1.0)
+    laisun = arrays.where(zero > r["laisun"], zero, r["laisun"])
+    laisha = arrays.where(zero > r["laisha"], zero, r["laisha"])
+    rb = arrays.where(zero > r["rb"], zero, r["rb"])
     closed = ((r["rssun"] <= zero) | (r["rssha"] <= zero)
               | (laisun == zero) | (laisha == zero))
     with np.errstate(divide="ignore", invalid="ignore"):
-        inverse = ((np.float32(1.0) / (r["rssun"] + rb)) * laisun
-                   + (np.float32(1.0) / (r["rssha"] + rb)) * laisha)
-        host["rs"][at] = np.where(closed, zero, np.float32(1.0) / inverse)
+        inverse = ((one / (r["rssun"] + rb)) * laisun
+                   + (one / (r["rssha"] + rb)) * laisha)
+        fields["rs"][at] = arrays.where(closed, zero, one / inverse)
 
-    # ---- :1381-1394, the two column-energy integrals ----------------------
-    hcpct = np.array([x.hcpct for x in results], dtype=np.float32)
-    soil_energy = np.zeros(count, dtype=np.float32)
-    snow_energy = np.zeros(count, dtype=np.float32)
+    soil_energy = arrays.zeros(isnow.size, dtype=np.float32)
+    snow_energy = arrays.zeros(isnow.size, dtype=np.float32)
     for k in range(-NSNOW + 1, nsoil + 1):
         slot = k + NSNOW - 1
         live = k >= isnow + 1
-        if not live.any():
+        if arrays is np and not live.any():
             continue
         top = k == isnow + 1
         above = zsnso[:, slot - 1] if slot > 0 else zero
-        thickness = np.where(top, -zsnso[:, slot], above - zsnso[:, slot])
+        thickness = arrays.where(top, -zsnso[:, slot], above - zsnso[:, slot])
         term = ((thickness * hcpct[:, slot])
                 * (stc[:, slot] - np.float32(273.16))) * np.float32(0.001)
-        # A column that has not reached ISNOW+1 adds an exact +0.0, which is
-        # the identity for every value this accumulator can hold: it starts
-        # at +0.0 and the only way to reach -0.0 by addition is from -0.0.
-        contribution = np.where(live, term, zero)
+        # Exact +0.0 is the identity for these accumulators: they start at
+        # +0.0 and cannot reach -0.0 by addition from any other value.
+        contribution = arrays.where(live, term, zero)
         if k >= 1:
             soil_energy = soil_energy + contribution
         else:
             snow_energy = snow_energy + contribution
-    host["soilenergy"][at] = soil_energy
-    host["snowenergy"][at] = snow_energy
+    fields["soilenergy"][at] = soil_energy
+    fields["snowenergy"][at] = snow_energy
 
 
 __all__ = [

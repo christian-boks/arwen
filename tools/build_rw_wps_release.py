@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import platform
@@ -19,13 +21,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.build_native_wrf_distribution import build_distribution  # noqa: E402
+from tools.build_native_wrf_distribution import (  # noqa: E402
+    _tracked_source_paths,
+    build_distribution,
+)
 from gpuwm.native_wrf_distribution import (  # noqa: E402
     BRIDGE_WORKSPACES,
     BUNDLED_BRIDGES,
@@ -58,17 +64,67 @@ _TOP_LEVEL_EXCLUDES = {
     # here, so staging it fails this builder's own unresolved-import
     # scan.  A preprocessing wheel has no domain to size.
     "domain_interactive.py",
+    # `gpuwm domain --recipe --region` (2.9.0, box/country-recipe): its only
+    # importer is domain_wizard.py, excluded above, and it imports the wizard
+    # back, so staging it failed this builder's unresolved-import scan and
+    # every standalone-package test with it.  A preprocessing wheel lays out
+    # no domain.
+    "region_recipe.py",
+    # The versioned Python domain API (fix/ds-api, 2.9.11): it builds a
+    # DomainState and steps the dycore (gpuwm.core.dycore), the forecast
+    # executor this wheel never carries; nothing staged imports it, and
+    # staging it failed this builder's unresolved-import scan.
+    "domain.py",
+    # `gpuwm go --smoke-radiation` (labs/smoke-optics, 2.9.11): a go-door
+    # restatement that imports gpuwm.go_cli; its one importer is go_cli.
+    "smoke_radiation.py",
+    # The warm-standby and race doors (2.9.4, `gpuwm standby` / `gpuwm
+    # race`): a standby process holds a prepared forecast warm and starts
+    # it the moment a source cycle posts; race drives standby (or `gpuwm
+    # go`) against the operational product.  Their importers are gpuwm.cli
+    # (excluded above), race_cli -> race -> standby_cli -> standby /
+    # standby_runtime -> boundary_prestage, and the forecast runner
+    # prepared_single_domain_forecast (not staged).  standby_cli reaches
+    # gpuwm.region_recipe (excluded above), so staging it refused this
+    # builder's unresolved-import scan and every standalone-package test
+    # with it.  A preprocessing wheel holds no forecast warm and races
+    # nothing.
+    "race.py", "race_cli.py", "standby.py", "standby_cli.py",
+    "standby_runtime.py", "boundary_prestage.py",
+    # `gpuwm go --storm-nests` / [storm_nests] (2.9.4): authoring of dormant
+    # storm-following nest slots, priced by the planner through the domain
+    # wizard and gpuwm.core.preflight, both absent here; its only importer is
+    # go_cli.py (excluded below).  The forecast's nest-lives summary lives in
+    # gpuwm/nest_lives.py, which stages.  A preprocessing wheel authors no
+    # nests.
+    "storm_nests.py",
     # `gpuwm go` drives tools/prepared_single_domain_forecast.py through
     # the GPU forecast.  Its imports happen to resolve against what RW-WPS
     # stages, so the scan would not have caught it -- but the runner it
     # exists to call is not in this wheel, so shipping it would offer a
     # command that cannot run.
     "go_cli.py",
+    # Native-input and spherical-grid front doors execute the excluded
+    # forecast kernels; their input readers remain in the preparation wheel.
+    "native_go.py", "global_forecast.py",
+    # Launch-time smoke capacity decisions rebuild forecast companion setups.
+    # Preparation shares only the CPU receipt helpers in smoke_receipts.py.
+    "smoke_execution.py",
+    # Hub-height wind products (cap-hubwind, 2.9.4): a render door that
+    # reaches gpuwm.render (excluded below); its importers are render.py,
+    # go_cli.py and cli.py, all excluded.  A preprocessing wheel renders
+    # no forecast products.
+    "hubwind.py",
+    # The in-run tropical-cyclone tracker (cap-storm-tracks, 2.9.4): it binds
+    # to a forecast's output through gpuwm.go_cli and the ensemble runtime
+    # context (gpuwm.runtime); its only importer is go_cli.py, excluded
+    # above.  A preprocessing wheel tracks no running storm.
+    "tc_accumulator.py",
     # Input-cycle checks belong to go_cli/runplan, both excluded here.
     # Their checkpoint verification imports the forecast-only io.restart;
     # no standalone preparation door imports this module.
     "input_cycle.py",
-    # Nested health recovery (lane/prod-stability) restores a forecast
+    # Nested health recovery (development branch) restores a forecast
     # from a checkpoint and re-arms the supervisor.  Its only importer,
     # prepared_domain_tree_forecast.py, is the forecast runner this wheel
     # does not carry; a preprocessing wheel runs no forecast to recover.
@@ -93,6 +149,12 @@ _TOP_LEVEL_EXCLUDES = {
     # stages, so the unresolved-import scan refused the whole staging.  A
     # preprocessing wheel runs no forecast whose frames it could draw.
     "live_products.py",
+    # The any-point column store (rw-store v2) a forecast writes as its frames
+    # land.  Its importers are runplan.py, offline_child_run.py and
+    # gpuwm/ensemble/batch_product_output.py, none staged here, and it reads
+    # resident frames through gpuwm.io.wrfout, which this wheel excludes, so
+    # staging it refused the whole build.  Preparation writes no frames.
+    "live_columns.py",
     # Forecast-history comparison calls the excluded render front door.
     # Staging it leaves an unresolved gpuwm.render import in a package
     # whose preparation commands do not create forecast history.
@@ -202,8 +264,31 @@ _TOP_LEVEL_EXCLUDES = {
     # Own-geography preparation belongs to the offline forecast child;
     # its parent-history readers are excluded with that route.
     "offline_child_geography.py",
+    # The child's restart (gpuwm downscale --restart, 3.0.16) reads gpuwm.offline_child at import; its importers are
+    # offline_child_run.py and downscale.py, both excluded.  Staged, it refused the whole standalone wheel.
+    "offline_child_resume.py",
     "offline_child_run.py",
     "offline_child_smoke.py",
+    # The offline child's edge planning and its perimeter strips (3.0.15):
+    # offline_edge.py reads gpuwm.offline_child at import, and parent_strip.py
+    # is written by a forecasting parent and read by the downscale door; both
+    # belong to the forecast routes excluded above.  tile_budget_scope.py
+    # carries a declared card from the run and go doors (gpuwm.cli, excluded)
+    # and reads gpuwm.domain_wizard.  A preprocessing wheel runs none of them.
+    "offline_edge.py",
+    # Parent-frame transport by storm motion (3.0.16, opt-in) reads gpuwm.offline_child at import; its importers are
+    # offline_child.py and offline_edge.py, both excluded.
+    "offline_transport.py",
+    "parent_strip.py",
+    "tile_budget_scope.py",
+    # Moving nest-downs (`gpuwm downscale --follow`, `--warm-from`): the
+    # moving child orchestrator, its warm start from a parent restart and the
+    # follow-target detector.  Their only importers are downscale.py and
+    # offline_child_run.py (excluded above), and they reach gpuwm.offline_child,
+    # gpuwm.io.restart and gpuwm.io.netcdf_serialization, none staged here.
+    "moving_downscale.py",
+    "offline_child_warm.py",
+    "setup_targets.py",
     # `gpuwm resume` locates a forecast checkpoint and hands it to the
     # supervisor's `run --restart` dispatch.  It reached this staging
     # only because it is a top-level module: nothing RW-WPS ships
@@ -241,6 +326,55 @@ _TOP_LEVEL_EXCLUDES = {
     # Forecast input runners and terminal job/catalog entry points have no
     # standalone preprocessing command. Their readers remain staged below.
     "metem_forecast.py", "wrfinput_forecast.py",
+    # This GO adapter launches the excluded CUDA forecast executor.
+    "wrfinput_go.py", "go_wrfinput.py", "wrf_go.py",
+    # The resident member-leg server (2.9.2, gpuwm/leg_server.py) runs
+    # WRF-input forecast legs in warm engine processes: it imports the
+    # excluded gpuwm.wrfinput_forecast on both of its paths, nothing
+    # RW-WPS ships imports it, and a preprocessing wheel runs no leg.
+    # Staged, its import of the excluded executor refused this builder's
+    # own unresolved-import scan and with it the whole wheel staging.
+    "leg_server.py",
+    # The warm per-card leg executor (sweep 5, gpuwm/leg_executor.py) is
+    # the same kind of process: started as its own worker, it runs each
+    # leg through the excluded gpuwm.wrfinput_forecast's main.  No module
+    # imports it.  Staged, its wrfinput_forecast import refused this
+    # builder's unresolved-import scan and every standalone-package test.
+    # Its companion gpuwm/checkpoint_schedule.py (`--checkpoint-at`
+    # instants and a worker's restart request) is imported only by the
+    # forecast runners wrfinput_forecast and prepared_domain_tree_forecast,
+    # both excluded.  A preprocessing wheel runs no leg and writes no
+    # checkpoint.
+    "leg_executor.py", "checkpoint_schedule.py",
+    # The physics-tuning campaign (sweep 5, gpuwm/tuning*.py): it prepares
+    # member forecasts through gpuwm.go_cli and gpuwm.stage_cli, runs each
+    # member through gpuwm.prepared_domain_tree_forecast in a
+    # `python -m gpuwm.tuning_member` child, then collects, scores and
+    # reports.  Only the tuning modules import one another; staged,
+    # tuning_member's runner import refused this builder's
+    # unresolved-import scan and every standalone-package test.  A
+    # preprocessing wheel runs no tuning members.
+    "tuning.py", "tuning_collect.py", "tuning_member.py",
+    "tuning_observations.py", "tuning_prepare.py", "tuning_report.py",
+    "tuning_retention.py", "tuning_update.py",
+    # The kernel pre-warm (2.9.2, gpuwm/kernel_prewarm.py) compiles a run's
+    # CUDA kernel set beside the fetch; its importers are the forecast
+    # runners (wrfinput_forecast, prepared_*_forecast) and warm_kernels,
+    # and it reaches gpuwm.core.preflight, which is not staged and reads
+    # gpuwm.io.restart (refused below).  A preprocessing wheel compiles no
+    # kernels.
+    "kernel_prewarm.py",
+    # The capability lanes' forecast/product doors (2.9.4): hub-height wind
+    # maps are a render product (development branch; importers gpuwm.render,
+    # gpuwm.go_cli, gpuwm.cli) and the tropical-cyclone accumulator is a
+    # `gpuwm go` request loader (development branch; importer gpuwm.go_cli).
+    # Both reach excluded doors; a preprocessing wheel renders and runs
+    # nothing.
+    "hubwind.py", "tc_accumulator.py",
+    # mp_tend_radar's live attach (2.9.1): the dycore and the device kernel
+    # on running domains; preparation reads the tendency in
+    # gpuwm/ingest/wrfinput_radar.py, which stays staged.
+    "wrfinput_radar_forcing.py",
     "launchpad_api.py", "tui_worker.py",
     # These forecast UI doors size research runs, dispatch remote workers,
     # select runtime products or validate starter run plans. They reach the
@@ -264,6 +398,11 @@ _TOP_LEVEL_EXCLUDES = {
     # staging outright.  A preprocessing wheel prepares inputs for a forecast
     # it does not run; it has no forecast setups to save or start from.
     "companion_setups.py",
+    # The go-launch step of TC initialization (3.0.0, split out of
+    # gpuwm/storm_merge.py): it re-times a saved setup through
+    # companion_setups above, and only gpuwm.go_cli (excluded) calls it.
+    # storm_merge itself stays: preparation runs the merge.
+    "storm_merge_launch.py",
     "configuration_recovery.py", "remote_artifacts.py",
     "remote_input_transfer.py", "remote_plan.py", "remote_processed.py",
     # Companion forecast configuration and remote rendering/preparation
@@ -282,8 +421,18 @@ _TOP_LEVEL_EXCLUDES = {
     # points. Their shared source facts remain in source_drivability; the
     # standalone source_cli never invokes an analysis or a tracking setup.
     "background_contract.py", "regional_preparation.py",
+    # Ensemble orchestration binds member fetches before calling the native
+    # preparer. The standalone preparation wheel receives already fetched
+    # inputs and does not ship its run-plan or domain-wizard callers.
+    "era5_preparation.py",
     "local_da.py", "local_da_fetch.py", "local_da_observations.py",
     "local_da_runtime.py", "cyclone_seed.py", "cyclone_sources.py",
+    # This CLI-only trajectory selector launches cyclone forecasts through
+    # the excluded wizard/setup doors; standalone preprocessing never calls it.
+    "tc_strata.py",
+    # The Earth-2 job door runs tracking, forecasts and rendering. Fetch
+    # and the model inventory remain in earth2_run for input acquisition.
+    "earth2_door.py", "earth2_job.py", "earth2_diagnostics.py",
     # The rapid-cycling controller and the nowcast scorer belong to the same
     # analysis-cycle surface as the doors above, and both are reached only
     # from them (`gpuwm/local_da.py` and `gpuwm/local_da_runtime.py`, already
@@ -308,12 +457,19 @@ _CORE_MODULES = {
     # state and the WRF physics inventory (all staged) read it at module
     # scope; without it the wheel refused staging on ten unresolved imports.
     "fast_sbm_contract.py",
+    # aer_opt = 2's option and value validation: gpuwm.config and the
+    # namelist importer call validate_options when a namelist selects the
+    # user aerosol.  Module scope is stdlib and numpy; its device optics
+    # import the kernels only inside optics_device (recorded below).
+    "aer_opt2.py",
     # The namelist importer collapses equal adaptive-clock bounds using
     # wrf_num_sound_steps. Its module imports adaptive_timestep at module
     # scope; both use stdlib and numpy without initializing a forecast.
     # The physics cadence refresh is function-local and recorded below.
     "adaptive_clock.py", "adaptive_timestep.py",
     "constants.py",
+    # State allocation and device pricing share this runtime-free metadata.
+    "physics_inventory.py",
     "diagnostics.py",
     # The C-library transcriptions the CPU paths hash through (A126):
     # diagnostics.py imports noahmp_libm.powf_array, and
@@ -367,14 +523,14 @@ _CORE_MODULES = {
     # import by the process interface's contract; the card path of step()
     # is function-local and never reached by a preparation.
     "chem_vertmx.py",
-    # The smoke set's processes (lane/aq-smoke), for the same reason: a
+    # The smoke set's processes (development branch), for the same reason: a
     # preparation of the smoke set reads their ALLOCATES.  chem_plumerise
     # imports its parameter and cadence module at module scope.
     "chem_fire.py",
     "chem_plumerise.py",
     "chem_plumerise_cache.py",
     "chem_wetdep.py",
-    # The GOCART process modules (lane/aq-gocart), for the same reason:
+    # The GOCART process modules (development branch), for the same reason:
     # a prepared GOCART state names them and attach_chem_state reads their
     # ALLOCATES.  CuPy-free at import; each launcher and step() imports the
     # card path inside the function, and chem_column holds their shared
@@ -422,6 +578,8 @@ _CORE_MODULES = {
     # function-local, and preflight re-exports every name.  No CuPy, no
     # forecast executor.
     "device_inventory.py",
+    # Configuration-only prognostic names used by state and device inventory.
+    "physics_inventory.py",
     # The resident admission the prepared-cache restore, the wrfinput
     # restore and init_at_rest (all staged) take before their DomainState
     # constructor: the exact state inventory and the boundary tables
@@ -533,6 +691,9 @@ _CORE_MODULES = {
     # them when publishing a domain clock, including prepared host state.
     "sfire_clock.py",
     "thompson_contract.py",
+    # Pure scalar table metadata, with no device or forecast imports.
+    "temf_constants.py",
+    "physics_inventory.py",  # Pure allocation and workspace metadata.
     # The mp=28 real-data cold start closes cloud droplet, rain and ice
     # number over the analyzed mass through the scheme's own entry block
     # (gpuwm/ingest/real.py, staged above), and that block is the host
@@ -564,6 +725,7 @@ _CORE_MODULES = {
     # scope; it is staged as that module's dependency, not on its own
     # account -- nothing else in this wheel names it.
     "wsm6_constants.py",
+    "wsm_family_constants.py",
 }
 #: `nest_spawn_init.py` and `relocation_init.py` are forecast-time child
 #: initializers, not preprocessing: one builds a nest that is born mid-run,
@@ -572,10 +734,14 @@ _CORE_MODULES = {
 #: and `gpuwm.ensemble.state_sha`, none of which this wheel stages.  Their
 #: only importers are `gpuwm/core/spawn_runner.py` (not in _CORE_MODULES)
 #: and `gpuwm/runtime.py` (already excluded above), so leaving them behind
-#: strands nothing.
+#: strands nothing.  `ranked_spawn.py` is the same kind of module for a
+#: forecast split across cards: it builds a mid-run nest on the selected
+#: slabs of a ranked parent, imports `gpuwm.core.streaming` and the tilestream
+#: gather at module scope, and its only importer is
+#: `gpuwm/prepared_domain_tree_forecast.py`, excluded above.
 _INGEST_EXCLUDES = {"preflight.py", "nest_spawn_init.py",
                     "relocation_init.py", "relocation_continuation.py",
-                    "case_store.py"}
+                    "case_store.py", "ranked_spawn.py"}
 #: `gpuwm/obs/sources.py` is the seam between the ingest lane and the scoring
 #: lane: it builds the scorer's dataclasses and reaches
 #: `gpuwm.verify.obs.contracts` to do it.  RW-WPS ships no verification
@@ -709,7 +875,9 @@ _ENSEMBLE_MODULES = {
 _IO_MODULES = {"__init__.py", "classic_product.py", "classic_tape.py",
                "history_selection.py", "nc_writer_bridge.py",
                "netcdf_serialization.py",
-               "wrf_output_schema.py", "sfire_schema.py"}
+               "wrf_output_schema.py", "sfire_schema.py",
+               # Import-free WRF registry data used by input and output schemas.
+               "wrf_input_history_schema.py"}
 _ROOT_DATA = {
     # gpuwm.fetch_pool sizes its transfer pool from this table at import (2.8.9).
     "fetch-width-rows.json",
@@ -762,6 +930,45 @@ _WRFRST_LIVE_OVERLAY = ("apply_warm_start_physics and apply_warm_start_clock "
                         "state; preparation only reads and checks the file")
 
 _OPTIONAL_STAGED_IMPORTS = {
+    ("gpuwm/ocean/seaice/__init__.py", "gpuwm.core.physics"):
+        "capture_precipitation reads the live microphysics snow ratio inside a "
+        "forecast step; preparation stages the module only for its OUTPUT "
+        "history table, which gpuwm.io.wrf_output_schema reads at import",
+    ("gpuwm/eclipse_windows.py", "gpuwm.core.physics"):
+        "EclipseRadiation.apply couples the dimmed shortwave heating into a live "
+        "forecast step; preparation reads only the pinned Besselian windows "
+        "(eclipses_during) to record the ra_sw_eclipse namelist decision",
+    ("gpuwm/earth2_fetch_cache.py", "gpuwm.domain_wizard"):
+        "check_domain_coverage sizes a forecast domain in earth2_job; "
+        "standalone preparation only receives completed input artifacts",
+    ("gpuwm/cyclone_tracks.py", "gpuwm.cyclone_sources"):
+        "select_track is a forecast setup operation; preparation only reads "
+        "validate_lineage and never selects a tracked forecast",
+    ("gpuwm/cyclone_tracks.py", "gpuwm.domain_wizard"):
+        "layout and placement_report author forecast domains; preparation "
+        "only validates the recorded track lineage",
+    ("gpuwm/cyclone_tracks.py", "gpuwm.cyclone_setup"):
+        "layout and placement_report author forecast domains; preparation "
+        "only validates the recorded track lineage",
+    ("gpuwm/earth2_run.py", "gpuwm.domain_wizard"):
+        "prepare_launch authors a forecast configuration for the gpuwm go "
+        "door, which is excluded from the standalone preparation wheel; "
+        "fetch and verification never call this forecast-only function",
+    ("gpuwm/certify/pins.py", "gpuwm.supervisor"):
+        "the installed-code fingerprint is resolved only when a forecast "
+        "capsule asks resolve_pins; the preparation wheel imports the "
+        "certification package for CPU compiler identity, without resolving "
+        "a forecast's installed-code pins or importing its supervisor",
+    ("gpuwm/certify/capsule.py", "gpuwm.supervisor"):
+        "forecast capsule code_identity reads the enclosing checkout through "
+        "the supervisor. The CPU kernel pack needs certify.compile_platform's "
+        "compiler fingerprint, whose package initializer imports capsule, but "
+        "standalone preparation emits no forecast certification capsule and "
+        "never calls code_identity; importing the compiler helpers does not "
+        "import the supervisor",
+    ("gpuwm/core/aer_opt2.py", "gpuwm.core.kernels"):
+        "forecast-only aer_opt = 2 device optics (optics_device); standalone "
+        "configuration only validates the user-aerosol options and values",
     ("gpuwm/ingest/wrfrst.py", "gpuwm.io.restart"):
         "the checkpoint manifest carriers the overlay fills, inside apply_warm_start_physics; "
         + _WRFRST_LIVE_OVERLAY,
@@ -780,10 +987,6 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/ingest/wrfrst.py", "gpuwm.core.refl"):
         "the restart-instant REFL_10CM frame, inside apply_warm_start_clock; "
         + _WRFRST_LIVE_OVERLAY,
-    ("gpuwm/ingest/prepared_cache.py", "tools.bench.checkpoint_stamps"):
-        "benchmark harness only, behind GPUWM_BENCH_CHECKPOINT_TOKEN, which "
-        "fixes the prepared-cache creation stamp for repeat-identity arms; an "
-        "ordinary preparation stamps the current time",
     ("gpuwm/ingest/lateral_bc.py", "gpuwm.core.dycore"):
         "WRF_MUTS_SLOT inside _wrf_final_muts_arg, called only by the CUDA "
         "_launch_finalize_field forecast boundary finalizer in strict mode; "
@@ -899,6 +1102,11 @@ _OPTIONAL_STAGED_IMPORTS = {
         "gpuwm.prepared_single_domain_forecast directly above: the "
         "preparation handoff asks missing_forecast_runners() before it "
         "resolves a bundle, so a finished preparation here imports neither",
+    ("gpuwm/stage_cli.py", "gpuwm.go_cli"):
+        "go's end-of-run render stage, imported inside _finish_sim_pictures, "
+        "which sim_main calls only after one of the two forecast runners "
+        "above returned 0.  Neither runner is in this package, so a "
+        "preparation-only install never reaches it",
     ("gpuwm/core/streaming.py", "gpuwm.core.pace"):
         "the step-cost sentence of an auto [tiles] refusal "
         "(_refused_tiling_clause), reached only from decide() after "
@@ -919,7 +1127,7 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/ingest/stream_resume.py", "gpuwm.io.restart"):
         "the checkpoint clock of `seal-prefix --checkpoint` "
         "(read_restart_header), imported inside main only when a forecast "
-        "checkpoint names the prefix to seal (lane/spot-resume).  This "
+        "checkpoint names the prefix to seal.  This "
         "package writes and resumes no checkpoint; a standalone "
         "preparation seals by --checkpoint-seconds, and its staged "
         "callers (fetch_as_posted, hrrr_hierarchy_direct) import only the "
@@ -963,6 +1171,12 @@ _OPTIONAL_STAGED_IMPORTS = {
         "decode_window, available_host_bytes, threads_available and "
         "gfs_decoded_lead_bytes, which price the window from the fetched "
         "files themselves and reach no preflight import",
+    ("gpuwm/doctor.py", "gpuwm.core.tempo_rust"):
+        "the TEMPO initialization library's doctor line (2.9.0), imported "
+        "function-locally inside _tempo_library_check, which returns no "
+        "line at all when the seam is absent.  TEMPO is forecast physics: "
+        "this wheel stages none of it and bundles no TEMPO library, so the "
+        "line belongs only to an install that can run the scheme",
     ("gpuwm/ingest/boundary_stream.py", "gpuwm.core.urban_state"):
         "the BEM workspace count reader in prepared_head_urban_columns; "
         "forecast_installed() is checked before this import, so a "
@@ -982,6 +1196,11 @@ _OPTIONAL_STAGED_IMPORTS = {
         "inside price_child, reached only by the downscale door's plan "
         "review and the offline child runner, both forecast routes; the "
         "preparation wheel prices no child",
+    ("gpuwm/downscale_pricing.py", "gpuwm.domain_wizard"):
+        "declared_card bounds the child's card by the capacity a downscale "
+        "run declares (--vram-gib, --card), read from the wizard's card "
+        "table; reached only by the downscale door and the offline child "
+        "runner, both forecast routes; the preparation wheel prices no child",
     ("gpuwm/core/streaming.py", "gpuwm.core.cam_ozone"):
         "live tile physics initialization; pure ozone config dependencies "
         "are staged separately in ozone_contract",
@@ -997,9 +1216,19 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/ingest/hrrr_physics.py", "gpuwm.core.radiation_composition"):
         "GPU physics initialization after the standalone --prepare-only return, "
         "on the same boundary as this module's existing core.physics import",
+    ("gpuwm/ingest/wrfinput.py", "gpuwm.core.ruc_runtime"):
+        "initialize_wrfinput_physics performs RUC cold initialization only "
+        "after importing CuPy and creating the executing physics driver; "
+        "host input reading and preparation do not call this function",
     ("gpuwm/ingest/wrfinput.py", "gpuwm.core.physics"):
         "initialize_wrfinput_physics imports CuPy first and initializes an "
         "executing forecast; file reading and host state restoration do not call it",
+    ("gpuwm/ingest/wrfinput.py", "gpuwm.core.ruc_runtime"):
+        "RUC's cold start (ruc_cold_start, 2.9.0 aa76ba05b) inside "
+        "initialize_wrfinput_physics, on the same boundary as the "
+        "gpuwm.core.physics import above: it runs on the forecast's "
+        "constructed physics driver after the native file's fields are "
+        "restored onto it; file reading and host state restoration do not call it",
     ("gpuwm/experiment.py", "gpuwm.spectral_ops.config"):
         "the [spectral_numerics] TABLE PARSER, imported function-locally "
         "and only when a config actually carries the table.  The "
@@ -1172,6 +1401,24 @@ _OPTIONAL_STAGED_IMPORTS = {
         "missing it",
     ("gpuwm/ingest/hrrr_physics.py", "gpuwm.core.physics"):
         "forecast-only physics setup after the public --prepare-only return",
+    # 399b3c5abe seeds the f00 cloud fraction with the radiation's own
+    # cal_cldfra / legacy cloud-fraction flags, in the same function as the
+    # gpuwm.core.physics._prepare_atmosphere import directly above, so it is
+    # the same forecast-only branch.  Followed, the closure staged
+    # gpuwm.core.rrtmgp, whose RadiationResult import reaches the forbidden
+    # gpuwm.core.physics and refused the whole staging.
+    ("gpuwm/ingest/hrrr_physics.py", "gpuwm.core.rrtmgp"):
+        "forecast-only f00 cloud-fraction seeding beside the "
+        "gpuwm.core.physics import of the same function",
+    ("gpuwm/ingest/hrrr_physics.py", "gpuwm.core.rrtmg_legacy"):
+        "forecast-only f00 cloud-fraction seeding beside the "
+        "gpuwm.core.physics import of the same function",
+    # 8c8de91ad6 (restored in 2.9.4): the mapped route asks the standby
+    # door for a prestaged boundary handle; the standalone package has no
+    # standby door, and mapped_direct takes the ImportError as "none".
+    ("gpuwm/mapped_direct.py", "gpuwm.boundary_prestage"):
+        "standby's prestaged boundary handle; absent in the preparation "
+        "package, where mapped_direct reads it as no prestage",
     ("gpuwm/source_availability.py", "gpuwm.domain_wizard"):
         "availability() prices the download a run of a given length makes with "
         "the wizard's fetch_window; it answers the web page's calendar and the "
@@ -1219,7 +1466,7 @@ def _names_verify(module: str) -> bool:
     return module == "gpuwm.verify" or module.startswith("gpuwm.verify.")
 
 
-def _staged_verification_imports(destination: Path) -> list[dict[str, object]]:
+def _staged_verification_imports(destination: Path, *, scan=None) -> list[dict[str, object]]:
     """Return developer-only ``gpuwm.verify`` imports in staged runtime code.
 
     RW-WPS intentionally excludes the verification package.  Scanning every
@@ -1227,10 +1474,13 @@ def _staged_verification_imports(destination: Path) -> list[dict[str, object]]:
     relying on a hand-maintained list of public entry points.  Direct imports
     and literal dynamic imports are both rejected.
     """
+    if scan is None:
+        with _StagedImportScan() as scan:
+            return _staged_verification_imports(destination, scan=scan)
+    scan.refresh(destination)
     violations: list[dict[str, object]] = []
     for source in sorted(destination.rglob("*.py")):
-        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-        for node in ast.walk(tree):
+        for node in scan.facts[source][1]:
             candidates: list[tuple[str, str]] = []
             if isinstance(node, ast.Import):
                 candidates.extend((alias.name, "import") for alias in node.names)
@@ -1275,8 +1525,301 @@ def _is_source_module(source_root: Path, module: str) -> bool:
             or (path / "__init__.py").is_file())
 
 
+def _complete_staged_import_closure(destination: Path, derived_modules=None, *, scan=None) -> list[str]:
+    """Stage required package imports to a fixed point without importing code.
+
+    The existing manifest defines the preprocessing doors and their optional
+    forecast boundaries. New required modules follow their imports, including
+    imports inside functions and package aliases. An excluded executor, missing
+    source or verification dependency still refuses the build.
+    """
+    if scan is None:
+        with _StagedImportScan() as scan:
+            return _complete_staged_import_closure(destination, derived_modules, scan=scan)
+    derived_modules = set() if derived_modules is None else derived_modules
+    added: list[str] = []
+    requested_imports = _staged_internal_imports(destination, source_root=REPO, scan=scan)
+    while missing := _staged_internal_imports(
+            destination, source_root=REPO, derived_modules=derived_modules, scan=scan):
+        pending: dict[str, Path] = {}
+        for record in missing:
+            module = str(record["module"])
+            parts = module.split(".")
+            for count in range(1, len(parts) + 1):
+                path = REPO.joinpath(*parts[:count])
+                source = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+                # A namespace parent has no initializer to copy. Its concrete
+                # leaf still passes the same source and exclusion checks.
+                if count < len(parts) and path.is_dir() and not source.is_file():
+                    continue
+                relative = source.relative_to(REPO).as_posix()
+                if relative in _FORBIDDEN_STAGED_FILES or _names_verify(module):
+                    raise RuntimeError(
+                        "RW-WPS wheel staging has unresolved internal imports: "
+                        f"excluded executor or verification module: {record}; "
+                        f"required by {requested_imports}")
+                if not source.is_file():
+                    raise RuntimeError(
+                        "RW-WPS wheel staging has unresolved internal imports: "
+                        f"no package source: {record}; required by {requested_imports}")
+                if not (destination / relative).is_file():
+                    pending[relative] = source
+        if not pending:
+            raise RuntimeError(f"RW-WPS import closure made no progress: {missing}")
+        for relative, source in sorted(pending.items()):
+            _copy_source(source, destination / relative)
+            added.append(relative)
+            if source.name != "__init__.py":
+                derived_modules.add(".".join(Path(relative).with_suffix("").parts))
+    return added
+
+
+def _analyze_staged_source(item):
+    """Parse one content version and retain compact import facts, in a worker."""
+    source, text, owner, is_package, keep_tree = item
+    tree = ast.parse(text, filename=str(source))
+    nodes = []
+    type_checking_nodes = set()
+    incoming = {}
+    bindings = []
+    package = owner if is_package else owner.rpartition(".")[0]
+
+    def retain(module, names=None):
+        bindings.append((node, module, names))
+        if module not in incoming:
+            incoming[module] = names
+        elif incoming[module] is not None:
+            if names is None:
+                incoming[module] = None
+            else:
+                incoming[module].update(names)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            nodes.append(node)
+        if isinstance(node, ast.If):
+            marker = node.test
+            if ((isinstance(marker, ast.Name) and marker.id == "TYPE_CHECKING")
+                    or (isinstance(marker, ast.Attribute) and marker.attr == "TYPE_CHECKING")):
+                for statement in node.body:
+                    type_checking_nodes.update(ast.walk(statement))
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                retain(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            resolved = node.module or ""
+            if node.level:
+                parts = package.split(".")
+                resolved = ".".join(parts[:len(parts) - node.level + 1]
+                                    + ([resolved] if resolved else []))
+            retain(resolved, None if any(alias.name == "*" for alias in node.names)
+                   else {alias.name for alias in node.names})
+            for alias in node.names:
+                retain(f"{resolved}.{alias.name}")
+        elif isinstance(node, ast.Call) and node.args:
+            argument = node.args[0]
+            # The symbol closure deliberately treats ANY literal module lookup
+            # conservatively, not only import_module and __import__ calls.
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                retain(argument.value)
+                function = node.func
+                if ((isinstance(function, ast.Name) and function.id == "__import__")
+                        or (isinstance(function, ast.Attribute)
+                            and function.attr == "import_module")):
+                    nodes.append(node)
+    # Only derived modules need function bodies for symbol reachability. Sending
+    # every original AST back would serialize the stage on Python unpickling.
+    return (tree if keep_tree else None, nodes,
+            type_checking_nodes.intersection(nodes), incoming, bindings)
+
+
+class _StagedImportScan:
+    """One stage's content cache and parallel parser, never shared across stages.
+
+    Only added or changed files are parsed. Importers can change a derived
+    module's reachable symbols at any iteration, so every pass rechecks the
+    compact facts against the current module set and importer index.
+    """
+
+    def __init__(self):
+        self.contents = {}
+        self.facts = {}
+        self.sources = []
+        self.incoming = {}
+        self.source_modules = {}
+        self.unreached = {}
+        self.pool = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.shutdown()
+
+    def refresh(self, destination, derived_modules=()):
+        sources = []
+        changed = []
+        for source in sorted(destination.rglob("*.py")):
+            parts = list(source.relative_to(destination).with_suffix("").parts)
+            is_package = parts[-1] == "__init__"
+            if is_package:
+                parts.pop()
+            owner = ".".join(parts)
+            sources.append((source, owner, is_package))
+            text = source.read_text(encoding="utf-8")
+            keep_tree = owner in (derived_modules or ())
+            if (self.contents.get(source) != text
+                    or (keep_tree and self.facts[source][0] is None)):
+                self.contents[source] = text
+                changed.append((source, text, owner, is_package, keep_tree))
+        if changed:
+            if self.pool is None and len(changed) > 1:
+                cores = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                         else os.cpu_count() or 1)
+                # Independent xdist workers already supply concurrency.
+                limit = 1 if os.environ.get("PYTEST_XDIST_WORKER") else 16
+                workers = min(limit, cores, len(changed))
+                if os.name == "nt":
+                    # ProcessPoolExecutor's Windows wait API admits at most 61 workers.
+                    workers = min(workers, 61)
+                # spawn on every platform: forkserver binds an AF_UNIX socket
+                # under the temporary directory, and a long TMPDIR (CI runner
+                # work trees, HPC scratch paths) exceeds the 107-byte socket
+                # path limit ("AF_UNIX path too long").
+                self.pool = ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=multiprocessing.get_context("spawn"))
+            results = (self.pool.map(_analyze_staged_source, changed)
+                       if self.pool is not None else map(_analyze_staged_source, changed))
+            for item, facts in zip(changed, results):
+                self.facts[item[0]] = facts
+        self.sources = [(source, owner, package) for source, owner, package in sources if owner]
+        # Trace symbols from the original preprocessing doors. Imports in an
+        # unreached function must not make a second module's runtime class
+        # reachable merely because both files have been copied into staging.
+        derived = set(derived_modules or ())
+        incoming = {owner: None for _, owner, _ in self.sources if owner not in derived}
+        while True:
+            following = {module: None if names is None else set(names)
+                         for module, names in incoming.items()}
+            for source, owner, is_package in self.sources:
+                if owner not in incoming:
+                    continue
+                tree, _, type_checking, _, bindings = self.facts[source]
+                unreached = (_unreached_function_nodes(owner, tree, incoming)
+                             if owner in derived else set())
+                relative = owner.replace(".", "/") + ("/__init__.py" if is_package else ".py")
+                for node, module, names in bindings:
+                    if (node in type_checking or node in unreached
+                            or (relative, module) in _OPTIONAL_STAGED_IMPORTS):
+                        continue
+                    if module not in following:
+                        following[module] = None if names is None else set(names)
+                    elif following[module] is not None:
+                        if names is None:
+                            following[module] = None
+                        else:
+                            following[module].update(names)
+            if following == incoming:
+                break
+            incoming = following
+        self.incoming = incoming
+
+    def unreached_function_nodes(self, module, tree):
+        """Cache reachability by AST identity and the current imported symbols."""
+        imported = self.incoming.get(module)
+        key = (id(tree), module, None if imported is None else frozenset(imported))
+        hit = self.unreached.get(key)
+        if hit is None or hit[0] is not tree:
+            hit = (tree, _unreached_function_nodes(module, tree, self.incoming))
+            self.unreached[key] = hit
+        return hit[1]
+
+    def is_source_module(self, source_root, module):
+        key = (source_root, module)
+        if key not in self.source_modules:
+            self.source_modules[key] = _is_source_module(source_root, module)
+        return self.source_modules[key]
+
+
+def _unreached_function_nodes(module, tree, incoming):
+    """Functions outside an added module's imported symbol closure.
+
+    A module import, star import or dynamic module lookup is conservative and
+    retains every function. Named imports retain module initialization and
+    all directly referenced local functions. Source bytes remain unchanged.
+    """
+    imported = incoming.get(module)
+    if imported is None:
+        return set()
+    names = set(imported)
+    if not names:
+        return set()
+    definitions = {node.name: node for node in tree.body
+                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    active = []
+    unreached = set()
+    for node in tree.body:
+        if node in definitions.values():
+            continue
+        # Named imports never execute a module's script entry point. Its
+        # runtime-only main must not expand the preprocessing symbol graph.
+        test = node.test if isinstance(node, ast.If) else None
+        script_entry = (isinstance(test, ast.Compare)
+                        and isinstance(test.left, ast.Name)
+                        and test.left.id == "__name__"
+                        and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                        and len(test.comparators) == 1
+                        and isinstance(test.comparators[0], ast.Constant)
+                        and test.comparators[0].value == "__main__")
+        if script_entry:
+            active.extend(node.orelse)
+            for statement in node.body:
+                unreached.update(ast.walk(statement))
+        else:
+            active.append(node)
+    for definition in definitions.values():
+        active.extend(definition.decorator_list)
+        if isinstance(definition, ast.ClassDef):
+            active.extend(definition.bases)
+            active.extend(definition.keywords)
+            active.extend(node for node in definition.body if not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+            for method in definition.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    active.extend(method.decorator_list)
+                    active.extend(method.args.defaults)
+                    active.extend(value for value in method.args.kw_defaults
+                                  if value is not None)
+        else:
+            active.extend(definition.args.defaults)
+            active.extend(value for value in definition.args.kw_defaults if value is not None)
+    for name in names & definitions.keys():
+        active.append(definitions.pop(name))
+    while active:
+        node = active.pop()
+        for used in ast.walk(node):
+            if isinstance(used, ast.Call) and isinstance(used.func, ast.Name) and used.func.id in {
+                    "globals", "locals", "eval", "exec"}:
+                return set()
+            if isinstance(used, ast.Name):
+                names.add(used.id)
+        for name in names & definitions.keys():
+            active.append(definitions.pop(name))
+    for definition in definitions.values():
+        functions = ([definition] if not isinstance(definition, ast.ClassDef)
+                     else [node for node in ast.walk(definition)
+                           if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))])
+        for function in functions:
+            for statement in function.body:
+                unreached.update(ast.walk(statement))
+    return unreached
+
+
 def _staged_internal_imports(
     destination: Path, *, source_root: Path, optional: bool = False,
+    derived_modules=None, scan=None,
 ) -> list[dict[str, object]]:
     """Return imports whose internal module is absent from wheel staging.
 
@@ -1290,40 +1833,23 @@ def _staged_internal_imports(
     tree (``source_root``) can say whether a name is a submodule or an
     attribute of its package, which is why the scan is given one.
     """
-    modules: set[str] = set()
-    sources: list[tuple[Path, str, bool]] = []
-    for source in sorted(destination.rglob("*.py")):
-        relative = source.relative_to(destination)
-        parts = list(relative.with_suffix("").parts)
-        is_package = parts[-1] == "__init__"
-        if is_package:
-            parts.pop()
-        module = ".".join(parts)
-        if module:
-            modules.add(module)
-            sources.append((source, module, is_package))
-
+    if scan is None:
+        with _StagedImportScan() as scan:
+            return _staged_internal_imports(
+                destination, source_root=source_root, optional=optional,
+                derived_modules=derived_modules, scan=scan)
+    scan.refresh(destination, derived_modules)
+    sources = scan.sources
+    modules = {module for _, module, _ in sources}
     violations: list[dict[str, object]] = []
     for source, current_module, is_package in sources:
-        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-        type_checking_nodes = set()
-        for conditional in ast.walk(tree):
-            if not isinstance(conditional, ast.If):
-                continue
-            marker = conditional.test
-            is_type_checking = (
-                isinstance(marker, ast.Name) and marker.id == "TYPE_CHECKING"
-            ) or (
-                isinstance(marker, ast.Attribute)
-                and marker.attr == "TYPE_CHECKING"
-            )
-            if is_type_checking:
-                for statement in conditional.body:
-                    type_checking_nodes.update(ast.walk(statement))
+        tree, nodes, type_checking_nodes, _, _ = scan.facts[source]
+        unreached = (scan.unreached_function_nodes(current_module, tree)
+                     if current_module in (derived_modules or ()) else set())
         current_package = (
             current_module if is_package else current_module.rpartition(".")[0]
         )
-        for node in ast.walk(tree):
+        for node in nodes:
             if node in type_checking_nodes:
                 continue
             candidates: list[tuple[str, str]] = []
@@ -1350,7 +1876,7 @@ def _staged_internal_imports(
                         candidates.extend(
                             (f"{resolved}.{alias.name}", "from")
                             for alias in node.names
-                            if alias.name != "*" and _is_source_module(
+                            if alias.name != "*" and scan.is_source_module(
                                 source_root, f"{resolved}.{alias.name}"))
             elif isinstance(node, ast.Call) and node.args:
                 argument = node.args[0]
@@ -1375,6 +1901,10 @@ def _staged_internal_imports(
                     relative_path = source.relative_to(destination).as_posix()
                     reason = _OPTIONAL_STAGED_IMPORTS.get(
                         (relative_path, module))
+                    if reason is None and node in unreached:
+                        reason = (
+                            "function outside the named imports from staged preprocessing "
+                            "modules; module imports and dynamic lookup retain all functions")
                     if (reason is not None) != optional:
                         continue
                     record = {
@@ -1425,7 +1955,7 @@ license-files = ["LICENSE", "NOTICE", "licenses/LICENSE-rust-libm.txt", "license
 # compiler and no CUDA headers, so on a driver-only box every device call
 # dies with "Failed to find CUDA headers", and [ctk] -- a CuPy 14 extra --
 # is what supplies a matching toolkit as wheels.
-gpu = ["cupy-cuda12x[ctk]>=14.0"]
+gpu = ["cupy-cuda12x[ctk]>=14.0,<14.3"]
 geog = ["rasterio>=1.3", "pyproj>=3.6"]
 
 [project.scripts]
@@ -1442,6 +1972,7 @@ include = ["gpuwm*", "tools"]
 gpuwm = [
   "native_wrf_support_v1.json",
   "physics_params_registry_v1.json",
+  "knobs/families/*.toml", "knobs/WRF-NOTICE.txt",
   "physics_registry_v2.json",
   "wrf_direct_v461_contract.json",
   "terrain_clock_map.json",
@@ -1452,6 +1983,8 @@ gpuwm = [
   "core/kernels/*.cuh",
   "data/noah_tables/*.TBL",
   "data/noah_tables/*.md",
+  "data/surface_ocean.json",
+  "data/output_formats.json",
   "data/chem/*.json",
   "data/chem/*.md",
   "data/chem/species/*.json",
@@ -1461,6 +1994,7 @@ gpuwm = [
   "data/chem/wesely/*.json",
   "data/chem/wesely/*.md",
   "data/thompson/fork-build/*.F90",
+  "data/wsm_family/schemes.json",
 ]
 tools = ["*.sh"]
 """
@@ -1521,12 +2055,9 @@ def _require_tracked(source: Path) -> None:
             "tracked files only; run it from a clone (CI's "
             "actions/checkout leaves one), not from an extracted "
             "archive")
-    subprocess.run(
-        ["git", "-C", str(REPO), "ls-files", "--error-unmatch", relative],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    if relative not in _tracked_source_paths(REPO):
+        raise subprocess.CalledProcessError(
+            1, ["git", "-C", str(REPO), "ls-files", "--error-unmatch", relative])
 
 
 def _copy_source(source: Path, destination: Path) -> None:
@@ -1569,6 +2100,10 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
         for source in sorted((REPO / "gpuwm" / subpackage).glob("*.py")):
             if source.name not in excludes:
                 _copy_source(source, package / subpackage / source.name)
+    # The existing parameter parser imports its namespace-package family.
+    # Its immutable row table is preparation input, not a forecast executor.
+    for relative in ("knobs/families/physics.toml", "knobs/WRF-NOTICE.txt"):
+        _copy_source(REPO / "gpuwm" / relative, package / relative)
     for name in sorted(_IO_MODULES):
         _copy_source(
             REPO / "gpuwm" / "io" / name,
@@ -1601,6 +2136,27 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
                 source,
                 package / "data" / "noah_tables" / source.name,
             )
+    _copy_source(REPO / "gpuwm/data/wsm_family/schemes.json",
+                 package / "data/wsm_family/schemes.json")
+    # Configuration loads the ocean selector/default table before any
+    # forecast allocation, including in the preparation-only package.
+    _copy_source(REPO / "gpuwm" / "data" / "surface_ocean.json",
+                 package / "data" / "surface_ocean.json")
+    # The output format table (Icechunk, 2.9.10): gpuwm.io.history_selection
+    # reads it through gpuwm.output_formats at import, so every config load
+    # does; without it the staged package could not load a configuration.
+    _copy_source(REPO / "gpuwm" / "data" / "output_formats.json",
+                 package / "data" / "output_formats.json")
+    # The ocean product rows (2.9.4 ocean lanes): gpuwm.io.wrf_output_schema
+    # merges them into the history vocabulary at import, so reading any
+    # config with an [output] block reads this file.
+    _copy_source(REPO / "gpuwm" / "ocean" / "rows.json",
+                 package / "ocean" / "rows.json")
+    # The lake state and lake ice source tables (cap-lake, 2.9.4):
+    # gpuwm.config.validate_run_config reads the lake-state rows on every
+    # run config, and gpuwm.ingest.lake_ice reads the ice rows at preparation.
+    for source in sorted((REPO / "gpuwm" / "data" / "surface_obs").glob("*.toml")):
+        _copy_source(source, package / "data" / "surface_obs" / source.name)
     # The chem table (gpuwm.chem_table, staged with the top-level modules):
     # its schema, rows, sets, sources and diagnostics, which a chem
     # preparation loads by name.  Not the oracle fixtures, which only the
@@ -1630,39 +2186,43 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
         newline="\n",
     )
 
-    files = sorted(
-        path.relative_to(destination).as_posix()
-        for path in destination.rglob("*") if path.is_file()
-    )
-    forbidden = sorted(_FORBIDDEN_STAGED_FILES & set(files))
-    if forbidden:
-        raise RuntimeError(
-            f"RW-WPS wheel staging contains forecast executors: {forbidden}"
+    with _StagedImportScan() as scan:
+        derived_modules = set()
+        import_closure_files = _complete_staged_import_closure(destination, derived_modules, scan=scan)
+        files = sorted(
+            path.relative_to(destination).as_posix()
+            for path in destination.rglob("*") if path.is_file()
         )
-    verification_imports = _staged_verification_imports(destination)
-    if verification_imports:
-        raise RuntimeError(
-            "RW-WPS wheel staging imports omitted developer verification "
-            f"modules: {verification_imports}"
-        )
-    internal_imports = _staged_internal_imports(
-        destination, source_root=REPO)
-    if internal_imports:
-        raise RuntimeError(
-            "RW-WPS wheel staging has unresolved internal imports: "
-            f"{internal_imports}"
-        )
-    optional_internal_imports = _staged_internal_imports(
-        destination, source_root=REPO, optional=True)
-    return {
-        "distribution": PYTHON_DISTRIBUTION,
-        "file_count": len(files),
-        "files": files,
-        "forecast_executor_files": forbidden,
-        "verification_imports": verification_imports,
-        "unresolved_internal_imports": internal_imports,
-        "optional_internal_imports": optional_internal_imports,
-    }
+        forbidden = sorted(_FORBIDDEN_STAGED_FILES & set(files))
+        if forbidden:
+            raise RuntimeError(
+                f"RW-WPS wheel staging contains forecast executors: {forbidden}"
+            )
+        verification_imports = _staged_verification_imports(destination, scan=scan)
+        if verification_imports:
+            raise RuntimeError(
+                "RW-WPS wheel staging imports omitted developer verification "
+                f"modules: {verification_imports}"
+            )
+        internal_imports = _staged_internal_imports(
+            destination, source_root=REPO, derived_modules=derived_modules, scan=scan)
+        if internal_imports:
+            raise RuntimeError(
+                "RW-WPS wheel staging has unresolved internal imports: "
+                f"{internal_imports}"
+            )
+        optional_internal_imports = _staged_internal_imports(
+            destination, source_root=REPO, optional=True, derived_modules=derived_modules, scan=scan)
+        return {
+            "distribution": PYTHON_DISTRIBUTION,
+            "file_count": len(files),
+            "files": files,
+            "import_closure_files": import_closure_files,
+            "forecast_executor_files": forbidden,
+            "verification_imports": verification_imports,
+            "unresolved_internal_imports": internal_imports,
+            "optional_internal_imports": optional_internal_imports,
+        }
 
 
 def _run(
@@ -1695,6 +2255,7 @@ def _cargo_release_environment(
     environment = os.environ.copy()
     environment.pop("RUSTFLAGS", None)
     rust_flags = [
+        f"--remap-path-prefix={Path.home()}=/users",
         f"--remap-path-prefix={source_root.resolve()}=/usr/src/rw-wps",
     ]
     if platform.system() == "Windows":
@@ -1709,6 +2270,35 @@ def _cargo_release_environment(
     environment["CARGO_TARGET_DIR"] = str(target_dir)
     environment["SOURCE_DATE_EPOCH"] = source_date_epoch
     return environment
+
+
+def _stage_decoder_cargo_registry(destination: Path) -> None:
+    """Copy the standalone decoder's locked registry closure for its build."""
+    registry = REPO / "tools/rustwx/vendor/crates-io"
+    lock = tomllib.loads((REPO / "tools/grib1_bridge/Cargo.lock").read_text())
+    selected = {}
+    for package in lock["package"]:
+        if not package.get("source", "").startswith("registry+"):
+            continue
+        source = registry / f"{package['name']}-{package['version']}"
+        if not source.is_dir():
+            source = registry / package["name"]
+        metadata = tomllib.loads((source / "Cargo.toml").read_text())["package"]
+        checksum = json.loads((source / ".cargo-checksum.json").read_text())["package"]
+        if ((metadata["name"], metadata["version"]) != (package["name"], package["version"])
+                or checksum != package["checksum"]):
+            raise ValueError(f"{source}: registry identity or checksum differs from the decoder lock")
+        selected[source.relative_to(REPO).as_posix()] = source.name
+    # Copy tracked members only: an ignored target or cache must not become
+    # part of a standalone build merely because it exists in the checkout.
+    for relative in sorted(_tracked_source_paths(REPO)):
+        parent = Path(relative).parts[:5]
+        name = selected.get("/".join(parent))
+        if name is not None:
+            source = REPO / relative
+            target = destination / name / Path(relative).relative_to("/".join(parent))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
 
 
 def build_release(args: argparse.Namespace) -> dict[str, object]:
@@ -1767,6 +2357,8 @@ def build_release(args: argparse.Namespace) -> dict[str, object]:
             target_dir=cargo_target,
             source_date_epoch=source_date_epoch,
         )
+        decoder_registry = temporary / "decoder-registry"
+        _stage_decoder_cargo_registry(decoder_registry)
         # One build per workspace the bundle's declaration names, into
         # one target directory, which is the shape the release bridge
         # builder already uses.  Reading the workspaces off the table
@@ -1780,7 +2372,7 @@ def build_release(args: argparse.Namespace) -> dict[str, object]:
                 raise FileNotFoundError(
                     f"the standalone bundle declares bridges from "
                     f"{workspace} and this checkout has no {manifest}")
-            _run([
+            command = [
                 "cargo",
                 "build",
                 "--manifest-path",
@@ -1788,7 +2380,11 @@ def build_release(args: argparse.Namespace) -> dict[str, object]:
                 "--release",
                 "--locked",
                 "--offline",
-            ], cwd=manifest.parent, env=environment)
+            ]
+            if workspace == "tools/grib1_bridge":
+                command += ["--config", "source.vendored-sources.directory="
+                            + json.dumps(str(decoder_registry))]
+            _run(command, cwd=manifest.parent, env=environment)
         native = cargo_target / "release"
         distribution_args = argparse.Namespace(
             wheel=wheels[0],

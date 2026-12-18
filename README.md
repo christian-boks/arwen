@@ -1,341 +1,235 @@
-# ArWen
+# ArWen (gpuwm)
 
-**Explore weather, create regional forecasts, and run them on your own hardware.**
+ArWen runs WRF regional forecasts on GPUs and supplies atmospheric physics to
+the MPAS mesh model in gpuwm-hex. The `gpuwm` command runs a regional WRF grid and
+`gpuwm-hex` runs an MPAS mesh. CUDA is the default forecast backend for both. Rust tools read
+weather inputs and write forecast files and maps.
 
-ArWen combines a native desktop application, a terminal workspace, and a
-CUDA-based atmospheric modeling engine. Use the desktop to inspect weather maps,
-choose a forecast area or cyclone, review the setup, and follow your results.
-Run the model on a local NVIDIA GPU or a Linux computer connected over SSH.
+Regional forecasts use fast numerics by default. The setting `GPUWM_WRF_EXACT=1` requests WRF's arithmetic and physics choices. In the A071 and A195 one-hour
+3 km tests of gpuwm 3.0.3 (40 × 40 columns, 50 levels, 15 s steps, single
+precision, one GPU and one process), every compared value matched stock scalar WRF 4.8.0. The recorded engine revisions were `1a4028d1f74` for A071 and `e8e6f5588d6` for A195. The
+verification guide gives the inputs, scheme versions, output fields and
+exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/README-EVIDENCE.md#wrf-comparison)
 
-Coupled wildfire runs use a refined SFIRE grid with atmospheric feedback,
-fuel moisture, optional [bulk smoke](docs/public/sfire-smoke.md), and native
-restart state. [Prepare public fuel and terrain](docs/SFIRE-STATIC.md), or
-[run a native ideal sounding](docs/SFIRE-IDEAL.md) with the complete
-[short example](examples/sfire-ideal/README.md). The Rust renderer draws
-fire perimeter, rate of spread and ground heat flux.
+## New in 3.0.14
 
-![ArWen Desktop showing an ERA5 temperature field](https://raw.githubusercontent.com/FahrenheitResearch/arwen/v2.7.3/docs/public/img/arwen-desktop-2.7.png)
+- Fixes, on by default: a gfs_v17 start (`python -m gpuwm.gfs_v17_start`, and gpuwm-hex's gfs_v17 runs) no longer
+  carries glacier soil into the land cells beside the ice, and holds every other land cell's soil moisture at its
+  soil type's porosity where it would start more than a millionth above it.
+- Fixes to opt-in derivatives: the gfs_v17 TEMPO adjoint follows `GPUWM_AD_STABILIZE=1` when
+  `GPUWM_GFS_V17_ANALYTICAL_AD=1` is set; its binary64 twin runs on cards of compute capability 8.6 and 8.9, and
+  its binary32 twin passes its dot tests on compute capability 12.x under CUDA 12's compiler. Forecasts are
+  unchanged by these three.
+- New: `gpuwm bench report RUN` prints a finished run's seconds per forecast hour and its own timings, and
+  `gpuwm domain --grid NXxNY` writes a root of a stated size; the speed benchmark recipe gives every row its
+  commands. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/benchmarks.md)
+  [Changes in 3.0.14](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
 
-*The Linux desktop displaying a real ERA5 field. Windows uses the same interface.*
+## New in 3.0.13
+
+- RRFS ensemble (REFS) members start forecasts through `gpuwm source-intermediate --source rrfs-ens --member N`,
+  each composed with the same cycle's deterministic RRFS run, on CONUS, Alaska, Hawaii and Puerto Rico.
+- Fast numerics (the default) runs five parts in their fast forms; forecast values move by round-off-sized
+  amounts, and `GPUWM_FAST_DEFAULTS=0` restores the 3.0.12 default path: every history variable word-identical,
+  the files differing in the `GPUWM_VERSION` attribute.
+- Fixes: strict mode gives CPU WRF 4.6.1's words through 12 h on a 3 km 500 x 400 x 49 case; `gpuwm run --met-em`
+  starts from met_em without SOILHGT, as real.exe does; a run with experimental switches on records them, and strict
+  numerics refuses them at the door. [Changes in 3.0.13](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
+
+## New in 3.0.12
+
+- Five experimental speed switches for regional runs, each off by default and
+  refused under strict numerics: `GPUWM_RRTMG_FAST`, `GPUWM_THOMPSON_FAST_POW`
+  and three dycore switches. Each changes forecast values. [Fast regional options](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/regional-fast.md)
+- By default the median step of a 3 km run with classic Thompson, YSU and
+  Noah-MP took 29.45 to 29.54 ms instead of 31.94 to 32.89 ms on a 16 GB card of compute capability 12.0,
+  with the same forecast from the same start.
+- Fixes: a lake the driving model does not resolve no longer starts with
+  another basin's air; `gpuwm go` stages the aerosol table the default 3 km
+  suite reads; `[tiles]` and split runs of the 3 km HRRR-route case write the
+  one-card run's history. [Changes in 3.0.12](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
+
+## New in 3.0.11
+
+- A one-card memory refusal from `gpuwm check` or `gpuwm go --dry-run` now
+  names the count of cards of the same kind that fits (`--devices N`,
+  experimental). [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/MULTIGPU.md)
+- `gpuwm render` draws 3-D fields at a height, pressure or model level and
+  observed NEXRAD radar on the model's map (experimental); NAM 218 analyses
+  of 2012 to March 2017 can drive a regional run; `gpuwm les-batch` runs many
+  small large-eddy members on one card (experimental).
+- Fixes: the GFS v17 after-microphysics adjoint is the transpose of its
+  tangent; RRFS static land use on meshes finer than its raster; wind barbs
+  stay inside the map. [Changes in 3.0.11](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
+
+## New in 3.0.10
+
+- The experimental option `GPUWM_FWD_SPEED=1` no longer refuses a global
+  `gfs_v17` run for its shape; only strict numerics is refused. 3.0.9
+  measured three shapes; other shapes are not measured by this release.
+- The adjoint's derivative kernels run on a card architecture their checks
+  never ran on, with one warning line, instead of refusing it.
+  [Changes in 3.0.10](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
+
+## New in 3.0.9
+
+- The experimental option `GPUWM_FWD_SPEED=1` now also speeds up regional WRF
+  forecasts, as well as global `gfs_v17` forecasts. It
+  changes forecast values. [GFS v17 guide](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/gfs-v17.md)
+- An experimental, faster tangent-linear of the GFS v17 physics step:
+  `GPUWM_GFS_V17_ANALYTICAL_AD=1` (its adjoint pass is refused for now;
+  `GPUWM_AD_STABILIZE=1` for long windows). [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/adjoint.md#gfs-v17-column-and-forecast-checks)
+- Fixes to the binary32 GFS v17 surface totals and to regional mesh cuts.
+  [Changes in 3.0.9](https://github.com/recastsystems/arwen/blob/v3.0.17/CHANGELOG.md)
 
 ## Get ArWen
 
 | Download | Requirements |
 | --- | --- |
-| [Windows desktop: GUI and TUI](https://github.com/FahrenheitResearch/arwen/releases/download/v2.8.9/ArWen-Desktop-1.0.9-Windows-x64.zip) | x86-64 Windows; compatible NVIDIA GPU and driver; internet for first setup |
-| [Linux desktop: GUI and TUI](https://github.com/FahrenheitResearch/arwen/releases/download/v2.8.9/ArWen-Desktop-1.0.9-Linux-x64-pip.tar.gz) | x86-64 Linux, glibc 2.39 or newer, such as Ubuntu 24.04; Python 3.11 or newer; X11 or Wayland with working OpenGL |
-| [Integration kit](https://github.com/FahrenheitResearch/arwen/releases/download/v2.8.9/ArWen-2.8.9-Integration-Kit.zip) | Developer guide, CLI/plan examples, catalogs, and client design notes |
+| [Windows desktop: GUI and TUI](https://github.com/recastsystems/arwen/releases/download/v2.9.0/ArWen-Desktop-1.0.10-Windows-x64.zip) | x86-64 Windows; compatible NVIDIA GPU and driver; internet for first setup |
+| [Linux desktop: GUI and TUI](https://github.com/recastsystems/arwen/releases/download/v2.9.0/ArWen-Desktop-1.0.10-Linux-x64-pip.tar.gz) | x86-64 Linux, glibc 2.39 or newer, such as Ubuntu 24.04; Python 3.11 or newer; X11 or Wayland with working OpenGL |
+| [Integration kit](https://github.com/recastsystems/arwen/releases/download/v3.0.17/ArWen-3.0.17-Integration-Kit.zip) | Developer guide, CLI/plan examples, catalogs, and client design notes |
 
-The desktop archives contain the applications, native map library and map assets.
+The desktop archives contain the applications, native map library and map assets;
 Windows includes a graphical setup launcher that downloads a private Python and
-CUDA runtime on first use. Linux uses the manual setup below. No Rust or C++
-compiler is needed for these binary packages.
+CUDA runtime on first use. The Python package `gpuwm` (below) carries the engine,
+native processing tools and TUI in its Windows and Linux platform wheels. The
+[release notes and checksums](https://github.com/recastsystems/arwen/releases/tag/v3.0.17)
+list the exact artifacts and qualification records.
 
-The Python package is named **`gpuwm`**. Its Windows and Linux platform wheels
-include the engine, native processing tools, and TUI. The desktop GUI is the
-separate download above. Check [release notes and checksums](https://github.com/FahrenheitResearch/arwen/releases/tag/v2.8.9)
-for the exact artifacts and qualification records.
+## Install
 
-## Install the desktop for forecasts on your PC
+The platform wheels support Python 3.11 or newer on x86-64 Linux and Windows. In an activated virtual environment with a CUDA 13 NVIDIA driver, these commands install the forecast and rendering extras and check the runtime, native tools and physics tables.
 
-### Windows
+```sh
+python -m pip install 'gpuwm[all-cu13]==3.0.17'
+gpuwm doctor
+```
 
-1. Download the Windows desktop ZIP and extract it into its own folder.
-2. Open **ArWen.exe**. The setup window installs the matching engine and GPU
-   dependencies, shows progress, and checks the local GPU.
-3. When the workspace opens, choose **Create forecast**, draw an area, review
-   the configuration, and run it on **Local computer**.
+The corresponding extra for a CUDA 12 driver is `all-cu12`. The smaller `gpu-cu12` and
+`gpu-cu13` extras install just the GPU runtime dependencies. The MPAS forecast commands also need gpuwm-hex 0.7.5 or newer in the same environment, with the extra that matches:
+`gpuwm-hex[gpu-cu13]` beside `all-cu13` or `gpu-cu13`, and `gpuwm-hex[gpu-cu12]` beside `all-cu12` or `gpu-cu12` (its plain `gpu` extra is CUDA 12, and in a CUDA 13 environment it would replace the toolkit and add a second CuPy).
 
-Python and the user-space CUDA components are managed by the application.
-A compatible NVIDIA driver must already be installed. Keep the `resources`
-folder beside `ArWen.exe`. Setup errors remain visible with retry and repair
-controls; setup does not require terminal commands.
+Pip installs three matching companions automatically. `gpuwm-data` supplies
+physics tables. `gpuwm-kernels` and `gpuwm-kernels-startup` supply prebuilt
+kernel assets. The platform wheels include the core native bridges for
+decoding, preprocessing and rendering. On-demand bridges use the release asset
+bundle. The setup guide covers pre-staging the assets, offline systems,
+source builds and the desktop launchers. [Setup guide](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/SETUP.md)
 
-First setup also prepares the physics tables and global geography needed for
-regional forecasts. Allow several gigabytes of downloads and at least 25 GB of
-free disk space, plus space for weather inputs and forecast output.
+From a source checkout, `bash install.sh` on Linux or `powershell -File install.ps1` on Windows builds the native components. The explicit Bash invocation also works when an extracted archive lacks the executable bit and `./install.sh` reports `Permission denied`. For a missing dependency, `gpuwm doctor` gives a remedy as a command or a `#` comment explaining the manual step.
 
 ### Linux
 
+On x86-64 Linux, the following commands create an environment for a CUDA 13
+driver, stage the forecast inputs and check the installation. For a CUDA 12
+driver the corresponding extra is `all-cu12`.
+
 ```bash
-python3 -m venv ~/.local/share/arwen/venvs/2.8.9
-~/.local/share/arwen/venvs/2.8.9/bin/python -m pip install 'gpuwm[all-cu12]==2.8.9'
-~/.local/share/arwen/venvs/2.8.9/bin/python -m gpuwm.cli fetch-tables
-~/.local/share/arwen/venvs/2.8.9/bin/python -m gpuwm.cli fetch-geog --datasets wrf
-~/.local/share/arwen/venvs/2.8.9/bin/python -m gpuwm.cli doctor
+python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
+. .venv/bin/activate
+python -m pip install 'gpuwm[all-cu13]==3.0.17'
+gpuwm fetch-tables --wif   # optional before the first run
+gpuwm fetch-geog
+gpuwm doctor
 ```
+
+`fetch-tables --wif` stages the physics lookup tables and WRF's monthly
+water- and ice-friendly aerosol climatology (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`,
+225 MB), which the default suite finer than 4 km (aerosol-aware Thompson,
+`mp_physics = 28`) reads. A run stages whatever of them is missing itself,
+before its forecast starts, and stops by name if it cannot; offline,
+`gpuwm fetch-tables --wif --from DIR` takes them from a folder.
 
 `fetch-geog` sets up the global geography every forecast builds its terrain,
-land use and soil from, once per computer. It downloads about 1.3 GB and
-takes about 17 GB of disk once unpacked; add `--list` to see each dataset and
-its size without downloading. Without it a forecast is refused at its start.
+land use and soil from, once per computer. It downloads about 2.7 GB and
+takes about 32 GB of disk once unpacked, including the land-use datasets
+`gpuwm mesh` builds MPAS statics from. `--list` shows each dataset and its
+size without downloading. `--datasets wrf` stages only what regional forecasts
+read (about 2.6 GB, about 28 GB unpacked); `gpuwm doctor` then reports the
+mesh geography as missing. Without the geography a forecast is refused at its
+start. The Windows steps below stage the same geography.
 
-Extract the complete Linux tarball. From its application folder:
+### Windows
 
-```bash
-./Start\ ArWen.sh --python ~/.local/share/arwen/venvs/2.8.9/bin/python
+In PowerShell on x86-64 Windows, the following commands create an environment
+for a CUDA 12 driver, stage the forecast inputs and check the installation.
+For a CUDA 13 driver the corresponding extra is `all-cu13`.
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install 'gpuwm[all-cu12]==3.0.17'
+gpuwm fetch-tables --wif   # optional before the first run
+gpuwm fetch-geog
+gpuwm doctor
 ```
 
-If your distribution does not include Python's venv module, install its venv
-package first; Ubuntu provides `python3-venv`.
+The Windows desktop archive includes the graphical and terminal applications.
+Its setup launcher downloads a private Python and CUDA runtime on first use.
+It requires an x86-64 system with a compatible NVIDIA GPU, driver and an
+internet connection for setup. [Windows desktop download](https://github.com/recastsystems/arwen/releases/download/v2.9.0/ArWen-Desktop-1.0.10-Windows-x64.zip)
 
-Forecasts on more than one card (`--devices N`) step each card from its own
-thread and run about twice as fast on free-threaded Python 3.14
-(`python3.14t`). For those, make the environment with
-[uv](https://docs.astral.sh/uv/) instead of `python3 -m venv`, and install
-with `--prefer-binary`:
+### Without an NVIDIA GPU
 
-```bash
-uv venv --seed --python 3.14t ~/.local/share/arwen/venvs/2.8.9
-~/.local/share/arwen/venvs/2.8.9/bin/python -m pip install --prefer-binary 'gpuwm[all-cu12]==2.8.9'
+On a CPU, `python -m pip install gpuwm==3.0.17` installs the base package.
+It can fetch data, prepare inputs with `gpuwm prep --preprocess-backend cpu`,
+run `gpuwm doctor`, render existing output and extract soundings. Forecast
+stepping requires a GPU, including through `gpuwm.core.dycore.step`. NumPy states support preparation and export.
+For a CUDA installation, `gpuwm check` sizes the forecast and `gpuwm doctor` identifies the runtime and matching extra.
+[CPU preparation walkthrough](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/WITHOUT-A-GPU.md)
+
+On supported AMD hardware, the experimental backend is opt-in with
+`--backend amd` or `GPUWM_BACKEND=amd`. The backend guide lists the ROCm
+installation steps, single-card measurements and numerical limits.
+[AMD backend](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/amd-backend.md)
+
+## Five-minute quickstart
+
+This command creates a three-hour regional forecast plan for
+southeast Missouri from the 21 May 2024 00 UTC GFS cycle. The example sets a 32 GiB memory budget with `--card 32gb`.
+
+```sh
+gpuwm domain --point 37.5,-90 --point-extent-km 720 --root-dx 12 --card 32gb --source gfs --cycle 2024-05-21T00 --hours 3 --out forecast.toml
 ```
 
-Then run the `fetch-tables`, `fetch-geog` and `doctor` commands above.
-`--prefer-binary` matters on this interpreter: the newest `cftime` (1.6.6)
-publishes no free-threaded wheel, and without the flag pip builds it from
-source, which needs a C compiler; with it pip installs 1.6.5's wheel. The
-render extra's `wrf-rust` publishes no free-threaded wheel at all, so it
-builds from source and needs a Rust toolchain. One-card forecasts are
-unaffected, and `gpuwm doctor` reports which build the environment runs.
+`forecast.toml` records the grid and physics. `forecast.namelist.wps` records
+the projection. The first run needs terrain, soils and land use.
+The default set downloads about 2.7 GB and takes about 32 GB of disk once unpacked.
 
-The Linux launchers open the connected GUI and TUI. Use
-`Start ArWen Terminal.sh` for the terminal alone. After activating a Python
-environment, `gpuwm tui` also opens the terminal.
-
-Settings and run caches live outside the application folder. Keep the application
-files and notices together when moving or updating the desktop.
-
-## GPU requirements and forecast data
-
-The normal desktop installation above already includes the GPU dependencies.
-Local forecasting requires a compatible NVIDIA GPU and driver. A card's VRAM
-capacity alone does not establish driver or CUDA compatibility.
-
-For a manual Python installation on a supported CUDA 13 GPU and driver, replace
-`all-cu12` with `all-cu13` in the installation command. Install only one CuPy/CUDA major in each environment.
-A driver reporting CUDA 13 support can also run CUDA 12 applications; that
-display does not require switching a working CUDA 12 installation. See
-[NVIDIA's compatibility guidance](https://docs.nvidia.com/datacenter/tesla/drivers/cuda-toolkit-driver-and-architecture-matrix.html).
-
-`gpuwm doctor` reports each remedy as a command or a `#` comment explaining
-the manual step.
-
-The GPU extra installs CuPy and the required user-space NVIDIA CUDA components
-through their dependency packages. It does not install Python or the NVIDIA
-device driver. Install one CuPy/CUDA major per environment. See the
-[CuPy installation guide](https://docs.cupy.dev/en/stable/install.html) and
-[ArWen hardware guidance](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/HARDWARE.md).
-
-Most scientific lookup data and the renderer's map assets (coastlines,
-borders, state lines and counties) arrive with the automatically installed
-`gpuwm-data` package. `gpuwm fetch-tables` obtains and hash-checks two additional
-Thompson tables, about 314 MiB combined. Geography and forecast inputs are
-separate: configure an existing geography installation or use `gpuwm fetch-geog`.
-ERA5 through Copernicus CDS requires the user's CDS configuration and dataset
-access. Deterministic ERA5 reanalysis also has a public, keyless ARCO route:
-select `--era5-provider arco` when creating the domain or fetching ERA5.
-Ensemble-member retrievals still require CDS. Remote operation requires an SSH
-client and a configured, reachable forecast computer.
-
-Local forecast integration runs on CUDA; it has no CPU fallback. The desktop,
-terminal, native weather processing, and remote-control workflows can run on a
-computer without a local CUDA installation.
-
-Only an intentionally viewer-only or remote-control installation should use
-`gpuwm[render]==2.8.9` without a GPU extra. It cannot execute local forecasts.
-
-## Work with weather
-
-- **Explore:** choose a supported source, field, area, and valid time; load a
-  weather map and play available UTC frames.
-- **Create forecast:** start from an area, an Explore map, a saved configuration,
-  or a cyclone setup. Choose the forecast computer and inputs, review the
-  resolved physics and memory requirements, then launch.
-- **My forecasts:** return to active or saved runs, inspect domains and output
-  times, view native fields and plots, and play the forecast history.
-- **Terminal and CLI:** use `gpuwm tui` for an interactive workspace or the
-  command interfaces for scripts and automation.
-
-Forecast and cyclone setup use the shared preparation source catalog, with
-geographic coverage, available times and required fields determined by the source. The installed source catalog is
-available through `gpuwm sources --json`. Forecast-input support and Explore
-preview support are separate; some registered forcing sources do not yet have
-an Explore preview route.
-
-Local data assimilation is experimental and hidden in the ordinary desktop.
-Advanced users can enable its entry point with `gpuwm tui --enable-local-da`.
-A local DA run scores its own forecast against the MRMS composite, and
-`gpuwm local-da --continuous` cycles a regional analysis window after window,
-with a durable stop and a resume. A score is a measurement of that run: it
-masks a 9 km rim, scores one member, and is not a skill claim for the release.
-Continuous cycling is qualified as a door and a state machine; analysis quality
-is not part of that qualification.
-
-Offline downscaling can retain the parent's physics or change the child's
-microphysics scheme. A child of a different scheme is converted by the same
-transition the live nest edge runs, on the parent archive before
-interpolation, between any two of Kessler, WSM6, WDM6, Thompson, aerosol-aware
-Thompson, Morrison, Milbrandt-Yau, NSSL and P3; WDM6 archives are read like
-every other scheme's. The one edge without a contract is a microphysics-off
-parent or child, which the review refuses by name.
-
-For a configuration already prepared for your computer and inputs:
-
-```bash
+```sh
+gpuwm fetch-geog --config forecast.toml
 gpuwm go forecast.toml --dry-run
-gpuwm go forecast.toml
 ```
 
-The first command reviews the route; the second executes it. See the
-[CLI manual](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/CLI-USER-MANUAL.md)
-and [TUI manual](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/TUI-USER-MANUAL.md)
-for the complete workflows, and the
-[stage contract](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/PIPELINE-STAGES.md)
-for running preprocessing, the simulation and rendering on your own terms.
+The preview shows the source cycle, forecast window, stages and output
+location. The same command without `--dry-run` starts the forecast.
+The run folder printed by the command contains the forecast history and maps.
 
-## Export saved forecasts
+## MPAS forecast timings
 
-`gpuwm ml-export my-run --out ml/my-run --zip` writes training datasets
-with standard pressure levels and ERA5 or WeatherBench 2 names. The exporter
-is fetched on first use: run `gpuwm fetch-bridges` once after installing. See
-[ML export](docs/ml-export.md).
+With the `gfs_v17` suite at 60 km, the 24-hour binary64 forecast from 21 May 2024 00 UTC recorded its final output modification after 673.1 seconds with cold caches and 347.6 seconds with warm caches. Both used one reserved 96 GB GPU of compute capability 12.0 (the exact model is recorded in both receipts), 163,842 cells, 55 levels and a 360-second step. Elapsed time starts at launch and includes initialization and hourly output up to that file modification. The receipts identify engine `fbf7a4d20d` and hex `0037af998`. The hex benchmark page gives the measured differences, timings by mesh, source revisions and rerun commands. [Benchmark tables](https://github.com/recastsystems/gpuwm-hex/blob/v0.7.0/tree/docs/benchmarks.md) · [Cold receipt](https://github.com/recastsystems/gpuwm-hex/blob/v0.7.0/tree/benchmarks/receipts/global-60-cold.json) · [Warm receipt](https://github.com/recastsystems/gpuwm-hex/blob/v0.7.0/tree/benchmarks/receipts/global-60-warm.json)
 
-`gpuwm export-grib2 my-run --out grib/my-run --zip` writes one surface and
-one pressure-level GRIB2 file per domain and time, computed by the WOOF
-post-processor on a GPU when one has room. `gpuwm go forecast.toml --grib2`
-writes them as each frame lands. See [GRIB2 export](docs/grib2-export.md).
+## Guides
 
-## Integrate ArWen into another application
+- Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/SMOKE-AND-AIR-QUALITY.md)
+- WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/MULTIGPU.md)
+- Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/ad-torch.md)
+- Speed benchmarks: case, commands and statistic of each row. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/benchmarks.md)
+- Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/CLI-USER-MANUAL.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/grib2-export.md)
 
-The [integration guide](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/integration-kit/integration-guide.md)
-and [downloadable kit](https://github.com/FahrenheitResearch/arwen/releases/download/v2.8.9/ArWen-2.8.9-Integration-Kit.zip)
-describe the CLI, run-plan documents, catalogs, and companion bridge boundaries.
-The kit contains an example subprocess client and tests. It is a documented
-integration surface, not a separate simulation engine or a replacement for
-runtime validation.
+Sub-kilometer storm diagnostics are not resolved tornado dynamics;
+the [scale note](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/RESOLVED-SCALE.md) explains their interpretation.
 
-Use the installed catalogs and validated plans when building another interface.
-Preserve request identity, selected source/time/domain, cancellation, and the
-distinction between a preview and an executing forecast.
+The provenance index identifies the upstream sources and verification records for individual physics ports. [Source provenance](https://github.com/recastsystems/arwen/blob/v3.0.17/PROVENANCE.md)
 
-## Science, compatibility, and current limits
+## Report a problem
 
-ArWen independently implements a WRF-ARW-class regional atmospheric model and
-WRF-derived physics on the GPU. Its numerical comparisons and qualification
-apply to documented configurations and test cases. Matching WRF is code
-verification; it does not validate a forecast against reality. Validation
-requires observations. Existing ASOS and MRMS scores cover specific runs;
-the broader observation scoreboard is in development. ArWen can inherit
-WRF's published validation record only to the extent the two are statistically
-indistinguishable for that configuration. No universal WRF equivalence or
-general forecast-skill claim follows. Read the
-[verification and validation record](docs/public/VERIFICATION.md),
-[physics documentation](docs/public/PHYSICS.md),
-and [2.8 changes](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/CHANGELOG.md).
+A problem report includes the gpuwm version, platform, command and error text.
+`gpuwm report RUN --output diagnostics.zip` collects diagnostics for a run.
+The reporting guide lists the contents to review for private information before
+sharing the archive. [Reporting guide](https://github.com/recastsystems/arwen/blob/v3.0.17/docs/public/REPORTING-A-PROBLEM.md) · [GitHub issues](https://github.com/recastsystems/arwen/issues)
 
-Wildfire smoke, dust, sea salt, carbon and CAMS air-quality species are an
-opt-in product, off unless a configuration names `chem_sets`: see
-[smoke, dust and air quality](docs/public/SMOKE-AND-AIR-QUALITY.md) and the
-worked example in [CONFIGURATION.md](docs/public/CONFIGURATION.md).
-
-2.8.0 adds the Weather Library, `gpuwm gui`, as a preview beside the desktop
-app: 17 cited storm events with a best simulation for each card size,
-New forecast from any past date with a Physics step and a choice of vertical
-levels, a map that places every picture on its own grid while the forecast
-runs, a Machines page that draws a forecast's pictures on this computer or an
-SSH host, and an optional assistant, off until you turn it on, that runs on a
-language model on this computer. It
-also adds `gpuwm warm-kernels`, ERA5 from Google's keyless store, and the
-observation doors that build from this repository, and it fixes the HRRR soil
-donor search over coasts, runs folders past the Windows 260-character path
-limit, the source check that called a start available before the download
-would accept it, and the other refusals the changelog lists. What this release
-qualifies is its artifact and startup checks, a short GPU forecast, and the
-scoped component evidence the verification records name. Outside that
-qualification: general forecast skill, whole-model parity, the quality of a
-forecast initialised from ICON global, and the assistant's answers, which come
-from whichever model it is given. Three gaps are known and named rather than
-qualified: the Weather Library is a preview and the desktop app remains the full way to
-run ArWen, what the fine nest costs at the nowcast door is not stated yet, and
-the desktop weather map cannot draw ICON global fields, which does not affect
-the forecast.
-
-- **Resolved scale.** A 500 m nest resolves supercell storm
-  structure, cold pools, mesocyclone-scale rotation, and the
-  environmental and morphological severe-weather diagnostics drawn on
-  it: 2-5 km updraft helicity, the Significant Tornado Parameter,
-  CAPE/CIN/SRH/shear.
-  It does not resolve tornado dynamics: the near-surface corner flow,
-  suction vortices, or tornado-scale wind intensity, which the
-  literature on tornado-like vortices places below roughly 25 m
-  horizontal and 10 m vertical spacing.
-  Read the STP/UH severe suite as a tornadic-supercell environment
-  and mesocyclone-proxy diagnostic, not as a resolved-tornado claim:
-  these are convection-permitting to sub-kilometer case studies,
-  not tornado-resolving simulations.
-  Sub-kilometer nests also sit in the PBL gray zone described in
-  [FIRST-LIGHT.md](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/FIRST-LIGHT.md).
-- **Checkpoints:** 2.7 writes format 6. Format-5 checkpoints from older releases
-  and previews are not compatible. Finish those runs with the version that
-  created them, or start again from the original configuration and inputs.
-- **Noah-MP memory basis:** `sf_surface_physics = 4` is priced from the
-  per-thread frames its kernels compile to, which are readings of a compile
-  platform (target architecture and NVRTC build). The NVRTC build is set by
-  the cuda-toolkit release the package's `[ctk]` extra resolves to when pip
-  runs, not by the machine. The desktop runtime is a CUDA-12 install. This
-  release carries readings on both CUDA majors: sm_120 and sm_86 on NVRTC
-  12.9.86, the build a CUDA-12 install resolves (`gpu-cu12`, `gpu`, `all`, and
-  the desktop runtime), and sm_120 on the three builds the `gpu-cu13` extra has
-  resolved to, 13.4.92 (what `pip install gpuwm[gpu-cu13]` installs today),
-  13.4.59 and 13.3.33. On a recorded platform the estimate prices Noah-MP from
-  that platform's own reading. On any other card the Noah-MP frames are priced the
-  way every other kernel is priced on an unrecorded platform, from the ceiling
-  over the recorded platforms, and `gpuwm check` states that basis beside the
-  verdict ("Noah-MP local frames priced from the ceiling over the recorded
-  platforms ...; not measured on this card"). Either way `gpuwm check` and
-  `gpuwm run` admit Noah-MP with no flag; `tools/measure_noahmp_frames.py
-  measure`, run on a card in its own environment, produces the row that makes
-  its price a reading.
-- **Playback:** the first pass may wait while remote frames enter the local
-  cache. Startup compilation and input preparation also affect reported overall
-  simulation speed.
-- **Known interface issues:** some preview sources remain unavailable, exported
-  dateline-crossing outlines can show a seam, and a background compact-store
-  worker can report an error during the forecast-completion transition. The
-  release qualification documents the retained limits.
-
-ArWen is research and educational software. Use official meteorological services
-for forecasts and safety warnings. The project is not affiliated with or endorsed
-by NCAR or UCAR.
-
-## Report an issue
-
-Include the version, platform, what you attempted, and the relevant error.
-`gpuwm report RUN_DIRECTORY --output diagnostics.zip` collects a diagnostic
-report with recognized sensitive patterns redacted. **Review it before sharing:**
-raw copied logs can contain local paths, usernames, hosts, and configuration
-details, and no redaction tool guarantees anonymity. Never post credential files
-or private keys. See
-[reporting a problem](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/docs/public/REPORTING-A-PROBLEM.md).
-
-## Development and licensing
-
-Development combines human direction, AI-assisted implementation, and numerical
-and runtime verification. The source, scientific provenance, tests, and release
-qualification records are available for inspection.
-
-For a developer installation from a source checkout, use `bash install.sh` on
-Linux or `powershell -File install.ps1` on Windows. Source installations build
-the native components and need the corresponding build tools. They make the
-environment on free-threaded Python 3.14t, using a `python3.14t` already on
-PATH or installing one with uv, because multi-card forecasts run about twice
-as fast on it; `--python` (`-Python` on Windows) picks another interpreter. The explicit
-`bash install.sh` invocation also works when an extracted source archive has
-lost executable permission bits; use it if `./install.sh` reports
-`Permission denied`.
-
-The engine is licensed under the [Apache License 2.0](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/LICENSE).
-The desktop application and its dependencies carry their own licenses and
-notices in the desktop archives. Third-party code, tables, and datasets retain
-their respective terms; see [NOTICE](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/NOTICE)
-and [scientific provenance](https://github.com/FahrenheitResearch/arwen/blob/v2.8.0/PROVENANCE.md).
+ArWen is research software. Use official meteorological services for safety
+warnings. The engine uses the Apache 2.0 license. Third-party components
+retain their terms. [License](https://github.com/recastsystems/arwen/blob/v3.0.17/LICENSE) · [Notices](https://github.com/recastsystems/arwen/blob/v3.0.17/NOTICE)

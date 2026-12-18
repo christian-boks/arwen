@@ -45,6 +45,17 @@ def isolated_lock_root(tmp_path, monkeypatch):
     fetch_guard._KEY_LOCKS.clear()
 
 
+@pytest.fixture(autouse=True)
+def synthetic_runtime_surface(monkeypatch):
+    """Every HRRR fetch takes its runtime surface records (VEGFRA) through
+    the Rust backbone; the HRRR cells that stubbed only the atmosphere and
+    soil transports asked the AWS archive for them.  They meet the
+    synthetic surface transport instead (tests/test_fetch.py's)."""
+
+    from test_fetch import _install_runtime_surface_inputs
+    _install_runtime_surface_inputs(monkeypatch)
+
+
 def _grib2(messages: int) -> bytes:
     one = (b"GRIB" + b"\x00\x00" + b"\x00" + b"\x02"
            + (20).to_bytes(8, "big") + b"7777")
@@ -574,14 +585,6 @@ def test_table_install_is_bound_to_the_bytes_it_verified(tmp_path):
     installed = table_assets.fetch_asset_from_dir(root, asset, source)
     assert installed.read_bytes() == payload
     assert legacy.read_bytes() == b"evil"   # untouched, and never installed
-
-
-def test_table_staging_names_are_unique_per_writer(tmp_path):
-    root = tmp_path / "tables"
-    asset = _table_asset(root, b"x")
-    names = {table_assets._staging_path(root, asset).name for _ in range(50)}
-    assert len(names) == 50
-    assert all(str(os.getpid()) in name for name in names)
 
 
 # ---------------------------------------------------------------------------

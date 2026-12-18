@@ -37,7 +37,8 @@ def test_config_has_immediate_centered_12_to_3km_vortex_nest_and_full_physics(po
     assert child.parent_grid_ratio == child.parent_time_step_ratio == 4
     assert raw["projection"]["ref_lat"] == point[0]
     assert raw["projection"]["ref_lon"] == point[1]
-    assert {k: v for k, v in raw["domain"][1]["follow"].items() if k != "track"} == VORTEX_PRESET
+    assert {k: v for k, v in raw["domain"][1]["follow"].items() if k != "track"} == {**VORTEX_PRESET, "level_hpa": 0., "threshold": 1100.,
+            "pressure_center": "minimum", "fallback_level_hpa": 850., "fallback_deficit_m": 25.}
     assert child.follow.track.path == "storm-track.d02.csv"
     assert "spawn" not in raw["domain"][1] and "retire" not in raw["domain"][1]
     assert child.i_parent_start == 1 + (parent.run.nx - child.run.nx // 4) // 2
@@ -61,6 +62,16 @@ def test_creation_never_reresolves_latest_or_accepts_bad_selection():
         tc.configuration_text(cycle="2026090901", point=(18., -65.))
     with pytest.raises(ValueError, match="finite center"):
         tc.configuration_text(cycle="2026090900", point=(float("nan"), -65.))
+
+
+def test_inner_core_controls_the_carried_nest_placement():
+    text, exp = tc.configuration_text(cycle="2026090900", point=(20.,-80.),
+                                      inner_nest=(3,120.))
+    raw = tomllib.loads(text)
+    assert len(exp.domains) == 3
+    assert exp.domains[-1].run.dx == 1000.
+    assert raw['domain'][1]['follow']['refine_grid_id'] == exp.domains[-1].grid_id
+    assert exp.domains[1].follow.tracker.refine_grid_id == 3
 
 
 def test_target_machine_reaches_pricing_and_memory_refusal_keeps_config_unpublished(monkeypatch):

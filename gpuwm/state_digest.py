@@ -47,7 +47,7 @@ descriptor and every payload byte.
 WHAT THE STORE CANNOT CARRY, STATED RATHER THAN PAPERED OVER
 ------------------------------------------------------------
 Two member classes are in the resident digest and are absent from a
-store-direct domain's, and both absences are properties of the run rather
+store-direct domain's store, and both absences are properties of the run rather
 than of this module.  (A third, ``restart.RESTART_ONLY_DRIVER_SLOTS``, is
 absent from BOTH: the resident walk reaches it through
 ``restart._driver_manifest`` and :func:`canonical_state_digest` subtracts it
@@ -56,7 +56,11 @@ never produce is not evidence -- it is a difference between two roads
 reporting the same weather.)  ``scratch/lbc_weights_0`` is created on FIRST
 FORCE by ``lateral_bc._resident_weights`` on whichever state stepped; a
 streamed domain steps tile buffers, so it does not exist on the domain
-object either way, and a store-direct run has no domain object at all.  The
+object either way, and a store-direct run has no domain object at all.  It
+is not left out for that: ``StreamedDomain.canonical_digest_inputs`` adds the
+buffers' own weights (the ranked road its slabs', through
+``RankedRun.canonical_store``), and ``StreamedDomain.refresh_state`` puts them
+on a domain state the route digests, so every streamed road hashes it.  The
 ``nest_*`` rolling tables belong to a coupled child, and streaming refuses a
 nest.  A store that nonetheless turns up carrying an unrecognised member
 under one of :data:`_CANONICAL_EXTRA_PREFIXES` is refused here exactly as
@@ -84,6 +88,7 @@ CANONICAL_LAZY_MEMBER_CLASSES = (
     "microphysics carrying accumulators",
     "cumulus carrying accumulators",
     "KF W0AVG trigger history",
+    "nest precipitation placement archive",
 )
 # The digest's nest-slot membership is derived from the SAME shared
 # inventory the coupling machinery reads (COUPLED_SCALAR_STATE_FIELDS),
@@ -129,7 +134,18 @@ def _is_chem_nest_slot(slot: str | None) -> bool:
 _CANONICAL_LBC_SLOTS = frozenset({"lbc_weights_0"})
 _CANONICAL_REFL_SLOTS = frozenset({"refl_10cm"})
 _CANONICAL_EXTRA_PREFIXES = ("nest_", "lbc_weights_", "refl_")
-_CANONICAL_EXCLUDED_FRAME_SCRATCH = frozenset({"refl_t"})
+# Reflectivity phase arrays are overwritten on each WSM3 diagnostic call.
+_CANONICAL_EXCLUDED_FRAME_SCRATCH = frozenset({
+    "refl_t", "refl_sbu_snow", "refl_sbu_graupel", "refl_wsm3_rain", "refl_wsm3_snow", "refl_wsm3_graupel",
+    # The fork's gsd_diagnostics reflectivity at 1 km and 4 km AGL
+    # (gpuwm/core/gsd_diagnostics.py), recomputed from the state at every
+    # history time and read by nothing that steps: output, not trajectory.
+    # Breakage this prevents: a whole HRRR-recipe forecast finished 3 h and
+    # then failed its final digest, "canonical frame-state scratch member
+    # 'refl_10cm_1km' is inside an audited lazy prefix but is not a concrete
+    # registered member" (a rented box, 2026-10-21 19:23Z).
+    "refl_10cm_1km", "refl_10cm_4km",
+})
 CHILD_DUTY_SCRATCH_MEMBERS = (
     "scratch/nest_parent_field",
     "scratch/nest_child_field",
@@ -152,12 +168,12 @@ def _inventory_sha256(members: Iterable[Mapping[str, object]]) -> str:
 def lazy_inventory_member_class(name: str) -> str | None:
     """Return the documented lazy class for a canonical member path."""
     from gpuwm.io import restart as restart_io
+    from gpuwm.core.nest_accumulation import is_archive_slot
 
     scratch_slot = (
         name.removeprefix("scratch/") if name.startswith("scratch/") else None
     )
-    if scratch_slot in _CANONICAL_NEST_SLOTS or _is_chem_nest_slot(
-            scratch_slot):
+    if scratch_slot in _CANONICAL_NEST_SLOTS or _is_chem_nest_slot(scratch_slot):
         return CANONICAL_LAZY_MEMBER_CLASSES[0]
     if scratch_slot in _CANONICAL_LBC_SLOTS:
         return CANONICAL_LAZY_MEMBER_CLASSES[1]
@@ -170,15 +186,29 @@ def lazy_inventory_member_class(name: str) -> str | None:
                 return CANONICAL_LAZY_MEMBER_CLASSES[3]
             if slot.startswith("cu_"):
                 return CANONICAL_LAZY_MEMBER_CLASSES[4]
-    if name == "cumulus/w0avg":
+    if is_archive_slot(scratch_slot):
+        return CANONICAL_LAZY_MEMBER_CLASSES[6]
+    if (name.startswith("cumulus/")
+            and name.removeprefix("cumulus/") in restart_io.CUMULUS_CALLABLE_ARRAYS):
         return CANONICAL_LAZY_MEMBER_CLASSES[5]
     return None
 
 
 def _canonical_extra_manifest(state) -> dict[str, object]:
+    from gpuwm.io import restart as restart_io
+
     manifest = {}
     for slot, value in sorted(getattr(state, "_scratch", {}).items()):
+        # Already included by _scratch_manifest; do not reject it again
+        # merely because its registered name starts with an audited prefix.
+        if restart_io.classify_scratch_slot(slot) == "serialize":
+            continue
         name = f"scratch/{slot}"
+        # GSD's held refl_10cm_1km/4km planes are already registered in
+        # restart's persistent output inventory and hashed by _scratch_manifest.
+        # The extra lazy-prefix audit must not reject those same members.
+        if slot in restart_io.SERIALIZED_SCRATCH_SLOTS:
+            continue
         if slot in _CANONICAL_EXCLUDED_FRAME_SCRATCH:
             continue
         if lazy_inventory_member_class(name) in CANONICAL_LAZY_MEMBER_CLASSES[:3]:
@@ -218,7 +248,10 @@ def _canonical_host(name: str, value) -> np.ndarray:
     from gpuwm.io import restart as restart_io
 
     host = np.ascontiguousarray(restart_io._host(value))
-    if host.dtype.byteorder not in ("=", "|"):
+    # isnative, not byteorder in ("=", "|"): an explicitly little-endian dtype ("<f4", as a NetCDF read or
+    # np.frombuffer gives) is this machine order on x86 and was refused at the end of every hex global
+    # forecast ("atmosphere/saved/vertical_velocity has dtype <f4", WOOF 1.1.0 dry bake, 2026-10-19).
+    if not host.dtype.isnative:
         raise ValueError(
             f"canonical digest member {name!r} has dtype {host.dtype!r}, "
             "whose byte order is not this machine's.  The resident road "
@@ -268,7 +301,10 @@ def _canonical_digest_document(manifest: Mapping[str, object],
         ).encode("ascii")
         digest.update(len(descriptor).to_bytes(8, "little"))
         digest.update(descriptor)
-        digest.update(host.tobytes(order="C"))
+        # The array's C-order bytes, hashed in place (the bytes tobytes()
+        # returns, without its copy of every member).
+        digest.update(memoryview(
+            np.ascontiguousarray(host).reshape(-1).view(np.uint8)))
         members.append(member)
     inventory = {
         "schema": CANONICAL_INVENTORY_SCHEMA,
@@ -339,6 +375,8 @@ def canonical_state_digest(state, clock, *,
             "microphysics_updates": int(driver.microphysics_updates),
         }),
     }
+    if hasattr(state, '_dfi_physics_epoch'):
+        scalars['dfi_physics_epoch'] = float(state._dfi_physics_epoch)
     return _canonical_digest_document(manifest, scalars, scope,
                                       before_hash=before_hash)
 
@@ -382,7 +420,8 @@ def _canonical_store_manifest(store) -> dict[str, object]:
         head, _, slot = key.partition("/")
         if head != "scratch":
             manifest[key] = value
-        elif restart_io.classify_scratch_slot(slot) == "serialize":
+        elif (restart_io.classify_scratch_slot(slot) == "serialize"
+              or slot in restart_io.CHECKPOINTED_CARRIED_SCRATCH_SLOTS):
             manifest[key] = value
         elif slot in _CANONICAL_EXCLUDED_FRAME_SCRATCH:
             continue
@@ -418,7 +457,10 @@ def canonical_store_digest(store, scalars, clock, *,
     """
     if scope not in ("trajectory", "full"):
         raise ValueError(f"unknown canonical digest scope {scope!r}")
+    from gpuwm.core.gsd_diagnostics import finalize_host_lightning_carriers
+
     manifest = _canonical_store_manifest(store)
+    finalize_host_lightning_carriers(manifest)
     if scope == "trajectory":
         for member in CHILD_DUTY_SCRATCH_MEMBERS:
             manifest.pop(member, None)

@@ -561,11 +561,11 @@ class RatioOneIdentityCoupler:
             raise ValueError("feedback node differs from identity child")
         out.payload = None
 
-    def feedback_commit(self, node) -> None:
+    def feedback_commit(self, node, *, start: bool = False) -> None:
         if node is not self.child_node:
             raise ValueError("feedback node differs from identity child")
 
-    def feedback_finalize(self, node) -> None:
+    def feedback_finalize(self, node, *, start: bool = False) -> None:
         if node is not self.child_node:
             raise ValueError("feedback node differs from identity child")
 
@@ -931,8 +931,8 @@ def prepare_idealized_domain(state, dc, grid, start_time):
 #: gpuwm/runtime.py admitted it is exactly the failure this comment warns
 #: about -- the stage happens, the consume does not, and the raise lands at
 #: the next history frame.
-REFL_10CM_MICROPHYSICS = (1, 6, 8, 9, 10, 16, 18, 28, 50) + tuple(
-    __import__('gpuwm.microphysics_schemes', fromlist=['NAMED_MP_IDS']).NAMED_MP_IDS)
+# Use the same metadata-owned consumer set as both forecast doors.
+from gpuwm.core.physics_inventory import REFL_10CM_MICROPHYSICS
 
 
 def consume_history_reflectivity(node, ticks: int) -> None:

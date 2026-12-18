@@ -1471,7 +1471,7 @@ fn compute_prepared_windowed_products(
 
         for (index, &product) in planned_products.iter().enumerate() {
             pending.push_back(
-                scope.spawn(move || -> Result<WindowedComputeOutcome, io::Error> {
+                rustwx_render::threads::spawn_scoped(scope, move || -> Result<WindowedComputeOutcome, io::Error> {
                     let computed = if product.is_qpf() {
                         compute_qpf_product(product, forecast_hour, grid, apcp_by_hour)
                     } else if product.is_wind10m() {
@@ -1570,6 +1570,14 @@ pub fn render_windowed_products_from_store_grids(
         cycle: rustwx_core::CycleSpec::new(request.date_yyyymmdd.clone(), cycle_utc)?,
         source: request.source,
     };
+    // An explicit ceiling keeps all frames of a cyclone sheet comparable
+    // without saturating hurricane-force cores at the default 70 kt.
+    let wind_ceiling = std::env::var("RUSTWX_WINDOWED_WIND_MAX_KT").ok()
+        .map(|text| text.parse::<f64>().map_err(|_| "RUSTWX_WINDOWED_WIND_MAX_KT must be numeric"))
+        .transpose()?;
+    if wind_ceiling.is_some_and(|value| !value.is_finite() || value <= 0.) {
+        return Err("RUSTWX_WINDOWED_WIND_MAX_KT must be finite and positive".into());
+    }
     let cells = full_grid.shape.len();
     let mut products = Vec::with_capacity(grids.len());
     for grid in grids {
@@ -1599,7 +1607,18 @@ pub fn render_windowed_products_from_store_grids(
                     contributing_forecast_hours: grid.hours_used.clone(),
                     window_hours: grid.window_hours,
                 },
-                scale: crate::windowed_decoder::windowed_product_scale(product),
+                scale: {
+                    let mut scale = crate::windowed_decoder::windowed_product_scale(product);
+                    if let Some(ceiling) = wind_ceiling.filter(|_| product.is_wind10m()) {
+                        let mut discrete = scale.resolved_discrete();
+                        let intervals = discrete.levels.len() - 1;
+                        discrete.levels = (0..=intervals)
+                            .map(|i| ceiling * i as f64 / intervals as f64).collect();
+                        discrete.mask_below = None;
+                        scale = rustwx_render::ColorScale::Discrete(discrete);
+                    }
+                    scale
+                },
             },
         });
     }
@@ -1709,7 +1728,7 @@ fn run_hrrr_windowed_batch_from_prepared_with_total_start(
 
         for (index, prepared_product) in prepared_products.iter().enumerate() {
             pending.push_back(
-                scope.spawn(move || -> Result<WindowedProductOutcome, io::Error> {
+                rustwx_render::threads::spawn_scoped(scope, move || -> Result<WindowedProductOutcome, io::Error> {
                     let product = prepared_product.product;
                     let computed = cropped_windowed_field_for_domain(
                         &prepared_product.computed,
@@ -1751,6 +1770,8 @@ fn run_hrrr_windowed_batch_from_prepared_with_total_start(
                         )
                         .map_err(thread_windowed_error)?;
                     }
+                    // The user's own scale for this product, if one was set (plot_design::apply_user_scale).
+                    crate::plot_design::apply_user_scale(product.slug(), &mut render_request);
                     let save_timing = save_png_profile_with_options(
                         &render_request,
                         &output_path,
@@ -1901,6 +1922,13 @@ fn point_in_geographic_bounds(lon: f64, lat: f64, bounds: (f64, f64, f64, f64)) 
     if !lon.is_finite() || !lat.is_finite() || lat < bounds.2 || lat > bounds.3 {
         return false;
     }
+    // Native projected grids can cross the date line. Their padded
+    // coordinate envelope may cover a full revolution; wrapping its two
+    // endpoints first would turn that envelope into a narrow date-line
+    // strip and crop windowed fields into the wrong hemisphere.
+    if (bounds.1 - bounds.0).abs() >= 359.0 {
+        return true;
+    }
     let west = normalize_longitude_for_bounds(bounds.0);
     let east = normalize_longitude_for_bounds(bounds.1);
     let lon = normalize_longitude_for_bounds(lon);
@@ -1933,7 +1961,13 @@ fn build_windowed_render_request(
     source: SourceId,
 ) -> MapRenderRequest {
     let mut render_request = if product.is_uh() {
-        MapRenderRequest::for_core_weather_product(computed.field.clone(), WeatherProduct::Uh)
+        // The UH tracks: the UH ramp without the haze below 25 m2/s2, outlined
+        // at 75 (plot_design::apply_uh_track_style); RUSTWX_UH_FILL=off keeps
+        // the 2.9.13 look.
+        let mut tracks =
+            MapRenderRequest::for_core_weather_product(computed.field.clone(), WeatherProduct::Uh);
+        crate::plot_design::apply_uh_track_style(&mut tracks, &computed.field.values);
+        tracks
     } else {
         MapRenderRequest::from_core_field(computed.field.clone(), computed.scale.clone())
     };
@@ -1986,6 +2020,11 @@ fn build_windowed_render_request(
     ) {
         render_request.legend.mode = LegendMode::Stepped;
     }
+    if product.is_qpf() {
+        // One listed colour per band, every band the same length on the bar
+        // (`crate::qpf::qpf_inches_scale` names the breakage).
+        render_request.legend.mode = crate::qpf::qpf_legend_mode();
+    }
     render_request.projected_domain = Some(rustwx_render::ProjectedDomain {
         x: projected.projected_x.clone(),
         y: projected.projected_y.clone(),
@@ -1993,6 +2032,7 @@ fn build_windowed_render_request(
     });
     render_request.projected_lines = projected.lines.clone();
     render_request.projected_polygons = projected.polygons.clone();
+    render_request.projected_place_labels.extend(projected.labels.iter().cloned());
     // gpuwm divergence (VENDOR.md): a regular lat/lon grid draws through
     // the map's inverse raster, as the direct lane's panel beside it does.
     // Without it a global field's contour bands closed across the whole

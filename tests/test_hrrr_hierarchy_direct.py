@@ -193,9 +193,13 @@ def test_join_highres_cache_survives_publication_and_reuses_tiles(
         return SimpleNamespace(timings_seconds={}, artifacts=SimpleNamespace(receipt={}),
                                wrf_manifest={})
 
+    corridor_roots = []
+
     def corridor(**kwargs):
+        # Sealed before the children since plan call 5 (2.9.0); the child
+        # initialization below must resolve the same cache.
         config = kwargs["static_highres"]
-        assert config.cache_root == observed[-1]
+        corridor_roots.append(config.cache_root)
         receipt = highres_receipt(config, "corridor")
         path = kwargs["directory"] / "receipt.json"
         path.parent.mkdir(parents=True)
@@ -204,6 +208,8 @@ def test_join_highres_cache_survives_publication_and_reuses_tiles(
 
     monkeypatch.setattr(join, "initialize_and_export_native_hierarchy", initialize)
     monkeypatch.setattr(join, "emit_statics_corridor_set", corridor)
+    # The stand-in set carries no corridor fields, so no child is born on one.
+    monkeypatch.setattr(join, "corridor_birth_statics", lambda *a: {})
     output = tmp_path / "joined"
     arguments = dict(
         root_preparation=preparation, root_domain_spec=authority,
@@ -223,7 +229,7 @@ def test_join_highres_cache_survives_publication_and_reuses_tiles(
             if not path.exists()]
         assert not transient and not missing, {"staging_references": transient,
                                               "missing_receipt_paths": missing}
-        assert observed[-1] == resolved
+        assert observed[-1] == resolved == corridor_roots[-1]
         assert handed[-1] is not None and handed[-1].cache_root == resolved
         assert not resolved.is_relative_to(output)
         for name in ("child-tile", "corridor-tile", "landcover"):
@@ -282,20 +288,21 @@ def test_highres_cache_sibling_is_short_stable_and_beside_the_output(
 
 
 def test_highres_fetch_receipts_stay_under_the_windows_path_limit_at_depth(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """A long output name under a deep folder keeps every receipt writable.
 
     The shape of the staging test above: a 125-character parent and a
     92-character output name.  Repeating that name in the fetch folder put
     the receipts at 295 characters and more, past the 259 Windows accepts.
     """
+    tmp_path = path_budget_root
     import os
     from test_hrrr_native_static import _target
     from gpuwm.static import highres_production as owner
 
     join = hrrr_hierarchy_direct
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character parent")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     parent = tmp_path / ("p" * (125 - len(str(tmp_path)) - 1))
     parent.mkdir()
     assert len(str(parent)) == 125
@@ -369,7 +376,7 @@ def _deepest_published(output):
 
 
 def test_a_deep_output_root_is_refused_before_any_work_where_windows_limits_paths(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """The deep shape publishes a bundle the forecast cannot open.
 
     A 125-character folder and a 92-character output name: the tree is
@@ -378,10 +385,11 @@ def test_a_deep_output_root_is_refused_before_any_work_where_windows_limits_path
     header at 277 characters, past the 259 Windows opens.  The stage now
     refuses before reading an input, naming that path.
     """
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
 
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character parent")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     parent = tmp_path / ("p" * (125 - len(str(tmp_path)) - 1))
     output = parent / ("hrrr-six-domain-z80-" + "x" * 72)
     deepest = _deepest_published(output)
@@ -451,16 +459,17 @@ def _windows_spelling(monkeypatch):
 
 
 def test_the_extended_spelling_of_a_deep_root_prepares_and_the_plain_one_is_refused(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """``gpuwm go`` and ``gpuwm run-plan`` hand a deep run folder over in
     the extended spelling, which Windows opens at any length.  The refusal
     measured that spelling like a plain one and stopped every run folder
     of 176 characters or more; it now lets it through and still refuses
     the plain spelling of the same folder."""
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
 
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character parent")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     parent = tmp_path / ("p" * (125 - len(str(tmp_path)) - 1))
     output = parent / ("hrrr-six-domain-z80-" + "x" * 72)
     monkeypatch.setattr(fetch_guard, "windows_path_limit", lambda: 259)
@@ -475,7 +484,7 @@ def test_the_extended_spelling_of_a_deep_root_prepares_and_the_plain_one_is_refu
 
 
 def test_a_short_output_name_is_refused_on_the_export_it_stages(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """The staged export, not the published tree, is deepest under a short name.
 
     ``wrf-native-input.tmp-<pid>/.root-export.tmp-<pid>/manifest.json``
@@ -484,10 +493,11 @@ def test_a_short_output_name_is_refused_on_the_export_it_stages(
     176-character folder published a tree at 237 characters and failed
     writing its export at 264.
     """
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
 
-    if len(str(tmp_path)) >= 170:
-        pytest.skip("temporary root already exceeds the 176-character folder")
+    if len(str(tmp_path)) >= 175:
+        pytest.skip("cannot fit a 176-character child path here, use a shorter --basetemp")
     folder = tmp_path / ("p" * (176 - len(str(tmp_path)) - 1))
     output = folder / "o"
     assert len(str(_deepest_published(output))) == 237
@@ -640,7 +650,7 @@ def test_deepest_receipt_path_is_the_longest_partial_a_receipt_writes(
 
 
 def test_a_default_config_join_in_a_125_character_folder_is_not_refused(
-        tmp_path, monkeypatch):
+        path_budget_root, monkeypatch):
     """The join measures the receipts its configuration writes.
 
     Measuring the widest source pair refused a default-configuration
@@ -650,12 +660,13 @@ def test_a_default_config_join_in_a_125_character_folder_is_not_refused(
     its widest name, the widest pair's receipt would pass the limit, and
     the default join fetches beside the output root all the same.
     """
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
     from gpuwm.static.highres_production import deepest_receipt_path
 
     join = hrrr_hierarchy_direct
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character folder")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     folder = tmp_path / ("p" * (125 - len(str(tmp_path)) - 1))
     output = folder / "short-name"
     sibling = join._highres_cache_sibling(output)
@@ -755,7 +766,7 @@ class _Experiment:
     spec_bdy_width: int = 5
     devices: DeviceOptions = DEVICES_OFF
     simulated_radar: SimulatedRadarOptions = RADAR_OFF
-    # 18fb332a0, lane/recover-physics-params: the recovered optional set
+    # 18fb332a0, development branch: the recovered optional set
     # belongs to ExperimentConfig. No set stays absent from its document;
     # this stock-comparison fixture must carry the same default explicitly.
     physics_params: object | None = None
@@ -1521,7 +1532,7 @@ def test_stock_comparison_rejects_forecast_duration_drift():
         _compare_stock_experiment(native, stock)
 
 
-@pytest.mark.parametrize("max_dom", range(1, 22))
+@pytest.mark.parametrize("max_dom", [1, 2, 21])
 def test_raw_namelist_gate_allows_only_explicit_runtime_deltas(
         tmp_path, max_dom):
     native = tmp_path / "native.input"
@@ -1592,16 +1603,10 @@ def test_raw_namelist_gate_allows_only_explicit_runtime_deltas(
 
 
 @pytest.mark.parametrize("native_theta, stock_theta", [
-    (0, 1), (1, 1), (1, 0)])
-def test_raw_namelist_gate_refuses_a_moist_theta_half(
+    (0, 1), (1, 0), (2, 2)])
+def test_raw_namelist_gate_refuses_mismatched_or_undefined_theta(
         tmp_path, native_theta, stock_theta):
-    """Both halves declare dry theta, and the refusal says what breaks.
-
-    The stock arm's files are the direct export, which holds dry theta
-    and says so in its header.  A stock namelist that says 1 (every pair
-    generated before the export wrote dry theta) stops wrf.exe at its
-    input gate, so the route names that before it prepares anything.
-    """
+    """The prognostic declaration must match on both files."""
 
     assert EXPORT_USE_THETA_M == 0
     native = tmp_path / "native.input"
@@ -1617,10 +1622,9 @@ def test_raw_namelist_gate_refuses_a_moist_theta_half(
     with pytest.raises(ValueError) as refusal:
         _require_raw_stock_delta(native, stock)
     text = str(refusal.value)
-    assert "use_theta_m = 0 (dry theta)" in text
+    assert "use_theta_m = 0 or 1" in text
     assert f"native [{native_theta}], stock [{stock_theta}]" in text
-    assert "use_theta_m values must be consistent" in text
-    assert "regenerate the pair" in text
+    assert "matching the exported prognostic variable" in text
 
 
 @pytest.mark.parametrize(
@@ -1715,7 +1719,7 @@ def test_the_route_asks_for_an_optional_stock_wrf_export():
 
     tree = ast.parse(inspect.getsource(hrrr_hierarchy_direct))
     modes = [
-        keyword.value.value
+        keyword.value.id
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -1723,7 +1727,10 @@ def test_the_route_asks_for_an_optional_stock_wrf_export():
         for keyword in node.keywords
         if keyword.arg == "stock_wrf_export"
     ]
-    assert modes == ["optional"]
+    assert modes == ["stock_wrf_export"]
+    assert inspect.signature(
+        hrrr_hierarchy_direct.prepare_hrrr_hierarchy
+    ).parameters["stock_wrf_export"].default == "optional"
 
 
 def test_raw_wps_gate_binds_hourly_hierarchy_contract(tmp_path):

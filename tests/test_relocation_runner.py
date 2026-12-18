@@ -35,7 +35,7 @@ from gpuwm.experiment import (RelocationConfig, ScheduledRelocationMove,
                               _build_relocation)
 
 from test_nest_relocation_staging import (_cpu_tree, _footprint_statics,
-                                          _initializer, _ramp_state)
+                                          _initializer, _ramp_state, _grandchild)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +369,32 @@ def _manual_config(moves, cadence=None):
         moves=tuple(moves))
 
 
+def test_checkpoint_placement_rebuilds_a_disjoint_descendant():
+    """A saved footprint may be beyond the entire original fine domain."""
+    parent_plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=6, ny=6)
+    model = _model(parent, child)
+    _advance(model, parent, child, 0)
+    rebuilt = []
+
+    def reground(*, node, plan, delta_parent_cells):
+        assert node is grand
+        assert plan.disjoint
+        rebuilt.append(delta_parent_cells)
+        return {"statics": "rebuilt for checkpoint"}
+
+    runner = _runner(parent_plane, _manual_config(()),
+                     provider=lambda *_a, **_k: None,
+                     reground_descendant=reground)
+    want = int(child.cfg.i_parent_start) + 4
+    receipt = runner.adopt_placement(model, child, i_parent_start=want,
+                                    j_parent_start=int(child.cfg.j_parent_start))
+    assert receipt['event'] == 'placement-restored'
+    assert child.cfg.i_parent_start == want
+    assert rebuilt == [(4 * child.cfg.parent_grid_ratio, 0)]
+    assert runner.moves_executed == 0
+
+
 def test_scheduled_moves_execute_at_their_boundaries(tmp_path):
     parent_plane, parent, child = _cpu_tree()
     start_i = int(child.cfg.i_parent_start)
@@ -559,6 +585,116 @@ def test_before_rebuild_receives_the_grid_id_before_the_release():
     assert dropped == [2]
 
 
+@pytest.mark.parametrize("collection", [False, True])
+def test_complete_move_timer_includes_rebuilt_child_validation(
+        monkeypatch, tmp_path, collection):
+    from gpuwm.core import relocation_runner as rr
+
+    parent_plane, parent, child = _cpu_tree()
+    model = _model(parent, child)
+    receipt_path = tmp_path / "moves.json"
+    model.nodes_by_grid_id = {1: parent, 2: child}
+    original_i = child.cfg.i_parent_start
+    runner = _runner(parent_plane, _manual_config(
+        (ScheduledRelocationMove(60.0, 1, 0),)), receipts_path=receipt_path)
+    mover = rr.RelocationRunnerCollection((runner,)) if collection else runner
+    clock = [100.0]
+    monkeypatch.setattr(rr.time, "perf_counter", lambda: clock[0])
+    checked = []
+
+    def validate(gid):
+        # The new child is live before the executor checks its state.
+        assert child.cfg.i_parent_start == original_i + 1
+        checked.append(gid)
+        clock[0] += 3.5
+
+    _advance(model, parent, child, 60)
+    mover.on_period_begin(model, {1: parent.clock}, after_rebuild=validate)
+    row = runner.receipts[-1]
+    assert checked == [2]
+    assert row["move_wall_seconds"] == 3.5
+    assert row["remap_wall_seconds"] == 0.0
+    persisted = json.loads(receipt_path.read_text())["receipts"][-1]
+    assert persisted["move_wall_seconds"] == 3.5
+
+    # An exhausted itinerary holds without rebuilding or checking a child.
+    _advance(model, parent, child, 120)
+    mover.on_period_begin(model, {1: parent.clock}, after_rebuild=validate)
+    assert checked == [2]
+
+
+def test_rebuilt_child_validation_failure_propagates():
+    parent_plane, parent, child = _cpu_tree()
+    model = _model(parent, child)
+    runner = _runner(parent_plane, _manual_config(
+        (ScheduledRelocationMove(60.0, 1, 0),)))
+    _advance(model, parent, child, 60)
+
+    def unhealthy(gid):
+        raise RuntimeError(f"unhealthy rebuilt child {gid}")
+
+    with pytest.raises(RuntimeError, match="unhealthy rebuilt child 2"):
+        runner.on_period_begin(model, {1: parent.clock}, after_rebuild=unhealthy)
+    assert not any(row["event"] == "relocated" for row in runner.receipts)
+
+
+@pytest.mark.parametrize("collection", [False, True])
+@pytest.mark.parametrize("staging", ["host", "device"])
+def test_mid_tree_move_rebinds_descendant_health(collection, staging):
+    from gpuwm.core.relocation_runner import RelocationRunnerCollection
+    from test_nest_relocation_staging import _grandchild
+
+    parent_plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=60, ny=60)
+    model = _model(parent, child)
+    model.nodes_by_grid_id = {1: parent, 2: child, 3: grand}
+    runner = _runner(parent_plane, _manual_config(
+        (ScheduledRelocationMove(60.0, 1, 0),)))
+    runner.staging = staging
+    validators = {2: child.state, 3: grand.state}
+    checked = []
+
+    def reground(*, node, plan, delta_parent_cells):
+        # The production regrounder releases these arrays before rebuilding.
+        assert node.cfg.grid_id not in validators
+        node.state = _ramp_state(60, 60)
+        return {"donor_alignment": {"pass": True}, "statics": "rebuilt"}
+
+    def validate(gid):
+        validators[gid] = {2: child, 3: grand}[gid].state
+        checked.append(gid)
+
+    runner.reground_descendant = reground
+    mover = RelocationRunnerCollection((runner,)) if collection else runner
+    _advance(model, parent, child, 60)
+    mover.on_period_begin(model, {1: parent.clock},
+                          before_rebuild=lambda gid: validators.pop(gid, None),
+                          after_rebuild=validate)
+    assert checked == [2, 3]
+    assert validators[3] is grand.state
+    assert runner.receipts[-1]["descendants"][0]["grid_id"] == 3
+
+
+def test_descendant_health_failure_stops_before_move_success():
+    from test_nest_relocation_staging import _grandchild
+
+    parent_plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=60, ny=60)
+    model = _model(parent, child)
+    runner = _runner(parent_plane, _manual_config(
+        (ScheduledRelocationMove(60.0, 1, 0),)))
+    runner.reground_descendant = lambda **kwargs: {}
+
+    def unhealthy(gid):
+        if gid == grand.cfg.grid_id:
+            raise RuntimeError("unhealthy rebuilt descendant")
+
+    _advance(model, parent, child, 60)
+    with pytest.raises(RuntimeError, match="unhealthy rebuilt descendant"):
+        runner.on_period_begin(model, {1: parent.clock}, after_rebuild=unhealthy)
+    assert not any(row["event"] == "relocated" for row in runner.receipts)
+
+
 def test_runner_construction_refusals():
     schedule = SimpleNamespace(period_ticks=60,
                                clock=SimpleNamespace(tick_den=1))
@@ -604,10 +740,17 @@ def test_run_experiment_front_door_lift_and_residual_refusals(
     # A real Experiment always carries the attribute (build_experiment
     # defaults it to OFF); a double without it raises AttributeError from
     # inside the front door and never reaches the refusal under test.
+    # ``root`` likewise: the front door reads ``root.run.dfi_opt`` before
+    # the ingest (a DFI run owns the whole device state, so its tiles are
+    # dropped there), and a real Experiment always has a root domain.
+    no_dfi = SimpleNamespace(run=SimpleNamespace(dfi_opt=0))
     single = SimpleNamespace(relocation=manual, domains=(object(),),
-                             feedback=0, tiles=_STREAMING_OFF, simulated_radar=RADAR_OFF)
+                             feedback=0, tiles=_STREAMING_OFF, simulated_radar=RADAR_OFF,
+                             root=no_dfi)
+    # The gate lives in run_experiment's body: the wrapper opens the step
+    # log off exp.start_time first (01d3e4ec2f), which this double omits.
     with pytest.raises(ValueError, match="no nest to move"):
-        runtime.run_experiment(single, None, tmp_path / "out")
+        runtime._run_experiment(single, None, tmp_path / "out")
 
     # Multi-domain: the old front-door ValueError is GONE.  The config
     # passes the gate and reaches ordinary preparation (witnessed by a
@@ -624,9 +767,10 @@ def test_run_experiment_front_door_lift_and_residual_refusals(
         wrfout_module, "quarantine_orphan_wrfouts", _sentinel)
     tree = SimpleNamespace(relocation=manual,
                            domains=(object(), object()), feedback=0,
-                           tiles=_STREAMING_OFF, simulated_radar=RADAR_OFF)
+                           tiles=_STREAMING_OFF, simulated_radar=RADAR_OFF,
+                           root=no_dfi)
     with pytest.raises(_ReachedPreparation):
-        runtime.run_experiment(tree, None, tmp_path / "out2")
+        runtime._run_experiment(tree, None, tmp_path / "out2")
 
 
 def test_prepared_tree_route_still_refuses_a_corridor_less_follow_source():
@@ -1183,6 +1327,77 @@ def test_containment_slides_the_parent_and_compensates_the_mover():
     assert model.experiment_fingerprint != "base-fingerprint"
 
 
+def test_containment_slide_is_bounded_by_its_own_cap_not_the_movers():
+    """A slide past the MOVER's cap but inside the containment cap runs.
+
+    The slide is clamped to [relocation.containment]
+    max_move_parent_cells, then executed through relocate_child with the
+    config's governance re-aimed at the sliding parent.  The re-aim used
+    to carry the mover's max_move_parent_cells along, so a slide the
+    containment cap admitted was refused there ("the move is 5 parent
+    cells, over the configured maximum of 2") and the run ended.
+    Brought from jacobbieker/woof#109 (Apache-2.0).
+    """
+    import gpuwm.core.nest_relocation as nest_relocation
+
+    for contain_cap in (5, None):
+        parent_plane, parent, child, d03 = _tree3()
+        runner, model, clocks = _containment_runner(
+            parent, child, d03, parent_plane, mover_cap=2,
+            contain_cap=contain_cap)
+        judged = []
+        real_check = nest_relocation.check_admissible
+
+        def spy(plan, bounds, _real=real_check, _judged=judged):
+            _judged.append((plan.placement_to.grid_id,
+                            bounds.max_move_parent_cells))
+            return _real(plan, bounds)
+
+        nest_relocation.check_admissible = spy
+        try:
+            runner.on_period_begin(model, clocks)
+        finally:
+            nest_relocation.check_admissible = real_check
+        contained = runner.receipts[0]
+        assert contained["event"] == "contained", contained
+        # Deviation +14 asks round(14/3) = 5; the containment cap (5, or
+        # none) does not cut it, and the mover's cap of 2 must not either.
+        assert contained["requested_shift_parent_cells"] == [5, 0]
+        assert contained["executed_shift_parent_cells"] == [5, 0]
+        assert contained["clamped_by"] == []
+        assert child.cfg.i_parent_start == 85 + 5
+        assert d03.cfg.i_parent_start == 70 - 15
+        # Judged against the containment's cap, never the mover's.
+        assert judged == [(2, contain_cap)]
+
+
+def test_containment_slide_walks_back_from_carrying_a_sibling_off_its_ground():
+    """A sibling of the mover rides along with the slide; relocate_child
+    refuses -- after the parent is rebuilt -- one carried entirely off its
+    own ground, so the runner's walk must hold that slide first.
+    Brought from jacobbieker/woof#109 (Apache-2.0)."""
+    from dataclasses import replace
+
+    parent_plane, parent, child, d03 = _tree3()
+    sibling_run = replace(d03.cfg.run, nx=6, ny=6)
+    sibling = SimpleNamespace(
+        cfg=replace(d03.cfg, grid_id=4, i_parent_start=20,
+                    j_parent_start=20, run=sibling_run),
+        state=SimpleNamespace(), grid="d04-grid", parent=child,
+        children=[], _started=True)
+    child.children = [d03, sibling]
+    runner, model, clocks = _containment_runner(
+        parent, child, d03, parent_plane, mover_cap=2, contain_cap=5)
+    runner.on_period_begin(model, clocks)
+    held = runner.receipts[0]
+    # One d02 parent cell is 3 d02 cells, 9 of the sibling's: any slide
+    # carries a 6-cell sibling off its ground, so it holds, by name.
+    assert held["event"] == "containment_held", held
+    assert "descendant_off_its_ground" in held["clamped_by"]
+    assert child.cfg.i_parent_start == 85
+    assert d03.cfg.i_parent_start == 70
+
+
 def test_containment_inside_the_deadband_is_silent():
     parent_plane, parent, child, d03 = _tree3()
     from dataclasses import replace
@@ -1195,6 +1410,92 @@ def test_containment_inside_the_deadband_is_silent():
     assert events == ["held"]
     assert child.cfg.i_parent_start == 85
     assert runner.containment_moves_executed == 0
+
+
+@pytest.mark.parametrize("collection", [False, True])
+@pytest.mark.parametrize("containment_only", [False, True])
+def test_containment_rebinds_health_before_recording_a_slide(
+        tmp_path, collection, containment_only):
+    from gpuwm.core.relocation_runner import RelocationRunnerCollection
+
+    parent_plane, parent, child, d03 = _tree3()
+    receipt_path = tmp_path / "containment.json"
+    runner, model, clocks = _containment_runner(
+        parent, child, d03, parent_plane, receipts_path=receipt_path)
+    runner.staging = "host"
+    if containment_only:
+        runner.cadence_periods *= 2
+    mover = RelocationRunnerCollection((runner,)) if collection else runner
+    old_state = child.state
+    validators = {2: old_state, 3: d03.state}
+    checked = []
+
+    def validate(gid):
+        assert gid == 2 and gid not in validators
+        assert child.state is not old_state
+        assert child.cfg.i_parent_start == 87
+        assert not runner.receipts  # validation precedes a success receipt
+        validators[gid] = child.state
+        checked.append(gid)
+
+    mover.on_period_begin(
+        model, clocks, before_rebuild=lambda gid: validators.pop(gid),
+        after_rebuild=validate)
+    assert checked == [2]
+    assert validators == {2: child.state, 3: d03.state}
+    events = [r["event"] for r in runner.receipts]
+    assert events == (["contained"] if containment_only else ["contained", "held"])
+    assert json.loads(receipt_path.read_text())["receipts"][0]["event"] == "contained"
+
+
+def test_containment_health_failure_stops_before_a_success_receipt(tmp_path):
+    parent_plane, parent, child, d03 = _tree3()
+    receipt_path = tmp_path / "containment.json"
+    runner, model, clocks = _containment_runner(
+        parent, child, d03, parent_plane, receipts_path=receipt_path)
+
+    def unhealthy(gid):
+        raise RuntimeError(f"unhealthy rebuilt ancestor {gid}")
+
+    with pytest.raises(RuntimeError, match="unhealthy rebuilt ancestor 2"):
+        runner.on_period_begin(model, clocks, after_rebuild=unhealthy)
+    assert not runner.receipts
+    assert not receipt_path.exists()
+
+
+def test_containment_rebinds_riding_sibling_but_preserves_earth_fixed_health():
+    from dataclasses import replace
+    from test_nest_relocation_staging import _grandchild
+
+    parent_plane, parent, child, tracked = _tree3()
+    sibling = _grandchild(child, ratio=3, nx=60, ny=60)
+    sibling.cfg = replace(sibling.cfg, grid_id=4)
+    child.children = [tracked, sibling]
+    runner, model, clocks = _containment_runner(
+        parent, child, tracked, parent_plane)
+    model.nodes_by_grid_id[4] = sibling
+    runner.staging = "host"
+    validators = {2: child.state, 3: tracked.state, 4: sibling.state}
+    tracked_state = tracked.state
+    checked = []
+
+    def reground(*, node, plan, delta_parent_cells):
+        assert node.cfg.grid_id == 4 and 4 not in validators
+        node.state = _ramp_state(60, 60)
+        return {"donor_alignment": {"pass": True}}
+
+    def validate(gid):
+        validators[gid] = model.node(gid).state
+        checked.append(gid)
+
+    runner.reground_descendant = reground
+    runner.on_period_begin(
+        model, clocks, before_rebuild=lambda gid: validators.pop(gid),
+        after_rebuild=validate)
+    assert checked == [2, 4]
+    assert validators[4] is sibling.state
+    assert validators[3] is tracked_state is tracked.state
+    assert runner.receipts[0]["event"] == "contained"
 
 
 def test_containment_without_route_wiring_refuses_on_the_ledger():

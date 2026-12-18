@@ -50,7 +50,9 @@ class NoGPU(MetaPathFinder):
 sys.meta_path.insert(0, NoGPU())
 ''')
     result = subprocess.run([sys.executable, '-m', 'gpuwm.wrfinput_forecast', '--help'],
-                            env=dict(os.environ, PYTHONPATH=str(tmp_path)),
+                            # The blocker first; a source checkout's own path after it.
+                            env=dict(os.environ, PYTHONPATH=os.pathsep.join(
+                                p for p in (str(tmp_path), os.environ.get('PYTHONPATH', '')) if p)),
                             cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert '--wrfinput' in result.stdout and '--outdir' in result.stdout
@@ -89,7 +91,12 @@ def test_actual_real_pair_and_wrong_pair_controls(real_pair, poison):
         with pytest.raises(ValueError, match='initial|pair'):
             read()
     else:
-        assert len(read().intervals) == 1
+        # A front door consumes every validated record since da2e1dd8fae
+        # (run_seconds no longer holds the read to the first interval), so
+        # the pair yields the whole wrfbdy coverage.
+        coverage = run.coverage
+        assert len(read().intervals) == round(
+            coverage.coverage_seconds / coverage.forcing_interval_seconds)
 
 
 def test_first_eos_and_cloud_preparation_match_real_file_physical_state(real_pair):
@@ -118,6 +125,24 @@ def test_first_eos_and_cloud_preparation_match_real_file_physical_state(real_pai
                           ('qv', 'qc', 'qi', 'qs', 'temperature', 'pressure')])
     assert bool(cp.isfinite(cloud).all())
     assert bool(((cloud >= 0) & (cloud <= 1)).all())
+
+
+@pytest.mark.gpu
+def test_strict_coordinate_diffusion_retains_the_real_cold_start_reference(real_pair):
+    cp=pytest.importorskip("cupy")
+    from gpuwm.wrf_exact import ENABLED
+    if not ENABLED:
+        pytest.skip("the stock thermal reference is a strict arithmetic arm")
+    from gpuwm.ingest.wrfinput import restore_domain_state,wrf_start_base_state
+    run,restored=real_pair
+    cfg=replace(run.experiment.root.run,diff_opt=1)
+    state=restore_domain_state(restored,cfg)
+    expected=wrf_start_base_state(restored.raw,cfg.hypsometric_opt)["T_INIT"]
+    cp.testing.assert_array_equal(state._scratch["diff1_theta_initial"].view(cp.uint32),
+                                  cp.asarray(expected).view(cp.uint32))
+    # A real atmospheric sounding must distinguish the base reference from
+    # the full initial state that made the first diffusion call zero.
+    assert bool(cp.any(state._scratch["diff1_theta_initial"] != state.thp).item())
 
 
 def test_noah_uses_requested_vegetation_table_with_same_soil_authority():
@@ -184,10 +209,9 @@ def test_translator_file_landuse_context_accepts_usgs_and_refuses_false_count(tm
     fixed = {row.key:row for row in report.fixed}
     assert fixed['num_land_cat'].fixed_value == 24
     assert 'USGS' in fixed['num_land_cat'].reason
-    # The adapter's land-use initialization consumes the namelist value;
-    # Noah's surface step runs WRF's 0.5 branch (only RUC carries 0.02).
-    assert fixed['fractional_seaice'].fixed_value == 1
-    assert 'land-use' in fixed['fractional_seaice'].reason
+    # Noah retains fractional ice rather than replacing it at the door.
+    assert 'fractional_seaice' not in fixed
+    assert all(s.key != 'fractional_seaice' for s in report.substitutions)
     with pytest.raises(ValueError, match='num_land_cat'):
         import_namelists(*paths, landuse_identity={'MMINLU':'MODIFIED_IGBP_MODIS_NOAH', 'NUM_LAND_CAT':21})
     with pytest.raises(ValueError, match='num_land_cat'):

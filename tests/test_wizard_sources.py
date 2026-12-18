@@ -27,6 +27,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from source_parameter_examples import source_parameter_args
+from route_fixture_windows import route_cycle, route_hours, route_start
 
 from gpuwm.cli import main as cli_main
 from gpuwm import source_adapters as registry
@@ -69,8 +71,13 @@ def _plan_cycle(source: str) -> str:
 
     from datetime import datetime, timedelta
 
+    from gpuwm import fetch_routes
     from gpuwm.fetch import native_cf_fetch_contract
 
+    if source in fetch_routes.route_ids():
+        # A table route's own publication period (the GEFS v11 archives end
+        # in 2020; the 0.1 degree IFS opens on 2026-10-20).
+        return f"{route_cycle(source, 0):%Y-%m-%dT%H}"
     try:
         contract = native_cf_fetch_contract(source)
     except (KeyError, ValueError):
@@ -90,45 +97,38 @@ def _emit(tmp_path: Path, source: str, *extra: str,
     cycle = _plan_cycle(source) if cycle is None else cycle
     lat, lon = point if point is not None else _plan_point(source)
     out = tmp_path / f"{source.replace('-', '_')}.toml"
+    # These are geometry/acquisition tests. Explicitly accept the selected
+    # row's terms for planning only; default licence refusals are tested in
+    # test_earth2_licensing.py and no weight bytes are fetched here.
+    try:
+        row = get_source_adapter(source).model_row or {}
+    except ValueError:
+        row = {}
+    licence_args = []
+    if row and row.get("licence_class") != "permissive":
+        licence_args = ["--accept-licence", (row.get("weights") or {}).get("licence", "unresolved weight licence")]
     rc = cli_main([
         "domain", f"--point={lat:.4f},{lon:.4f}", "--card", extra_card,
         "--root-dx", "3", "--hours", hours, "--source", source,
-        "--cycle", cycle, "--out", str(out), *extra])
+        "--cycle", cycle, "--out", str(out), *licence_args,
+        *source_parameter_args(source), *_start_args(source), *extra])
     return rc, out
+
+
+def _start_args(source: str) -> tuple[str, ...]:
+    """--forecast-start-hour for a route that publishes no f000 (the GEFS
+    reforecast starts at f003), read from its row; none otherwise."""
+
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids() or not route_start(source):
+        return ()
+    return ("--forecast-start-hour", str(route_start(source)))
 
 
 # ---------------------------------------------------------------------------
 # The door: every registered runnable source plans.
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("source", wizard_planable_source_ids())
-def test_every_registered_source_plans_a_runnable_config(tmp_path, source):
-    rc, out = _emit(tmp_path / source, source)
-    assert rc == 0, f"{source} did not plan"
-    assert out.is_file()
-    config = tomllib.loads(out.read_text(encoding="utf-8"))
-    assert config["experiment"]["run_seconds"] == 21600.0
-    # HRRR writes its route inputs instead of the bare companion namelist;
-    # both spellings put a namelist.wps beside the config.
-    namelists = sorted(out.parent.glob("*.namelist.wps"))
-    assert namelists, f"{source} emitted no namelist.wps"
-    declared = int(source_forcing_interval_seconds(source))
-    text = namelists[0].read_text(encoding="utf-8")
-    assert f"interval_seconds = {declared},", (
-        f"{source}: namelist.wps must carry the registry's cadence")
-    assert f" interval_seconds = {declared},\n" in text
-
-
-@pytest.mark.parametrize("source", wizard_planable_source_ids())
-def test_emitted_config_reloads_through_the_real_loader(tmp_path, source):
-    from gpuwm.domain_wizard import experiment_from_text
-
-    rc, out = _emit(tmp_path / source, source)
-    assert rc == 0
-    exp = experiment_from_text(out.read_text(encoding="utf-8"),
-                              source=str(out))
-    assert exp.run_seconds == 21600.0
-
 
 def _sources_with_public_bytes() -> frozenset[str]:
     """Every source `gpuwm fetch` can download, read from the AUTHORITY.
@@ -149,7 +149,9 @@ def _sources_with_public_bytes() -> frozenset[str]:
     table = json.loads(
         (Path(registry.__file__).with_name("authorities") / ROUTE_TABLE_NAME)
         .read_text(encoding="utf-8"))
-    return frozenset(table["routes"]) | frozenset(LEGACY_ROUTE_SOURCES)
+    return (frozenset(table["routes"]) | frozenset(LEGACY_ROUTE_SOURCES)
+            | frozenset(row.source_id for row in registry.source_adapters()
+                        if row.acquisition_owner))
 
 
 def _routed_sources() -> frozenset[str]:
@@ -209,34 +211,6 @@ def _refused_source_ids() -> frozenset[str]:
     return frozenset(table["refusals"])
 
 
-@pytest.mark.parametrize("source", wizard_planable_source_ids())
-def test_fetch_table_is_emitted_exactly_where_the_fetch_door_reaches(
-        tmp_path, source):
-    """A ``[fetch]`` table is a claim about where this source's bytes come from.
-
-    Emitting one for a source neither `gpuwm fetch` nor the local-input
-    contract serves produces a config that is refused at every later
-    load; omitting one for a source that IS served loses the acquisition
-    hint.  A source with a composed local runner keeps the metadata that
-    names which staged bytes, and review still requires its own input
-    root on top of it.  Both halves are decided against the packaged
-    authorities, never against the emitting seam, never against the
-    run-plan verdict the emission is being checked against, and never
-    against a list written here.
-    """
-
-    rc, out = _emit(tmp_path / source, source)
-    assert rc == 0
-    text = out.read_text(encoding="utf-8")
-    config = tomllib.loads(text)
-    expected = (source in _sources_with_public_bytes()
-                or source in _local_input_source_ids())
-    assert ("fetch" in config) is expected, source
-    if not expected:
-        # And the gap is stated in the file, not merely left blank.
-        assert "NO [fetch] TABLE" in text
-
-
 def _planable_sources_with_public_bytes() -> list[str]:
     """The fetchable sources the wizard plans.
 
@@ -256,11 +230,17 @@ def test_a_fetch_only_source_is_refused_by_the_wizard_naming_its_state(
     wizard says so by the registry row's state instead of writing a
     configuration nothing could prepare."""
 
-    assert get_source_adapter(source).status is AdapterStatus.COMPOSITION_REQUIRED
+    # The row's own state, whichever it is: rrfs-ens was the first such
+    # route (explicit_composition_required); the analysis-only surface
+    # donors (ncep-r1-seaice, gefs-reforecast-land) are
+    # adapter_mapping_required, and the wizard names that state as well.
+    status = get_source_adapter(source).status
+    assert status in (AdapterStatus.COMPOSITION_REQUIRED,
+                      AdapterStatus.MAPPING_REQUIRED), status
     rc, out = _emit(tmp_path / source, source)
     err = capsys.readouterr().err
     assert rc == 2 and not out.exists(), err
-    assert "explicit_composition_required" in err, err
+    assert status.value in err, err
 
 
 @pytest.mark.parametrize("source", _planable_sources_with_public_bytes())
@@ -328,6 +308,7 @@ def test_printed_fetch_step_plans_through_the_real_planner(
         cadence=(int(flags["--cadence"]) if "--cadence" in flags else None),
         start_hour=int(flags.get("--forecast-start-hour", 0)),
         host=None, member=None,
+        source_parameters=flags.get("--source-parameters"),
         area=flags.get("--area"), out=Path(flags["--out"]))
 
 
@@ -357,6 +338,8 @@ def _stop_at_remote_acquisition(monkeypatch):
     monkeypatch.setattr(acquisition, "require_published_cycle", remote_boundary)
     monkeypatch.setattr(era5_acquisition, "_client", remote_boundary)
     monkeypatch.setattr(era5_arco, "retrieve_era5_arco", remote_boundary)
+    from gpuwm import earth2_run
+    monkeypatch.setattr(earth2_run, "run_model", remote_boundary)
     # The annual CF archives (20crv3-cf, fetchable since 5ecd0d4a9) reach
     # their publisher through cf_archive_fetch's own transport, not the
     # cycle-publication probe; without this the cell fetched from PSL.
@@ -391,6 +374,24 @@ def test_printed_chain_parses_with_matching_acquisition(
     rc, out = _emit(tmp_path / "command paths", source, "--explain")
     assert rc == 0
     printed = capsys.readouterr().out
+    # The complete chain owns the config checks formerly repeated by three
+    # per-source emissions and a regional in-window emission.
+    from gpuwm.domain_wizard import experiment_from_text
+
+    assert out.is_file()
+    text = out.read_text(encoding="utf-8")
+    config = tomllib.loads(text)
+    assert config["experiment"]["run_seconds"] == 21600.0
+    assert experiment_from_text(text, source=str(out)).run_seconds == 21600.0
+    namelists = sorted(out.parent.glob("*.namelist.wps"))
+    assert namelists, f"{source} emitted no namelist.wps"
+    declared = int(source_forcing_interval_seconds(source))
+    assert f" interval_seconds = {declared},\n" in namelists[0].read_text(encoding="utf-8")
+    expected_fetch = (source in _sources_with_public_bytes()
+                      or source in _local_input_source_ids())
+    assert ("fetch" in config) is expected_fetch, source
+    if not expected_fetch:
+        assert "NO [fetch] TABLE" in text
     for argv in _printed_fetch_arguments(printed):
         with pytest.raises(RemoteAcquisitionReached):
             cli_main(argv)
@@ -404,9 +405,14 @@ def test_printed_chain_parses_with_matching_acquisition(
             argv = shlex.split(line[3:], comments=True)
             assert argv[0] == "gpuwm"
             commands[argv[1]] = build_parser().parse_args(argv[1:])
-    config = tomllib.loads(out.read_text(encoding="utf-8"))
     fetch = commands["fetch"]
     assert fetch.source == config["fetch"]["source"]
+    row = get_source_adapter(source).model_row or {}
+    if row and row.get("licence_class") != "permissive":
+        licence = (row.get("weights") or {}).get("licence", "unresolved weight licence")
+        assert fetch.accept_licence == [licence]
+        if "go" in commands:
+            assert commands["go"].accept_licence == [licence]
     # [fetch].out is relative to the config, the printed --out to the cwd (D-11).
     assert fetch.out.resolve() == (out.parent / config["fetch"]["out"]).resolve()
     assert commands["check"].config.resolve() == out.resolve()
@@ -490,11 +496,21 @@ def test_hand_written_fetch_table_validates_for_every_routed_source(source):
     accepted rather than refused as an unknown source.
     """
 
+    from gpuwm import fetch_routes
     from gpuwm.fetch import validate_fetch_hints
 
-    validate_fetch_hints({"source": source, "cycle": "2026-08-17T00",
-                          "hours": 6, "out": "data"},
-                         source="hand-written.toml")
+    table = {"source": source, "cycle": "2026-08-17T00", "hours": 6, "out": "data"}
+    if source in fetch_routes.route_ids():
+        # Each route asked about a window it publishes: its own period,
+        # its first lead, and one time for an analysis-only donor.
+        table.update(cycle=f"{route_cycle(source, 0):%Y-%m-%dT%H}",
+                     hours=route_hours(source, 6))
+        if route_start(source):
+            table["forecast_start_hour"] = route_start(source)
+        from source_parameter_examples import source_parameters_value
+        if source_parameters_value(source) is not None:
+            table["source_parameters"] = source_parameters_value(source)
+    validate_fetch_hints(table, source="hand-written.toml")
 
 
 # ---------------------------------------------------------------------------
@@ -504,13 +520,6 @@ def test_hand_written_fetch_table_validates_for_every_routed_source(source):
 def _regional_sources() -> tuple[str, ...]:
     return tuple(s for s in wizard_planable_source_ids()
                  if source_coverage_window(s) is not None)
-
-
-@pytest.mark.parametrize("source", _regional_sources())
-def test_regional_source_plans_inside_its_own_window(tmp_path, source):
-    rc, out = _emit(tmp_path / source, source)
-    assert rc == 0
-    assert out.is_file()
 
 
 @pytest.mark.parametrize("source", _regional_sources())
@@ -531,6 +540,11 @@ def test_regional_source_refuses_out_of_coverage_at_plan_time(
     assert not out.exists(), "a refused plan must write nothing"
     assert "Traceback" not in err
     assert source in err or source.upper() in err
+    if "look swapped" in err:
+        # RDPS reaches over the pole, so this point read the other way round
+        # (83 N 56 E) is inside its grid, and the refusal says that instead.
+        assert "is outside" in err and source == "gem-rdps", err
+        return
     # The substance the battery's preparation-stage message got right and
     # the wizard could not say at all: where the target lands in the
     # SOURCE's own index space, and what the source covers.  HRRR's
@@ -550,7 +564,18 @@ def test_regional_source_refuses_out_of_coverage_at_plan_time(
 #:
 #: The wizard now answers the same question from the registry before
 #: anything is downloaded, so the two answers have to agree.
-_BATTERY_ICON_EU_PREP_INDEX = (-1263.144, 76.756)
+#:
+#: That product (DWD's regular lat-lon ICON-EU) is retired: since
+#: 9aa9e87b51 ICON-EU arrives on its native grid and is normalized onto a
+#: 0.0625 degree grid whose window is x=0..1405 (lon -24.625..63.1875)
+#: y=0..725 (lat 25.5625..70.875).  The measured corner is the target's,
+#: so it is re-indexed on that grid: x=-1245.144 y=139.756.
+_BATTERY_ICON_EU_PREP_CORNER = (-102.4465, 34.2972)
+_ICON_EU_NORMALIZED_ORIGIN, _ICON_EU_STEP_DEG = (-24.625, 25.5625), 0.0625
+_BATTERY_ICON_EU_PREP_INDEX = tuple(
+    (corner - origin) / _ICON_EU_STEP_DEG
+    for corner, origin in zip(_BATTERY_ICON_EU_PREP_CORNER,
+                              _ICON_EU_NORMALIZED_ORIGIN))
 _BATTERY_DOMAIN = dict(point=(38.5, -97.5), nx=300, ny=300, dx_m=3000.0)
 
 
@@ -577,7 +602,7 @@ def test_plan_time_refusal_agrees_with_the_measured_preparation_refusal():
     for planned_value, measured in zip(planned, _BATTERY_ICON_EU_PREP_INDEX):
         assert abs(planned_value - measured) < 1.0, message
     # And the window itself is quoted exactly as the preparation quoted it.
-    assert "x=0..1376" in message and "y=0..656" in message
+    assert "x=0..1405" in message and "y=0..725" in message
 
 
 def test_a_domain_near_a_regional_edge_warns_instead_of_refusing(
@@ -612,8 +637,9 @@ def test_out_of_coverage_refusal_names_the_offending_corner(tmp_path, capsys):
     assert rc == 2
     assert not out.exists()
     assert "icon-eu" in err
-    assert "29.5" in err and "70.5" in err and "-23.5" in err
-    assert "62.5" in err
+    # The normalized grid's window (9aa9e87b51), as the preparation quotes it.
+    assert "25.5625" in err and "70.875" in err and "-24.625" in err
+    assert "63.1875" in err
 
 
 # ---------------------------------------------------------------------------
@@ -763,6 +789,12 @@ def test_declared_cadence_matches_the_packaged_mapping(source):
         target, int(adapter.forcing_interval_seconds)) is None, (
         f"{source}: the packaged mapping refuses the registry row's own "
         "boundary cadence")
+    # A parameterized model declares its own output spacing; several model
+    # rows share a decoder whose minimum spacing is finer than theirs.
+    if adapter.model_table:
+        if adapter.model_row:
+            assert float(adapter.model_row["step_hours"]) * 3600 == adapter.forcing_interval_seconds
+        return
     route = fetch_routes.table_route(source)
     assert (route is not None and route.default_cadence * 3600
             == adapter.forcing_interval_seconds), (

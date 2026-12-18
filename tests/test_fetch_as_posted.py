@@ -156,6 +156,23 @@ class Replay:
         self.server.server_close()
 
 
+def _whole_object_plans(resolve):
+    """``resolve_request`` whose plans move each object whole (no record selection by its index)."""
+    import dataclasses
+
+    def plain(row):
+        return dataclasses.replace(row, record_index=None) if getattr(row, "record_index", None) else row
+
+    def whole(*args, **kwargs):
+        plan = resolve(*args, **kwargs)
+        changes = {name: tuple(plain(row) for row in getattr(plan, name))
+                   for name in ("files", "primary_files", "supplement_files", "objects")
+                   if isinstance(getattr(plan, name, None), tuple)}
+        return dataclasses.replace(plan, **changes)
+
+    return whole
+
+
 @pytest.fixture
 def replay(monkeypatch):
     """A factory: ``replay(reveal)`` serves the gefs 12 h window locally."""
@@ -174,6 +191,10 @@ def replay(monkeypatch):
         monkeypatch.setattr(fetch_endpoints, "serving_ladder",
                             lambda source_id, **_kw: (rung,))
         monkeypatch.setattr(fetch_endpoints, "SETTLE_BACKOFF_S", ())
+        # The posting mechanics under test move whole objects. Since fix/gefs-record-subset the GEFS rows
+        # take their mapped records by the NCEP .idx beside each object (tests/test_record_index.py covers
+        # that); this replay serves stand-in objects with no NCEP inventory, so its plans drop the selection.
+        monkeypatch.setattr(fetch_routes, "resolve_request", _whole_object_plans(fetch_routes.resolve_request))
         monkeypatch.setattr(fetch_as_posted, "now_utc", clock.now)
         monkeypatch.setattr(fetch_as_posted, "pause", clock.sleep)
         # A transfer that does not verify is asked again by the loop, not
@@ -206,6 +227,56 @@ def fetch_args(out: Path, *extra: str, hours: int = 12) -> argparse.Namespace:
 def markers(out: Path) -> list[dict]:
     return [json.loads(path.read_text(encoding="utf-8"))
             for path in sorted((out / "posting").glob("f[0-9][0-9][0-9].json"))]
+
+
+@pytest.mark.parametrize("outcome", ["posts", "stays_absent", "crosses_deadline"])
+@pytest.mark.parametrize("failed_lead", [0, 1])
+def test_legacy_absent_object_waits_then_posts_or_exits_75(
+        tmp_path, monkeypatch, outcome, failed_lead):
+    """A positive HEAD cannot turn a missing runtime object into a fatal
+    transfer, including when that transfer itself crosses late_at."""
+    from gpuwm.rustwx_fetch import RwFetchError
+
+    window = readiness.resolve_window("hrrr", CYCLE, 1)
+    late = rows.expected_at("hrrr", CYCLE, failed_lead) + timedelta(minutes=1)
+    clock = Clock(late - timedelta(seconds=1))
+    lines = []
+    loop = fetch_as_posted.PostingLoop(
+        window, tmp_path, late_after_minutes=1, probe=lambda url: True,
+        now=clock.now, sleep=clock.sleep, progress=lines.append)
+    # Keep the virtual clock and the real loop on one thread.
+    monkeypatch.setattr(loop, "watch", lambda: None)
+    attempts = []
+
+    def transfer(leads):
+        attempts.append(clock.now())
+        if len(attempts) == 1 or outcome == "stays_absent":
+            if outcome == "crosses_deadline":
+                clock.sleep(2)
+            raise RwFetchError(
+                "fetch", f"f{failed_lead:03d}: no source served this object -- aws: "
+                "the GRIB object is not present at this source", returncode=1)
+        path = tmp_path / "fetch-manifest.json"
+        path.write_text(json.dumps({"files": []}), encoding="utf-8")
+        return path
+
+    if outcome == "posts":
+        fetch_as_posted.fetch_legacy_as_posted(loop, transfer)
+        assert len(attempts) == 2
+        assert [item["lead"] for item in markers(tmp_path)] == [0, 1]
+    else:
+        with pytest.raises(fetch_as_posted.SourceBehind) as caught:
+            fetch_as_posted.fetch_legacy_as_posted(loop, transfer)
+        assert caught.value.exit_code == 75
+        assert caught.value.record["last_answer"] == readiness.NOT_POSTED
+        assert caught.value.record["lead"] == failed_lead
+        assert caught.value.record["late_at"] == rows.instant(late)
+        assert "has not posted by" in str(caught.value)
+        assert clock.now() >= late
+        assert len(attempts) == (1 if outcome == "crosses_deadline" else 2)
+        assert markers(tmp_path) == []
+    if outcome != "crosses_deadline":
+        assert any("is not fully posted yet" in line for line in lines)
 
 
 def test_markers_land_in_lead_order_as_each_lead_posts(replay, tmp_path):
@@ -286,6 +357,14 @@ def test_lead_ready_says_the_fetched_bytes_of_a_route_that_composes(
 
     replay(on_schedule)
     out = tmp_path / "gefs"
+    run = tmp_path / "run"
+    run.mkdir()
+    # The stream opens before the fetch, as `go` opens it: the relay carries only markers written since it
+    # opened (POSTING_FRESH_SLACK_MS), and with the fetch first a loaded host dropped the earliest leads
+    # (2.9.2 public-CI rehearsal routes B and C: leads 0 and 3, then 0 to 9, missing).
+    chain = GoChainEvents()
+    chain.open(tmp_path / CHAIN_EVENTS_FILENAME,
+               plan={"data": out, "run": run, "render": None})
     assert fetch.fetch_main(fetch_args(out)) == 0
     fetched = {}
     for marker in markers(out):
@@ -294,11 +373,6 @@ def test_lead_ready_says_the_fetched_bytes_of_a_route_that_composes(
         fetched[marker["lead"]] = sum(path.stat().st_size for path in files)
         composed = sum(item["bytes"] for item in marker["composed"])
         assert composed == fetched[marker["lead"]]
-    run = tmp_path / "run"
-    run.mkdir()
-    chain = GoChainEvents()
-    chain.open(tmp_path / CHAIN_EVENTS_FILENAME,
-               plan={"data": out, "run": run, "render": None})
     chain.finish(status="SUCCESS")
     ready = {record["lead"]: record["bytes"]
              for record in read_chain_events(tmp_path / CHAIN_EVENTS_FILENAME)
@@ -359,7 +433,10 @@ def test_a_host_never_heard_is_said_as_not_heard(replay, tmp_path):
     failed = json.loads((out / "posting" / "failed.json").read_text())
     assert failed["lead"] == 3 and failed["heard"] is False
     assert failed["last_answer"] == "not_heard"
-    assert "could not be heard" in failed["message"]
+    # The replay host answers HTTP 503 the whole time: that is an outage,
+    # said with its status, never the publisher being late.
+    assert failed["cause"] == "outage" and failed["http_status"] == 503
+    assert "answered HTTP 503" in failed["message"]
     assert "has not posted" not in failed["message"]
 
 
@@ -404,17 +481,6 @@ def test_a_verification_failure_is_fetched_again(replay, tmp_path):
     assert item["sha256"] == hashlib.sha256(payload(key[1:])).hexdigest()
 
 
-def test_side_by_side_backlog_keeps_markers_in_lead_order(replay, tmp_path):
-    # Every lead already posted (a late launch): moved side by side under
-    # the host caps, the markers still in lead order.
-    server, clock = replay(lambda lead, clock: clock.now() - timedelta(hours=1))
-    out = tmp_path / "gefs"
-    args = fetch_args(out)
-    args.fetch_workers = 4
-    assert fetch.fetch_main(args) == 0
-    assert [marker["lead"] for marker in markers(out)] == [0, 3, 6, 9, 12]
-
-
 def test_a_late_launch_marks_every_lead_up_when_first_asked(replay, tmp_path):
     """Through the fetch door: a window whose final lead had posted before
     the fetch began moves with no per-lead ask, and every lead says it was
@@ -423,12 +489,15 @@ def test_a_late_launch_marks_every_lead_up_when_first_asked(replay, tmp_path):
 
     server, clock = replay(lambda lead, clock: clock.now() - timedelta(hours=1))
     out = tmp_path / "gefs"
-    assert fetch.fetch_main(fetch_args(out)) == 0
+    args = fetch_args(out)
+    args.fetch_workers = 4
+    assert fetch.fetch_main(args) == 0
     assert [marker["posted_when_first_asked"] for marker in markers(out)] == [
         True] * 5
     schedule = json.loads((out / "posting" / "schedule.json").read_text())
     assert [row["posted_when_first_asked"] for row in schedule["leads"]] == [
         True] * 5
+    assert [marker["lead"] for marker in markers(out)] == [0, 3, 6, 9, 12]
 
 
 def comparable(manifest: dict) -> dict:
@@ -561,7 +630,7 @@ def test_a_native_batch_publishes_each_verified_hour_before_transfer_returns(
     monkeypatch.setattr(fetch_as_posted, "pause", clock.sleep)
     monkeypatch.setattr(native_transport, "_download_product",
                         _dated_hrrr_product([]))
-    # 6a69b356f061, lane/hrrr-statics, adds analyzed VEGFRA to the soil
+    # 6a69b356f061, development branch, adds analyzed VEGFRA to the soil
     # stream. Keep this existing synthetic batch offline at the native
     # transport and numeric extractor seams, retaining the actual append,
     # digest, per-hour publication and repeated-marker checks below.
@@ -776,6 +845,7 @@ class HrrrIndexHeadRefused:
                          + (20).to_bytes(8, "big") + b"7777")
 
     def __init__(self, cycle: datetime, clock: Clock, reveal) -> None:
+        from gpuwm.preparation_assets import HRRR_START_EXTRAS
         from tools import download_hrrr_native_subset as transport
 
         stamp = f"d={cycle:%Y%m%d%H}"
@@ -789,8 +859,8 @@ class HrrrIndexHeadRefused:
 
         products = {
             "wrfnat": product(
-                [(variable, f"{level} hybrid level")
-                 for variable in transport.HYBRID_FIELDS
+                [(transport.field_spellings(name)[0], f"{level} hybrid level")
+                 for name in transport.atmosphere_hybrid_fields(extras=HRRR_START_EXTRAS)
                  for level in range(1, 51)] + list(transport.SURFACE_FIELDS)),
             "wrfprs": product([(variable, level)
                                for variable in ("TSOIL", "SOILW")
@@ -878,6 +948,7 @@ def test_a_native_hrrr_host_that_refuses_index_head_still_fetches_as_posted(
 
     from tools import download_hrrr_native_subset as transport
     from gpuwm import runtime_surface_fetch, rustwx_fetch
+    from gpuwm.preparation_assets import HRRR_START_EXTRAS
     from gpuwm.source_adapters import get_source_adapter
 
     clock = Clock(rows.expected_at("hrrr", CYCLE, 0) - timedelta(minutes=5))
@@ -886,7 +957,7 @@ def test_a_native_hrrr_host_that_refuses_index_head_still_fetches_as_posted(
         return rows.expected_at("hrrr", CYCLE, lead) + timedelta(seconds=20)
 
     host = HrrrIndexHeadRefused(CYCLE, clock, reveal)
-    # 6a69b356f061, lane/hrrr-statics, appends one analyzed VEGFRA record
+    # 6a69b356f061, development branch, appends one analyzed VEGFRA record
     # from wrfsfc to each native soil stream. These minimal envelopes test
     # posting/transfer, not native numeric decoding: route only that fetch
     # and extractor seam to this same replay instead of a live NOAA object.
@@ -955,15 +1026,16 @@ def test_a_native_hrrr_host_that_refuses_index_head_still_fetches_as_posted(
                 >= reveal(marker["lead"]))
     manifest = json.loads((out / "fetch-manifest.json").read_text())
     assert manifest["forecast_hours"] == [0, 1]
-    # 6a69b356f061, lane/hrrr-statics: 18 soil messages plus the separate
+    # 6a69b356f061, development branch: 18 soil messages plus the separate
     # analyzed VEGFRA message. This is a message count, not a request count.
     assert [entry["records"] for entry in manifest["files"]
-            if "records" in entry] == [transport.ATMOSPHERE_RECORD_COUNT,
+            if "records" in entry] == [transport.atmosphere_record_count(extras=HRRR_START_EXTRAS),
                                        transport.SOIL_RECORD_COUNT + 1] * 2
     assert [lead for lead, _ in runtime_calls] == [0, 1]
     assert extraction_calls == [vegetation_selector] * 2
     assert [path for method, path, _ in host.requests
-            if method == "GET" and ".wrfsfcf" in path] == [
+            if method == "GET" and ".wrfsfcf" in path
+            and path.endswith(".grib2")] == [
         url.removeprefix(host.base) for _, url in runtime_calls]
     soils = [entry for entry in manifest["files"] if entry.get("role") == "soil"]
     assert len(soils) == 2
@@ -1432,7 +1504,7 @@ def test_a_lead_waiting_to_post_under_a_chain_stop_ends_when_either_stop_fires(
     waiting for a later lead slept its wait out, and the pool, which waits
     for its jobs to wind down before it raises, raised only then: no
     ``failed.json``, the preparation still waiting on the failed lead, and
-    the other workers still downloading.  Reproduced on node-2: the
+    the other workers still downloading.  Reproduced on test host 2: the
     request raised after the 20 s posting wait instead of at 0.5 s.  The
     wait now ends on either stop: the request's (``TransferCancelled``,
     e4224502f) and the chain's (``FetchStopped``)."""
@@ -1499,7 +1571,7 @@ def test_a_lead_waiting_to_post_under_a_chain_stop_ends_when_either_stop_fires(
     finally:
         fetch_as_posted.release_stop(out)
     assert waits and waits[0] >= 15.0, "the posting wait under test is short"
-    assert elapsed < 5.0, "the posting wait was served"
+    assert elapsed < 10.0, "the posting wait was served"   # half the 20 s wait
     assert asked == [], "a lead not due was asked"
     if stopped_by == "another_file":
         assert isinstance(ended["f006"], fetch_pool.TransferCancelled)

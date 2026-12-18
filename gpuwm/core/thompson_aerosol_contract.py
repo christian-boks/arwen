@@ -274,14 +274,12 @@ def packaged_aerosol_table_root() -> Path:
 
 def resolve_aerosol_table_root(root: str | Path | None = None, *,
                                env: Mapping[str, str] | None = None) -> Path:
-    """Explicit argument, then ``GPUWM_THOMPSON_TABLE_ROOT``, then packaged."""
+    """Explicit argument, then the shared classic and aerosol table resolver."""
     if root is not None:
         return Path(root)
-    environ = os.environ if env is None else env
-    override = environ.get(AEROSOL_TABLE_ROOT_ENV)
-    if override:
-        return Path(override)
-    return packaged_aerosol_table_root()
+    from gpuwm.physics_compat import thompson_table_root
+
+    return Path(thompson_table_root(env=env))
 
 
 def _missing_asset_message(candidates: tuple[Path, ...]) -> str:
@@ -303,7 +301,8 @@ def _missing_asset_message(candidates: tuple[Path, ...]) -> str:
         "  how to supply it: restore that file at "
         f"{packaged_aerosol_table_root() / AEROSOL_TABLE_FILE}, or set "
         f"{AEROSOL_TABLE_PATH_ENV} to its full path, or set "
-        f"{AEROSOL_TABLE_ROOT_ENV} to a directory containing it.\n"
+        f"{AEROSOL_TABLE_ROOT_ENV} to a directory containing it; run "
+        "gpuwm fetch-tables --schemes thompson28 --from DIR.\n"
         "  why this is fatal rather than defaulted: WRF's table_ccnAct "
         "prefills tnccn_act with 1.0 and only overwrites it from this file, "
         "so a synthetic fallback would activate every available CCN at every "
@@ -363,7 +362,8 @@ def validate_ccn_activation_asset(path: str | Path) -> TableAsset:
     if actual_bytes != asset.bytes:
         raise ValueError(
             f"Thompson aerosol table asset {source} has {actual_bytes} bytes; "
-            f"expected {asset.bytes} (from {AEROSOL_ASSET_SOURCE})")
+            f"expected {asset.bytes} (from {AEROSOL_ASSET_SOURCE}); "
+            "run gpuwm fetch-tables --schemes thompson28 --from DIR --replace-damaged")
     digest = hashlib.sha256()
     with source.open("rb") as stream:
         while block := stream.read(1 << 20):
@@ -372,7 +372,8 @@ def validate_ccn_activation_asset(path: str | Path) -> TableAsset:
     if actual_sha256 != asset.sha256:
         raise ValueError(
             f"Thompson aerosol table asset {source} SHA-256 {actual_sha256}; "
-            f"expected {asset.sha256} (from {AEROSOL_ASSET_SOURCE})")
+            f"expected {asset.sha256} (from {AEROSOL_ASSET_SOURCE}); "
+            "run gpuwm fetch-tables --schemes thompson28 --from DIR --replace-damaged")
     return asset
 
 # Deliberately distinct from thompson_contract.TABLE_SET_ID.  mp=8 launches
@@ -965,9 +966,13 @@ def load_validated_aerosol_tables(
     schemes must not be able to disagree about which build they are.
 
     ``require_classic_assets=False`` narrows the check to the aerosol asset
-    alone.  It exists for CPU gates on a development tree where the two
-    externalized classic assets have not been staged by ``gpuwm
-    fetch-tables``; no production path may pass it.
+    alone.  Production passes it only under ``thompson_version =
+    "wrf_39_noaa"``, whose process tables are the fork's own set, verified at
+    the fork's root (``gpuwm.thompson_fork_assets``), so no v4.6.1 cache is
+    read beside this blob; requiring them stopped a fresh install's first
+    REFS forecast at its first step.  Otherwise it exists for CPU gates on a
+    development tree where the externalized classic assets have not been
+    staged by ``gpuwm fetch-tables``.
     """
     root = resolve_aerosol_table_root(path, env=env).resolve()
     if require_classic_assets:

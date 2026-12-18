@@ -64,8 +64,21 @@ MOVED_MEMBER_SHA256 = {
     # in the gpuwm wheel); the digests are the ones they had at e9d54cc17.
     "case-catalog/historical.zip":
         "97c404da2e858eb9d4e3c5c521d8a1352eeaa93d34fafcd6e00a83676520f2b5",
+    # Re-provisioned after the move by development branch: the same
+    # captures rebuilt on the oracle platform (gfortran 13.3.0, glibc 2.39);
+    # the moved bytes were 9bc14a88c46b5454... (gfortran 15.2.0, glibc 2.43).
+    # 2.9.1: its GF captures re-run on the corrected GF harness (receipt.json
+    # gf_rebuild); fb969d191daa1ede... was the archive before that.
     "spp/native-wrf461.zip":
-        "9bc14a88c46b54547a6a19000830a3f4028fbce4b755f5bfb2648e853e4d0f4b",
+        "201025994da48275c72fb06d37e38074c924780139a1aed8ed4409682b3a688e",
+    # Moved in 2.9.0 as a single file, re-encoded on the way (xz of byte
+    # planes of longitude differences; gpuwm/core/rrtmg_sw.py
+    # encode_aer1_climatology).  These are the re-encoded bytes; that the
+    # DECODED words are the ones the 2.9.0 aer_opt=1 port was proven on is
+    # rrtmg_aer1_manifest.json's arrays.climatology sha256, which the loader
+    # checks on every load.
+    "wrf_radiation/rrtmg_aer1_climatology.npz":
+        "c48005c8f802c60f42824b6daa358dd13aec7c3d41200a68876ef7eaa3c04509",
     # Moved later in 2.8.7 as a directory, beside the Linux bridges' symbol
     # strip; the digests are the ones they had at e81291059.
     "chem/optics/table-sha256sums.txt":
@@ -201,6 +214,12 @@ def test_a_missing_companion_refuses_by_name_with_the_pip_line(
     import importlib.resources as resources
     monkeypatch.setattr(resources, "files", _no_package)
     monkeypatch.setattr(data_assets, "_checkout_root", lambda: None)
+    # The installed state is arranged, not inherited: where gpuwm is read
+    # from a source tree nobody installed (the Windows desktop's Python),
+    # the refusal takes its other wording, tested just below, and this
+    # test failed there on the environment rather than on the product.
+    monkeypatch.setattr(data_assets, "_required_companion_version",
+                        lambda: "3.0.0")
 
     with pytest.raises(ModuleNotFoundError) as caught:
         data_assets.companion_root()
@@ -208,7 +227,37 @@ def test_a_missing_companion_refuses_by_name_with_the_pip_line(
     assert data_assets.COMPANION_DISTRIBUTION in message
     assert "REFUSES" in message
     assert "radiation" in message and "mp_physics=8/28" in message
-    assert f"pip install {data_assets.COMPANION_DISTRIBUTION}==" in message
+    assert (f"pip install {data_assets.COMPANION_DISTRIBUTION}==3.0.0"
+            in message)
+
+
+def test_a_missing_companion_in_an_uninstalled_tree_names_the_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same refusal from a source tree nobody installed.
+
+    There is no version to pin, so the remedy is the version-less pip line
+    and the message says what is actually wrong: the sibling ``gpuwm-data/``
+    directory is not beside this checkout.
+    """
+
+    def _no_package(_name):
+        raise ModuleNotFoundError("No module named 'gpuwm_data'")
+
+    import importlib.resources as resources
+    monkeypatch.setattr(resources, "files", _no_package)
+    monkeypatch.setattr(data_assets, "_checkout_root", lambda: None)
+    monkeypatch.setattr(data_assets, "_required_companion_version",
+                        lambda: data_assets._UNKNOWN_VERSION)
+
+    with pytest.raises(ModuleNotFoundError) as caught:
+        data_assets.companion_root()
+    message = str(caught.value)
+    assert caught.value.name == data_assets.COMPANION_PACKAGE
+    assert "REFUSES" in message
+    assert "uninstalled source tree" in message
+    assert message.rstrip().endswith(
+        f"pip install {data_assets.COMPANION_DISTRIBUTION}")
 
 
 def test_a_version_mismatch_refuses_by_name_with_the_pip_line(
@@ -348,17 +397,17 @@ def _link_directory(source: Path, link: Path) -> None:
 
 
 def _link_file(source: Path, link: Path) -> None:
-    """One member without the copy: hardlink where the volume allows it.
+    """One member of the installed-shaped tree: a copy, never a hard link.
 
-    Hardlinks need no privilege on NTFS and the tables are the whole cost
-    -- ``rrtmgp-gas-sw-g224.nc`` alone is 10.6 MiB.  A cross-volume tmpdir
-    falls back to a real copy rather than skipping.
+    A hard link to the checkout's file moves that file's ctime, and a reader
+    of the same file in another test (gpuwm.tables._file_state and
+    read_validated_table_asset compare st_ctime_ns before and after a read)
+    then refuses it as "changed while being read". tests/test_table_fetch.py
+    made 8 of the first 3.0.14 Stage 1 run's 9 reds that way
+    (fold/3014-table-link-race); this helper linked the same packaged tables.
     """
 
-    try:
-        os.link(source, link)
-    except OSError:
-        shutil.copy2(source, link)
+    shutil.copyfile(source, link)
 
 
 def _installed_shaped_tree(destination: Path) -> Path:
@@ -598,7 +647,12 @@ def test_a_front_door_with_an_incomplete_companion_refuses_without_a_traceback(
     shutil.copy2(source / "VERSION", package / "VERSION")
     absent = "rrtmgp-gas-lw-g256.nc"
     for entry in sorted((source / "data" / "rrtmgp").iterdir()):
-        if entry.name != absent:
+        if entry.name == absent:
+            continue
+        # rrtmgp/ holds sub-folders too (gfs_v17/, whose NOAA files are fetched at first use).
+        if entry.is_dir():
+            _link_directory(entry, rrtmgp / entry.name)
+        else:
             _link_file(entry, rrtmgp / entry.name)
     _link_directory(source / "data" / "thompson",
                     package / "data" / "thompson")

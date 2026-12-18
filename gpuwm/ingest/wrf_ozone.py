@@ -59,11 +59,13 @@ from __future__ import annotations
 
 from functools import lru_cache
 import ctypes
-import hashlib
+import os
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+
+from gpuwm.file_digest import sha256_file as _sha256
 
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "wrf_radiation"
@@ -79,8 +81,6 @@ OZONE_PLEV_SHA256 = \
 
 LEVSIZ = 59   #: climatology pressure levels (module_check_a_mundo for RRTMG)
 LATSIZ = 64   #: climatology latitudes (oznini local parameter)
-LONSIZ = 1    #: zonal climatology
-NUM_MONTHS = 13  #: n_ozmixm; WRF month slots 2..13 carry Jan..Dec
 
 #: ozn_time_int's date_oz: mid-month Julian day of each monthly sample.
 DATE_OZ = (16, 45, 75, 105, 136, 166, 197, 228, 258, 289, 319, 350)
@@ -103,14 +103,6 @@ class OzoneClimatology(NamedTuple):
     ozmix: np.ndarray
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _read_formatted(path: Path, count: int, label: str) -> np.ndarray:
     """One list-directed READ per record, into default REAL (float32).
 
@@ -120,6 +112,8 @@ def _read_formatted(path: Path, count: int, label: str) -> np.ndarray:
     rounding to float32; each token here is converted the same way (the
     oracle gate proves the parses agree bit for bit).
     """
+    from gpuwm.tables import table_path
+    path = table_path("ozone", path)
     values = []
     with path.open("r", encoding="ascii") as stream:
         for line in stream:
@@ -143,7 +137,8 @@ def _load_ozone_climatology_cached(data_dir: str | None) -> OzoneClimatology:
     }
     if data_dir is None:
         for name, (sha, _) in paths.items():
-            digest = _sha256(base / name)
+            from gpuwm.tables import table_path
+            digest = _sha256(table_path("ozone", base / name))
             if digest != sha:
                 raise ValueError(
                     f"packaged {name} checksum mismatch: {digest} != {sha}")
@@ -395,6 +390,48 @@ def ozn_latitude_time_int(julday, julian, xlat,
     return ozn_time_int(None, julian, interp_ozone_to_latitudes(y, climo))
 
 
+def _interpolate_column_blocks(p, pin, ozmixt) -> np.ndarray:
+    """Interpolate complete model columns in cache-sized batches.
+
+    Experimental, off by default: ``ozn_p_int`` takes it only with
+    ``GPUWM_RRTMG_BLOCK_OZONE=1`` and only where every pressure lies
+    strictly above ``pin[0]`` (then each cell's bracket is its own, and
+    the serial walk's retained ``kupper`` is never read).  The arithmetic
+    is the serial path's FP32 expression, cell for cell.  This is the host
+    route (``o33d_profile`` and the CAM ozone producer); the legacy RRTMG
+    root route runs ``rla_ozn_p_int`` on the device and never calls it.
+    """
+    ncol, _ = p.shape
+    out = np.empty(p.shape, dtype=np.float32)
+    for start in range(0, ncol, 512):
+        stop = min(start + 512, ncol)
+        pm = p[start:stop]
+        mix = ozmixt[start:stop]
+        result = out[start:stop]
+        bracket = np.searchsorted(pin, pm, side="left") - 1
+        below = bracket == pin.size - 1
+        has_below = below.any()
+        cols = np.arange(stop - start)[:, None]
+        if has_below:
+            # WRF copies the deepest mixing ratio at these cells. Use a
+            # finite dummy bracket and zero multiplicands so the SIMD
+            # interpolation cannot raise a spurious arithmetic exception.
+            bracket[below] = 0
+            pm = pm.copy()
+            pm[below] = pin[0]
+        dpu = pm - pin[bracket]
+        dpl = pin[bracket + 1] - pm
+        left = mix[cols, bracket]
+        right = mix[cols, bracket + 1]
+        if has_below:
+            left[below] = 0
+            right[below] = 0
+        result[...] = (left * dpl + right * dpu) / (dpl + dpu)
+        if has_below:
+            np.copyto(result, mix[:, -1:], where=below)
+    return out
+
+
 def ozn_p_int(p, pin, ozmixt) -> np.ndarray:
     """Transcription of ozn_p_int (phys/module_radiation_driver.F).
 
@@ -435,6 +472,14 @@ def ozn_p_int(p, pin, ozmixt) -> np.ndarray:
     ncol, pver = p.shape
     if ozmixt.dtype != np.float32 or ozmixt.shape != (ncol, levsiz):
         raise ValueError("ozmixt must be float32 (ncol, levsiz)")
+
+    # Values at the first knot may read the previous level's retained
+    # kupper. Keep the serial WRF walk for these or unordered values.
+    # On the fast path, every interpolated cell has its own unique,
+    # freshly computed bracket even in a nonmonotone model column.
+    if (os.environ.get("GPUWM_RRTMG_BLOCK_OZONE") == "1" and levsiz > 1
+            and pin[0] >= 0 and np.isfinite(pin).all() and np.all(p > pin[0])):
+        return _interpolate_column_blocks(p, pin, ozmixt)
 
     pmid = p[:, ::-1]                       # top-down, as WRF reverses p
     kupper = np.zeros(ncol, dtype=np.int64)  # 0-based; WRF inits to 1

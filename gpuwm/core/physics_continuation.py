@@ -46,28 +46,14 @@ which is 0 for every slot except ``cu_nca``, whose cold value is the
 -100 eligibility sentinel (gpuwm/core/physics.py driver init;
 module_cu_kfeta.F:3152-3156).
 
-ACCUMULATED PRECIPITATION IS THE EXCEPTION (:data:`STRIP_ACCUMULATORS`).
-Fresh ground has had rain since the run began; only the nest has not been
-there to see it.  A strip started at zero drew a band of too little total
-rain along every leading edge, one per move (a 12 h tropical storm run
-moved its 3 km nest 8 times).  WRF interpolates RAINC, RAINNC, RAINSH,
-SNOWNC, GRAUPELNC and HAILNC from the parent onto the exposed cells
-(Registry.EM_COMMON flag ``d``; share/mediation_nest_move.F runs
-med_interp_domain after shift_domain_em on the exposed mask), so a cell's
-total is the parent's rain before the nest arrived plus the nest's after,
-which is what a gauge there measures.  The route preparers pass those
-parent values (:func:`parent_strip_accumulations`, WRF's SINT) as
-``strip`` to :func:`shift_continuation`.  The same holds for the old
-footprint's specified ring where it lands inside the new one: the nest's
-microphysics never touches that ring (WRF's clipped tiles,
-:func:`gpuwm.core.physics_inventory.spec_zone_ring_slices`), so its rain total
-is what the cell had when it arrived, and after a move it drew a one-cell
-line of too little rain inside the nest, one per move (the ring column
-held 24.3 mm beside 32 to 34 mm at 12 h).  It takes the parent's too.
-A nest spawned mid-run starts from the parent's at birth by the same rule
-(:func:`seed_birth_accumulations`); born at zero, the ground it held since
-birth counted from a later start than the ground each move seeded, and
-every move left a band of too much rain instead.
+ACCUMULATED PRECIPITATION belongs to the nest that integrated it. The
+route preparers use core.nest_accumulation to archive the outgoing interior
+in a fixed native frame and restore previously visited cells. Unvisited
+strips start at zero. Products must report their sampled exposure, since the
+nest cannot estimate precipitation while absent. Parent SINT still fills
+prognostic fields, including hydrometeors; it does not seed rain totals.
+The parent_strip_accumulations helper below retains the historical policy
+only as an explicit reference for reproduction of pre-fix runs.
 """
 
 from __future__ import annotations
@@ -110,8 +96,22 @@ def _host(value) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(value))
 
 
+def _array_module(value):
+    if hasattr(value, "__cuda_array_interface__"):
+        import cupy as cp
+
+        return cp
+    return np
+
+
+def _capture(value):
+    """Own the bytes across arena release without a device-to-host round trip."""
+    xp = _array_module(value)
+    return xp.array(value, copy=True, order="C")
+
+
 def capture_continuation(state, driver, *, store=None) -> dict[str, np.ndarray]:
-    """Host copies of every registry slot present on the outgoing child.
+    """Copies of every registry slot on the outgoing child's device.
 
     Called while the outgoing child is whole (the runner's
     ``capture_outgoing`` seam -- host staging releases the device arrays
@@ -119,56 +119,68 @@ def capture_continuation(state, driver, *, store=None) -> dict[str, np.ndarray]:
     never allocated ``cu_*`` has no cumulus memory to move, and the
     restore side invents nothing.
     """
+    def capture(name, value):
+        # Shared PBL/GF rates occur in both manifests under the same key.
+        if name in captured:
+            return captured[name]
+        if store is None:
+            return _capture(value)
+        # The template supplies inventory only. Copy canonical bytes directly;
+        # copying its last slab first would allocate device buffers to discard.
+        key = "scratch/" + name if "/" not in name else name
+        if key not in store:
+            raise ValueError(f"streamed continuation is missing canonical carrier {key}")
+        return _host(store[key]).copy()
+
     captured: dict[str, np.ndarray] = {}
     existing = getattr(state, "existing_scratch", None)
     if callable(existing):
         for slot in continuation_slots():
             value = existing(slot)
             if value is not None:
-                captured[slot] = _host(value)
+                captured[slot] = capture(slot, value)
     from gpuwm.io.restart import (CUMULUS_CALLABLE_ARRAYS,
                                   DRIVER_HELD_FORCING_ATTRS)
 
     for name in sorted(DRIVER_HELD_FORCING_ATTRS):
         value = getattr(driver, name, None)
         if value is not None:
-            captured[f"held/{name}"] = _host(value)
+            captured[f"held/{name}"] = capture(f"held/{name}", value)
     from gpuwm.io.restart import pbl_raw_manifest, pbl_diagnostic_manifest
 
     for key, value in {**pbl_raw_manifest(driver),
                        **pbl_diagnostic_manifest(driver)}.items():
-        captured[key] = _host(value)
+        captured[key] = capture(key, value)
     # Radiation's physical heating rates already have canonical storage.
     # Carry them independently of surface fluxes: both feed future physics.
     for name in ("rthratenlw", "rthratensw"):
         value = getattr(driver, name, None)
         if value is not None:
-            captured[f"driver/{name}"] = _host(value)
+            captured[f"driver/{name}"] = capture(f"driver/{name}", value)
+    # ETARA accumulates cloud state between radiation calls. It belongs to
+    # the ground column and must survive the same overlap transplant.
+    from gpuwm.gfdleta_contract import GFDLETA_FIELDS
+    for name in GFDLETA_FIELDS:
+        value = getattr(driver, 'fields', {}).get(name)
+        if value is not None:
+            captured[f"fields/{name}"] = capture(f"fields/{name}", value)
     adapter = getattr(driver, "cumulus_callable", None)
     for name in sorted(CUMULUS_CALLABLE_ARRAYS):
         value = getattr(adapter, name, None)
         if value is not None:
-            captured[f"cumulus/{name}"] = _host(value)
-    if store is not None:
-        # The state/template supplies the registry inventory, not live bytes.
-        # Canonical streaming names match restart names; only bare scratch
-        # capture names need their namespace. Missing carriers must refuse;
-        # falling back to the template would silently copy its last slab.
-        canonical = {}
-        for name in captured:
-            key = "scratch/" + name if "/" not in name else name
-            if key not in store:
-                raise ValueError(f"streamed continuation is missing canonical carrier {key}")
-            canonical[name] = _host(store[key]).copy()
-        return canonical
+            captured[f"cumulus/{name}"] = capture(f"cumulus/{name}", value)
+    for name in ("nday", "nyear"):
+        value = getattr(driver, "fields", {}).get(name)
+        if value is not None:
+            captured[f"fields/{name}"] = capture(f"fields/{name}", value)
     return captured
 
 
-#: The accumulated-precipitation slots a moving nest's fresh ground takes
-#: from its parent instead of from cold (module notes).  RAINSH has no slot:
-#: the driver writes it as zero on every domain.
+#: Integrated precipitation counters carried on the fixed nest lattice.
+#: Fresh unvisited ground starts at zero. The legacy OFF control alone
+#: uses parent totals. RAINSH is written as zero and has no scratch slot.
 STRIP_ACCUMULATORS = ("mp_rainnc", "mp_snownc", "mp_graupelnc", "mp_hailnc",
-                      "cu_rainc")
+                      "cu_rainc", "mp_cloudnc")
 
 #: What the receipt says the rule is.
 STRIP_ACCUMULATION_RULE = (
@@ -181,7 +193,7 @@ STRIP_ACCUMULATION_RULE = (
 
 
 def parent_strip_accumulations(parent_node, child_dc,
-                               slots) -> tuple[dict[str, np.ndarray], dict]:
+                               slots, *, window=None) -> tuple[dict[str, np.ndarray], dict]:
     """The parent's accumulated precipitation on the child's new footprint.
 
     Returns ``(strip, receipt)``: ``strip`` maps each child slot in
@@ -230,15 +242,22 @@ def parent_strip_accumulations(parent_node, child_dc,
         return value
 
     strip: dict[str, np.ndarray] = {}
+    def interpolate(value):
+        kwargs = {} if window is None else {"window": window}
+        if hasattr(value, "__cuda_array_interface__"):
+            with value.device:
+                return _host(sint(value, reg, **kwargs))
+        return _host(sint(value, reg, **kwargs))
+
     for slot in slots:
         value = parent_value(slot)
         if value is None:
             continue
-        strip[slot] = _host(sint(value, reg)).astype(np.float32, copy=False)
+        strip[slot] = interpolate(value).astype(np.float32, copy=False)
     if "cu_rainc" not in slots and "mp_rainnc" in slots:
         convective = parent_value("cu_rainc")
         if convective is not None:
-            folded = _host(sint(convective, reg)).astype(np.float32)
+            folded = interpolate(convective).astype(np.float32)
             strip["mp_rainnc"] = (strip["mp_rainnc"] + folded
                                   if "mp_rainnc" in strip else folded)
             receipt["convective_in_rainnc"] = True
@@ -246,44 +265,22 @@ def parent_strip_accumulations(parent_node, child_dc,
     return strip, receipt
 
 
-def seed_birth_accumulations(state, parent_node, child_dc) -> dict:
-    """A spawned nest starts its accumulated precipitation from its
-    parent's, the same rule a move applies to its new ground.
-
-    WHY (a stated physics ruling, :data:`STRIP_ACCUMULATION_RULE`).  A move
-    seeds new ground with the parent's rain since the run began.  A living
-    nest born at zero holds only its rain since birth on the ground it
-    already covers, so every move after a mid-run spawn left a band of too
-    much rain (the parent's rain from before the birth) along its leading
-    edge: the stripe the move rule exists to remove, the other way round.
-    WRF zeroes a late nest's accumulators (mp_init when not a restart) and
-    interpolates the parent's onto a moved nest's exposed cells, which is
-    that same inconsistency.  Here the nest arrives on all of its ground at
-    birth, so all of it starts from the parent's.  The
-    history's run total, whose lead the renderer measures from the
-    simulation start, then holds the rain since that start everywhere on
-    the nest, which is what a gauge there measured over the same window.
-    A nest that exists from the start is unchanged: its parent holds no
-    rain yet.
-
-    Seeds the accumulator slots the child already carries (its driver
-    aliases them at construction), in place, and returns the receipt of
-    :func:`parent_strip_accumulations` with ``event = "birth"``.
-    """
+def seed_birth_accumulations(state, parent_node, child_dc, *, window=None) -> dict:
+    """Start nest-only counters at birth, without importing parent history."""
     existing = getattr(state, "existing_scratch", None)
     slots = ([slot for slot in STRIP_ACCUMULATORS if existing(slot) is not None]
              if callable(existing) else [])
-    seed, receipt = parent_strip_accumulations(parent_node, child_dc, slots)
-    receipt["event"] = "birth"
-    for slot, values in seed.items():
-        target = state.scratch(values.shape, slot)
-        if hasattr(target, "__cuda_array_interface__"):
-            import cupy as cp
-
-            target[...] = cp.asarray(values)
-        else:
-            target[...] = values
-    return receipt
+    if not getattr(getattr(child_dc, 'run', None), 'nest_accumulation_archive', True):
+        seeds, receipt = parent_strip_accumulations(
+            parent_node, child_dc, slots, window=window)
+        for slot, value in seeds.items():
+            existing(slot)[...] = _array_module(existing(slot)).asarray(value)
+        receipt['event'] = 'birth'
+        return receipt
+    for slot in slots:
+        existing(slot)[...] = 0
+    return dict(event="birth", rule="nest-only totals since birth", seeded=slots,
+                convective_in_rainnc=False, parent_precipitation=False)
 
 
 def shift_continuation(captured: dict[str, np.ndarray],
@@ -294,22 +291,37 @@ def shift_continuation(captured: dict[str, np.ndarray],
     arithmetic, and therefore the same cells, as the serialised-state
     transplant -- and the strip is the slot's cold value, or, for a slot
     ``strip`` names, that array's values there (a moving nest's fresh
-    ground takes the parent's accumulated precipitation,
-    :func:`parent_strip_accumulations`).  For those slots the cells of the
+    ground takes its archived nest-only total, or zero if unvisited).  For those slots the cells of the
     old footprint's ``ring``-wide specified ring that land inside the new
     footprint take ``strip`` too: the nest never accumulated there.  A
-    disjoint plan (nothing shared) yields all-cold arrays, which is
-    exactly what a brand-new domain would carry.
+    disjoint plan (nothing shared) cold-starts spatial fields. Domain
+    clocks and calendars follow the nest even when it moves off its old grid.
     """
+    from gpuwm.avgflx_contract import PERSISTENT as AVGFLX_PERSISTENT
+
     strip = strip or {}
     shifted: dict[str, np.ndarray] = {}
     for name, value in captured.items():
+        xp = _array_module(value)
+        # WRF mediation_nest_move calls start_domain with restart=false;
+        # start_em clears the complete avgflx interval, including its count.
+        if name in AVGFLX_PERSISTENT:
+            shifted[name] = xp.zeros_like(value)
+            continue
+        if value.ndim < 2:
+            # Domain clocks and calendars have no horizontal axes.
+            shifted[name] = xp.array(value, copy=True)
+            continue
         cold = np.float32(PHYSICS_CONTINUATION_COLD_VALUES.get(name, 0.0))
-        staged = np.full_like(value, cold)
+        if name == 'fields/hbot':
+            # WRF ETARA's empty-convection sentinel is KTE+1, not zero.
+            cold = np.float32(captured['driver/rthratenlw'].shape[0] + 1)
+        staged = xp.full_like(value, cold)
         seed = strip.get(name)
         if seed is not None and tuple(seed.shape) != tuple(value.shape):
             seed = None
         if seed is not None:
+            seed = xp.asarray(seed)
             staged[...] = seed
         window = plan.window(value.shape)
         if window is not None:
@@ -317,6 +329,7 @@ def shift_continuation(captured: dict[str, np.ndarray],
             staged[..., dst_j, dst_i] = value[..., src_j, src_i]
             if seed is not None and ring > 0:
                 stale = _old_ring_inside(value.shape[-2:], window, ring)
+                stale = xp.asarray(stale)
                 staged[..., stale] = seed[..., stale]
         shifted[name] = staged
     return shifted
@@ -360,11 +373,12 @@ def restore_continuation(state, driver,
     """
     moved: list[str] = []
     cold_only: list[str] = []
+    cold_flags = []
     for slot in continuation_slots():
         staged = shifted.get(slot)
         if staged is None:
             continue
-        target = state.scratch(staged.shape, slot)
+        target = state.scratch(staged.shape, slot, dtype=staged.dtype)
         if hasattr(target, "__cuda_array_interface__"):
             import cupy as cp
 
@@ -372,8 +386,7 @@ def restore_continuation(state, driver,
         else:
             target[...] = staged
         moved.append(slot)
-        if not staged.any():
-            cold_only.append(slot)
+        cold_flags.append((slot, staged.any()))
     from gpuwm.io.restart import DRIVER_HELD_FORCING_ATTRS
 
     for name in sorted(DRIVER_HELD_FORCING_ATTRS):
@@ -391,11 +404,15 @@ def restore_continuation(state, driver,
         else:
             target[...] = staged
         moved.append(key)
-        if not staged.any():
-            cold_only.append(key)
+        cold_flags.append((key, staged.any()))
     from gpuwm.io.restart import pbl_raw_manifest, pbl_diagnostic_manifest
 
     raw_targets = {**pbl_raw_manifest(driver), **pbl_diagnostic_manifest(driver)}
+    from gpuwm.gfdleta_contract import GFDLETA_FIELDS
+    for name in (*GFDLETA_FIELDS, "nday", "nyear"):
+        value = getattr(driver, "fields", {}).get(name)
+        if value is not None:
+            raw_targets[f"fields/{name}"] = value
     for name in ("rthratenlw", "rthratensw"):
         value = getattr(driver, name, None)
         if value is not None:
@@ -413,36 +430,38 @@ def restore_continuation(state, driver,
         else:
             target[...] = staged
         moved.append(key)
-        if not staged.any():
-            cold_only.append(key)
+        cold_flags.append((key, staged.any()))
     w0avg_moved = False
-    staged = shifted.get(W0AVG_KEY)
+    from gpuwm.io.restart import CUMULUS_CALLABLE_ARRAYS
     adapter = getattr(driver, "cumulus_callable", None)
-    if staged is not None and adapter is not None:
-        current = getattr(adapter, "w0avg", None)
-        if (current is not None
-                and tuple(current.shape) == tuple(staged.shape)):
-            if hasattr(current, "__cuda_array_interface__"):
-                import cupy as cp
-
-                current[...] = cp.asarray(staged)
-            else:
-                current[...] = staged
+    for name in sorted(CUMULUS_CALLABLE_ARRAYS):
+        key = f"cumulus/{name}"
+        staged = shifted.get(key)
+        if staged is None or adapter is None:
+            continue
+        current = getattr(adapter, name, None)
+        if (current is not None and tuple(current.shape) == tuple(staged.shape)
+                and current.dtype == staged.dtype):
+            _array_module(current).copyto(current, _array_module(current).asarray(staged))
         else:
-            value = staged
-            sample = getattr(state, "w", None)
-            if sample is not None and hasattr(
-                    sample, "__cuda_array_interface__"):
-                import cupy as cp
-
-                value = cp.asarray(staged)
-            adapter.w0avg = value
+            sample = getattr(state, "w", staged)
+            setattr(adapter, name, _array_module(sample).array(staged, copy=True))
         adapter._history_state = state
-        # The next due call ADDS a sample rather than double-counting
-        # the pre-move one: the recorded time is the outgoing child's,
-        # which the rebuilt clock has already passed.
+        # The rebuilt clock has passed the outgoing sample. The next due
+        # call adds a new sample and preserves every retained cloud carrier.
         adapter._history_time = None
-        w0avg_moved = True
+        if name == "w0avg":
+            w0avg_moved = True
+        else:
+            moved.append(key)
+            cold_flags.append((key, staged.any()))
+    if cold_flags:
+        # One small diagnostic transfer, rather than a synchronization for
+        # every carried physics array.
+        xp = next((_array_module(flag) for _, flag in cold_flags
+                   if hasattr(flag, "__cuda_array_interface__")), np)
+        flags = _host(xp.stack([flag for _, flag in cold_flags]))
+        cold_only = [name for (name, _), flag in zip(cold_flags, flags) if not flag]
     return {
         "registry": "gpuwm.io.restart.SERIALIZED_SCRATCH_SLOTS"
                     " + CUMULUS_CALLABLE_ARRAYS + DRIVER_HELD_FORCING_ATTRS",
@@ -456,7 +475,7 @@ def restore_continuation(state, driver,
 # The surface-radiation carriers
 # ---------------------------------------------------------------------------
 #
-# WHY THIS EXISTS (node-2 GPU campaign, 2026-08-24).  A relocation
+# WHY THIS EXISTS (test host B GPU campaign, 2026-08-24).  A relocation
 # rebuilds the moved child's physics driver from cold
 # (`gpuwm.runtime.rebuild_child_driver_from_land_state` ->
 # `initialize_physics`), which allocates a fresh buffer for every
@@ -520,7 +539,7 @@ def relocatable_carriers() -> tuple[str, ...]:
 
 
 def capture_carriers(driver, *, store=None, scalars=None) -> dict[str, object]:
-    """Host copies of the outgoing child's carriers, plus its ledger.
+    """Device copies of the outgoing child's carriers, plus its ledger.
 
     Called from the preparer's ``capture_outgoing`` seam while the
     outgoing child is still whole.  A carrier the configuration never
@@ -535,21 +554,20 @@ def capture_carriers(driver, *, store=None, scalars=None) -> dict[str, object]:
         for name in relocatable_carriers():
             value = driver_fields.get(name)
             if value is not None:
-                fields[name] = _host(value)
+                if store is None:
+                    fields[name] = _capture(value)
+                else:
+                    key = "fields/" + name
+                    if key not in store:
+                        raise ValueError(f"streamed radiation is missing canonical carrier {key}")
+                    fields[name] = _host(store[key]).copy()
         carriers = getattr(driver, "carriers", None)
-        if carriers is not None:
+        if carriers is not None and store is None:
             contract = carriers.state()
     if store is not None:
-        canonical = {}
-        for name in fields:
-            key = "fields/" + name
-            if key not in store:
-                raise ValueError(f"streamed radiation is missing canonical carrier {key}")
-            canonical[name] = _host(store[key]).copy()
         if scalars is None:
             raise ValueError("streamed radiation capture requires canonical scalar carriers")
         from copy import deepcopy
-        fields = canonical
         contract = deepcopy(scalars.get("carriers"))
     return {"fields": fields, "contract": contract}
 
@@ -575,7 +593,7 @@ def shift_carriers(captured: dict[str, np.ndarray], plan,
             "the strip must come from a real donor column")
     shifted: dict[str, np.ndarray] = {}
     for name, value in captured.items():
-        staged = np.zeros_like(value)
+        staged = _array_module(value).zeros_like(value)
         window = plan.window(value.shape)
         if window is None:
             continue

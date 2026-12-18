@@ -63,6 +63,34 @@ def _price_recorder(seen: dict, value):
     return price
 
 
+def _stub_multi_run(monkeypatch, multi_run, seen, uuid, price):
+    # Worker admission scenarios stay independent of the local card.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", uuid)
+    monkeypatch.setattr(multi_run, "GPUFileLock", _NullLock)
+    monkeypatch.setattr(multi_run, "priced_reservation_bytes",
+                        _price_recorder(seen, price))
+    monkeypatch.setattr(multi_run, "preflight_exclusive_gpu",
+                        lambda uuid, **kwargs: seen.update(preflight=kwargs))
+    monkeypatch.setattr(multi_run.importlib, "import_module",
+                        lambda name: SimpleNamespace(main=lambda arguments: 0))
+
+
+def _stub_supervisor(monkeypatch, supervisor, seen, price):
+    # Both resolved-input doors use the same card and subprocess stand-ins.
+    # A CPU-only suite hides real cards. This scenario supplies a fake
+    # visible card so it exercises pricing rather than hidden-device relaunch.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-alpha")
+    monkeypatch.setattr(supervisor, "select_gpu",
+                        lambda uuid: SimpleNamespace(uuid="GPU-alpha"))
+    monkeypatch.setattr(supervisor, "GPUFileLock", _NullLock)
+    monkeypatch.setattr(supervisor, "priced_reservation_bytes",
+                        _price_recorder(seen, price))
+    monkeypatch.setattr(supervisor, "preflight_exclusive_gpu",
+                        lambda uuid, **kwargs: seen.update(preflight=kwargs))
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *_args, **_kwargs: SimpleNamespace(returncode=0))
+
+
 def _gate_module():
     spec = importlib.util.spec_from_file_location(
         "gf_real74_dual_gpu_free_gate", GATE_PATH)
@@ -117,17 +145,7 @@ def test_multi_run_worker_prices_its_admission_from_its_experiment_config(
     config.write_text("[experiment]\nname='fixture'\n", encoding="utf-8")
 
     seen: dict[str, object] = {}
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-alpha")
-    monkeypatch.setattr(multi_run, "GPUFileLock", _NullLock)
-    monkeypatch.setattr(
-        multi_run, "priced_reservation_bytes",
-        _price_recorder(seen, 9 * 2 ** 30))
-    monkeypatch.setattr(
-        multi_run, "preflight_exclusive_gpu",
-        lambda uuid, **kwargs: seen.update(preflight=kwargs))
-    monkeypatch.setattr(
-        multi_run.importlib, "import_module",
-        lambda name: SimpleNamespace(main=lambda arguments: 0))
+    _stub_multi_run(monkeypatch, multi_run, seen, 'GPU-alpha', 9 * 2 ** 30)
 
     assert multi_run._locked_module_main(
         gpu_uuid="GPU-alpha",
@@ -222,17 +240,7 @@ def test_multi_run_check_worker_prices_the_configuration_it_reviews(
     config.write_text("[experiment]\nname='fixture'\n", encoding="utf-8")
 
     seen: dict[str, object] = {}
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-beta")
-    monkeypatch.setattr(multi_run, "GPUFileLock", _NullLock)
-    monkeypatch.setattr(
-        multi_run, "priced_reservation_bytes",
-        _price_recorder(seen, 3 * 2 ** 30))
-    monkeypatch.setattr(
-        multi_run, "preflight_exclusive_gpu",
-        lambda uuid, **kwargs: seen.update(preflight=kwargs))
-    monkeypatch.setattr(
-        multi_run.importlib, "import_module",
-        lambda name: SimpleNamespace(main=lambda arguments: 0))
+    _stub_multi_run(monkeypatch, multi_run, seen, 'GPU-beta', 3 * 2 ** 30)
 
     assert multi_run._locked_check_main(
         gpu_uuid="GPU-beta", config=config, mode="alloc") == 0
@@ -256,19 +264,7 @@ def test_metem_run_door_prices_the_experiment_it_already_resolved(
         metem_door, "resolve_metem_run", lambda directory, **kwargs: run)
 
     seen: dict[str, object] = {}
-    monkeypatch.setattr(
-        supervisor, "select_gpu",
-        lambda uuid: SimpleNamespace(uuid="GPU-alpha"))
-    monkeypatch.setattr(supervisor, "GPUFileLock", _NullLock)
-    monkeypatch.setattr(
-        supervisor, "priced_reservation_bytes",
-        _price_recorder(seen, 11 * 2 ** 30))
-    monkeypatch.setattr(
-        supervisor, "preflight_exclusive_gpu",
-        lambda uuid, **kwargs: seen.update(preflight=kwargs))
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=0))
+    _stub_supervisor(monkeypatch, supervisor, seen, 11 * 2 ** 30)
 
     source = tmp_path / "source"
     source.mkdir()
@@ -291,19 +287,7 @@ def test_wrfinput_run_door_prices_the_experiment_the_directory_declares(
         wrfinput_door, "resolve_wrfinput_run", lambda directory, **kwargs: run)
 
     seen: dict[str, object] = {}
-    monkeypatch.setattr(
-        supervisor, "select_gpu",
-        lambda uuid: SimpleNamespace(uuid="GPU-alpha"))
-    monkeypatch.setattr(supervisor, "GPUFileLock", _NullLock)
-    monkeypatch.setattr(
-        supervisor, "priced_reservation_bytes",
-        _price_recorder(seen, 5 * 2 ** 30))
-    monkeypatch.setattr(
-        supervisor, "preflight_exclusive_gpu",
-        lambda uuid, **kwargs: seen.update(preflight=kwargs))
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=0))
+    _stub_supervisor(monkeypatch, supervisor, seen, 5 * 2 ** 30)
 
     # The --outdir claim refuses an output inside the input tree, so the
     # two are siblings here as they are on a real command line.
@@ -366,106 +350,46 @@ def _stub_gate_supervisor(monkeypatch, *, reservation, outcome):
     return seen
 
 
-def test_gate_waits_exactly_while_the_run_door_would_refuse(
-        tmp_path, monkeypatch, capsys):
+
+
+
+
+
+
+
+
+def test_supervisor_prices_the_attached_card_census(monkeypatch):
+    import gpuwm.core.preflight as pf
+    import gpuwm.core.streaming as streaming
     import gpuwm.supervisor as supervisor
 
-    config = tmp_path / "arm.toml"
-    config.write_text("[experiment]\n", encoding="utf-8")
-    refusal = supervisor.GPUPreflightError(
-        "GPU GPU-alpha cannot admit this run beside its CUDA co-tenant(s) "
-        "(pid=41001 name='python.exe' memory=30000MiB): the run's priced "
-        "reservation is 30.00 GiB and the device reports 1.00 GiB free")
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=30 * 2 ** 30, outcome=refusal)
-
-    assert _gate_module().main(["--config", str(config)]) == 1
-    assert seen["reservation_bytes"] == 30 * 2 ** 30
-    printed = capsys.readouterr().out
-    assert "BUSY" in printed
-    assert "pid=41001" in printed
-
-
-def test_gate_clears_as_soon_as_the_run_door_would_admit(
-        tmp_path, monkeypatch, capsys):
-    config = tmp_path / "arm.toml"
-    config.write_text("[experiment]\n", encoding="utf-8")
-    receipt = {
-        "verdict": "admitted",
-        "cotenants": "pid=41001 name='python.exe' memory=2000MiB",
-        "device_free_bytes": 28 * 2 ** 30,
-    }
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=8 * 2 ** 30, outcome=receipt)
-
-    assert _gate_module().main(["--config", str(config)]) == 0
-    assert seen["reservation_bytes"] == 8 * 2 ** 30
-    printed = capsys.readouterr().out
-    assert "CLEAR" in printed
-    assert "8.00 GiB" in printed
-    assert "28.00 GiB" in printed
+    profile = pf.DeviceLocalMemoryProfile(
+        name="5070 Ti fixture", multiprocessor_count=70,
+        max_threads_per_multiprocessor=1536, default_stack_limit_bytes=1024)
+    payload = {"total_bytes": 16 * 2**30}
+    monkeypatch.setattr(pf, "device_memory_probe_subprocess", lambda: payload)
+    monkeypatch.setattr(pf, "profile_from_device_probe", lambda p: profile if p is payload else None)
+    machine = SimpleNamespace(device_profile=profile)
+    seen = {}
+    def machine_from_reading(**kwargs):
+        seen.update(kwargs)
+        return machine
+    monkeypatch.setattr(streaming, "planner_machine", machine_from_reading)
+    def estimate(exp, *, machine, source):
+        assert source == "gfs"
+        return SimpleNamespace(peak_envelope_bytes=machine.device_profile.reservation_bytes(65136))
+    monkeypatch.setattr(pf, "admission_estimate", estimate)
+    price = supervisor.priced_reservation_bytes(object(), source="gfs")
+    assert price == profile.reservation_bytes(65136)
+    assert price < pf.MEASURED_LOCAL_MEMORY_PROFILE.reservation_bytes(65136)
+    assert seen == dict(vram_bytes=16 * 2**30, name=profile.name, device_profile=profile)
 
 
-def test_gate_with_no_configuration_says_so_and_still_waits(
-        monkeypatch, capsys):
-    """No configuration is not a licence to print CLEAR beside a co-tenant.
-
-    The gate cannot price what it was not given, so it names the
-    co-tenant, names ``--config`` as the way to the priced answer, and
-    waits.  Printing CLEAR here is what started an arm onto a held card.
-    """
-
-    receipt = {
-        "verdict": "admitted-unpriced-run",
-        "cotenants": "pid=41001 name='python.exe' memory=30000MiB",
-        "device_free_bytes": 1 * 2 ** 30,
-    }
-    seen = _stub_gate_supervisor(
-        monkeypatch, reservation=None, outcome=receipt)
-
-    assert _gate_module().main([]) == 1
-    assert seen["reservation_bytes"] is None
-    printed = capsys.readouterr().out
-    assert "BUSY" in printed
-    assert "pid=41001" in printed
-    assert "--config" in printed
-
-
-def test_gate_clears_an_exclusive_card_with_no_configuration(
-        monkeypatch, capsys):
-    receipt = {"verdict": "exclusive", "cotenants": "",
-               "device_free_bytes": None}
-    _stub_gate_supervisor(monkeypatch, reservation=None, outcome=receipt)
-
-    assert _gate_module().main([]) == 0
-    assert "CLEAR" in capsys.readouterr().out
-
-
-def test_sweep_queue_gates_on_the_configuration_its_arm_launches(
-        tmp_path, monkeypatch):
-    from tools import da_sweep_run
-
-    commands: list[list[str]] = []
-
-    def record(command, **_kwargs):
-        commands.append(list(command))
-        return SimpleNamespace(returncode=0, stdout="gate: CLEAR", stderr="")
-
-    monkeypatch.setattr(da_sweep_run.subprocess, "run", record)
-    clear, _detail = da_sweep_run.gate_clear(
-        Path("gate.py"), tmp_path / "gate.log", tmp_path / "arm.toml")
-    assert clear
-    assert commands[0][-2:] == ["--config", str(tmp_path / "arm.toml")]
-
-    commands.clear()
-    da_sweep_run.gate_clear(Path("gate.py"), tmp_path / "gate.log")
-    assert "--config" not in commands[0]
-
-
-def test_sweep_queue_binds_the_gate_configuration_tokens(tmp_path):
-    from tools import da_sweep_run
-
-    bound = da_sweep_run.expand_tokens(
-        "${REPO}/configs/arm.toml", run_dir=tmp_path, repo=Path("/repo"),
-        case_root=None)
-    assert bound == "/repo/configs/arm.toml"
+def test_supervisor_keeps_reference_pricing_when_card_probe_is_unread(monkeypatch):
+    import gpuwm.core.preflight as pf
+    import gpuwm.supervisor as supervisor
+    monkeypatch.setattr(pf, "device_memory_probe_subprocess", lambda: None)
+    def estimate(exp, *, source):
+        return SimpleNamespace(peak_envelope_bytes=123)
+    monkeypatch.setattr(pf, "admission_estimate", estimate)
+    assert supervisor.priced_reservation_bytes(object()) == 123

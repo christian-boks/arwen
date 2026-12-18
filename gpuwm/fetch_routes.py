@@ -39,19 +39,24 @@ as printed.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import time
+from time import perf_counter
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
-from gpuwm import fetch_endpoints, fetch_pool, source_adapters
+from gpuwm import fetch_endpoints, fetch_pool, fetch_store, source_adapters
 from gpuwm.fetch_endpoints import Endpoint
 from gpuwm.filesystem_paths import io_path as _io_path
 from gpuwm.filesystem_paths import replace_file_with_retry
@@ -89,7 +94,75 @@ ROUTE_TABLE_SHA256 = (
     # breakage), and cadence_note states the grammar that replaces it.
     # Native-level atmosphere and analysis-soil routes are table entries,
     # merged with the ecmwf-ens and rrfs-ens input-ensemble rows.
-    "e29085717ec57872f12dcbea255fda7068e4f567bd96f26b4d8136b947cdcd56"
+    # Moved by the capabilities landing: the ecmwf-ens historical-archive rows
+    # merged over the gfs/gefs archive publication rows.
+    # Moved by fix/go-posted-cycle-default: the rap-native and hrrr-native
+    # publication_lag rows are measured (they were an unmeasured 1.5 h
+    # estimate, so a default `gpuwm go` waited ~40 min for a posted cycle).
+    # rrfs-ens fetches its declared companion (the deterministic prslev and
+    # 2dfld pair of the same cycle) as non-primary rows bound to the
+    # composition's companion data role.
+    # Moved by the ecmwf-open-data-0p1 route (IFS HRES open data at 0.1
+    # degree, published from the 2026-10-20 cycles).
+    # Both, merged for 2.9.7.
+    # Moved by fix/U-E8: hrrr-native's soil donor counts its leads from the
+    # request's start (lead_origin window_start), so a time-lagged member
+    # takes its own run's soil at the start.  Moved by
+    # fix/ifs-0p1-first-cycle: ecmwf-open-data-0p1 begins at 2026-10-20 06Z
+    # (no 00Z cycle on any mirror) and that first cycle, which publishes no
+    # soil layers, is refused before any transfer.  Moved by
+    # fix/ifs-open-data-sea-ice: both ECMWF open-data routes declare the
+    # same cycle's GFS f000 as their sea-ice donor (seaice_data).  Moved by
+    # fix/ecmwf-seaice-aifs-ens: the aifs and ecmwf-ens routes declare it too.
+    # Moved by fix/ecmwf-record-subset: the ECMWF open-data file rows take
+    # the mapped records by the .index beside each object (record_index),
+    # and the four GFS sea-ice donors take ICEC alone by the .idx (records).
+    # Moved by fix/ecmwf-ens-record-subset: the ecmwf-ens member row also
+    # declares record_index, so a member moves only its mapped records.
+    # Moved by fix/hrrr-native-record-subset: the hrrr-native file rows
+    # take the mapped records by the .idx (record_index) and its hrrr-prs
+    # soil donor takes only its bound soil and terrain records (records).
+    # Moved by fix/gefs-record-subset: both halves of the GEFS member pair
+    # take the mapped records by the .idx beside them (record_index).
+    # Moved by fix/rrfs-record-subset: the rrfs prslev/2dfld rows and the
+    # rrfs-ens member and companion rows take the mapped records by .idx
+    # line (record_index), the nine RUC soil nodes line by line.
+    # Moved by fix/hrrr-prs-record-subset: the hrrr-prs file rows take the
+    # records the packaged profile and composition bind by the .idx beside
+    # each object (record_index), and record_subset is supported.
+    # Moved by fix/aifs-record-subset: the aifs file row takes the mapped
+    # records by the ECMWF .index (record_index, gh preferred over the
+    # pressure-level z the way the mapping reads them), and record_subset
+    # is supported.
+    # Moved by feat/hrdps-source: the gem-hrdps and gem-rdps rows (ECCC MSC
+    # Datamart, one object per variable and level).
+    # Moved by fix/2913-dwd-fetch-stall: opendata.dwd.de has a host_policy
+    # transfer row (a slow connection is asked again on a fresh one, and
+    # more files move at once while each one is slow).
+    # Moved by fix/2913-ecmwf-google-archive: Google's ECMWF open-data mirror
+    # is an archive on every ECMWF route (its 72 h retention was wrong).
+    # Moved by fix/307-icon-native-grid: the three DWD ICON routes read
+    # DWD's v1 tree (plain GRIB2, local names from each row's ``local``
+    # template, remote levels in Pa and metres), the only one after
+    # 2026-11-30, and ICON-EU fetches its native grid-62 coordinates.
+    # Moved by fix/308-icon-kept-alive-fetch: opendata.dwd.de's host row
+    # says keep_alive, concurrent 10 and a 429/503 throttle row, and its
+    # widening samples files of 0.5 MB and more (was 1 MB).
+    # 3.0.8: the ICON kept-alive rung's "why" names no machine (the shipped-files scan refused its host words).
+    # Moved by 3.0.11: nam218's two publication eras (the archive's 2017-03-21 12Z
+    # file-name change), the later one refused by name.
+    # Moved by refs/engine-refs-domains: the rrfs-ens-ak, -hi and -pr member
+    # routes (Alaska polar-stereographic, Hawaii and Puerto Rico Mercator).
+    # Moved by default-start/arwen: gfs-pressure takes only the records its
+    # mapping binds (record_index) and its ladder is GFS 0.25's own (hourly
+    # to f120, 3-hourly to f384), for an HRRR start under GFS edges.
+    # Moved by 3.0.15: the rows' "why" texts name no recorded run (the routes are unchanged).
+    # Moved by 3.0.16: the rap13 and rap-native-na routes (RAP's wrfprs and
+    # wrfnat on its own rotated grid); nam218's later era is read (its
+    # refusal is gone, its last run is dated, and a window may not cross a
+    # change of the model's terrain) and its NCEI door is two dated doors at
+    # NCEI's present address.
+    "6380aa781ffdf26a6b2062b1fda515b6a45b4d7cd68454c5303deb92b9f17305"
 )
 
 #: Sources whose acquisition predates the route table and keeps its own
@@ -108,9 +181,17 @@ ROUTE_MANIFEST_SCHEMA = "gpuwm-fetch-route-manifest-v1"
 #: first 404.
 PATH_TOKENS = frozenset({
     "YYYY", "MM", "DD", "HH", "YYYYMMDD", "YYYYMMDDHH", "YYYYMMDDHHMMSS",
-    "F", "FF", "FFF", "MEMBER", "FIELD", "field_lower", "leveltype",
-    "LEVEL", "LEVEL_SUFFIX",
+    "F", "FF", "FFF", "MEMBER", "FIELD", "field_lower", "FIELD_UPPER",
+    "leveltype", "LEVEL", "LEVEL_SUFFIX", "RLEVEL", "RLEVEL_PATH",
+    # The VALID time (cycle + lead): an analysis series (NAM 218, RUC,
+    # NARR) names each object by the time it is valid at, not by a lead
+    # of one run, so a window of analyses is one route row too.
+    "VYYYY", "VMM", "VDD", "VHH", "VYYYYMMDD", "VYYYYMMDDHH",
 })
+
+#: The tokens that name an object by its valid time.
+VALID_TIME_TOKENS = frozenset(token for token in PATH_TOKENS
+                              if token.startswith("V"))
 
 _TOKEN_RE = re.compile(r"\{([A-Za-z_]+)\}")
 
@@ -182,6 +263,26 @@ class FileRow:
     #: The byte ranges are copied unchanged, then verified by Rust inventory.
     member_index: Mapping[str, object] | None = None
     index_suffix_replaces: str | None = None
+    #: The records the packaged mapping binds, selected by the publisher's
+    #: index beside each object (:mod:`gpuwm.record_index`); None moves the
+    #: whole object.
+    record_index: Mapping[str, object] | None = None
+    lead_min: int = 0
+    lead_max: int | None = None
+    #: The LOCAL name template, when the publisher's object key does not
+    #: name the object.  DWD's v1 tree (from 2026-12-01 the only ICON
+    #: tree) ends every key in ``PT{FFF}H00M.grib2``, so the key's basename
+    #: names a step and not a field: every field of a lead would land on
+    #: one local path.  A row with ``local`` writes each object under the
+    #: name it renders instead -- one plain file name, never a directory --
+    #: and the planner refuses two objects of one plan rendering the same
+    #: name.  None keeps the key's basename, which every other route uses.
+    local: str | None = None
+    #: The member of this object (a plain tar archive) that one valid time
+    #: is composed from, as a path template (``merged_AWIP32.{VYYYYMMDDHH}``
+    #: for NARR, whose archive keeps one tar per day).  None: the whole
+    #: object is the part, which every other route uses.
+    member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +294,16 @@ class ComposeRow:
     why: str
 
 
+DONOR_LEAD_ORIGINS = ("cycle", "window_start")
+
+
+def _donor_lead_origin(row) -> str:
+    origin = str(row.get("lead_origin", "cycle"))
+    if origin not in DONOR_LEAD_ORIGINS:
+        raise ValueError(f"donor lead_origin {origin!r} is not one of {DONOR_LEAD_ORIGINS}")
+    return origin
+
+
 @dataclass(frozen=True)
 class DonorRow:
     source: str
@@ -200,6 +311,14 @@ class DonorRow:
     leads: tuple[int, ...]
     cycle: str
     why: str
+    #: What ``leads`` count from: ``cycle`` (the donor's own leads, the
+    #: same for every request) or ``window_start`` (offsets from the
+    #: request's first lead, so a time-lagged request that starts at f03
+    #: takes the donor's f03 record, valid when the forecast starts).
+    lead_origin: str = "cycle"
+    #: The donor records the composition binds, selected by the donor
+    #: object's index (:mod:`gpuwm.record_index`); None moves it whole.
+    records: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -260,11 +379,16 @@ class Route:
     record_subset_supported: bool
     record_subset_why: str
     prep: Mapping[str, object]
+    first_lead: int = 0
     publication_eras: tuple[PublicationEra, ...] = ()
+    #: Times a window may not cross, each with its reason: an analysis
+    #: series whose model terrain changed on the way.
+    window_breaks: tuple[tuple[datetime, str], ...] = ()
     #: How a cycle posts and how long a run waits for a lead
     #: (:class:`PostingRow`).  Every loaded route has one: the loader
     #: refuses a row without it.
     posting: "PostingRow | None" = None
+    parameters: Mapping[str, object] | None = None
 
     def lag_rule(self, cycle_hour: int, lead: int = 0) -> LagRule:
         """The publication rule for one UTC cycle hour and lead."""
@@ -319,6 +443,47 @@ FILE_LEAD_RULES = frozenset({"all", "step0", "none"})
 SUPPLEMENT_ORIGINS = frozenset({"every_input", "step0"})
 
 
+def _check_remote_levels(source_id: str, axis: str,
+                         group: Mapping[str, object]) -> None:
+    """An axis group's REMOTE level spelling, checked at load.
+
+    ``remote_levels`` spells each of ``levels`` the way the publisher's
+    key spells it, position for position: DWD's v1 keys give pressure in
+    Pa (``85000``) where the ladder and the local names give hPa (``850``),
+    and soil as a layer top in metres (``0.005``) where they give the
+    old file-name integer (``5``).  ``remote_level_type`` is the GRIB2
+    first-fixed-surface type the key names (``lvt1/100``); a group with
+    one and no ``remote_levels`` spells the level as ``LEVEL`` does
+    (model levels, ``lvt1/150/lv1/65``).  Named breakage: a list of the
+    wrong length or with a separator would plan keys nobody publishes,
+    discovered only as a 404 at the first user's fetch.
+    """
+
+    remote = group.get("remote_levels")
+    kind = group.get("remote_level_type")
+    if remote is None and kind is None:
+        return
+    levels = group.get("levels")
+    where = f"{ROUTE_TABLE_NAME}: route {source_id} axis {axis}"
+    if kind is not None and (isinstance(kind, bool) or not isinstance(kind, int)
+                             or not 0 <= kind <= 255):
+        raise ValueError(f"{where} declares remote_level_type {kind!r}; it is a "
+                         "GRIB2 fixed-surface type, 0..255")
+    if remote is not None:
+        if kind is None or not levels or len(remote) != len(levels):
+            raise ValueError(
+                f"{where} spells {len(remote or ())} remote level(s) for "
+                f"{len(levels or ())} level(s); remote_levels needs a "
+                "remote_level_type and one spelling per level")
+        for text in remote:
+            if (not isinstance(text, str)
+                    or re.fullmatch(r"[0-9][0-9.]*", text) is None):
+                raise ValueError(f"{where} spells remote level {text!r}; a "
+                                 "remote level is a plain decimal number")
+    elif not levels:
+        raise ValueError(f"{where} names remote_level_type {kind} but no levels")
+
+
 def _file_row(raw: Mapping[str, object]) -> FileRow:
     leads = str(raw.get("leads", "all"))
     if leads not in FILE_LEAD_RULES:
@@ -330,6 +495,8 @@ def _file_row(raw: Mapping[str, object]) -> FileRow:
             f"{ROUTE_TABLE_NAME}: file role {raw.get('role')!r} declares lead "
             f"rule {leads!r}; the planner reads {sorted(FILE_LEAD_RULES)}")
     return FileRow(
+        lead_min=int(raw.get("lead_min", 0)),
+        lead_max=int(raw["lead_max"]) if raw.get("lead_max") is not None else None,
         role=str(raw["role"]),
         path=str(raw["path"]),
         primary=bool(raw.get("primary", False)),
@@ -338,11 +505,57 @@ def _file_row(raw: Mapping[str, object]) -> FileRow:
         idx_sidecar=(str(raw["idx_sidecar"]) if raw.get("idx_sidecar")
                      else None),
         magic=str(raw.get("magic", "GRIB")),
+        member=(None if raw.get("member") is None else str(raw["member"])),
         member_index=(MappingProxyType(dict(raw["member_index"]))
                       if raw.get("member_index") else None),
         index_suffix_replaces=(str(raw["index_suffix_replaces"])
                                if raw.get("index_suffix_replaces") else None),
+        record_index=_record_index(raw),
+        local=(str(raw["local"]) if raw.get("local") else None),
     )
+
+
+def _record_index(raw: Mapping[str, object]) -> Mapping[str, object] | None:
+    """A file row's ``record_index``, checked at load.
+
+    Named breakage: a selection with no index sidecar would plan range
+    requests against an index URL the table never built.  Beside a member
+    index the selection narrows that member's records (both read the same
+    JSON-lines index, so one pass selects); it cannot sit beside a wgrib2
+    lead index or select by an NCEP ``.idx``, which would read a second,
+    different index of the same object.
+    """
+    if not raw.get("record_index"):
+        return None
+    from gpuwm import record_index
+
+    label = f"{ROUTE_TABLE_NAME}: file role {raw.get('role')!r}"
+    if not raw.get("idx_sidecar"):
+        raise ValueError(f"{label} selects records but declares no idx_sidecar")
+    declaration = record_index.validate_declaration(raw["record_index"], label)
+    member = raw.get("member_index")
+    if member and (member.get("format") == "wgrib2"
+                   or declaration["format"] != "ecmwf-jsonl"):
+        raise ValueError(f"{label} narrows a member by record selection, which needs a "
+                         "JSON-lines member index and an ecmwf-jsonl selection")
+    if member and declaration.get("prefer"):
+        # The member narrowing keeps every record a clause keeps; it would
+        # move both of the records a prefer order chooses between.
+        raise ValueError(f"{label} orders a member's records by prefer, which the "
+                         "member index transfer does not apply")
+    return MappingProxyType(declaration)
+
+
+def _donor_records(source_id: str, raw: Mapping[str, object]
+                   ) -> Mapping[str, object] | None:
+    """A donor row's ``records`` selection, checked at load."""
+    if not raw.get("records"):
+        return None
+    from gpuwm import record_index
+
+    return MappingProxyType(record_index.validate_declaration(
+        raw["records"], f"{ROUTE_TABLE_NAME}: route {source_id} donor "
+        f"{raw.get('role')!r}"))
 
 
 def _lag_rules(source_id: str, raw: Mapping[str, object]) -> tuple[LagRule, ...]:
@@ -692,6 +905,8 @@ def _build_routes() -> Mapping[str, Route]:
              tuple((int(step[0]), int(step[1])) for step in entry["steps"]))
             for entry in raw["ladders"])
         routes[source_id] = Route(
+            parameters=raw.get("parameters"),
+            first_lead=int(raw.get("first_lead", 0)),
             source_id=source_id,
             label=str(raw["label"]),
             measured=str(raw.get("measured", "")),
@@ -720,7 +935,9 @@ def _build_routes() -> Mapping[str, Route]:
                 DonorRow(source=str(row["source"]), role=str(row["role"]),
                          leads=tuple(int(lead) for lead in row["leads"]),
                          cycle=str(row.get("cycle", "same")),
-                         why=str(row.get("why", "")))
+                         why=str(row.get("why", "")),
+                         lead_origin=_donor_lead_origin(row),
+                         records=_donor_records(source_id, row))
                 for row in raw.get("donors", [])),
             record_subset_supported=bool(
                 raw["record_subset"].get("supported", False)),
@@ -738,6 +955,9 @@ def _build_routes() -> Mapping[str, Route]:
                     prep_refusal=str(era.get("prep_refusal", "")),
                     steps=tuple((int(last), int(step)) for last, step in era.get("steps", [])),
                 ) for era in raw.get("publication_eras", [])),
+            window_breaks=tuple(
+                (datetime.fromisoformat(row["at"]), str(row["why"]))
+                for row in raw.get("window_breaks", [])),
         )
     for route in routes.values():
         if not route.hosts:
@@ -760,11 +980,25 @@ def _build_routes() -> Mapping[str, Route]:
         files = route.files + tuple(
             row for era in route.publication_eras for row in era.files)
         for row in files:
-            bad = unknown_tokens(row.path)
+            bad = tuple(token for token in unknown_tokens(row.path)
+                        + unknown_tokens(row.local or "")
+                        if token not in (route.parameters or {}))
             if bad:
                 raise ValueError(
                     f"{ROUTE_TABLE_NAME}: route {route.source_id} file "
                     f"{row.role} spells unknown token(s) {list(bad)}")
+            if row.local is not None and ("/" in row.local or "\\" in row.local
+                                          or row.local in (".", "..")):
+                # Named breakage: a local template with a separator would
+                # write outside the fetch directory's flat layout, where no
+                # receipt or normalization inventory looks.
+                raise ValueError(
+                    f"{ROUTE_TABLE_NAME}: route {route.source_id} file "
+                    f"{row.role} renders local name {row.local!r}; a local "
+                    "name is one plain file name")
+        for axis, groups in route.axes.items():
+            for group in groups:
+                _check_remote_levels(route.source_id, axis, group)
         supplement_specs = tuple(route.prep.get("extra_supplements") or ())
         if route.prep.get("supplement"):
             supplement_specs = (route.prep["supplement"], *supplement_specs)
@@ -1078,7 +1312,9 @@ def sniff_format(path: Path) -> str | None:
 def all_fetchable_sources() -> tuple[str, ...]:
     """Every ``--source`` the fetch front door accepts, sorted."""
     from gpuwm.cf_archive_fetch import sources
-    return tuple(sorted(set(LEGACY_ROUTE_SOURCES) | set(_ROUTES) | set(sources())))
+    return tuple(sorted(set(LEGACY_ROUTE_SOURCES) | set(_ROUTES) | set(sources())
+                        | {row.source_id for row in source_adapters.source_adapters()
+                           if row.acquisition_owner is not None}))
 
 
 def table_route_sources() -> frozenset[str]:
@@ -1197,11 +1433,55 @@ def publication_era(route: Route, cycle: datetime) -> PublicationEra | None:
         if cycle < first:
             raise ValueError(
                 f"{route.label} begins {first:%Y-%m-%dT%H} UTC; this cycle predates it")
+        closed = record_closed_at(route)
+        if closed is not None and cycle >= closed:
+            raise ValueError(
+                f"{route.label} ended before {closed:%Y-%m-%dT%H} UTC; "
+                "no publication era holds this cycle")
         reason = "no publication era" if not matches else "overlapping publication eras"
         raise ValueError(
             f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: {reason}; "
             "the route table cannot select a file layout for this cycle")
     return matches[0]
+
+
+def _named_by_valid_time(row: FileRow) -> bool:
+    """Whether a file row's object is named by its VALID time, not its cycle."""
+
+    return any("{" + token + "}" in row.path for token in VALID_TIME_TOKENS)
+
+
+def _row_at_valid_time(route: Route, row: FileRow, valid: datetime) -> FileRow:
+    """``row`` as the archive names it at ``valid``.
+
+    An analysis series (NAM 218) names each file by its valid time, so the
+    layout of a file is the era open at THAT time.  Breakage it prevents: a
+    window that runs past the series' last analysis asked for files that were
+    never made, and ended on a 404.
+    """
+
+    if not route.publication_eras or not _named_by_valid_time(row):
+        return row
+    era = publication_era(route, valid)
+    return next((other for other in era.files if other.role == row.role), row)
+
+
+def _refuse_a_broken_window(route: Route, cycle: datetime, leads) -> None:
+    """Refuse a window across a time the route's row says it may not cross.
+
+    Breakage it prevents: a preparation holds one model terrain for the whole
+    window, so a NAM 218 window from 2017-03-21 06Z to 12Z was downloaded and
+    then stopped on "terrain supplement changes across supplied valid times".
+    """
+
+    first, last = (cycle + timedelta(hours=lead) for lead in (min(leads), max(leads)))
+    for at, why in route.window_breaks:
+        if first < at <= last:
+            raise ValueError(
+                f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: the window "
+                f"{first:%Y-%m-%dT%H} to {last:%Y-%m-%dT%H} UTC crosses {at:%Y-%m-%dT%H}, and "
+                f"{why}; a preparation holds one model terrain. Start at {at:%Y-%m-%dT%H} or "
+                "later, or end before it.")
 
 
 def _era_cycles(era: PublicationEra) -> tuple[datetime, ...]:
@@ -1222,14 +1502,58 @@ def first_preparable_cycle(route: Route) -> datetime | None:
                 for cycle in _era_cycles(era)), default=None)
 
 
+def record_closed_at(route: Route) -> datetime | None:
+    """When the last era of a closed archive ends; None while one is open."""
+
+    ends = [era.valid_until for era in route.publication_eras]
+    return max(ends) if ends and None not in ends else None
+
+
 def planning_cycles(route: Route) -> tuple[datetime, ...]:
     """Stand-in cycles for pricing the newest preparable layout at each hour."""
     if not route.publication_eras:
-        return tuple(datetime(2001, 1, 1, hour) for hour in route.cycle_hours)
+        # Not before a dated publication row hands the source to another
+        # route: a 2001 stand-in for `gefs` is the GEFS v11 flat archive's
+        # cycle (source_adapters.source_for_cycle), which begins in 2017, so
+        # every `gefs` request with cycle "latest" was priced as refused.
+        floor = _publication_redirect_floor(route.source_id)
+        # A closed archive whose hosts each hold a window of cycles (the
+        # RRFS v1 public retrospectives) holds no 2001 cycle: the stand-in
+        # sits in the newest window, or every `latest` and budget request
+        # was priced as the empty-ladder refusal.
+        windows = [rung.cycle_window
+                   for rung in fetch_endpoints.ladder(route.source_id)]
+        if windows and all(window is not None for window in windows):
+            floor = max(floor, max(datetime.strptime(window[0], "%Y-%m-%dT%H")
+                                   for window in windows))
+        stand_ins = []
+        for hour in route.cycle_hours:
+            cycle = max(datetime(2001, 1, 1), floor).replace(
+                hour=hour, minute=0, second=0, microsecond=0)
+            if cycle < floor:
+                cycle += timedelta(days=1)
+            for _ in range(7):      # a weekday row (the reforecast's Wednesdays)
+                if source_adapters.source_for_cycle(route.source_id, cycle) == route.source_id:
+                    break
+                cycle += timedelta(days=1)
+            stand_ins.append(cycle)
+        return tuple(stand_ins)
     cycles = [cycle for era in route.publication_eras if not era.prep_refusal
               for cycle in _era_cycles(era)]
     return tuple(max(cycle for cycle in cycles if cycle.hour == hour)
                  for hour in route.cycle_hours if any(cycle.hour == hour for cycle in cycles))
+
+
+def _publication_redirect_floor(source: str) -> datetime:
+    """The end of the last dated row that hands SOURCE to another route
+    (authorities/source-publications.v1.json), or 2001-01-01."""
+
+    rows = json.loads((Path(source_adapters.__file__).parent / "authorities"
+                       / "source-publications.v1.json").read_text(encoding="utf-8"))
+    ends = [datetime.fromisoformat(row["valid_until"])
+            for row in rows["sources"].get(source, ())
+            if row.get("valid_until") and row.get("source") != source]
+    return max(ends, default=datetime(2001, 1, 1))
 
 
 def _lead_steps(route: Route, cycle: datetime) -> tuple[tuple[int, int], ...]:
@@ -1252,7 +1576,7 @@ def ladder_for(route: Route, cycle: datetime) -> tuple[int, ...]:
         start = 0 if index == 0 else previous + step
         leads.extend(range(start, through + 1, step))
         previous = leads[-1]
-    return tuple(leads)
+    return tuple(lead for lead in leads if lead >= route.first_lead)
 
 
 def _extended_cycle_hours(route: Route) -> tuple[int, ...]:
@@ -1458,7 +1782,14 @@ def resolve_leads(route: Route, cycle: datetime, hours: int, *,
                                  floor=1)
                   if named else None)
         remedy = ""
-        if served is not None and served != cadence:
+        if missing[0] < route.first_lead:
+            # The GEFS reforecast publishes no f000: its first state is
+            # f003, so a window must start there.
+            remedy = (f"\n  remedy: start the window at f{route.first_lead:03d}, "
+                      f"its first published lead (--forecast-start-hour "
+                      f"{route.first_lead}, or forecast_start_hour = "
+                      f"{route.first_lead} in [fetch]).")
+        elif served is not None and served != cadence:
             # Worded for every door that names a cadence: the flag, and
             # the [fetch] key a configuration or a saved setup carries.
             remedy = (f"\n  remedy: cadence {served} (--cadence {served}, or "
@@ -1526,7 +1857,10 @@ def _ladder_words(route: Route, cycle: datetime) -> str:
     parts = []
     previous = 0
     for index, (through, step) in enumerate(_lead_steps(route, cycle)):
-        start = 0 if index == 0 else previous + step
+        # The first segment begins at the route's first published lead
+        # (ladder_for drops the leads below it), not at f000.
+        start = (-(-route.first_lead // step) * step if index == 0
+                 else previous + step)
         parts.append(f"f{start:03d}..f{through:03d} every {step} h")
         previous = through
     return ", then ".join(parts)
@@ -1607,6 +1941,7 @@ class PlannedObject:
     member_index: Mapping[str, object] | None = None
     member_ordinal: int | None = None
     index_key: str | None = None
+    record_index: Mapping[str, object] | None = None
 
     def urls(self, ladder: Sequence[Endpoint]) -> tuple[str, ...]:
         if not self.key:
@@ -1618,6 +1953,8 @@ class PlannedObject:
 class ComposePart:
     role: str
     relpath: str
+    #: The archive member this part is, or None for the whole object.
+    member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1636,6 +1973,7 @@ class DonorRequest:
     cycle: datetime
     leads: tuple[int, ...]
     why: str
+    records: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -1664,6 +2002,13 @@ class FetchPlan:
     #: decision: it disables fall-through and it IS the request's
     #: identity, where an unpinned request's identity is the ladder.
     pinned_host: str | None = None
+    source_parameters: tuple[tuple[str, str], ...] = ()
+    record_profile: str | None = None
+    #: ``--companion-cache``: a folder shared by several fetches of one
+    #: cycle (the members of an ensemble), holding each further-supplement
+    #: object once.  Not part of the request's identity: the bytes are the
+    #: same either way.
+    companion_cache: Path | None = None
 
     @property
     def source_id(self) -> str:
@@ -1691,6 +2036,18 @@ def _cycle_context(cycle: datetime) -> dict[str, str]:
     }
 
 
+def _lead_context(cycle: datetime, lead: int) -> dict[str, str]:
+    """The tokens one lead adds: its lead hour and its valid time."""
+
+    valid = cycle + timedelta(hours=int(lead))
+    return {
+        "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}",
+        "VYYYY": f"{valid:%Y}", "VMM": f"{valid:%m}", "VDD": f"{valid:%d}",
+        "VHH": f"{valid:%H}", "VYYYYMMDD": f"{valid:%Y%m%d}",
+        "VYYYYMMDDHH": f"{valid:%Y%m%d%H}",
+    }
+
+
 def _render(template: str, context: Mapping[str, str]) -> str:
     def replace(match: re.Match) -> str:
         token = match.group(1)
@@ -1704,7 +2061,13 @@ def _render(template: str, context: Mapping[str, str]) -> str:
 
 
 def _axis_entries(route: Route, axis: str) -> tuple[dict[str, str], ...]:
-    """Expand one declared axis into its per-object token dictionaries."""
+    """Expand one declared axis into its per-object token dictionaries.
+
+    ``RLEVEL`` is the level as the publisher's key spells it and
+    ``RLEVEL_PATH`` the whole remote level segment
+    (``/lvt1/{type}/lv1/{RLEVEL}``, empty for a group with no remote level
+    type); see :func:`_check_remote_levels`.
+    """
 
     entries: list[dict[str, str]] = []
     for group in route.axes[axis]:
@@ -1713,34 +2076,48 @@ def _axis_entries(route: Route, axis: str) -> tuple[dict[str, str], ...]:
         literal = group.get("level_literal")
         prefix = str(group.get("level_prefix", ""))
         fmt = str(group.get("level_format", "%d"))
+        remote = group.get("remote_levels")
+        kind = group.get("remote_level_type")
         for name in group["names"]:
+            names = {"FIELD": str(name), "field_lower": str(name).lower(),
+                     "FIELD_UPPER": str(name).upper(), "leveltype": leveltype}
             if levels:
-                for level in levels:
+                for index, level in enumerate(levels):
                     text = prefix + (fmt % int(level))
+                    rlevel = str(remote[index]) if remote else text
                     entries.append({
-                        "FIELD": str(name),
-                        "field_lower": str(name).lower(),
-                        "leveltype": leveltype,
+                        **names,
                         "LEVEL": text,
                         "LEVEL_SUFFIX": f"_{text}",
+                        "RLEVEL": rlevel,
+                        "RLEVEL_PATH": (f"/lvt1/{int(kind)}/lv1/{rlevel}"
+                                        if kind is not None else ""),
                     })
             elif literal:
                 entries.append({
-                    "FIELD": str(name), "field_lower": str(name).lower(),
-                    "leveltype": leveltype, "LEVEL": str(literal),
+                    **names, "LEVEL": str(literal),
                     "LEVEL_SUFFIX": f"_{literal}",
+                    "RLEVEL": str(literal), "RLEVEL_PATH": "",
                 })
             else:
                 entries.append({
-                    "FIELD": str(name), "field_lower": str(name).lower(),
-                    "leveltype": leveltype, "LEVEL": "", "LEVEL_SUFFIX": "",
+                    **names, "LEVEL": "", "LEVEL_SUFFIX": "",
+                    "RLEVEL": "", "RLEVEL_PATH": "",
                 })
     return tuple(entries)
 
 
-def _relpath(route: Route, key: str) -> str:
+def _relpath(route: Route, key: str, local: str | None = None) -> str:
+    """Where one object lands under the fetch directory.
+
+    ``local`` is the file row's rendered :attr:`FileRow.local` name, when
+    the row declares one; otherwise the key's basename names the object.
+    """
+
     if route.layout == "upstream":
         return f"upstream/{key}"
+    if local is not None:
+        return local
     return key.rsplit("/", 1)[-1]
 
 
@@ -1781,17 +2158,53 @@ def endpoint_ladder(route: Route, cycle: datetime, *,
     """
 
     return fetch_endpoints.serving_ladder(
-        route.source_id, cycle=cycle, now=now, pinned=host)
+        route.source_id, cycle=cycle, now=now, pinned=host,
+        throttle_fallthrough=True)
+
+
+def resolve_parameters(route: Route, value: str | None) -> dict[str, str]:
+    """Resolve table-declared object selectors, independent of model identity.
+
+    Values are single safe path components. They cannot inject a URL, slash,
+    traversal, or overwrite cycle/lead/member tokens. Defaults are table data.
+    """
+    supplied = {}
+    for item in (value.split(",") if value else ()):
+        key, separator, parameter = item.partition("=")
+        key = key.strip().upper()
+        parameter = parameter.strip()
+        if not separator or key in supplied:
+            raise ValueError("source_parameters requires unique KEY=VALUE pairs")
+        supplied[key] = parameter
+    declarations = route.parameters or {}
+    unknown = set(supplied) - set(declarations)
+    if unknown:
+        raise ValueError(f"{route.source_id}: undeclared source parameters {sorted(unknown)}")
+    resolved = {}
+    for key, row in declarations.items():
+        if key in PATH_TOKENS or not re.fullmatch(r"[A-Z_]+", key):
+            raise ValueError(f"{route.source_id}: invalid parameter token {key}")
+        parameter = supplied.get(key, row.get("default"))
+        if parameter is None:
+            raise ValueError(f"{route.source_id}: --source-parameters requires {key}=VALUE ({row.get('why', '')})")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", parameter)
+                or not re.fullmatch(row.get("pattern", r"[A-Za-z0-9_-]+"), parameter)
+                or (row.get("choices") and parameter not in row["choices"])):
+            raise ValueError(f"{route.source_id}: invalid {key}={parameter!r}: {row.get('why', '')}")
+        resolved[key] = parameter
+    return resolved
 
 
 def resolve_request(source: str, *, cycle: datetime, hours: int,
                     cadence: int | None = None, start_hour: int = 0,
                     host: str | None = None, member: str | None = None,
                     area: str | None = None,
+                    source_parameters: str | None = None,
                     out: Path | None = None,
                     now: datetime | None = None) -> FetchPlan:
     """Everything a fetch will do, decided before a single byte moves."""
 
+    source = source_adapters.source_for_cycle(source, cycle)
     route = route_for(source)
     host = fetch_endpoints.policy_transport(route.source_id, host)
     if area is not None:
@@ -1812,9 +2225,25 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     files = era.files if era is not None else route.files
     leads = resolve_leads(route, cycle, hours, cadence=cadence,
                           start_hour=start_hour)
+    _refuse_a_broken_window(route, cycle, leads)
     if host is not None:
         route.host(host)          # refuses in the route's own words
     ladder = endpoint_ladder(route, cycle, host=host, now=now)
+    if not ladder:
+        # A closed archive whose hosts each hold a window of cycles (the
+        # RRFS retrospectives' three seasons): a cycle outside every window
+        # is held by no host.  It used to stop on an IndexError here.
+        held = "; ".join(
+            f"{rung.name} {rung.cycle_window[0]}Z "
+            + ("on" if rung.cycle_window[1] is None
+               else f"to {rung.cycle_window[1]}Z")
+            for rung in fetch_endpoints.ladder(route.source_id)
+            if rung.cycle_window is not None)
+        raise ValueError(
+            f"--source {route.source_id} --cycle {cycle:%Y-%m-%dT%H}: no host "
+            f"of this source holds that cycle."
+            + (f" The hosts hold (end exclusive): {held}." if held else "")
+            + (f" {route.host_note}" if route.host_note else ""))
     chosen = ladder[0]
     member_name, member_token = resolve_member(route, member)
     member_ordinal = None
@@ -1829,6 +2258,8 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
 
     context = _cycle_context(cycle)
     context["MEMBER"] = member_token
+    parameters = resolve_parameters(route, source_parameters)
+    context.update(parameters)
 
     objects: list[PlannedObject] = []
     by_role: dict[str, list[tuple[int, str]]] = {}
@@ -1840,20 +2271,46 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     #: object and the window starts later: fetched, bound as the
     #: supplement, never an input of the forcing series.
     step0_only: list[str] = []
+    #: Local name -> the key it was rendered for: two keys of one plan
+    #: must never share a local path (:attr:`FileRow.local`).
+    local_names: dict[str, str] = {}
+
+    shared_relpaths: dict[object, str] = {}
+    member_of = {row.role: row.member for row in files if row.member is not None}
 
     def emit(row: FileRow, lead: int | None) -> None:
+        if lead is not None and (lead < row.lead_min or (row.lead_max is not None and lead > row.lead_max)):
+            return
         lead_context = dict(context)
         if lead is not None:
-            lead_context.update({
-                "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}"})
+            lead_context.update(_lead_context(cycle, lead))
+            row = _row_at_valid_time(route, row, cycle + timedelta(hours=lead))
         for entry in (_axis_entries(route, row.axis) if row.axis else ({},)):
             key = _render(row.path, {**lead_context, **entry})
-            if key in seen:
+            identity = (key, lead) if row.member_index and row.member_index.get("format") == "wgrib2" else key
+            if identity in seen:
+                # One object, several valid times (a day's archive): each
+                # lead that names it composes from its own member.
+                if row.member is not None and lead is not None:
+                    shared = shared_relpaths.get(identity)
+                    if shared is not None:
+                        by_role.setdefault(row.role, []).append((lead, shared))
                 continue
-            seen.add(key)
-            relpath = _relpath(route, key)
+            seen.add(identity)
+            local = (_render(row.local, {**lead_context, **entry})
+                     if row.local is not None else None)
+            relpath = _relpath(route, key, local)
+            if local is not None:
+                other = local_names.setdefault(relpath, key)
+                if other != key:
+                    raise ValueError(
+                        f"{route.source_id}: objects {other} and {key} both "
+                        f"render the local name {relpath}; the file row's "
+                        "local template must name every field and level")
             if row.member_index is not None:
-                relpath = f"members/{member_name}/{relpath}"
+                relpath = (f"members/{member_name}/leads/f{lead:03d}/{relpath}"
+                           if row.member_index.get("format") == "wgrib2"
+                           else f"members/{member_name}/{relpath}")
             index_base = key
             if row.index_suffix_replaces:
                 if not key.endswith(row.index_suffix_replaces):
@@ -1865,9 +2322,10 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
                 role=row.role, lead=lead, key=key,
                 idx_url=chosen.url(index_key) if index_key else None,
                 member_index=row.member_index, member_ordinal=member_ordinal,
-                index_key=index_key))
+                index_key=index_key, record_index=row.record_index))
             by_role.setdefault(row.role, []).append(
                 (lead if lead is not None else -1, relpath))
+            shared_relpaths[identity] = relpath
 
     # Lead-major, so the pool's in-order admitted prefix is a contiguous
     # run of COMPLETE valid times: an interrupted fetch leaves a series a
@@ -1900,24 +2358,27 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
     compose: list[ComposeStep] = []
     for row in route.compose:
         for lead in leads:
+            lead_context = dict(context)
+            lead_context.update(_lead_context(cycle, lead))
             parts = tuple(
-                ComposePart(role=role, relpath=relpath)
+                ComposePart(role=role, relpath=relpath,
+                            member=(_render(member_of[role], lead_context)
+                                    if role in member_of else None))
                 for role in row.roles
                 for entry_lead, relpath in by_role.get(role, ())
                 if (entry_lead == lead and role not in step0_roles)
                 or (role in step0_roles and lead == leads[0]))
             if not parts:
                 continue
-            lead_context = dict(context)
-            lead_context.update({
-                "F": str(lead), "FF": f"{lead:02d}", "FFF": f"{lead:03d}"})
             compose.append(ComposeStep(
                 kind=row.kind, name=_render(row.name, lead_context),
                 primary=row.primary, lead=lead, parts=parts))
 
     donors = tuple(
         DonorRequest(source=row.source, role=row.role, cycle=cycle,
-                     leads=row.leads, why=row.why)
+                     leads=(row.leads if row.lead_origin == "cycle"
+                            else tuple(leads[0] + lead for lead in row.leads)),
+                     why=row.why, records=row.records)
         for row in route.donors)
 
     if compose:
@@ -1964,7 +2425,39 @@ def resolve_request(source: str, *, cycle: datetime, hours: int,
         supplement_role=supplement_role,
         member_set=(str(route.prep["member_prep"])
                     if route.prep.get("member_prep") else None),
-        out=out, ladder=ladder, pinned_host=host)
+        out=out, ladder=ladder, pinned_host=host,
+        source_parameters=tuple(sorted(parameters.items())))
+
+
+def donor_records_plan(plan: FetchPlan, records: Mapping[str, object]) -> FetchPlan:
+    """The part of a donor's own plan a record-selected donor moves.
+
+    A donor binds its primary object (one per lead) and nothing else, so
+    the route's other rows are not moved, and each primary object takes
+    only ``records``, the donor row's selection, by its index.  Measured
+    cost this removes: hrrr-native's hrrr-prs soil donor moved the whole
+    381 MB wrfprsf00 for 29 MB of soil records, plus a 134 MB wrfsfcf00
+    the composition never reads.
+
+    Named breakage: a donor route that composes its primary from several
+    objects, or whose primary row declares no index, cannot be cut this
+    way; it refuses here rather than handing the preparation a file with
+    records missing.
+    """
+
+    if plan.compose:
+        raise ValueError(f"the {plan.source_id} donor composes its primary from "
+                         "several objects; its records cannot be selected by index")
+    primary_roles = {row.role for row in plan.files if row.primary}
+    objects = tuple(replace(obj, record_index=records) for obj in plan.objects
+                    if obj.role in primary_roles)
+    if not objects or any(obj.index_key is None for obj in objects):
+        raise ValueError(f"the {plan.source_id} donor's primary objects declare no "
+                         "index; its records cannot be selected by index")
+    kept = {obj.relpath for obj in objects}
+    return replace(plan, objects=objects,
+                   supplement_files=tuple(path for path in plan.supplement_files
+                                          if path.as_posix() in kept))
 
 
 # --------------------------------------------------------------------------
@@ -1986,7 +2479,6 @@ PREP_ARGUMENTS_NAME = "prep-arguments.json"
 PREP_ARGUMENTS_SCHEMA = "gpuwm-fetch-prep-arguments-v1"
 
 _USER_AGENT = "gpuwm-fetch/2.5 (+https://github.com/arwenweather)"
-_CHUNK = 1 << 20
 _RECOVERY_REQUEST_NAME = "fetch-recovery-request.json"
 _RECOVERY_SCHEMA = "gpuwm-fetch-recovery-v1"
 _RECOVERY_DIRECTORY = ".fetch-verified"
@@ -2018,7 +2510,7 @@ def _verify_payload(path: Path, *, magic: str, label: str) -> None:
         raise ValueError(f"{label}: the server returned an empty object")
     with path.open("rb") as handle:
         head = handle.read(len(magic))
-        if head != magic.encode("ascii"):
+        if head != magic.encode("latin1"):
             raise ValueError(
                 f"{label}: expected a {magic} payload and the first bytes "
                 f"are {head!r} -- the host answered with something that is "
@@ -2057,7 +2549,8 @@ def _admission_reporter(label: str, *, total: int, progress):
     """
 
     def landed(index: int, entry: dict) -> None:
-        note = ("already present" if entry.get("reused")
+        note = ("adopted" if entry.get("adopted") else
+                "already present" if entry.get("reused")
                 else f"{entry.get('bytes', 0) / (1024 * 1024):.1f} MiB")
         progress(progress_mod.format_transfer_done_line(
             label=label, index=index, total=total,
@@ -2068,7 +2561,7 @@ def _admission_reporter(label: str, *, total: int, progress):
 
 def _download_object(url: str, dest: Path, *, magic: str, opener=None,
                      timeout: float = 300.0, progress=None,
-                     declared_size=None) -> dict:
+                     declared_size=None, streams=1) -> dict:
     """Move one object, verify it, and return its manifest entry.
 
     ``progress`` is called with the size of each chunk as it lands.  The
@@ -2077,54 +2570,21 @@ def _download_object(url: str, dest: Path, *, magic: str, opener=None,
     route's opening line and its manifest (UX finding N10).
     """
 
-    from urllib.request import Request  # local: keeps import cost off load
+    from gpuwm.fetch_ranges import download
 
     dest = _io_path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    digest = hashlib.sha256()
-    written = 0
-    request = Request(url, headers={"User-Agent": _USER_AGENT})
-    from gpuwm.nomads_governor import paced_urlopen
-    response = paced_urlopen(
-        request, timeout=timeout,
-        **({"opener": opener} if opener is not None else {}))
-    declared = response.headers.get("Content-Length")
-    if declared_size is not None and declared is not None:
-        # The size the host itself states, the moment it states it.  A
-        # HEAD ahead of every transfer would double the request count on
-        # exactly the services whose per-request latency the pool exists
-        # to hide, so the in-flight line learns the total from the
-        # transfer that is already open.
-        try:
-            declared_size(dest, int(declared))
-        except (TypeError, ValueError):          # pragma: no cover
-            pass
     try:
-        with response, part.open("wb") as handle:
-            while True:
-                # Another file already failed this request: the rest of
-                # this one would be bytes nobody uses.
-                fetch_pool.raise_if_stopped()
-                chunk = response.read(_CHUNK)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                digest.update(chunk)
-                written += len(chunk)
-                if progress is not None:
-                    progress(len(chunk))
-    except fetch_pool.TransferCancelled:
+        written, digest = download(url, part, user_agent=_USER_AGENT,
+            streams=streams, timeout=timeout, opener=opener,
+            progress=progress, declared_size=declared_size)
+        _verify_payload(part, magic=magic, label=dest.name)
+    except BaseException:
         part.unlink(missing_ok=True)
         raise
-    if declared is not None and int(declared) != written:
-        part.unlink(missing_ok=True)
-        raise ValueError(
-            f"{dest.name}: the host declared {int(declared)} bytes and "
-            f"delivered {written}")
-    _verify_payload(part, magic=magic, label=dest.name)
     part.replace(dest)
-    return {"name": dest.name, "bytes": written, "sha256": digest.hexdigest(),
+    return {"name": dest.name, "bytes": written, "sha256": digest,
             "url": url}
 
 
@@ -2142,9 +2602,23 @@ def _retry_delay(error: BaseException, attempt: int) -> float | None:
                                        wait_limit_s=_RETRY_WAIT_LIMIT)
 
 
+#: (source, endpoint) pairs already told that a paced host moves record-
+#: selected objects whole: one line per run, not one per object.
+_PACED_WHOLE_SAID: set[tuple[str, str]] = set()
+
+
+def _paced_host(url: str) -> bool:
+    """Does the shared NOMADS governor pace this URL's requests?"""
+
+    from gpuwm.nomads_governor import is_nomads_url
+
+    return is_nomads_url(url)
+
+
 def _download_along_ladder(plan: FetchPlan, obj: PlannedObject, dest: Path, *,
                            magic: str, fetch, opener, progress,
-                           ladder: Sequence[Endpoint] | None = None) -> dict:
+                           ladder: Sequence[Endpoint] | None = None,
+                           records: bool = True) -> dict:
     """Move one object, asking each endpoint in turn until one serves.
 
     The rounds, the waits between them and the refusal once they are
@@ -2169,10 +2643,42 @@ def _download_along_ladder(plan: FetchPlan, obj: PlannedObject, dest: Path, *,
         url = endpoint.url(obj.key) if obj.key else obj.url
         if obj.member_index is not None:
             from gpuwm.member_index import download_indexed_member
+            # The row's record_index narrows the member to the records the
+            # mapping binds; a caller-substituted transport keeps the whole
+            # member, as it keeps whole objects elsewhere.
             return download_indexed_member(
                 url, endpoint.url(obj.index_key), dest,
                 declaration=obj.member_index, member_ordinal=obj.member_ordinal,
-                source=plan.source_id, member=plan.member, opener=opener)
+                source=plan.source_id, member=plan.member, opener=opener,
+                forecast_hour=obj.lead,
+                records=obj.record_index if records else None)
+        if obj.record_index is not None and records and _paced_host(url):
+            # The NOMADS governor spaces every request a node sends 2.5 s
+            # apart (gpuwm.nomads_governor), so a selection read as tens
+            # of byte ranges takes minutes there where the whole object
+            # takes seconds: a GEFS member-lead is 85 ranges, about 3.5
+            # min against ~40 s whole at NOMADS's measured 3 MB/s.  The
+            # paced host moves the object whole; the decode reads the
+            # same records from it.
+            said = (plan.source_id, endpoint.name)
+            if said not in _PACED_WHOLE_SAID:
+                _PACED_WHOLE_SAID.add(said)
+                progress(f"fetch {plan.source_id}: {endpoint.name} paces each request "
+                         "2.5 s apart, so its objects move whole rather than as "
+                         "selected records")
+        elif obj.record_index is not None and records:
+            from gpuwm.record_index import IndexAbsent, download_records
+            try:
+                return download_records(
+                    url, endpoint.url(obj.index_key), dest,
+                    declaration=obj.record_index, opener=opener,
+                    progress=lambda line: progress(f"fetch {plan.source_id}: {line}"))
+            except IndexAbsent as error:
+                # The object may still be there: move it whole (the decode
+                # reads the same records from it) rather than fail it.
+                progress(f"fetch {plan.source_id}: {obj.relpath}: "
+                         f"{endpoint.name} cannot serve the record selection "
+                         f"({error}); moving the whole object")
         return fetch(url, dest, magic=magic, opener=opener)
 
     endpoint, entry = fetch_endpoints.ask_along_ladder(
@@ -2278,6 +2784,16 @@ def _recovery_path(out: Path, obj: PlannedObject) -> Path:
     return _io_path(out / _RECOVERY_DIRECTORY / f"{token}.json")
 
 
+#: The request identity a recovery receipt is matched on.  ``record_profile``
+#: is recorded only by a request that names one (a packaged state road such
+#: as RRFS v1's), so it is read with ``.get``: absent on both sides is a
+#: match.  Indexing it raised KeyError on every profile-less request that met
+#: a receipt -- an ensemble member reusing another member's download
+#: (a run on 2026-11-01, "member 5's preparation failed:
+#: KeyError: 'record_profile'") and every managed retry.
+_RECOVERY_IDENTITY_KEYS = ("source", "cycle", "host", "member", "record_profile")
+
+
 def has_recovery_request(out: Path) -> bool:
     """Whether an interrupted managed download recorded its input identity."""
     out = _io_path(out)
@@ -2296,8 +2812,8 @@ def _recovery_entry(out: Path, plan: FetchPlan, obj: PlannedObject) -> dict | No
         record = json.loads(_recovery_path(out, obj).read_text(encoding="utf-8"))
         wanted = _request_identity(plan)
         if (record.get("key") != obj.key
-                or any(record.get("request", {}).get(key) != wanted[key]
-                       for key in ("source", "cycle", "host", "member"))):
+                or any(record.get("request", {}).get(key) != wanted.get(key)
+                       for key in _RECOVERY_IDENTITY_KEYS)):
             return None
         entry = record.get("file")
         return entry if isinstance(entry, dict) else None
@@ -2343,8 +2859,9 @@ def request_cached(plan: FetchPlan, out: Path) -> bool:
     except ValueError:
         return False
     prior = _prior_entries(out)
-    return all(_reusable_entry(out, plan, obj, prior) is not None
-               for obj in plan.objects)
+    with ThreadPoolExecutor(max_workers=max(1, min(len(plan.objects), os.cpu_count() or 1))) as pool:
+        return all(pool.map(lambda obj: _reusable_entry(out, plan, obj, prior) is not None,
+                            plan.objects))
 
 
 #: What an unpinned request records where it used to record one host.
@@ -2369,13 +2886,20 @@ def _request_identity_fields(source: str, cycle: datetime, host: str | None,
 
 
 def _request_identity(plan: FetchPlan) -> dict:
-    return _request_identity_fields(plan.source_id, plan.cycle, plan.pinned_host,
-                                    plan.member, plan.leads)
+    identity = _request_identity_fields(plan.source_id, plan.cycle, plan.pinned_host,
+                                        plan.member, plan.leads)
+    if plan.source_parameters:
+        identity["source_parameters"] = dict(plan.source_parameters)
+    if plan.record_profile:
+        identity["record_profile"] = plan.record_profile
+    return identity
 
 
 def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
                         source: str | None = None, cycle: datetime | None = None,
-                        host: str | None = None, member: str | None = None) -> None:
+                        host: str | None = None, member: str | None = None,
+                        source_parameters: str | None = None,
+                        record_profile: str | None = None) -> None:
     """Refuse two requests in one directory, also during managed cache selection.
 
     The explicit identity form checks the same source/cycle/host/member
@@ -2383,7 +2907,8 @@ def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
     """
     out = _io_path(out)
     if plan is not None:
-        if any(value is not None for value in (source, cycle, host, member)):
+        if any(value is not None for value in (source, cycle, host, member, source_parameters,
+                                                record_profile)):
             raise ValueError("Supply a fetch plan or request identity, not both")
         wanted = _request_identity(plan)
         route = plan.route
@@ -2396,9 +2921,16 @@ def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
             route.host(host)
         resolved_member, _ = resolve_member(route, member)
         wanted = _request_identity_fields(route.source_id, cycle, host, resolved_member, ())
+        parameters = resolve_parameters(route, source_parameters)
+        if parameters:
+            wanted["source_parameters"] = parameters
+        if record_profile:
+            wanted["record_profile"] = record_profile
 
     def differs(recorded: dict, key: str) -> bool:
-        if recorded.get(key) == wanted[key]:
+        if key == "source_parameters":
+            return recorded.get(key, {}) != wanted.get(key, {})
+        if recorded.get(key) == wanted.get(key):
             return False
         if key != "host":
             return True
@@ -2415,11 +2947,11 @@ def check_prior_request(out: Path, plan: FetchPlan | None = None, *,
         except (OSError, ValueError):
             continue
         recorded = prior.get("request", {})
-        differing = [key for key in ("source", "cycle", "host", "member")
+        differing = [key for key in ("source", "cycle", "host", "member", "source_parameters", "record_profile")
                      if differs(recorded, key)]
         if differing:
             detail = ", ".join(
-                f"{key} {recorded.get(key)!r} -> {wanted[key]!r}"
+                f"{key} {recorded.get(key)!r} -> {wanted.get(key)!r}"
                 for key in differing)
             raise ValueError(
                 f"--out {out} already holds a different request ({detail}).\n"
@@ -2438,6 +2970,9 @@ def _quarantine(out: Path, progress) -> Path | None:
                if not entry.name.startswith("quarantine-")]
     if not entries:
         return None
+    from gpuwm.fetch_folder import refuse_move
+
+    refuse_move(entries[0])
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     aside = out / f"quarantine-{stamp}"
     generation = 0
@@ -2464,7 +2999,7 @@ def _quarantine(out: Path, progress) -> Path | None:
 def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
              file_workers: int | None = None, progress=print,
              opener=None, downloader=None, probe=None,
-             lead_gate=None, on_lead=None) -> dict:
+             lead_gate=None, on_lead=None, settled=None) -> dict:
     """Move the planned objects, compose the primaries, write the receipts.
 
     Every file rides :mod:`gpuwm.fetch_pool`, so a table route is
@@ -2491,6 +3026,9 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     composition and after the manifest is republished for the verified
     prefix with ``complete: false``; the last manifest says
     ``complete: true``.  Without the hooks nothing here changes.
+
+    ``settled`` is a run's :class:`gpuwm.fetch_folder.Settled`: the objects it
+    found to match this plan, in this folder or beside it, are used as they are.
     """
 
     out = _io_path(Path(out))
@@ -2517,6 +3055,7 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     # only per-file signal, arriving at completion.  Default-on: no flag
     # turns this on, and a bare run stops going quiet.
     monitor = progress_mod.TransferMonitor(f"fetch {plan.source_id}")
+    workers = fetch_pool.resolve_file_workers(file_workers)
     fetch = downloader
     if fetch is None:
         # ``declared_size`` is bound to the DEFAULT transport only, for
@@ -2525,28 +3064,86 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         # test's fake is called exactly as before.
         fetch = functools.partial(_download_object,
                                   progress=counter.advance,
-                                  declared_size=monitor.declare_for_path)
+                                  declared_size=monitor.declare_for_path,
+                                  streams=fetch_pool.chunk_streams_per_file(
+                                      workers, files=len(plan.objects)))
 
-    workers = fetch_pool.resolve_file_workers(file_workers)
     ladder = plan.ladder or (plan.host,)
+    # A file row's record selection rides the route's own transports (the
+    # default and the Rust object door, which says so); a caller that
+    # substitutes its own transport (an offline replay, a standby store)
+    # keeps moving whole objects, as it always has.
+    records = downloader is None or bool(getattr(downloader, "route_transport", False))
+    # ONE COPY PER BOX (gpuwm.fetch_store): an object another fetch on this
+    # box already moved is linked from the store, and one it is moving now
+    # is waited for, not downloaded a second time.  The route's own
+    # transports only: a substituted transport or opener (an offline
+    # replay, a standby store) is not the published object.
+    store = (fetch_store.store_root(out) if records and opener is None else None)
+    if store is not None:
+        try:
+            store.mkdir(parents=True, exist_ok=True)
+            fetch_store.prune(store)
+        except OSError as error:
+            progress(f"fetch {plan.source_id}: the box store {store} is not usable ({error}); "
+                     "fetching into this folder alone")
+            store = None
 
-    # Which objects this run still has to move -- the only ones worth
-    # asking a host about.
+    # Verify files across the available cores. Unrecorded files can be
+    # adopted against the host; their HEAD/index responses are capped at
+    # 16 open connections independently of the hashing width.
+    from gpuwm.fetch_adoption import adopt
+
+    def local_entry(obj):
+        beside = None if settled is None else settled.place(obj.relpath)
+        if beside is not None and (out / obj.relpath).is_file():
+            by_hand = bool(beside.get("adoption"))
+            entry = {**beside, "relpath": obj.relpath, "role": obj.role, "lead": obj.lead,
+                     "adopted": by_hand, "reused": not by_hand, "downloaded": False}
+            _write_json(_recovery_path(out, obj), {
+                "request": _request_identity(plan), "key": obj.key, "file": entry})
+            return entry
+        known = _reusable_entry(out, plan, obj, prior)
+        if known is not None:
+            return {**known, "adopted": False, "reused": True,
+                    "downloaded": False}
+        dest = out / obj.relpath
+        # A failed recorded checksum is damage, not a new unmanaged file.
+        if (not dest.is_file() or _recovery_entry(out, plan, obj)
+                or prior.get(obj.relpath)):
+            return None
+        entry = adopt(dest, obj, ladder=ladder, magic=_magic_for(plan, obj.role),
+                      verify_payload=_verify_payload, opener=opener, progress=progress)
+        if entry is not None:
+            entry.update(relpath=obj.relpath, role=obj.role, lead=obj.lead,
+                         adopted=True, reused=False, downloaded=False)
+            _write_json(_recovery_path(out, obj), {
+                "request": _request_identity(plan), "key": obj.key, "file": entry})
+        return entry
+
     reuse: dict[str, dict] = {}
     pending: list[PlannedObject] = []
-    for obj in plan.objects:
-        known = _reusable_entry(out, plan, obj, prior)
+    verification_workers = max(1, min(len(plan.objects), os.cpu_count() or 1))
+    verification_started = perf_counter()
+    with ThreadPoolExecutor(max_workers=verification_workers) as pool:
+        local = list(pool.map(local_entry, plan.objects))
+    verification_seconds = perf_counter() - verification_started
+    for obj, known in zip(plan.objects, local):
         if known is not None:
             reuse[obj.relpath] = known
         else:
             pending.append(obj)
+    slots = {obj.relpath: _box_store_slot(store, plan, obj) for obj in pending}
+    # Objects the box store already holds ask no host anything.
+    asking = [obj for obj in pending
+              if slots[obj.relpath] is None or fetch_store.stored_entry(slots[obj.relpath]) is None]
 
     # AHEAD of the transfers, not behind them: the throughput rung is
     # asked which of the pending objects it already holds, and each one
     # that it does takes it.  See _probe_transfer_ladders.
     if lead_gate is None:
         promoted, probe_receipt = _probe_transfer_ladders(
-            plan, pending, workers=workers, progress=progress,
+            plan, asking, workers=workers, progress=progress,
             probe=(fetch_endpoints.object_available if probe is None
                    else probe))
     else:
@@ -2563,7 +3160,8 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         return (tuple(rung for rung in rungs if rung.name == name)
                 + tuple(rung for rung in rungs if rung.name != name))
 
-    reused = len(reuse)
+    adopted = sum(bool(entry.get("adopted")) for entry in reuse.values())
+    reused = len(reuse) - adopted
     jobs = []
     for obj in plan.objects:
         dest = out / obj.relpath
@@ -2574,7 +3172,7 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
             def _reuse(entry=known, relpath=obj.relpath, role=obj.role,
                        lead=obj.lead) -> dict:
                 return {**entry, "relpath": relpath, "role": role,
-                        "lead": lead, "reused": True}
+                        "lead": lead}
 
             jobs.append(fetch_pool.TransferJob(
                 name=obj.relpath, url=None, action=_reuse,
@@ -2583,30 +3181,61 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
             continue
 
         rungs = promoted.get(obj.relpath, ladder)
+        cached = _companion_cache_slot(plan, obj)
+        if cached is not None:
+
+            def _shared(obj=obj, dest=dest, magic=magic, relpath=obj.relpath, role=obj.role, lead=obj.lead,
+                        rungs=rungs, slot=cached) -> dict:
+                def download() -> dict:
+                    return _download_along_ladder(plan, obj, dest, magic=magic, fetch=fetch, opener=opener,
+                                                  progress=progress, ladder=rungs, records=records)
+
+                entry = _through_companion_cache(slot, dest, download, progress=progress, source=plan.source_id)
+                entry = {**entry, "relpath": relpath, "role": role, "lead": lead}
+                _write_json(_recovery_path(out, obj), {
+                    "request": _request_identity(plan), "key": obj.key, "file": entry})
+                return entry
+
+            jobs.append(fetch_pool.TransferJob(
+                name=obj.relpath, url=rungs[0].url(obj.key) if obj.key else obj.url, action=_shared,
+                token=_object_token(obj), path=dest))
+            continue
 
         def _get(obj=obj, dest=dest, magic=magic, relpath=obj.relpath,
                  role=obj.role, lead=obj.lead, rungs=rungs,
-                 group=groups[len(jobs)]) -> dict:
+                 group=groups[len(jobs)], slot=slots.get(obj.relpath)) -> dict:
             if lead_gate is not None:
                 rungs = _headed(rungs, lead_gate(group))
-            while True:
-                try:
-                    entry = _download_along_ladder(
-                        plan, obj, dest, magic=magic, fetch=fetch,
-                        opener=opener, progress=progress, ladder=rungs)
-                except ValueError as error:
-                    # A payload that did not verify, or every rung
-                    # refusing it once its own retries are spent.  A
-                    # HEAD can answer before the server has finished
-                    # writing, so under the gate it is asked again next
-                    # round until the lead's late time.
-                    if lead_gate is None:
-                        raise
-                    rungs = _headed(rungs, lead_gate.refetch(group, error))
-                    continue
-                break
-            entry = {**entry, "relpath": relpath, "role": role, "lead": lead,
-                     "reused": False}
+            if dest.exists():
+                from gpuwm.fetch_guard import quarantine
+                aside = quarantine(dest)
+                progress(f"fetch {plan.source_id}: moved rejected file aside to {aside.name}")
+
+            def download(rungs=rungs) -> dict:
+                while True:
+                    try:
+                        return _download_along_ladder(
+                            plan, obj, dest, magic=magic, fetch=fetch,
+                            opener=opener, progress=progress, ladder=rungs,
+                            records=records)
+                    except ValueError as error:
+                        # A payload that did not verify, or every rung
+                        # refusing it once its own retries are spent.  A
+                        # HEAD can answer before the server has finished
+                        # writing, so under the gate it is asked again next
+                        # round until the lead's late time.
+                        if lead_gate is None:
+                            raise
+                        rungs = _headed(rungs, lead_gate.refetch(group, error))
+
+            if slot is None:
+                entry = {**download(), "reused": False, "adopted": False, "downloaded": True}
+            else:
+                entry = fetch_store.through(
+                    slot, dest, download, name=f"fetch {plan.source_id}: {obj.relpath}",
+                    publish=lambda landed, obj=obj: _store_keyed(obj, landed),
+                    stopped=fetch_pool.raise_if_stopped, progress=progress)
+            entry = {**entry, "relpath": relpath, "role": role, "lead": lead}
             _write_json(_recovery_path(out, obj), {
                 "request": _request_identity(plan), "key": obj.key, "file": entry})
             return entry
@@ -2644,7 +3273,10 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         f"f{plan.leads[0]:03d}..f{plan.leads[-1]:03d}"
         + (f", member {plan.member}" if plan.member else "")
         + (f"; {behind} behind it" if behind else "")
-        + (f"; {reused} already present" if reused else ""))
+        + (f"; {adopted} adopted" if adopted else "")
+        + (f"; {reused} already present" if reused else "")
+        + (f"; {len(pending) - len(asking)} in the box store"
+           if len(pending) > len(asking) else ""))
 
     # WHAT IT IS DOING, per object, as the verified prefix grows.  The
     # measured shape of this finding: a 792 MB hrrr-prs request printed
@@ -2656,6 +3288,7 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     admitted: list[dict] = []
     composed_so_far: list[dict] = []
     remaining: dict[int, int] = {}
+    jobless_done: set[int] = set()
     for group in groups:
         remaining[group] = remaining.get(group, 0) + 1
 
@@ -2681,16 +3314,63 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
         _write_sha256sums(out, admitted, composed_so_far)
         on_lead(group, [item for item, owner in zip(admitted, groups)
                         if owner == group], composed_now)
+        # A valid time with no object of its own, read from an archive an
+        # earlier lead fetched (NARR: one tar per day), is composed as soon
+        # as every archive it reads has landed.
+        landed = {obj.relpath for obj, owner in zip(plan.objects, groups)
+                  if not remaining.get(owner)}
+        for lead in sorted({step.lead for step in plan.compose} - set(remaining)):
+            if lead in jobless_done:
+                continue
+            steps = tuple(step for step in plan.compose if step.lead == lead)
+            if not all(part.relpath in landed for step in steps for part in step.parts):
+                continue
+            jobless_done.add(lead)
+            composed_lead = _run_compose(_replace(plan, compose=steps), out,
+                                         progress=progress)
+            composed_so_far.extend(composed_lead)
+            _write_route_manifest(out, _plan_manifest(
+                plan, list(admitted), list(composed_so_far), None,
+                complete=False))
+            _write_sha256sums(out, admitted, composed_so_far)
+            on_lead(lead, [], composed_lead)
 
+    # START NEEDS FIRST, as posted: the preparation beside this fetch starts
+    # on its start time and first edge (the first two leads), so those move
+    # first, on the whole socket budget, and the rest of the window after.
+    # The breakage it prevents (a storm-scale ensemble's centre member at
+    # 518 x 380 x 49, 11 Dec 2026, a 16 GB card): with 17 GFS leads moving ten at a time,
+    # f006 landed at 123.8 s with the rest of the first ten, and the
+    # preparation could not start before it.
+    head = _start_need_prefix(groups, plan.leads) if on_lead is not None else 0
     try:
-        entries, receipt = fetch_pool.run_transfers(
-            jobs, workers=workers, on_admitted=_admitted, monitor=monitor)
+        monitor.begin(files=[(job.name, job.expected_bytes) for job in jobs])
+        phases = ((0, jobs[:head]), (head, jobs[head:])) if 0 < head < len(jobs) else ((0, jobs),)
+        parts = []
+        for offset, part in phases:
+            if offset:
+                wait = LATER_LEADS_AFTER.get()
+                if wait is not None:
+                    wait()
+            parts.append(fetch_pool.run_transfers(
+                part, workers=workers, monitor=monitor,
+                on_admitted=(lambda index, entry, offset=offset: _admitted(index + offset, entry)),
+                # A host's table row may widen a default pool while it serves
+                # slowly; an asked-for --fetch-workers is kept exactly.
+                widen=file_workers is None))
+        entries = [entry for part_entries, _ in parts for entry in part_entries]
+        receipt = _joined_pool_receipts([part_receipt for _, part_receipt in parts])
+        if len(parts) > 1:
+            receipt["start_needs_first"] = {"files": head, "wall_seconds": parts[0][1]["wall_seconds"]}
     finally:
         monitor.close()
         counter.close()
 
     composed = (composed_so_far if on_lead is not None
                 else _run_compose(plan, out, progress=progress))
+    receipt.update(verification_workers=verification_workers,
+                   verification_seconds=round(verification_seconds, 6),
+                   adoption_connection_cap=16)
     payload = _plan_manifest(plan, entries, composed, receipt,
                              probe_receipt=probe_receipt,
                              complete=True if on_lead is not None else None)
@@ -2699,10 +3379,204 @@ def run_plan(plan: FetchPlan, *, out: Path, force: bool = False,
     return payload
 
 
+#: The receipt beside each object in a companion cache.
+COMPANION_CACHE_SCHEMA = "gpuwm-companion-cache-object-v1"
+
+
+def _companion_cache_slot(plan: FetchPlan, obj) -> Path | None:
+    """Where one further-supplement object lives in ``plan.companion_cache``, or None.
+
+    ``CACHE/<object's cycle folder>/sel-<digest>/<name>``: the cycle folder is
+    the object's own remote path up to its file name (``rrfs.YYYYMMDD/HH``),
+    and the digest names the record selection, so a fetch that takes the
+    companion's condensate never shares a file with one that does not.
+    """
+
+    if plan.companion_cache is None:
+        return None
+    roles = {str(spec["from"]).split(":", 1)[1] for spec in plan.route.prep.get("extra_supplements") or ()
+             if str(spec.get("from", "")).startswith("role:")}
+    if obj.role not in roles:
+        return None
+    selection = hashlib.sha256(json.dumps(
+        {"key": obj.key or obj.url, "records": obj.record_index}, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+    remote = PurePosixPath(str(obj.key or obj.relpath))
+    folder = PurePosixPath(*remote.parts[-3:-1]) if len(remote.parts) >= 3 else PurePosixPath(plan.source_id)
+    return Path(plan.companion_cache, *folder.parts, f"sel-{selection}", remote.name)
+
+
+#: A callable the as-posted fetch waits on between its start needs and the
+#: rest of its window: another start need moving beside it (the staged
+#: chain's separate start analysis, ``runplan._InitialFetch.wait``).  The
+#: breakage it prevents (518 x 380 x 49 at 3 km, 11 Dec 2026): with GFS's later leads
+#: sharing the link, the HRRR analysis landed at about 85 s although GFS's
+#: start leads were down at 26.8 s, and the preparation waits for both.
+LATER_LEADS_AFTER: contextvars.ContextVar = contextvars.ContextVar(
+    "gpuwm_fetch_later_leads_after", default=None)
+
+
+def _start_need_prefix(groups: Sequence[int], leads: Sequence[int]) -> int:
+    """How many leading jobs belong to the window's first two leads (start and first edge), or 0.
+
+    0 when the window has two leads or fewer, or when those jobs are not a
+    prefix of the plan's order (the admitted prefix is kept in plan order).
+    """
+
+    if len(leads) <= 2:
+        return 0
+    needs = set(leads[:2])
+    head = 0
+    while head < len(groups) and groups[head] in needs:
+        head += 1
+    return head if all(group not in needs for group in groups[head:]) else 0
+
+
+def _joined_pool_receipts(receipts: Sequence[dict]) -> dict:
+    """One pool receipt for transfers run in phases (sums, merged maps, the slowest width)."""
+
+    if len(receipts) == 1:
+        return receipts[0]
+    joined = dict(receipts[-1])
+    for key in ("files", "bytes", "wall_seconds", "modeled_serial_seconds"):
+        joined[key] = sum(receipt.get(key) or 0 for receipt in receipts)
+    for key in ("streams_used", "connection_slots_per_file", "host_caps", "host_widened"):
+        merged = {}
+        for receipt in receipts:
+            merged.update(receipt.get(key) or {})
+        if merged or key in joined:
+            joined[key] = merged
+    joined["workers_effective"] = max(receipt.get("workers_effective") or 0 for receipt in receipts)
+    joined["wall_seconds"] = round(joined["wall_seconds"], 6)
+    joined["modeled_serial_seconds"] = round(joined["modeled_serial_seconds"], 6)
+    joined["effective_speedup"] = (round(joined["modeled_serial_seconds"] / joined["wall_seconds"], 2)
+                                   if joined["wall_seconds"] > 0 else None)
+    return joined
+
+
+def _box_store_slot(store: Path | None, plan: FetchPlan, obj) -> Path | None:
+    """Where ``obj`` lives in the box store (:mod:`gpuwm.fetch_store`), or None.
+
+    Keyed by the source, the object's host-independent key and every part of
+    the selection that decides its bytes (the record declaration, an archive
+    member and its ordinal).  A further supplement that rides an explicit
+    ``--companion-cache`` keeps that cache.
+    """
+
+    if store is None or _companion_cache_slot(plan, obj) is not None:
+        return None
+    return fetch_store.object_slot(
+        store, source=plan.source_id, key=str(obj.key or obj.url),
+        selection={"records": obj.record_index, "member_index": obj.member_index,
+                   "member_ordinal": obj.member_ordinal, "index_key": obj.index_key})
+
+
+def _store_keyed(obj, entry: Mapping[str, object]) -> bool:
+    """Is ``entry`` the object as the store keys it?
+
+    A record selection the endpoint could not serve as records (a paced host,
+    a missing index) moved the whole object instead; those bytes are not the
+    selection's, so they stay in this folder alone.
+    """
+
+    if obj.record_index is not None and obj.member_index is None:
+        return "selected_records" in entry
+    return True
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path):
+    """An exclusive advisory lock on ``path`` held for the block (fcntl, or msvcrt on Windows)."""
+
+    with open(path, "a+b") as handle:
+        try:
+            import fcntl
+        except ImportError:  # Windows
+            import msvcrt
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _through_companion_cache(slot: Path, dest: Path, download, *, progress, source: str) -> dict:
+    """Hard-link ``slot`` into ``dest``, downloading it into the cache first under a lock when it is absent.
+
+    The cache keeps one verified copy per object and record selection; every
+    member's fetch folder gets a hard link (a copy across file systems), and
+    its manifest entry carries the object's sha256 from the cache receipt.
+    """
+
+    import shutil
+
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    receipt = slot.with_name(slot.name + ".entry.json")
+    with _exclusive(slot.with_name(slot.name + ".lock")):
+        if dest.exists():
+            from gpuwm.fetch_guard import quarantine
+            aside = quarantine(dest)
+            progress(f"fetch {source}: moved rejected file aside to {aside.name}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if slot.is_file() and receipt.is_file():
+            entry = json.loads(receipt.read_text(encoding="utf-8"))
+            if slot.stat().st_size != int(entry.get("bytes", -1)):
+                raise ValueError(f"companion cache object {slot} is {slot.stat().st_size} bytes where its receipt "
+                                 f"says {entry.get('bytes')}; remove it and fetch again")
+            try:
+                os.link(slot, dest)
+            except OSError:
+                shutil.copyfile(slot, dest)
+            progress(f"fetch {source}: {dest.name} from the companion cache")
+            return {**entry, "reused": True, "adopted": False, "downloaded": False,
+                    "companion_cache": str(slot)}
+        entry = download()
+        tmp = slot.with_name(slot.name + ".part")
+        if tmp.exists():
+            tmp.unlink()
+        try:
+            os.link(dest, tmp)
+        except OSError:
+            shutil.copyfile(dest, tmp)
+        os.replace(tmp, slot)
+        _write_json(receipt, {"schema": COMPANION_CACHE_SCHEMA,
+                              **{key: value for key, value in entry.items()
+                                 if key not in {"relpath", "role", "lead", "reused", "adopted", "downloaded"}}})
+        return {**entry, "reused": False, "adopted": False, "downloaded": True, "companion_cache": str(slot)}
+
+
+def _extra_supplement_rows(plan: FetchPlan) -> list[dict[str, object]]:
+    """``[{role, files}]`` of the route's further supplements, in table order."""
+
+    rows: dict[str, list[str]] = {}
+    for role, path in plan.extra_supplement_files:
+        rows.setdefault(role, []).append(str(path))
+    return [{"role": role, "files": files} for role, files in rows.items()]
+
+
 def _plan_manifest(plan: FetchPlan, entries, composed, receipt, *,
                    probe_receipt=None, complete: bool | None = None) -> dict:
     """The route manifest for ``entries``; ``complete`` only on an as-posted fetch."""
 
+    acquisition = {}
+    for kind, flag in (("adopted", "adopted"), ("reused", "reused"),
+                       ("downloaded", "downloaded")):
+        selected = [entry for entry in entries if entry.get(flag)]
+        acquisition[f"{kind}_files"] = len(selected)
+        acquisition[f"{kind}_bytes"] = sum(entry.get("bytes", 0) for entry in selected)
     payload = {
         "schema": ROUTE_MANIFEST_SCHEMA,
         "route_table_sha256": packaged_route_table_sha256(),
@@ -2716,7 +3590,7 @@ def _plan_manifest(plan: FetchPlan, entries, composed, receipt, *,
         "endpoints": _endpoint_receipt(plan, entries, probe=probe_receipt),
         "files": entries,
         "composed": composed,
-        "concurrency": receipt,
+        "concurrency": {**(receipt or {}), **acquisition},
         "donors": [
             {"source": donor.source, "role": donor.role,
              "cycle": f"{donor.cycle:%Y-%m-%dT%H}Z",
@@ -2731,6 +3605,14 @@ def _plan_manifest(plan: FetchPlan, entries, composed, receipt, *,
                                  for path in plan.supplement_files],
         },
     }
+    extra = _extra_supplement_rows(plan)
+    if extra:
+        # Written only for a route that declares further supplements (a
+        # member's deterministic companion), so every other manifest is
+        # unchanged.  Breakage it prevents: `source-intermediate --fetch-dir`
+        # read supplement_role alone and refused every rrfs-ens compose with
+        # "missing rrfs_ens_companion_data" (2026-12-07).
+        payload["prep"]["extra_supplements"] = extra
     if complete is not None:
         # The as-posted fetch republishes this file as each lead lands;
         # a reader tells the verified prefix from the whole window here.
@@ -2774,7 +3656,73 @@ def _endpoint_receipt(plan: FetchPlan,
     }
 
 
+def _part_bytes(out: Path, part: ComposePart) -> bytes:
+    """A compose part's bytes: the whole object, or its named archive member.
+
+    The archive is a plain tar (NARR's day files); the member is read in
+    place, nothing is unpacked beside it.  A member the archive does not
+    hold is refused by name: the archive is the wrong day or incomplete.
+    """
+
+    path = out / part.relpath
+    if part.member is None:
+        return path.read_bytes()
+    import tarfile
+    with tarfile.open(path, mode="r:") as archive:
+        try:
+            info = archive.getmember(part.member)
+        except KeyError:
+            raise ValueError(
+                f"{part.relpath} holds no member {part.member!r}; the archive "
+                "is not the day this valid time needs, or it is incomplete"
+            ) from None
+        handle = archive.extractfile(info)
+        if handle is None:
+            raise ValueError(f"{part.relpath}: member {part.member!r} is not a file")
+        return handle.read()
+
+
+def _composed_already(dest: Path, out: Path, parts) -> tuple[str, int] | None:
+    """``(sha256, bytes)`` when ``dest`` already holds exactly the parts' concatenation, else None."""
+
+    try:
+        if not dest.is_file():
+            return None
+        want = hashlib.sha256()
+        size = 0
+        for part in parts:
+            data = _part_bytes(out, part)
+            want.update(data)
+            size += len(data)
+        if dest.stat().st_size != size:
+            return None
+        have = hashlib.sha256()
+        with dest.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                have.update(chunk)
+    except OSError:
+        return None
+    return (want.hexdigest(), size) if have.hexdigest() == want.hexdigest() else None
+
+
+def _part_name(part: ComposePart) -> str:
+    return part.relpath if part.member is None else f"{part.relpath}#{part.member}"
+
+
 def _run_compose(plan: FetchPlan, out: Path, *, progress=print) -> list[dict]:
+    """Concatenate each composed valid time from its parts.
+
+    A composed file that already holds exactly its parts' bytes is left as
+    it is, and a changed one is written beside it and renamed into place.
+    THE BREAKAGE THIS PREVENTS (WOOF sensitivity smoke, 2026-10-25,
+    three gem-gdps members of one cycle with different physics): members of
+    one ensemble share one download folder (recipe_door._SharedDownloads)
+    and each member's chain runs this fetch again; the in-place rewrite of
+    ``composed/gdps_*.grib2`` by a later member moved the file an earlier
+    member's preparation had hashed, and that member's deferred re-read
+    refused with "authority changed while it was re-read". Every composed
+    route (gem-gdps, ecmwf-open-data-0p1, the GEFS routes) was exposed.
+    """
     composed: list[dict] = []
     for step in plan.compose:
         if step.kind != "concat_per_lead":
@@ -2782,19 +3730,28 @@ def _run_compose(plan: FetchPlan, out: Path, *, progress=print) -> list[dict]:
                 f"{ROUTE_TABLE_NAME}: unknown compose kind {step.kind!r}")
         dest = out / step.name
         dest.parent.mkdir(parents=True, exist_ok=True)
+        already = _composed_already(dest, out, step.parts)
+        if already is not None:
+            composed.append({
+                "name": step.name, "bytes": already[1],
+                "sha256": already[0], "lead": step.lead,
+                "parts": [_part_name(part) for part in step.parts]})
+            continue
         digest = hashlib.sha256()
         written = 0
-        with dest.open("wb") as handle:
+        temporary = dest.with_name(dest.name + ".composing")
+        with temporary.open("wb") as handle:
             for part in step.parts:
-                data = (out / part.relpath).read_bytes()
+                data = _part_bytes(out, part)
                 handle.write(data)
                 digest.update(data)
                 written += len(data)
-        _verify_payload(dest, magic="GRIB", label=step.name)
+        _verify_payload(temporary, magic="GRIB", label=step.name)
+        replace_file_with_retry(temporary, dest)
         composed.append({
             "name": step.name, "bytes": written,
             "sha256": digest.hexdigest(), "lead": step.lead,
-            "parts": [part.relpath for part in step.parts]})
+            "parts": [_part_name(part) for part in step.parts]})
     if composed:
         progress(f"fetch {plan.source_id}: composed {len(composed)} valid "
                  f"time{'' if len(composed) == 1 else 's'} from "
@@ -2812,7 +3769,8 @@ def _write_route_manifest(out: Path, payload: Mapping[str, object]) -> None:
     # Keep reuse observations in the returned payload and recovery receipts.
     if "files" in material:
         material["files"] = [
-            {key: value for key, value in entry.items() if key != "reused"}
+            {key: value for key, value in entry.items()
+             if key not in {"reused", "adopted", "downloaded", "adoption"}}
             for entry in material["files"]
         ]
     if receipt is not None:
@@ -3040,7 +3998,15 @@ def prepares_through_packaged_composition(source: str) -> bool:
 
 def publishes_prep_handoff(source: str) -> bool:
     """Whether the implemented acquisition path publishes bound prep arguments."""
+    adapter = source_adapters.get_source_adapter(source)
+    if adapter.acquisition_owner and adapter.acquisition_prep_handoff:
+        return True
     source = canonical_source(source)
+    adapter = source_adapters.get_source_adapter(source)
+    if adapter.acquisition_owner:
+        from importlib import import_module
+        return bool(getattr(import_module(adapter.acquisition_owner),
+                            "PUBLISHES_PREP_HANDOFF", False))
     from gpuwm.cf_archive_fetch import sources
     if source in sources():
         return True
@@ -3088,12 +4054,18 @@ def prep_handoff_lines(label: str, out: Path) -> tuple[str, ...]:
     manifest flag it had left out.
     """
 
+    from gpuwm import next_doors
+
     out = Path(out)
     document = json.loads(
         _io_path(out / PREP_ARGUMENTS_NAME).read_text(encoding="utf-8"))
-    lines = [
-        f"fetch {label}: next: feed the mapped front door, source already "
-        "bound:",
+    # Another installed model that starts from this folder (ArWen Global
+    # from a whole-globe analysis) leads; the regional block follows,
+    # headed by the model it is for.
+    lines = list(next_doors.model_lines(label, label, out))
+    lines += [
+        f"fetch {label}: next, for {next_doors.REGIONAL_MODEL}: feed the "
+        "mapped front door, source already bound:",
         "  " + render_prep_command(document["argv"]),
         f"  # {named_flags(document['caller_supplies'])} are yours.",
     ]

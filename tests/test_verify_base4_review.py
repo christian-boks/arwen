@@ -1,35 +1,77 @@
 """Regression checks for the upheld base4 landing findings."""
 import os
+import sys
 import inspect
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import requires_gpu
 
 
-def test_analysis_reflectivity_uses_domain_shape_for_slab_template():
+def _host_staged_diagnostic(monkeypatch):
+    """Run analysis_refl_10cm's host staging with NumPy standing in for the card.
+
+    Since 18dbe1d5449 the analysis frame diagnoses its hydrometeors with the
+    scheme's GPU kernels (their own check: tests/test_earth2_export.py).
+    What these tests own is the staging: which arrays reach the kernels and
+    at what shape.  The stand-in kernel doubles ``qv`` and records the slab
+    shapes it was handed.
+    """
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        ascontiguousarray=np.ascontiguousarray, asarray=np.asarray,
+        empty=np.empty, float32=np.float32, asnumpy=np.asarray))
+    slabs = []
+
+    def diagnose(slab, cfg):
+        slabs.append(slab.qv.shape)
+        return slab.qv * np.float32(2.0)
+    monkeypatch.setattr("gpuwm.core.state_reflectivity.diagnose", diagnose)
+    return slabs
+
+
+def _store_endpoint(shape):
+    qv = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    return SimpleNamespace(store={"state/qv": qv},
+                           _geography={"setup/thb": np.full(shape[0], 300.0, np.float32)})
+
+
+@pytest.mark.skipif(os.environ.get("GPUWM_WRF_EXACT") == "1",
+                    reason="requires a default-arithmetic process (under GPUWM_WRF_EXACT=1 the analysis frame "
+                           "is WRF's own initial array, gpuwm/core/refl.py)")
+def test_analysis_reflectivity_uses_domain_shape_for_slab_template(monkeypatch):
     from gpuwm.core.refl import analysis_refl_10cm
     from gpuwm.io.wrfout import WrfoutWriter
-    state = SimpleNamespace(qv=np.ones((3, 1, 8), np.float32))
-    kwargs = ({"shape": (3, 75, 8)} if "shape" in inspect.signature(analysis_refl_10cm).parameters else {})
-    refl = analysis_refl_10cm(state, **kwargs)
+    slabs = _host_staged_diagnostic(monkeypatch)
+    endpoint = _store_endpoint((3, 75, 8))
+    # A store-direct domain: the state is a one-row slab template.
+    state = SimpleNamespace(qv=np.ones((3, 1, 8), np.float32),
+                            _streamed_domain=endpoint)
+    refl = analysis_refl_10cm(state, SimpleNamespace(), shape=(3, 75, 8))
     writer = SimpleNamespace(nz=3, ny=75, nx=8)
     assert WrfoutWriter._dims_for(writer, "REFL_10CM", refl.shape) == (
         "Time", "bottom_top", "south_north", "west_east")
-    assert np.count_nonzero(refl.view(np.uint32)) == 0
+    assert slabs == [(3, 64, 8), (3, 11, 8)]
+    np.testing.assert_array_equal(refl, endpoint.store["state/qv"] * 2)
 
 
-def test_store_analysis_uses_host_arrays_without_reading_slab_carriers():
+@pytest.mark.skipif(os.environ.get("GPUWM_WRF_EXACT") == "1",
+                    reason="requires a default-arithmetic process (under GPUWM_WRF_EXACT=1 the analysis frame "
+                           "is WRF's own initial array, gpuwm/core/refl.py)")
+def test_store_analysis_uses_host_arrays_without_reading_slab_carriers(monkeypatch):
     from gpuwm.core.refl import analysis_refl_10cm
+    _host_staged_diagnostic(monkeypatch)
     class PresenceOnly:
         def __getattr__(self, name):
             pytest.fail("store analysis read the stale slab carrier")
-    state = SimpleNamespace(qv=PresenceOnly(), _streamed_domain=object())
-    field = analysis_refl_10cm(state, shape=(3, 75, 8))
+    endpoint = _store_endpoint((3, 75, 8))
+    state = SimpleNamespace(qv=PresenceOnly(), _streamed_domain=endpoint)
+    field = analysis_refl_10cm(state, SimpleNamespace(), shape=(3, 75, 8))
     assert isinstance(field, np.ndarray) and field.shape == (3, 75, 8)
-    assert not np.any(field)
+    np.testing.assert_array_equal(field, endpoint.store["state/qv"] * 2)
 
 
+@pytest.mark.usefixtures("classic_history_frames")
 def test_tick_zero_disk_projection_includes_reflectivity():
     from gpuwm import disk_budget
     from test_run_disk_budget import _exp
@@ -48,10 +90,16 @@ def test_acoustic_initialization_marker_is_restart_infrastructure():
     assert state_manifest(state) == {}
 
 
-def test_slab_analysis_writes_full_domain_rust_artifact(tmp_path):
+@pytest.mark.usefixtures("classic_history_frames")
+def test_slab_analysis_writes_full_domain_rust_artifact(tmp_path, monkeypatch):
     import netCDF4
+    from gpuwm.core import refl
     from gpuwm.prepared_single_domain_forecast import _consume_due_native_refl_10cm
     from gpuwm.io.wrfout import WrfoutWriter
+    # The analysis diagnostic's staging is checked above; this test owns the
+    # full-domain write of whatever it returns.
+    monkeypatch.setattr(refl, "analysis_refl_10cm",
+                        lambda state, *, shape: np.full(shape, 15, np.float32))
     state = SimpleNamespace(qv=np.ones((3, 1, 8), np.float32),
                             physics=SimpleNamespace(mp_physics=8))
     def forbidden_consume(state):
@@ -67,10 +115,10 @@ def test_slab_analysis_writes_full_domain_rust_artifact(tmp_path):
     with netCDF4.Dataset(path) as dataset:
         field = np.asarray(dataset["REFL_10CM"][0])
         assert field.shape == (3, 75, 8)
-        assert np.count_nonzero(field.view(np.uint32)) == 0
+        assert np.all(field == 15)
 
 
-@pytest.mark.skipif(os.environ.get("GPUWM_WRF_EXACT") != "1", reason="strict process")
+# Call the strict fold directly. Only the full step needs a strict process.
 @pytest.mark.parametrize("physics", [False, True])
 def test_strict_iau_fold_keeps_all_dynamics_and_scalar_rates(physics):
     from gpuwm.da.iau import IauStepTendencies
@@ -88,20 +136,44 @@ def test_strict_iau_fold_keeps_all_dynamics_and_scalar_rates(physics):
     _fold_physics_wrf(state, specs, pt)
     stage = SimpleNamespace(**{k: z.copy() for k in slow})
     pt.strict_stage_tendencies().add_to_slow(stage)
-    assert [float(getattr(stage, k).flat[0]) for k in slow] == [1, 2, 3, 4, 5]
+    for k, rate in zip(slow, [1, 2, 3, 4, 5], strict=True):
+        np.testing.assert_array_equal(getattr(stage, k), np.full_like(z, rate), err_msg=k)
     expected = [10, 20, 30, 40, 0, 66] if physics else [0, 0, 0, 0, 0, 6]
-    assert [float(v.flat[0]) for v in slots.values()] == expected
+    for k, rate in zip(slots, expected, strict=True):
+        np.testing.assert_array_equal(slots[k], np.full_like(z, rate), err_msg=k)
 
 
+@requires_gpu
 def test_bookkeeping_observation_compiles_actual_default_kernels():
-    from conftest import requires_gpu
-    if os.environ.get("GPUWM_NO_LOCAL_GPU") == "1":
-        pytest.skip("needs the card queue")
-    import cupy as cp
-    if not cp.cuda.runtime.getDeviceCount():
-        pytest.skip("needs GPU")
     from gpuwm.verify.smallstep_bookkeeping_oracle import _observed_module
     module = _observed_module()
     for name in ("small_step_init_uv", "small_step_init_column",
                  "small_step_finish_uv", "small_step_finish_column"):
         module.get_function(name)
+
+
+@pytest.mark.skipif(os.environ.get("GPUWM_WRF_EXACT") == "1",
+                    reason="Exact WRF initializes this field to zero")
+@pytest.mark.parametrize("mp", [10, 40])
+@pytest.mark.parametrize("mode, override, expected", [
+    ("correct", None, False), ("exact", None, True),
+    ("correct", True, True), ("exact", False, False),
+])
+def test_analysis_slab_keeps_morrison_melting_policy(monkeypatch, mp, mode, override, expected):
+    from gpuwm import correct_mode
+    from gpuwm.core.refl import analysis_refl_10cm, morrison_refl_melting_for
+
+    _host_staged_diagnostic(monkeypatch)
+    shape = (3, 75, 8)
+    state = SimpleNamespace(qv=np.ones((3, 1, 8), np.float32),
+                            _streamed_domain=_store_endpoint(shape),
+                            refl10cm_from_melting=override)
+    cfg = SimpleNamespace(mp_physics=mp, **correct_mode.resolve(mode).settings)
+    assert morrison_refl_melting_for(state, cfg) is expected
+
+    def diagnose(slab, cfg):
+        return np.full_like(slab.qv, morrison_refl_melting_for(slab, cfg))
+
+    monkeypatch.setattr("gpuwm.core.state_reflectivity.diagnose", diagnose)
+    frame = analysis_refl_10cm(state, cfg, shape=shape)
+    np.testing.assert_array_equal(frame, np.full(shape, expected, np.float32))

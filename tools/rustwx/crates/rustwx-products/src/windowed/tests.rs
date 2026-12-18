@@ -186,6 +186,7 @@ fn windowed_render_request_uses_modern_map_chrome() {
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: None,
+        labels: Vec::new(),
     };
 
     let render_request = build_windowed_render_request(
@@ -218,9 +219,11 @@ fn windowed_render_request_uses_modern_map_chrome() {
         render_request.visual_mode,
         ProductVisualMode::FilledMeteorology
     );
+    // Rain draws one listed colour per band (`crate::qpf::qpf_inches_scale`
+    // names the breakage the smooth ramp over the linear palette caused).
     assert_eq!(
         render_request.legend.mode,
-        rustwx_render::LegendMode::SmoothRamp
+        rustwx_render::LegendMode::Thresholds
     );
     assert!(render_request.domain_frame.is_some());
     assert!(render_request.projected_domain.is_some());
@@ -298,6 +301,7 @@ fn windowed_render_request_carries_the_maps_inverse_raster_projection() {
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: Some(inverse.clone()),
+        labels: Vec::new(),
     };
 
     let render_request = build_windowed_render_request(
@@ -374,6 +378,7 @@ fn a_locally_imported_windowed_title_names_its_grid() {
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: None,
+        labels: Vec::new(),
     };
 
     let render_request = build_windowed_render_request(
@@ -453,6 +458,7 @@ fn windowed_render_request_labels_fixed_window_instead_of_requested_end_hour() {
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: None,
+        labels: Vec::new(),
     };
 
     let render_request = build_windowed_render_request(
@@ -539,7 +545,11 @@ fn windowed_product_scale_matches_the_kernel_families() {
             let ColorScale::Discrete(scale) = scale else {
                 panic!("{}: QPF must use a discrete scale", product.slug());
             };
-            assert_eq!(scale.levels, crate::windowed_decoder::qpf_scale().levels);
+            let expected = match crate::windowed_decoder::qpf_window_hours(product) {
+                Some(hours) => crate::qpf::qpf_window_inches_scale(hours),
+                None => crate::qpf::qpf_total_inches_scale(),
+            };
+            assert_eq!(scale, expected, "{}: the window's one scale", product.slug());
         } else if product.is_wind10m() {
             let ColorScale::Discrete(scale) = scale else {
                 panic!("{}: wind must use a discrete scale", product.slug());
@@ -562,4 +572,22 @@ fn windowed_product_scale_matches_the_kernel_families() {
             );
         }
     }
+}
+
+#[test]
+fn full_longitude_envelope_keeps_windowed_grid_uncropped() {
+    use rustwx_core::{GridShape, LatLonGrid};
+    let bounds = (-180.05, 180.05, -22.0, 82.0);
+    let grid = LatLonGrid::new(
+        GridShape::new(3, 2).unwrap(),
+        vec![20.0, 20.0, 20.0, 50.0, 50.0, 50.0],
+        vec![-179.99, -92.0, 179.99, -179.99, -92.0, 179.99],
+    ).unwrap();
+    assert!(point_in_geographic_bounds(-92.0, 37.0, bounds));
+    assert!(!point_in_geographic_bounds(-92.0, 85.0, bounds));
+    assert!(crop_for_domain_grid(&grid, bounds, 0).unwrap().is_none());
+    // A genuinely narrow date-line request must remain narrow.
+    let narrow = (179.0, -179.0, -22.0, 82.0);
+    assert!(point_in_geographic_bounds(179.99, 37.0, narrow));
+    assert!(!point_in_geographic_bounds(-92.0, 37.0, narrow));
 }

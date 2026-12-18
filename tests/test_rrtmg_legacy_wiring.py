@@ -244,7 +244,12 @@ def _env_from(bundle, sel, ny, nx, lat_flat, lon_flat):
               ("tsk", "emiss", "albedo", "xland", "xice", "snow")}
     cfg = SimpleNamespace(mp_physics=8, radt=0.0,
                           radt_minutes=RADT_MINUTES, icloud=1,
-                          sf_surface_physics=2)
+                          sf_surface_physics=2,
+                          # 36dc9ee9bc3: the wrapper reads the theta carrier.
+                          use_theta_m=0,
+                          # e68c8b4724: aer_opt=3 reads its table source
+                          # (RunConfig's default).
+                          rrtmg_aer3_source="operational_fork")
     return SimpleNamespace(
         ny=ny, nx=nx, nz=kte, ncol=ncol, sel=np.asarray(sel),
         lat=np.asarray(lat_flat, np.float32),
@@ -300,10 +305,25 @@ def _solar(env):
     julian = F((julday - 1) + hour / 24.0)
     gmt = F(START.hour + START.minute / 60.0 + START.second / 3600.0)
     xtime = F(ELAPSED / 60.0)
-    declin, solcon = leg.radconst(julian)
-    coszen = leg.calc_coszen(
-        julian, xtime + F(RADT_MINUTES) * F(0.5), gmt, env.lat, env.lon,
-        declin)
+    # The adapter's sun follows its solar generation (rrtmg_legacy.py, the
+    # radiation call's dispatch): this configuration names none, so it is the
+    # default wrf_480 device unit (gpuwm.core.solar); the WRF v4.6.1 device
+    # unit (rrtmg_legacy_solar.cu) is the strict wrf_461 generation's.
+    xt_mid = xtime + F(RADT_MINUTES) * F(0.5)
+    from gpuwm.wrf_exact import ENABLED
+    generation = getattr(env.cfg, "solar_generation", "wrf_480")
+    if ENABLED and generation == "wrf_461":
+        coszen_d, _hrang, declin, solcon = leg.solar_geometry_device(
+            julian, xt_mid, gmt, env.lat, env.lon)
+    elif generation == "wrf_480":
+        from gpuwm.core.solar import solar_geometry_device
+        ds, coszen_d, _hrang = solar_geometry_device(julian, xt_mid, gmt, env.lat, env.lon)
+        declin, solcon = map(F, cp.asnumpy(ds))
+    else:
+        declin, solcon = leg.radconst(julian)
+        coszen_d = leg.calc_coszen(julian, xt_mid, gmt, env.lat, env.lon, declin,
+                                   generation="wrf_461")
+    coszen = cp.asnumpy(cp.asarray(coszen_d))
     return julday, julian, declin, solcon, coszen
 
 
@@ -410,9 +430,12 @@ def _reference(env):
         ps["cswpmcl"], ps["reicmcl"], ps["relqmcl"], ps["resnmcl"],
         aer_opt=0)
     # SW-audit item 1 stays closed at the engine API: nonzero aerosol is
-    # rejected, never silently discarded (the engine builds WRF's
-    # neutral 0/1/0 optics internally; there are no aerosol parameters).
-    with pytest.raises(NotImplementedError, match="aer_opt"):
+    # rejected, never silently discarded.  Since 2.9.0 aer_opt 1 and 2 are
+    # implemented (golden/ports-rad) and take the caller's per-band optics,
+    # so a call that names aer_opt=2 without them is refused by name rather
+    # than run on WRF's neutral 0/1/0 optics.
+    with pytest.raises(ValueError,
+                       match="aer_opt=2 needs the caller's per-band aerosol optics"):
         cuda_sw_ref.rrtmg_sw_batched(
             ps["ncol"], ps["nlay"], ps["icld"], ps["play"], ps["plev"],
             ps["tlay"], ps["tlev"], ps["tsfc"], ps["h2ovmr"],
@@ -431,6 +454,9 @@ def _reference(env):
             res_i, cols["pi3d"][col], coszen[col], nz)
         gsw[col] = o["gsw"]
         rthratensw[col] = o["rthratensw"]
+    # WRF radiation_driver.F:2870 rewrites SW from the rounded total.
+    lw = np.asarray(louts["rthratenlw"], np.float32)
+    rthratensw = ((lw + rthratensw).astype(np.float32) - lw).astype(np.float32)
     swdown = np.zeros(ncol, np.float32)
     for col in range(ncol):                # driver line 2877, scalar
         swdown[col] = F(gsw[col] / F(F(1.0) - surf["albedo"][col]))
@@ -472,6 +498,186 @@ def test_adapter_chunking_is_bitwise_invisible(env, baseline):
         got = _host_result(_call(chunked, env))
         for name in ("rthratenlw", "rthratensw", "swdown", "glw", "olr"):
             bits_equal(f"chunk8/{name}", got[name], baseline[name])
+
+
+@gpu_gate
+@pytest.mark.parametrize("span,chunk", [(16, 8), (12, 5), (1, 3)])
+def test_adapter_spans_and_windows_are_bitwise_invisible(env, baseline,
+                                                         monkeypatch, span,
+                                                         chunk):
+    """Prep spans of several engine-chunk windows (and spans narrower
+    than one window) give the whole-batch bits: the glue, the prep kernel
+    and the McICA stream are per column, so neither the span nor the
+    window boundary may show in any output."""
+    from gpuwm.core import rrtmg_legacy as leg
+    monkeypatch.setattr(leg, "ADAPTER_SPAN_COLUMNS", span)
+    assert leg.adapter_span(chunk, env.ncol) == min(
+        env.ncol, chunk * max(1, span // chunk))
+    spanned = leg.RRTMGLegacyRadiation(
+        START, env.lat.reshape(env.ny, env.nx),
+        env.lon.reshape(env.ny, env.nx), p_top=env.p_top,
+        column_chunk=chunk)
+    for _ in range(DUAL_RUNS):
+        got = _host_result(_call(spanned, env))
+        for name in ("rthratenlw", "rthratensw", "swdown", "glw", "olr"):
+            bits_equal(f"span{span}/chunk{chunk}/{name}", got[name],
+                       baseline[name])
+
+
+@gpu_gate
+@pytest.mark.parametrize("chunk", [None, 7])
+def test_inline_march_equals_the_staged_march(env, baseline, monkeypatch,
+                                              chunk):
+    """rlw_rtrn_march_inline (taut, odcld and efclfrac formed in the
+    thread) against the staged taut + prol + coalesced march it replaced,
+    on the same adapter call: every published field uint32-identical, and
+    the default route equals the module-scoped baseline."""
+    import functools
+    from gpuwm.core import rrtmg_lw as lwm
+    from gpuwm.core import rrtmg_legacy as leg
+    names = ("rthratenlw", "rthratensw", "swdown", "glw", "olr")
+    fresh = leg.RRTMGLegacyRadiation(
+        START, env.lat.reshape(env.ny, env.nx),
+        env.lon.reshape(env.ny, env.nx), p_top=env.p_top,
+        column_chunk=chunk)
+    inline = _host_result(_call(fresh, env))
+    staged_engine = functools.partial(lwm.gpu_rrtmg_lw_batched_device,
+                                      _march="staged")
+    monkeypatch.setattr(lwm, "gpu_rrtmg_lw_batched_device", staged_engine)
+    for _ in range(DUAL_RUNS):
+        staged = _host_result(_call(fresh, env))
+        for name in names:
+            bits_equal(f"inline-vs-staged/{name}", inline[name], staged[name])
+            bits_equal(f"inline-vs-baseline/{name}", inline[name],
+                       baseline[name])
+
+
+@gpu_gate
+@pytest.mark.parametrize("chunk", [None, 7])
+def test_ordered_march_equals_the_slab_route(env, baseline, monkeypatch,
+                                             chunk):
+    """rlw_rtrn_march_accum_ordered (march and flux sums in one kernel, the
+    radiances in a shared tile) against rlw_rtrn_march_inline +
+    rlw_rtrn_accum_rows on the seven per-g-point slabs, on the same adapter
+    call: every published field uint32-identical, and the default route
+    equals the module-scoped baseline."""
+    import functools
+    from gpuwm.core import rrtmg_lw as lwm
+    from gpuwm.core import rrtmg_legacy as leg
+    names = ("rthratenlw", "rthratensw", "swdown", "glw", "olr")
+    fresh = leg.RRTMGLegacyRadiation(
+        START, env.lat.reshape(env.ny, env.nx),
+        env.lon.reshape(env.ny, env.nx), p_top=env.p_top,
+        column_chunk=chunk)
+    ordered = _host_result(_call(fresh, env))
+    rows_engine = functools.partial(lwm.gpu_rrtmg_lw_batched_device,
+                                    _accum="rows")
+    monkeypatch.setattr(lwm, "gpu_rrtmg_lw_batched_device", rows_engine)
+    for _ in range(DUAL_RUNS):
+        rows = _host_result(_call(fresh, env))
+        for name in names:
+            bits_equal(f"ordered-vs-rows/{name}", ordered[name], rows[name])
+            bits_equal(f"ordered-vs-baseline/{name}", ordered[name],
+                       baseline[name])
+
+
+#: Largest |fast - ordinary| GPUWM_RRTMG_FAST may put on the longwave outputs of this adapter
+#: call (K s-1 and W m-2): about ten times the largest measured over both routes on a 24 GB card
+#: of compute capability 8.9 (rthratenlw 2.4e-8, glw 6.1e-5, olr 1.1e-3, lwuptc 6.1e-5, lwupbc
+#: and lwdnbc 9.2e-5).  A band weight off by one band moved glw by 26 W m-2; a clear-sky upward
+#: transmittance halved moved lwuptc by 24 W m-2.
+FAST_LW_BOUNDS = {"rthratenlw": 3e-7, "glw": 1e-3, "olr": 1e-2,
+                  "lwuptc": 1e-3, "lwupbc": 1e-3, "lwdnbc": 1e-3}
+
+
+def _fast_lw_host(result):
+    host = _host_result(result)
+    for name in ("lwuptc", "lwupbc", "lwdnbc"):
+        host[name] = cp.asnumpy(result.boundary_fluxes[name])
+    return host
+
+
+@pytest.fixture(scope="module")
+def shallow_env(profile):
+    """The fixture column on every other interface, its top kept: 24 layers, so with WRF's
+    buffer layers above a 100 hPa top the longwave runs 49 layers, which the fused fast kernel
+    holds (rrtmg_fast.LW_FUSED_MAXLAY); the fixture column itself runs 74.  A 50-level forecast
+    with a 50 hPa top runs 63."""
+    if not HAS_GPU:
+        pytest.skip("no CUDA GPU / cupy")
+    kte = profile["p3d"].size
+    k = kte // 2
+    cut = {}
+    for name, value in profile.items():
+        if np.ndim(value) == 1 and np.size(value) == kte:
+            cut[name] = (value[0:2 * k:2] + value[1:2 * k:2] if name == "dz8w"
+                         else value[0:2 * k:2])
+        elif name == "p8w":
+            cut[name] = value[0:2 * k + 1:2]
+        else:
+            cut[name] = value
+    bundle = _bundle(cut, NY * NX, seed=20261205)
+    lat = np.linspace(20.0, 45.0, NY * NX).astype(np.float32)
+    lon = np.linspace(-170.0, 170.0, NY * NX).astype(np.float32)
+    return _env_from(bundle, np.arange(NY * NX), NY, NX, lat, lon)
+
+
+@gpu_gate
+@pytest.mark.parametrize("route", ["fused", "fallback"])
+def test_fast_longwave_stays_close_to_the_ordinary_route(env, shallow_env, monkeypatch, route):
+    """GPUWM_RRTMG_FAST=1 (experimental, opt-in) on the real-profile adapter call: the longwave
+    outputs stay finite and within FAST_LW_BOUNDS of the ordinary route's, on the fused
+    march-and-sum kernel (rlw_rtrn_march_accum_fused, on the 50-level column) and on the
+    fallback a column deeper than rrtmg_fast.LW_FUSED_MAXLAY takes (the fixture's own depth:
+    the ordered kernel in the fast arithmetic); each route is read from the kernels the call
+    fetched; two fast calls agree bit for bit; and the next call with the switch unset gives the
+    ordinary bits again.
+
+    BREAKAGE PREVENTED: a fast longwave kernel that is wrong rather than rounded differently (a
+    band weight off by one band, a clear-sky transmittance halved) passed every other test; only
+    the source pin saw the edit, and a pin is re-recorded with every intended edit.
+    """
+    from gpuwm import numerics
+    from gpuwm.core import rrtmg_fast, rrtmg_lw
+    from gpuwm.core import rrtmg_legacy as leg
+    monkeypatch.setattr(numerics, "_mode", None)
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    monkeypatch.delenv("GPUWM_WRF_EXACT", raising=False)
+    # The ordinary route: since 3.0.13 the fast form is the fast-numerics default, so it is turned off by name.
+    monkeypatch.setenv(rrtmg_fast.ENV, "0")
+    env = shallow_env if route == "fused" else env
+    nlayers, _ = leg.legacy_radiation_layer_counts(env.nz, env.p_top)
+    assert (nlayers <= rrtmg_fast.LW_FUSED_MAXLAY) == (route == "fused"), nlayers
+    fetched = set()
+    fetch = rrtmg_lw._gpu_kernel_fast
+    monkeypatch.setattr(rrtmg_lw, "_gpu_kernel_fast",
+                        lambda name: fetched.add(name) or fetch(name))
+    fresh = leg.RRTMGLegacyRadiation(
+        START, env.lat.reshape(env.ny, env.nx),
+        env.lon.reshape(env.ny, env.nx), p_top=env.p_top)
+    ordinary = _fast_lw_host(_call(fresh, env))
+    monkeypatch.setenv(rrtmg_fast.ENV, "1")
+    fast = _fast_lw_host(_call(fresh, env))
+    again = _fast_lw_host(_call(fresh, env))
+    monkeypatch.setenv(rrtmg_fast.ENV, "0")
+    back = _fast_lw_host(_call(fresh, env))
+    monkeypatch.delenv(rrtmg_fast.ENV)
+    by_default = _fast_lw_host(_call(fresh, env))
+    fused = "rlw_rtrn_march_accum_fused" in fetched
+    assert fused == (route == "fused"), sorted(fetched)
+    assert "rlw_rtrn_march_accum_ordered" in fetched or fused
+    worst = {}
+    for name, bound in FAST_LW_BOUNDS.items():
+        a = fast[name].astype(np.float64)
+        assert np.isfinite(a).all(), f"{route}/{name}: non-finite fast output"
+        bits_equal(f"{route}/fast-twice/{name}", fast[name], again[name])
+        bits_equal(f"{route}/off-after-fast/{name}", back[name], ordinary[name])
+        bits_equal(f"{route}/fast-numerics-default/{name}", by_default[name], fast[name])
+        worst[name] = float(np.max(np.abs(a - ordinary[name].astype(np.float64))))
+    print(f"{route}: largest |fast - ordinary|:", {k: f"{v:.4g}" for k, v in worst.items()})
+    assert any(v > 0.0 for v in worst.values()), "the fast route ran the ordinary arithmetic"
+    for name, bound in FAST_LW_BOUNDS.items():
+        assert worst[name] <= bound, f"{route}/{name}: fast differs by {worst[name]:.4g} > {bound}"
 
 
 @gpu_gate

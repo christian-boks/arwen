@@ -65,8 +65,8 @@ run, because an opt-in route is a workaround and says so.  Nothing is
 kept here that the Rust route cannot do: ``--domain dNN`` is passed to
 the engine as the nest choice and a member directory holding several
 nests is refused once, in the same sentence whichever engine was asked
-for, and ``--dpi`` is the same picture on both routes, scaled from the
-engine's 1200x900 at the default ``--dpi 150`` (:func:`panel_pixels`).
+for, and ``--dpi`` scales the picture on both routes from its standard size at
+the default ``--dpi 150`` (:func:`layout_scale`).
 MEASURED 2026-08-17: five real tile-streamed members, all five products
 through the real executable at the default engine.
 """
@@ -127,6 +127,8 @@ MANIFEST_FILENAME = "ensemble-manifest.json"
 #: 2.8.8 candidate wrote it and this module read only v1, so enprod on such
 #: a run printed a schema warning and then the engine's usage line.
 V2_MANIFEST_SCHEMA = "gpuwm-ensemble-output.v2"
+V3_MANIFEST_SCHEMA = "gpuwm-ensemble-output.v3"
+OUTPUT_MANIFEST_SCHEMAS = (V2_MANIFEST_SCHEMA, V3_MANIFEST_SCHEMA)
 
 #: Top-level keys inspected for the schema string.
 _SCHEMA_KEYS = ("schema", "schema_version", "format", "kind")
@@ -299,6 +301,22 @@ def _extract_uh(wrf, wrffile, timeidx):
     return np.asarray(wrf.getvar(wrffile, "UP_HELI_MAX", timeidx=timeidx))
 
 
+def _uh_layer(variable):
+    """A low-level updraft helicity layer's stored interval max (``UP_HELI_MAX01/02/03``, WOOF uh-layers 2026-11-02)."""
+
+    def extract(wrf, wrffile, timeidx):
+        return np.asarray(wrf.getvar(wrffile, variable, timeidx=timeidx))
+
+    return extract
+
+
+def _extract_uh_band(name):
+    def extract(wrf, wrffile, timeidx):
+        """Low-level updraft helicity: the stored interval maximum ``name``."""
+        return np.asarray(wrf.getvar(wrffile, name, timeidx=timeidx))
+    return extract
+
+
 def _extract_t2(wrf, wrffile, timeidx):
     return np.asarray(
         wrf.getvar(wrffile, "t2", timeidx=timeidx, units="degC"))
@@ -355,12 +373,21 @@ class FieldSpec:
     #: positive-definite intensity distribution whose peaks the mean
     #: smears.  On 2 m temperature it computes, and it means nothing.
     pmm_in_all: bool = False
+    #: Engine-declared probability thresholds, all in native units.
+    default_thresholds: tuple[float, ...] = ()
 
 
 #: Field registry: ``--field`` name -> spec.  Generic product fields
 #: only; no case, campaign, or source identity appears here or anywhere
 #: downstream of it.
+def _visibility_native_only(*args, **kwargs):
+    raise RuntimeError("visibility requires the native Rust column diagnostic; use --engine rust")
+
 FIELDS: dict[str, FieldSpec] = {
+    "visibility": FieldSpec(name="visibility",title="visibility",units="m",unit_slug="m",
+        default_threshold=1000.0,extract=_visibility_native_only),
+    "fog_prob": FieldSpec(name="fog_prob",title="visibility",units="m",unit_slug="m",
+        default_threshold=1000.0,extract=_visibility_native_only),
     "refl": FieldSpec(
         name="refl", title="composite reflectivity", units="dBZ",
         unit_slug="dbz", default_threshold=40.0, extract=_extract_refl,
@@ -369,6 +396,25 @@ FIELDS: dict[str, FieldSpec] = {
         name="uh", title="updraft helicity", units="m2 s-2",
         unit_slug="m2s2", default_threshold=75.0, extract=_extract_uh,
         cmap="YlOrRd"),
+    # The low-level layers (WOOF uh-layers, 2026-11-02): an export carries them when its run wrote them; the Rust
+    # engine's own rows (rw_ensbatch) name the same fields.
+    "uh01": FieldSpec(
+        name="uh01", title="0-1 km updraft helicity", units="m2 s-2",
+        unit_slug="m2s2", default_threshold=10.0, extract=_uh_layer("UP_HELI_MAX01"),
+        cmap="YlOrRd", default_thresholds=(10.0, 20.0, 40.0)),
+    "uh02": FieldSpec(
+        name="uh02", title="0-2 km updraft helicity", units="m2 s-2",
+        unit_slug="m2s2", default_threshold=50.0, extract=_uh_layer("UP_HELI_MAX02"),
+        cmap="YlOrRd", default_thresholds=(25.0, 50.0, 75.0)),
+    "uh03": FieldSpec(
+        name="uh03", title="0-3 km updraft helicity", units="m2 s-2",
+        unit_slug="m2s2", default_threshold=50.0, extract=_uh_layer("UP_HELI_MAX03"),
+        cmap="YlOrRd", default_thresholds=(25.0, 50.0, 75.0)),
+    **{f"uh{suffix}": FieldSpec(
+        name=f"uh{suffix}", title=f"0-{top} km updraft helicity", units="m2 s-2",
+        unit_slug="m2s2", default_threshold=25.0,
+        extract=_extract_uh_band(f"UP_HELI_MAX{suffix}"), cmap="YlOrRd")
+       for suffix, top in (("01", 1), ("02", 2), ("03", 3))},
     "precip": FieldSpec(
         name="precip", title="accumulated precipitation", units="mm",
         unit_slug="mm", default_threshold=25.0, extract=_extract_precip,
@@ -384,7 +430,7 @@ FIELDS: dict[str, FieldSpec] = {
 }
 
 #: The suite, in the order ``all`` expands to.
-PRODUCTS = ("mean", "spread", "prob", "paintball", "pmm")
+PRODUCTS = ("mean", "spread", "prob", "paintball", "pmm", "max")
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +568,26 @@ def ensemble_mean(stack, *, nan_policy: str = DEFAULT_NAN_POLICY,
         values, counts = _finite_counts(array)
         out = values.sum(axis=0) / np.where(counts > 0, counts, 1)
         return np.where(counts > 0, out, np.nan)
+
+
+def ensemble_max(stack, *, nan_policy: str = DEFAULT_NAN_POLICY,
+                 member_numbers=None) -> np.ndarray:
+    """Member maximum at each point, under the stated NaN policy.
+
+    The "ensemble max" map (max composite reflectivity, max updraft
+    helicity).  ``mask`` takes the maximum over the finite members only,
+    infinities excluded exactly as in :func:`ensemble_mean`, and leaves a
+    point no member has NaN.  ``refuse`` fails the product outright.
+    Mirrors ``rustwx_ensemble::ensemble_max``.
+    """
+
+    array = _as_stack(stack, nan_policy=nan_policy,
+                      member_numbers=member_numbers)
+    if nan_policy == "refuse":
+        return array.max(axis=0)
+    finite = np.isfinite(array)
+    out = np.where(finite, array, -np.inf).max(axis=0)
+    return np.where(finite.any(axis=0), out, np.nan)
 
 
 def ensemble_spread(stack, *, ddof: int = 1,
@@ -863,11 +929,11 @@ def ensemble_token(product: str, *, threshold: float | None = None,
                    radius_km: float | None = None) -> str:
     """The ensemble half of the filename's product slot.
 
-    ``ens-mean``, ``ens-spread``, ``ens-pmm``, ``ens-p40dbz``,
+    ``ens-mean``, ``ens-spread``, ``ens-pmm``, ``ens-max``, ``ens-p40dbz``,
     ``ens-p40dbz-r5km``, ``ens-paintball40dbz``.
     """
 
-    if product in ("mean", "spread", "pmm"):
+    if product in ("mean", "spread", "pmm", "max"):
         return f"ens-{product}"
     if threshold is None or unit_slug is None:
         raise ValueError(
@@ -883,40 +949,27 @@ def ensemble_token(product: str, *, threshold: float | None = None,
     raise ValueError(f"unknown ensemble product {product!r}")
 
 
-#: The pixel size the rust ensemble engine draws at by default, and the
-#: ``--dpi`` that is the same picture on the matplotlib route.  The pair
-#: is the anchor :func:`panel_pixels` scales from, so at the default the
-#: two routes agree byte for byte with every earlier release.
-_ENGINE_PANEL_PIXELS = (1200, 900)
+#: The ``--dpi`` at which each map is drawn at its standard size on both
+#: routes.
 _REFERENCE_DPI = 150.0
 
-#: The smallest panel worth drawing, the same floor
-#: ``gpuwm.render.parse_size`` applies to a pixel request.
-_MIN_PANEL_PIXELS = (320, 240)
 
+def layout_scale(dpi: float) -> float | None:
+    """``--dpi`` on the Rust route: how much larger or smaller than its
+    standard size each planned canvas is drawn, ``None`` at the default.
 
-def panel_pixels(dpi: float) -> tuple[int, int]:
-    """``--dpi`` as the pixel size both engines draw, one meaning.
-
-    ``--dpi`` used to mean a figure resolution on one route and nothing
-    at all on the other, where it was accepted and dropped with a
-    warning.  A user's request had an implementation and no door.
-
-    The mapping is anchored on the pair the two defaults already assert
-    are the same picture: ``--dpi 150`` and the engine's 1200x900.  At
-    that dpi the output is byte-identical to every earlier release;
-    above and below it scales linearly, and the floor is named when it
-    bites rather than silently applied.
+    The canvas follows the members' grid, so a domain of any shape fills its
+    map at every ``--dpi``.  The engine draws a quarter to four times the
+    standard size; a ``--dpi`` past that is drawn at the limit, named.
     """
 
-    scale = float(dpi) / _REFERENCE_DPI
-    width = max(_MIN_PANEL_PIXELS[0], round(_ENGINE_PANEL_PIXELS[0] * scale))
-    height = max(_MIN_PANEL_PIXELS[1], round(_ENGINE_PANEL_PIXELS[1] * scale))
-    if (width, height) == _MIN_PANEL_PIXELS and scale * _ENGINE_PANEL_PIXELS[0] < _MIN_PANEL_PIXELS[0]:
-        warn(f"--dpi {float(dpi):g} asks for a panel smaller than "
-             f"{_MIN_PANEL_PIXELS[0]}x{_MIN_PANEL_PIXELS[1]} px, which is "
-             "the floor this tree draws at; the panels are that size.")
-    return width, height
+    asked = float(dpi) / _REFERENCE_DPI
+    scale = min(4.0, max(0.25, asked))
+    if scale != asked:
+        warn(f"--dpi {float(dpi):g} is outside the engine's "
+             f"{0.25 * _REFERENCE_DPI:g} to {4.0 * _REFERENCE_DPI:g}; the "
+             f"panels are drawn at --dpi {scale * _REFERENCE_DPI:g}")
+    return None if scale == 1.0 else scale
 
 
 def delivered_segments(field_name: str, token: str, domain: str,
@@ -1099,12 +1152,12 @@ def manifest_path(root, domain: str | None = None) -> Path:
     for relative in ("run", "chain/run"):
         forecast = root / relative
         if ((forecast / MANIFEST_FILENAME).is_file()
-                or any(_manifest_schema(path) == V2_MANIFEST_SCHEMA
+                or any(_manifest_schema(path) in OUTPUT_MANIFEST_SCHEMAS
                        for path in forecast.glob(f"*/{MANIFEST_FILENAME}"))):
             return manifest_path(forecast, domain)
     found = sorted(path for path in root.glob(f"*/{MANIFEST_FILENAME}")
                    if path.is_file()
-                   and _manifest_schema(path) == V2_MANIFEST_SCHEMA)
+                   and _manifest_schema(path) in OUTPUT_MANIFEST_SCHEMAS)
     if domain is not None:
         chosen = root / domain / MANIFEST_FILENAME
         if chosen in found:
@@ -1162,7 +1215,7 @@ def load_manifest(root, *, accept_status=DEFAULT_ACCEPT_STATUS,
             f"{type(document).__name__}")
 
     schema = _schema_of(document)
-    if schema == V2_MANIFEST_SCHEMA:
+    if schema in OUTPUT_MANIFEST_SCHEMAS:
         return _load_v2_manifest(path, document)
     if schema is None:
         warn(f"{path.name} declares no schema string; reading it as "
@@ -1400,8 +1453,9 @@ def _load_v2_manifest(path: Path, document: dict) -> EnsembleManifest:
             f"{path}: {len(problems)} problem(s), so this is not the "
             f"{len(order)}-member ensemble the run describes:\n  "
             + "\n  ".join(problems) + remedy)
+    resolved_schema = _schema_of(document) or V2_MANIFEST_SCHEMA
     return EnsembleManifest(
-        root=run_root, schema=V2_MANIFEST_SCHEMA, n_members=len(members),
+        root=run_root, schema=resolved_schema, n_members=len(members),
         members=tuple(members), status=None)
 
 
@@ -1707,7 +1761,13 @@ class MemberFrames:
 
 
 def _wrfout_candidates(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.rglob("wrfout*") if p.is_file())
+    # A member resumed from a checkpoint writes the frames after it again
+    # in its own segment folder; the resumed copy is the forecast.
+    from gpuwm.stage_reuse import drop_superseded_frames
+
+    return sorted(drop_superseded_frames(directory, (
+        p for p in directory.rglob("wrfout*") if p.is_file())),
+        key=lambda p: (p.name, str(p)))
 
 
 def index_member_frames(member: EnsembleMember, *, wrf,
@@ -1912,6 +1972,17 @@ def render_mean(stack, spec, *, lat, lon, plt, context, out_png, dpi,
     plt.close(fig)
 
 
+def render_max(stack, spec, *, lat, lon, plt, context, out_png, dpi,
+               nan_policy=DEFAULT_NAN_POLICY):
+    values = ensemble_max(stack, nan_policy=nan_policy)
+    fig, axis = _figure(plt, lat, lon)
+    mesh, ticks = _shaded_mesh(axis, lon, lat, values, spec)
+    _finish(fig, axis, mesh,
+            title=f"ensemble max {spec.title}\n{context}",
+            cbar_label=spec.units, out_png=out_png, dpi=dpi, ticks=ticks)
+    plt.close(fig)
+
+
 def render_spread(stack, spec, *, lat, lon, plt, context, out_png, dpi,
                   nan_policy=DEFAULT_NAN_POLICY):
     values = ensemble_spread(stack, nan_policy=nan_policy)
@@ -2029,7 +2100,7 @@ def expand_requests(fields, products, thresholds, radii, *,
                     pmm_explicit: bool = True) -> list[ProductRequest]:
     """The cross product of fields x products x thresholds x radii.
 
-    Non-threshold products (mean/spread/pmm) appear once per field, not
+    Non-threshold products (mean/spread/pmm/max) appear once per field, not
     once per threshold: they do not depend on one.
 
     ``pmm_explicit=False`` (the ``--products all`` case) drops ``pmm``
@@ -2043,11 +2114,11 @@ def expand_requests(fields, products, thresholds, radii, *,
     requests: list[ProductRequest] = []
     for name in fields:
         spec = FIELDS[name]
-        field_thresholds = thresholds or (spec.default_threshold,)
+        field_thresholds = thresholds or ((1000.0, 400.0) if name in ("visibility", "fog_prob") else (spec.default_threshold,))
         for product in products:
             if product == "pmm" and not pmm_explicit and not spec.pmm_in_all:
                 continue
-            if product in ("mean", "spread", "pmm"):
+            if product in ("mean", "spread", "pmm", "max"):
                 requests.append(ProductRequest(field=name, product=product))
                 continue
             for threshold in field_thresholds:
@@ -2230,6 +2301,9 @@ def _draw(request: ProductRequest, spec: FieldSpec, stack, members, *,
     if request.product == "mean":
         render_mean(stack, spec, lat=lat, lon=lon, plt=plt, context=context,
                     out_png=out_png, dpi=dpi, nan_policy=nan_policy)
+    elif request.product == "max":
+        render_max(stack, spec, lat=lat, lon=lon, plt=plt, context=context,
+                   out_png=out_png, dpi=dpi, nan_policy=nan_policy)
     elif request.product == "spread":
         render_spread(stack, spec, lat=lat, lon=lon, plt=plt,
                       context=context, out_png=out_png, dpi=dpi,
@@ -2425,7 +2499,8 @@ def engine_field_specs(engine_path) -> dict:
                 units=row.get("units", local.units),
                 unit_slug=row.get("unit_slug", local.unit_slug),
                 default_threshold=float(row.get("default_threshold",
-                                                local.default_threshold)))
+                                                local.default_threshold)),
+                default_thresholds=tuple(row.get("default_thresholds", ())))
             continue
         resolved[name] = FieldSpec(
             name=name, title=row.get("title", name),
@@ -2435,7 +2510,8 @@ def engine_field_specs(engine_path) -> dict:
             # No local drawing code: the engine draws this one, and the
             # matplotlib fallback refuses it by name rather than
             # pretending it can.
-            extract=None)
+            extract=None,
+            default_thresholds=tuple(row.get("default_thresholds", ())))
     return resolved
 
 
@@ -2645,19 +2721,18 @@ def enprod_main(args: argparse.Namespace) -> int:
                 print(f"enprod: {problem}", file=sys.stderr)
                 return 2
     if engine == "rust":
-        width, height = panel_pixels(args.dpi)
-        if (width, height) != _ENGINE_PANEL_PIXELS:
-            print(f"enprod: --dpi {args.dpi:g} renders {width}x{height} px, "
-                  f"scaled from the engine's "
-                  f"{_ENGINE_PANEL_PIXELS[0]}x{_ENGINE_PANEL_PIXELS[1]} at "
-                  f"the default --dpi {_REFERENCE_DPI:g}")
+        scale = layout_scale(args.dpi)
+        if scale is not None:
+            print(f"enprod: --dpi {args.dpi:g} draws each map's canvas at "
+                  f"{scale:g} times the size it has at the default "
+                  f"--dpi {_REFERENCE_DPI:g}")
         return run_suite_rust(
             args.ens_root, fields=fields, products=products,
             thresholds=thresholds, radii=radii, timeidx=timeidx,
             outdir=args.out, source_label=args.source_label,
             accept_status=accept_status, nan_policy=args.nan_policy,
             tie_rule=args.pmm_tie_rule, domain=args.domain,
-            width=width, height=height, specs=specs)
+            layout_scale=scale, specs=specs)
     provenance: dict = {}
     try:
         written, failures = run_suite(
@@ -2798,8 +2873,12 @@ def _rust_delivery_facts(manifest, *, domain: str | None,
 def run_suite_rust(ens_root, *, fields, products, thresholds, radii,
                    timeidx, outdir, source_label, accept_status,
                    nan_policy, tie_rule, domain: str | None = None,
-                   width: int = 1200, height: int = 900, specs=None) -> int:
+                   width: int | None = None, height: int | None = None,
+                   layout_scale: float | None = None, specs=None) -> int:
     """Drive ``rw_ensbatch`` once per (field, threshold, radius).
+
+    With no ``width``/``height`` every canvas is planned from the members'
+    grid, ``layout_scale`` times its standard size.
 
     The roster gate stays in the engine, which reads the same manifest
     this module reads and refuses the same statuses; what this function
@@ -2862,7 +2941,7 @@ def run_suite_rust(ens_root, *, fields, products, thresholds, radii,
             # threshold read 30 degrees Celsius here and 303 kelvin
             # there.
             spec = (specs or FIELDS)[name]
-            field_thresholds = thresholds or (spec.default_threshold,)
+            field_thresholds = thresholds or ((1000.0, 400.0) if name in ("visibility", "fog_prob") else (spec.default_thresholds or (spec.default_threshold,)))
             for threshold in field_thresholds:
                 for radius_km in (radii or (0.0,)):
                     paths, problems, skipped, report = (
@@ -2875,7 +2954,8 @@ def run_suite_rust(ens_root, *, fields, products, thresholds, radii,
                             nan_policy=nan_policy, pmm_tie_rule=tie_rule,
                             accept_status=",".join(accept_status),
                             source_label=source_label, domain=domain,
-                            width=width, height=height))
+                            width=width, height=height,
+                            layout_scale=layout_scale))
                     for product, path in _rendered_pairs(report, paths):
                         try:
                             ensemble_key = ensemble_token(
@@ -3009,15 +3089,15 @@ def register_cli(subparsers) -> None:
              f"(default)")
     parser.add_argument(
         "--threshold", default="", metavar="LIST",
-        help="comma-separated exceedance thresholds in the field's own "
+        help="comma-separated thresholds in the field's own "
              "units; default is the field's own (refl 40 dBZ, uh 75 "
-             "m2 s-2).  Every threshold gets its own probability and "
+             "m2 s-2; visibility strictly below 1000 and 400 m). Every threshold gets its own probability and "
              "paintball plot")
     parser.add_argument(
         "--neighborhood-km", default="0", metavar="LIST",
         help="comma-separated neighborhood radii in km for the "
              "probability product (default 0 = point probability).  Each "
-             "member is reduced to its maximum within the radius before "
+             "member uses its maximum (minimum for visibility) within the radius before "
              "the ensemble fraction is taken")
     parser.add_argument(
         "--domain", metavar="dNN",
@@ -3081,12 +3161,13 @@ def register_cli(subparsers) -> None:
 __all__ = [
     "DEFAULT_ACCEPT_STATUS", "DEFAULT_NAN_POLICY", "DEFAULT_PMM_TIE_RULE",
     "EXPERIMENTAL_STAMP", "FIELDS", "MANIFEST_FILENAME", "MANIFEST_SCHEMA",  # noqa: F822 -- module __getattr__
-    "V2_MANIFEST_SCHEMA", "engine_roster", "manifest_path",
+    "V2_MANIFEST_SCHEMA", "V3_MANIFEST_SCHEMA", "OUTPUT_MANIFEST_SCHEMAS", "engine_roster", "manifest_path",
     "experimental_stamp",
     "NAN_POLICIES", "PAINTBALL_PALETTE", "PMM_TIE_RULES", "PRODUCTS",
     "EnsembleManifest", "EnsembleMember", "EnsembleRefusal", "FieldSpec",
     "MemberFrames", "ProductRequest", "coverage_caption", "disc_offsets",
-    "ensemble_mean", "ensemble_plot_context", "ensemble_spread",
+    "ensemble_max", "ensemble_mean", "ensemble_plot_context",
+    "ensemble_spread",
     "ensemble_token", "exceedance_probability", "expand_requests",
     "resolve_enprod_engine", "run_suite_rust",
     "index_ensemble", "index_member_frames", "load_manifest",

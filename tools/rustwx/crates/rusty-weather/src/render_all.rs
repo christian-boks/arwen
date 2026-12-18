@@ -18,7 +18,7 @@ use rustwx_products::derived::{
     DerivedBatchRequest, NativeContourRenderMode, is_heavy_derived_recipe_slug,
     store_derived_recipe_slugs, store_heavy_recipe_slugs,
 };
-use rustwx_products::direct::{DirectBatchRequest, store_direct_recipe_slugs};
+use rustwx_products::direct::{DirectBatchRequest, store_direct_recipe_slugs_for_all};
 use rustwx_products::places::PlaceLabelOverlay;
 use rustwx_products::shared_context::{DomainSpec, TitleProvenance};
 use rustwx_products::source::ProductSourceMode;
@@ -34,7 +34,7 @@ pub mod store_render;
 #[path = "windowed_store.rs"]
 pub mod windowed_store;
 
-pub use store_render::{StoreFieldSource, StoreRenderSkip};
+pub use store_render::{NEST_FOOTPRINT_VARIABLE, NestWindow, StoreFieldSource, StoreRenderSkip};
 
 /// Which products were asked for, and whether unresolvable ones fail the
 /// run (only explicit slug lists are strict; the catalog keywords render
@@ -133,7 +133,7 @@ pub fn partition_products(spec: &str) -> Result<ProductRequest, Box<dyn std::err
     };
     match spec.trim() {
         "all" => Ok(ProductRequest {
-            direct: store_direct_recipe_slugs(),
+            direct: store_direct_recipe_slugs_for_all(),
             derived: derived_catalog()
                 .into_iter()
                 .chain(heavy_catalog())
@@ -144,7 +144,7 @@ pub fn partition_products(spec: &str) -> Result<ProductRequest, Box<dyn std::err
             strict: false,
         }),
         "direct" => Ok(ProductRequest {
-            direct: store_direct_recipe_slugs(),
+            direct: store_direct_recipe_slugs_for_all(),
             derived: Vec::new(),
             generic: Vec::new(),
             windowed: Vec::new(),
@@ -301,6 +301,28 @@ pub(crate) struct HourPresentation {
 }
 
 /// `source: ArWen` -- the provenance line for a run nothing fetched.
+/// The header row a caller set with `--annotate` (`subtitle_left` / `subtitle_right`), else the lane's own.
+///
+/// The derived/heavy lane (CAPE, SRH, STP, bulk shear, ...) takes no `PanelAnnotations` of its own: only the direct
+/// lane and generic store panels applied them, so one `rw_wrfbatch --annotate` call drew the caller's header on the
+/// reflectivity and temperature maps and "Init 11/02 18Z | d01 2 km | +009:15" on the CAPE and SRH maps of the same
+/// frame (the live ensemble product, 2026-11-03).  Without `--annotate` both are the lane's own, byte-unchanged.
+fn annotated_subtitle_left(config: &StoreRenderConfig, lane: Option<String>) -> Option<String> {
+    config
+        .panel_annotations
+        .as_ref()
+        .and_then(|annotations| annotations.subtitle_left.clone())
+        .or(lane)
+}
+
+fn annotated_subtitle_right(config: &StoreRenderConfig) -> Option<String> {
+    config
+        .panel_annotations
+        .as_ref()
+        .and_then(|annotations| annotations.subtitle_right.clone())
+        .or_else(|| source_subtitle_override(config))
+}
+
 fn source_subtitle_override(config: &StoreRenderConfig) -> Option<String> {
     config
         .source_label
@@ -334,12 +356,13 @@ fn hour_presentation(
         });
     };
 
-    let forecast_hour = u16::try_from(exact.lead_seconds / 3_600).map_err(|_| {
-        format!(
-            "exact lead {} seconds exceeds the renderer's forecast-hour range",
-            exact.lead_seconds
-        )
-    })?;
+    // Exact-time stores already carry ordinal u16 slots separately from their
+    // physical u64 lead. The legacy products request uses this number only for
+    // its artifact token here: fields come from the opened slot, and BOTH the
+    // subtitle and suffix below carry the authoritative exact timestamp/lead.
+    // Long integrations must use their slot token rather than narrowing their
+    // physical lead or refusing otherwise valid reanalysis frames.
+    let forecast_hour = u16::try_from(exact.lead_seconds / 3_600).unwrap_or(storage_slot);
     let valid = exact_valid_parts(exact.valid_unix);
     let lead_hours = exact.lead_seconds / 3_600;
     let lead_minutes = (exact.lead_seconds % 3_600) / 60;
@@ -369,6 +392,25 @@ fn hour_presentation(
         Some(spacing) => format!(" | {spacing}"),
         None => String::new(),
     };
+    // The init clock is the frame's own (valid - lead), not the run's cycle
+    // HOUR: a forecast from a 10:15Z analysis is "Init 07/10 10:15Z | F003:00 |
+    // Valid 07/10 13:15Z", never "Init 07/10 10Z | F003:00 | Valid ... 13:15Z".
+    let init_clock = i64::try_from(exact.lead_seconds)
+        .ok()
+        .and_then(|lead| exact.valid_unix.checked_sub(lead))
+        .map(exact_valid_parts)
+        .filter(|init| init.4 != 0 || init.5 != 0)
+        .map(|init| match init.5 {
+            0 => format!("{:02}:{:02}Z", init.3, init.4),
+            second => format!("{:02}:{:02}:{second:02}Z", init.3, init.4),
+        })
+        .unwrap_or_else(|| format!("{:02}Z", config.cycle_utc));
+    // The run's initial-condition disclosure, where the whole-hour line puts
+    // it (shared_context::model_time_subtitle), so a frame between hours and
+    // a whole-hour frame of the same run carry the same header.
+    let disclosure = rustwx_products::shared_context::initial_condition_disclosure()
+        .map(|text| format!(" ({text})"))
+        .unwrap_or_default();
     Ok(HourPresentation {
         forecast_hour,
         output_suffix: Some(format!(
@@ -376,8 +418,7 @@ fn hour_presentation(
             valid.0, valid.1, valid.2, valid.3, valid.4, valid.5
         )),
         subtitle_left: Some(format!(
-            "Init {init} {:02}Z | +{lead_hours:03}:{lead_minutes:02}{lead_tail} | Valid {:02}/{:02} {:02}:{:02}{valid_tail}Z | {}{spacing_tail}",
-            config.cycle_utc,
+            "Init {init} {init_clock}{disclosure} | F{lead_hours:03}:{lead_minutes:02}{lead_tail} | Valid {:02}/{:02} {:02}:{:02}{valid_tail}Z | {}{spacing_tail}",
             valid.1,
             valid.2,
             valid.3,
@@ -483,7 +524,7 @@ pub fn render_hour_products(
             title_provenance: config.title_provenance.clone(),
         };
         if config.title_provenance.is_local_import() && direct_slugs.iter().any(|slug| {
-            matches!(slug.as_str(), "snowfall_window" | "snow_10to1_window" | "snow_kuchera_window")
+            matches!(slug.as_str(), "snowfall_window" | "snow_10to1_window" | "snow_kuchera_window" | "snow_nbm_window" | "snowfall_liquid_equivalent" | "snow_depth_change")
         }) {
             let since = std::env::var("GPUWM_SNOW_SINCE").ok()
                 .filter(|value| !value.trim().is_empty());
@@ -549,8 +590,8 @@ pub fn render_hour_products(
             png_compression: config.png_compression,
             place_label_overlay: config.place_label_overlay.clone(),
             output_suffix: presentation.output_suffix.clone(),
-            subtitle_left_override: presentation.subtitle_left.clone(),
-            subtitle_right_override: source_subtitle_override(config),
+            subtitle_left_override: annotated_subtitle_left(config, presentation.subtitle_left.clone()),
+            subtitle_right_override: annotated_subtitle_right(config),
             title_provenance: config.title_provenance.clone(),
         };
         let outcome = store_render::render_derived_recipes_from_store(
@@ -683,7 +724,7 @@ pub fn render_windowed_products(
     let rendered = render_windowed_products_from_store_grids(
         &windowed_request,
         config.cycle_utc,
-        &store.full_grid(),
+        &store.stored_grid(),
         store.projection(),
         &grids,
     )?;
@@ -739,6 +780,28 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_nests_maps_name_the_area_they_show() {
+        use crate::batch_render::{NEST_FRAME_AREA, NEST_TRACK_AREA, name_the_nest_area};
+        // A per-frame map: after the grid spacing, the frame position.
+        let mut frame = presentation_config(Some("\u{0394}x 1 km"), None);
+        name_the_nest_area(&mut frame, NEST_FRAME_AREA);
+        assert_eq!(
+            hour_presentation(&frame, 3, None).unwrap().subtitle_left,
+            Some("Init 04/03 18Z | F003 | Valid 04/03 21Z | WRF | \u{0394}x 1 km | nest at frame position".to_string())
+        );
+        // A run-total swath: the union of the track, and what blank means.
+        let mut track = presentation_config(Some("\u{0394}x 1 km"), None);
+        name_the_nest_area(&mut track, NEST_TRACK_AREA);
+        assert_eq!(
+            track.subtitle_spacing.as_deref(),
+            Some("\u{0394}x 1 km | union of nest track, blank = never covered")
+        );
+        let mut bare = presentation_config(None, None);
+        name_the_nest_area(&mut bare, NEST_FRAME_AREA);
+        assert_eq!(bare.subtitle_spacing.as_deref(), Some(NEST_FRAME_AREA));
+    }
+
+    #[test]
     fn whole_hour_subtitles_gain_the_spacing_segment() {
         // Without a spacing there is nothing to say, and the products
         // crate keeps composing the line itself (override stays None).
@@ -769,7 +832,7 @@ mod tests {
             "spacing must ride at the end of the exact-time line: {subtitle}"
         );
         assert!(
-            subtitle.starts_with("Init 04/03 18Z | +000:30 | Valid "),
+            subtitle.starts_with("Init 04/03 18Z | F000:30 | Valid "),
             "{subtitle}"
         );
         // The exact-time suffix is untouched by the spacing segment.
@@ -777,6 +840,59 @@ mod tests {
             presentation.output_suffix.as_deref(),
             Some("valid_19740403_183000z_lead_000h30m00s")
         );
+    }
+
+    /// A whole-hour frame drawn on the minute clock and a frame on the
+    /// exact-time axis at the same instant write the same header, so a
+    /// sub-hourly loop's header does not change length on the hour.
+    #[test]
+    fn exact_time_on_the_hour_matches_the_minute_clock_line() {
+        let spaced = presentation_config(Some("\u{0394}x 1 km"), None);
+        // 1974-04-03 21:00:00Z, 3 h after the 18Z initialization.
+        let exact = RwsExactTime::new(10_800, 134_254_800);
+        let subtitle = hour_presentation(&spaced, 3, Some(exact)).unwrap().subtitle_left.unwrap();
+        let clocked = format!(
+            "{} | \u{0394}x 1 km",
+            rustwx_products::shared_context::model_time_subtitle_clocked(
+                spaced.model,
+                &spaced.date_yyyymmdd,
+                spaced.cycle_utc,
+                3,
+                true,
+            )
+        );
+        assert_eq!(subtitle, clocked);
+        assert!(subtitle.starts_with("Init 04/03 18Z | F003:00 | Valid 04/03 21:00Z |"), "{subtitle}");
+    }
+
+    #[test]
+    fn exact_time_init_off_the_hour_names_its_minutes() {
+        let mut config = presentation_config(None, None);
+        config.date_yyyymmdd = "20230710".to_string();
+        config.cycle_utc = 10;
+        // 2023-07-10 13:15:00Z, 3 h after a 10:15Z analysis.
+        let exact = RwsExactTime::new(10_800, 1_688_994_900);
+        let subtitle = hour_presentation(&config, 1, Some(exact)).unwrap().subtitle_left.unwrap();
+        assert!(subtitle.starts_with("Init 07/10 10:15Z | F003:00 | Valid 07/10 13:15Z |"), "{subtitle}");
+    }
+
+    #[test]
+    fn exact_time_long_integration_retains_physical_lead_and_valid_stamp() {
+        let mut config = presentation_config(Some("Δx 4 km"), None);
+        config.date_yyyymmdd = "19791001".to_string();
+        config.cycle_utc = 0;
+        let exact = RwsExactTime::new(1_317_330_000, 1_624_914_000);
+        let presentation = hour_presentation(&config, 7, Some(exact)).unwrap();
+        assert_eq!(presentation.forecast_hour, 7, "artifact token is the storage slot");
+        assert_eq!(presentation.output_suffix.as_deref(),
+            Some("valid_20210628_210000z_lead_365925h00m00s"));
+        let subtitle = presentation.subtitle_left.unwrap();
+        assert!(subtitle.contains("F365925:00"), "{subtitle}");
+        assert!(subtitle.contains("Valid 06/28 21:00Z"), "{subtitle}");
+        // Keep the existing whole-hour token when it is representable.
+        let boundary = hour_presentation(&config, 7,
+            Some(RwsExactTime::new(u64::from(u16::MAX) * 3_600, exact.valid_unix))).unwrap();
+        assert_eq!(boundary.forecast_hour, u16::MAX);
     }
 
     #[test]
@@ -802,7 +918,7 @@ mod tests {
             left.contains("Valid 04/03 22:50Z"),
             "the full valid time must survive: {left}"
         );
-        assert!(left.starts_with("Init 04/03 18Z | +004:50 |"), "{left}");
+        assert!(left.starts_with("Init 04/03 18Z | F004:50 |"), "{left}");
         assert!(left.ends_with("| \u{0394}x 100 m"), "{left}");
 
         // Whole-hour frame without overrides: the shared model time
@@ -835,7 +951,10 @@ mod tests {
     fn products_keywords_pull_the_catalogs() {
         let all = partition_products("all").unwrap();
         assert!(!all.strict);
-        assert_eq!(all.direct, store_direct_recipe_slugs());
+        assert_eq!(all.direct, store_direct_recipe_slugs_for_all());
+        for slug in rustwx_products::plot_design::NAMED_ONLY_ROWS {
+            assert!(!all.direct.iter().any(|s| s == slug), "{slug} is drawn only when named, never by all");
+        }
         assert!(
             all.generic.is_empty(),
             "the store-independent keyword vocabulary cannot name store variables; \

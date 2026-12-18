@@ -55,7 +55,7 @@ smallest compute window, ``2 * halo + 1``, and none longer than the domain
 plus its halo -- which still bounds every legal rectangle of that area on
 every term, and does so by a perimeter a tiling can actually have.
 
-MEASURED against the fix, 2026-09-10, node-1 (RTX 5070 Ti, 15.51 GiB,
+MEASURED against the fix, 2026-09-10, test host A (RTX 5070 Ti, 15.51 GiB,
 cupy 14.2.0 / CUDA 13), the same 572x524x49 icon-eu forecast on real
 2026-09-10T12 data, per-process device memory read by nvidia-smi
 (``compute-apps used_memory``: the process's whole device allocation,
@@ -81,6 +81,31 @@ from dataclasses import dataclass, field, replace
 import math
 
 GIB = 1024 ** 3
+
+#: The offline child starts with a full device state. For the host store,
+#: charge the larger of the build and stepping peaks. Other stores retain
+#: the full state beside the tile buffers. Buffer calibration on an RTX
+#: 5070 Ti, 735x696x49, NSSL 2-moment, Shin-Hong, Noah, RTE+RRTMGP.
+#: CuPy pool sampled every 10 ms, device memory by memGetInfo:
+#:
+#: ==============================  ===========  ============  ==========
+#: tiling                          itemized     measured      measured
+#:                                 per buffer   per buffer    whole card
+#: ==============================  ===========  ============  ==========
+#: 105x116 + halo 16, 2 buffers     1.185 GB     1.135 GB      15.14 GB
+#: 245x232 + halo 16, 1 buffer      4.151 GB     3.59 GB       16.46 GB
+#: ==============================  ===========  ============  ==========
+#:
+#: (per buffer: its arrays at launch plus its share of the first radiation
+#: call's growth; whole card: pool peak plus 0.61 GB outside the pool.)
+#: The itemized buffer is 4 % and 16 % above the measured one, which is
+#: the margin: the planner budget keeps its own headroom off the card, so
+#: a second factor here would only shrink tiles that fit.  The prepared road's
+#: own per-buffer radiation bound (1.86 GB here) and kernel local memory
+#: (1.45 GiB on this card's profile, while everything outside the pool
+#: measured 0.61 GB) are what made its price of this road wrong in the
+#: other direction once the snapshot is counted.
+SNAPSHOT_ROAD_SAFETY = 1.0
 
 
 def domain_of(exp, cfg):
@@ -377,6 +402,9 @@ class PreparedTileMemory:
                     # If one row exceeds the allowance, keep its real price.
                     # The ordinary planner refusal then names that floor.
             template, slab = self._domain(nx, template_rows), self._domain(nx, rows)
+            # Only the offline child has a full-size device build.
+            fixed["resident_snapshot_bytes"] = int(
+                getattr(self.options, "resident_snapshot_bytes", 0) or 0)
             fixed.update(loader_rows=rows, template_rows=template_rows,
                          template_resident_bytes=template.resident_bytes,
                          loader_pool_peak_bytes=slab.resident_bytes + slab.transient_bytes)
@@ -449,16 +477,30 @@ class PreparedTileMemory:
         executed grid.
         """
         from gpuwm.core import preflight as pf
-        key = self._shape_for(window_cells, shape)
+        nx, ny = self._shape_for(window_cells, shape)
+        # A sizing bound (no shape) and an exact window of the same rectangle
+        # are different prices, so they never share a cache entry.
+        key = (nx, ny, shape is None)
         if key not in self._cache:
             exp = self.experiment
-            nx, ny = key
             itemized = self._domain(nx, ny, tile_buffer=True)
+            resident, transient = itemized.resident_bytes, itemized.transient_bytes
+            if shape is None and nx != ny:
+                # The sizing shape bounds a rectangle of either orientation.
+                # Some state planes carry one more row than column (msfv and,
+                # from 2.9.11, the stored MF_VX_INV plane msfv_inv, both
+                # (ny + 1, nx)), so a window long in x outgrew the bound
+                # itemized long in y (test_prepared_tile_memory, 256 x 44:
+                # 364 B over).  Itemize the transpose too and keep each
+                # term's larger value.
+                turned = self._domain(ny, nx, tile_buffer=True)
+                resident = max(resident, turned.resident_bytes)
+                transient = max(transient, turned.transient_bytes)
             run = replace(self.cfg, nx=nx, ny=ny)
             work_exp = replace(exp, domains=(replace(self.domain_config, run=run),))
             self._cache[key] = {
-                "resident_bytes": itemized.resident_bytes,
-                "step_transient_bytes": itemized.transient_bytes,
+                "resident_bytes": resident,
+                "step_transient_bytes": transient,
                 "radiation_named_storage_bytes": self.radiation_storage_bytes(nx * ny),
                 "column_workspace_bytes": pf.column_workspace_bytes(work_exp, profile=self.profile),
             }
@@ -488,15 +530,21 @@ class PreparedTileMemory:
         from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
         exp, cfg = self.experiment, self.cfg
         longwave, shortwave = radiation_scheme_ids(cfg)
+        flg = 0
+        if longwave == 7:
+            from gpuwm.core.flg_radiation import flg_radiation_vram_bytes
+            flg = flg_radiation_vram_bytes(int(columns), int(cfg.nz))
+        if 4 not in (longwave, shortwave) and 7 in (longwave, shortwave):
+            return flg
         if rrtmg_variant(cfg) == RRTMG_VARIANT_LEGACY:
             from gpuwm.core.rrtmg_legacy import legacy_radiation_vram_bytes
-            return int(legacy_radiation_vram_bytes(
+            return flg + int(legacy_radiation_vram_bytes(
                 ncol=int(columns), nz=int(cfg.nz), p_top=exp.vertical.p_top,
                 column_chunk=None, longwave=longwave == 4, shortwave=shortwave == 4,
                 resident_threads=(0 if self.profile is None
                                   else self.profile.resident_thread_capacity),
                 aer_opt=int(getattr(cfg, "aer_opt", 0))))
-        return int(sum(standalone_rte_storage_bytes(
+        return flg + int(sum(standalone_rte_storage_bytes(
             self.nz, columns, exp.column_chunk, exp.vertical.p_top).values()))
 
     @property
@@ -506,9 +554,14 @@ class PreparedTileMemory:
         from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
         cfg = self.cfg
         longwave, shortwave = radiation_scheme_ids(cfg)
+        if 7 in (longwave, shortwave) and 4 not in (longwave, shortwave):
+            return ("Fu-Liou-Gu, resident column workspace and packing storage"
+                    if longwave == 7 else "SW-7 has no column call; selected LW storage is priced separately")
         name = ("legacy RRTMG, priced from its own adapter-call function"
                 if rrtmg_variant(cfg) == RRTMG_VARIANT_LEGACY else
                 "RTE+RRTMGP, priced from its own unfused solver storage")
+        if longwave == 7:
+            name += "; Fu-Liou-Gu resident column workspace and packing storage"
         if 1 in (longwave, shortwave):
             # A mixed selection (classic RRTM on one spectrum, RRTMG on the
             # other) keeps BOTH: the classic columns are priced inside
@@ -542,19 +595,81 @@ class PreparedTileMemory:
         fp = autoplan.footprint_for(cfg, **extra)
         return int(fp.store_bytes(int(cfg.nx) * int(cfg.ny) * int(cfg.nz)))
 
+    @property
+    def snapshot_road(self) -> bool:
+        """True on the offline child's road: a whole-domain snapshot on the
+        card (StreamingOptions.resident_snapshot_bytes), no prepared loader.
+        """
+        return bool(self.fixed_terms()["resident_snapshot_bytes"])
+
+    @property
+    def snapshot_released(self) -> bool:
+        """True when the route gives the snapshot back before the buffers are
+        built (StreamingOptions.snapshot_released).  The snapshot is then the
+        BUILD's peak and the buffers sit beside the one-row template only.
+        """
+        return self.snapshot_road and bool(
+            getattr(self.options, "snapshot_released", False))
+
+    def _beside_buffers_bytes(self):
+        """What stays on the card beside the buffers on the snapshot road."""
+        fixed = self.fixed_terms()
+        if self.snapshot_released:
+            return fixed["template_resident_bytes"]
+        return fixed["resident_snapshot_bytes"]
+
+    def build_bytes(self):
+        """The snapshot road's build peak: the whole child, no buffers yet.
+
+        The whole child plus the slab its store is filled through
+        (streaming.RESIDENT_BUNDLE_SLAB_ROWS rows, resident and transient),
+        the CUDA context and the residual allowance.  MEASURED 2026-12-10 on
+        an RTX 5070 Ti, the 735x696x49 child of SNAPSHOT_ROAD_SAFETY: pool
+        peak 13,031,232,512 B while the store was filled (whole child
+        12,260,538,880 B), 5,689,564,160 B once it was given back and two
+        277x380 buffers were built.
+        """
+        from gpuwm.core.streaming import RESIDENT_BUNDLE_SLAB_ROWS
+        fixed = self.fixed_terms()
+        if "build_slab" not in self._cache:
+            slab = self._domain(int(self.cfg.nx), RESIDENT_BUNDLE_SLAB_ROWS)
+            self._cache["build_slab"] = slab.resident_bytes + slab.transient_bytes
+        return (fixed["resident_snapshot_bytes"] + self._cache["build_slab"]
+                + fixed["cuda_context_bytes"] + fixed["unmodelled_bytes"]
+                + self.device_store_bytes())
+
     def buffer_bytes(self, window_cells, shape=None):
-        return sum(self.buffer_terms(window_cells, shape).values())
+        terms = self.buffer_terms(window_cells, shape)
+        if self.snapshot_road:
+            # MEASURED on that road (see SNAPSHOT_ROAD_SAFETY): a buffer's
+            # radiation working set is inside its step transient and column
+            # workspace; the unfused per-stream bound below is the prepared
+            # store road's and doubled the buffer there.
+            return sum(v for k, v in terms.items()
+                       if k != "radiation_named_storage_bytes")
+        return sum(terms.values())
 
     def vram_bytes(self, window_cells, nbuffers, shape=None):
         from gpuwm.core import preflight as pf
         fixed = self.fixed_terms()
         tables = fixed["k_tables_bytes"] + fixed["physics_tables_bytes"]
+        if self.snapshot_road:
+            stepping = (math.ceil(SNAPSHOT_ROAD_SAFETY * (
+                        int(nbuffers) * self.buffer_bytes(window_cells, shape)
+                        + tables))
+                    + self._beside_buffers_bytes()
+                    + fixed["cuda_context_bytes"] + fixed["unmodelled_bytes"]
+                    + self.device_store_bytes())
+            if self.snapshot_released:
+                return max(stepping, self.build_bytes())
+            return stepping
         pool = (int(nbuffers) * self.buffer_bytes(window_cells, shape)
                 + fixed["template_resident_bytes"] + tables)
         pool = max(pool, fixed["loader_pool_peak_bytes"] + tables)
         return (math.ceil(self.pool_headroom * pool)
                 + fixed["cuda_context_bytes"] + fixed["local_memory_bytes"]
-                + fixed["unmodelled_bytes"] + self.device_store_bytes())
+                + fixed["unmodelled_bytes"] + self.device_store_bytes()
+                + fixed["resident_snapshot_bytes"])
 
     def terms(self, window_cells, nbuffers, shape=None):
         """Every term of :meth:`vram_bytes`, named, in the order they add up.
@@ -571,8 +686,38 @@ class PreparedTileMemory:
         run = self.cfg
         fixed = self.fixed_terms()
         buffer = self.buffer_terms(window_cells, shape)
-        per_buffer = sum(buffer.values())
+        per_buffer = self.buffer_bytes(window_cells, shape)
         nbuffers = int(nbuffers)
+        if self.snapshot_road:
+            return {
+                "domain": f"{int(run.nx)}x{int(run.ny)}x{int(run.nz)}",
+                "grid": f"d{int(getattr(self.domain_config, 'grid_id', 1)):02d}",
+                "basis": (("offline child: whole-domain snapshot built on the card, "
+                           "released before the tile buffers; buffers beside "
+                           "a one-row template, measured road")
+                          if self.snapshot_released else
+                          ("offline child: whole-domain snapshot on the card "
+                           "plus tile buffers, measured road")),
+                "window": f"{nx}x{ny}x{int(run.nz)} = {columns:,} columns",
+                "fixed/resident_snapshot_bytes": fixed["resident_snapshot_bytes"],
+                **({"fixed/template_resident_bytes": fixed["template_resident_bytes"],
+                    "build_bytes": self.build_bytes()}
+                   if self.snapshot_released else {}),
+                "buffer/resident_bytes": buffer["resident_bytes"],
+                "buffer/step_transient_bytes": buffer["step_transient_bytes"],
+                "buffer/column_workspace_bytes": buffer["column_workspace_bytes"],
+                "buffer/total_bytes": per_buffer,
+                "buffers": f"{nbuffers} x {per_buffer / GIB:.3f} GiB",
+                "buffers_bytes": nbuffers * per_buffer,
+                "fixed/k_tables_bytes": fixed["k_tables_bytes"],
+                "fixed/physics_tables_bytes": fixed["physics_tables_bytes"],
+                "safety": f"x {SNAPSHOT_ROAD_SAFETY:.2f} on buffers and tables",
+                "fixed/cuda_context_bytes": fixed["cuda_context_bytes"],
+                "fixed/unmodelled_bytes": fixed["unmodelled_bytes"],
+                "store/device_carrier_bytes": self.device_store_bytes(),
+                "radiation_transient_bytes": 0,
+                "vram_bytes": int(self.vram_bytes(window_cells, nbuffers, shape)),
+            }
         buffers = nbuffers * per_buffer
         tables = fixed["k_tables_bytes"] + fixed["physics_tables_bytes"]
         pool = buffers + fixed["template_resident_bytes"] + tables
@@ -626,11 +771,16 @@ class PreparedTileMemory:
     def process_overhead_bytes(self):
         from gpuwm.core import preflight as pf
         f = self.fixed_terms()
+        if self.snapshot_road:
+            return (math.ceil(SNAPSHOT_ROAD_SAFETY * (
+                        f["k_tables_bytes"] + f["physics_tables_bytes"]))
+                    + self._beside_buffers_bytes() + f["cuda_context_bytes"]
+                    + f["unmodelled_bytes"])
         return (math.ceil(self.pool_headroom * (
                     f["template_resident_bytes"] + f["k_tables_bytes"]
                     + f["physics_tables_bytes"]))
                 + f["cuda_context_bytes"] + f["local_memory_bytes"]
-                + f["unmodelled_bytes"])
+                + f["unmodelled_bytes"] + f["resident_snapshot_bytes"])
 
     def max_window_cells(self, nbuffers, budget):
         # Binary search over the shape-free BOUND (sizing_shape), which is

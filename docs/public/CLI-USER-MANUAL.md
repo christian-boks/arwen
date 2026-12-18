@@ -105,9 +105,9 @@ Or in PowerShell:
 .\.venv\Scripts\Activate.ps1
 ```
 
-Use `13` when appropriate, or omit the CUDA option to use detection. The scripts install the checkout's matching `gpuwm-data` companion before the main editable package, stage external tables, and build all six vendored workspaces: the GRIB bridges (`tools/grib1_bridge`), the renderer (`tools/rustwx`), the terminal (`tools/arwen-tui`), the Zarr reader (`tools/zarr_bridge`), the mapped decode engine (`tools/rw_wps`) and the dealiasing library (`tools/region_global_dealias`). Missing Rust prompts for rustup consent; `--yes` / `-Yes` supplies that consent. The scripts make `.venv` on free-threaded Python 3.14t (a `python3.14t` on PATH, or one uv finds or installs), because multi-card `--devices` forecasts run about twice as fast on it; `--python` / `-Python` picks another interpreter, and when no 3.14t can be had the install goes on with a warning that names the cost. `--no-render` / `-NoRender` skips the renderer build, and `--no-fetch-tables` / `-NoFetchTables` defers the external table download. Neither skips the terminal build.
+Use `13` when appropriate, or omit the CUDA option to use detection. The scripts install the checkout's matching `gpuwm-data` companion before the main editable package, stage external tables, and build all twenty-seven native workspaces: the GRIB bridges (`tools/grib1_bridge`), the renderer (`tools/rustwx`), the terminal (`tools/arwen-tui`), the Zarr reader (`tools/zarr_bridge`), the mapped decode engine (`tools/rw_wps`), the dealiasing library (`tools/region_global_dealias`), hydro payload (`tools/nextgen_hydrofabric`), hydro forcing (`tools/nextgen_forcing`), gauge verification (`tools/nextgen_verify`) and hydro preparation (`tools/hydro_world`, `tools/hydro_world_params`, `tools/nextgen_reservoir_prepare`, `tools/hydro_world_init`) and ocean preparation (`tools/ocean_prepare`, `tools/rw-bathy`) and the wind-turbine table decoder (`tools/wind-table`) and hydro output (`tools/nextgen_output`) and the Icechunk store writer (`tools/rw_icechunk`) and CAM table initialization (`tools/cam_tables`), wave helpers (`tools/waves_data`), digital-filter initialization (`tools/dfi-runtime`), station output (`tools/tslist_bridge`), public aerosol climatology preparation (`tools/aerosol_grid`) and the tropical-cyclone tools (`tools/storm_merge`, `tools/tc_vitals`, `tools/tc_frames_io`, `tools/tc-verify`). The hydro and ocean workspaces fetch their locked registry dependencies before the offline build. Missing Rust prompts for rustup consent; `--yes` / `-Yes` supplies that consent. The scripts make `.venv` on free-threaded Python 3.14t (a `python3.14t` on PATH, or one uv finds or installs), because multi-card `--devices` forecasts run about twice as fast on it; `--python` / `-Python` picks another interpreter, and when no 3.14t can be had the install goes on with a warning that names the cost. `--no-render` / `-NoRender` skips the renderer build, and `--no-fetch-tables` / `-NoFetchTables` defers the external table download. Neither skips the terminal build.
 
-For a manual terminal build, run `cargo build --release --locked --offline` **inside** `tools/arwen-tui`; its current toolchain requirement is Rust 1.94 or newer. Other native workspaces likewise use their own directory's vendored dependency configuration.
+For a manual terminal build, run `cargo build --release --locked --offline` **inside** `tools/arwen-tui`; its current toolchain requirement is Rust 1.94 or newer. Other native workspaces use their own dependency configuration; run `cargo fetch --locked` first for hydro workspaces whose dependencies are not fully vendored.
 
 The release's Linux x86-64 platform wheel targets manylinux 2.28. Use the artifact appropriate to your operating system and architecture, and verify the installed environment with Doctor. See [installation details](../install.md) for distribution-specific setup.
 
@@ -123,6 +123,8 @@ gpuwm go configs/first.toml --outdir runs/first --products t2,refl
 ```
 
 `domain` writes the TOML and companion authorities, including its WPS namelist, and prints the actual geometry and next steps. `check` evaluates configuration and resource readiness. `go --dry-run` validates the route and shows the launch without fetching or integrating. Removing `--dry-run` starts the chain.
+
+On a fresh install, `domain` still exits 0 when its memory checks pass and only static geography is missing. It names the missing datasets and prints `gpuwm fetch-geog --config CONFIG.toml` for the file it created. Stage that geography before launching. A failing memory check still makes configuration creation exit nonzero.
 
 Bare `gpuwm domain` opens guided questions. Specify `--source` in scripts: its default need not be GFS. For an 8 GiB planning target, add `--vram-gib 8`; this declares capacity rather than measuring current free memory. Check again on the machine that will run it.
 
@@ -182,7 +184,7 @@ Use UTC cycles such as `YYYY-MM-DDTHH`. `latest` may access the network. Public 
 
 `--forecast-start-hour K` begins at lead `K` from a cycle; `--hours N` remains the length of the requested window. Thus `K=12`, `N=6` requires source leads 12 through 18 and initializes from a forecast, not the cycle's analysis. Review both the cycle and the resulting model start time.
 
-Go downloads missing ERA5 using the saved `[fetch]` recipe. The default provider is Copernicus CDS, using `~/.cdsapirc`, `CDSAPI_RC`, or `CDSAPI_URL`/`CDSAPI_KEY`. Set `era5_provider = "arco"` in `[fetch]` to use Google's public hourly ARCO archive without a key, and declare `era5-combined.nc` in `[case_data].forcing`; CDS produces `era5-combined.grib` in the same fetch output directory. The Google adapter reads all 37 pressure levels and the required surface and soil fields into native NetCDF for the existing preparation path. Long windows, upper atmospheric coverage, and regional bounds must match the source's available data.
+Go downloads missing ERA5 using the saved `[fetch]` recipe. `gpuwm domain` picks the provider: Copernicus CDS when a CDS key is present (`~/.cdsapirc`, `CDSAPI_RC`, or `CDSAPI_URL`/`CDSAPI_KEY`), otherwise Google's public hourly ARCO archive, which needs no key, and it prints which one it chose and why; `--era5-provider` names one explicitly. ERA5 is published about a week behind real time, so with no key a bare `gpuwm domain` for a window the ARCO archive does not hold yet runs on GFS instead and says so (`--source era5` keeps ERA5 and is refused for such a window, naming the newest cycle the archive holds). A `[fetch]` table that names no provider uses the CDS. Set `era5_provider = "arco"` in `[fetch]` to use Google's public hourly ARCO archive without a key, and declare `era5-combined.nc` in `[case_data].forcing`; CDS produces `era5-combined.grib` in the same fetch output directory. The Google adapter reads all 37 pressure levels and the required surface and soil fields into native NetCDF for the existing preparation path. Long windows, upper atmospheric coverage, and regional bounds must match the source's available data.
 
 For a separate acquisition, use `gpuwm fetch --source era5 --era5-provider cds --retrieve` or `gpuwm fetch --source era5 --era5-provider arco`, adding the desired `--cycle`, `--hours`, `--area`, `--cadence`, and `--out`. Without `--retrieve` or the ARCO provider, the legacy CDS request-template command remains available.
 
@@ -200,10 +202,10 @@ Replace every uppercase operand with values admitted for your study. `--area` is
 
 Use a request-specific directory. Existing complete matching files are reused. Reusing a directory for different source requests can be refused; `--force-refetch` deliberately moves previous files aside and downloads again. It is not the first remedy for an unexplained validation error.
 
-### ERA5 lake temperatures
+### ERA5 lake temperatures and lake ice
 
-New CDS acquisitions include lake mixed-layer temperature, lake ice
-temperature and lake ice depth at the requested forcing times and source
+ERA5 acquisitions (CDS and ARCO) include lake mixed-layer temperature, lake
+ice temperature and lake ice depth at the requested forcing times and source
 grid. When a lake has no usable SST analysis of its own, ArWen uses the
 explicit lake-model water field. This also covers small inland lakes that
 occupy no majority-water ERA5 grid cell. The provider is reported as
@@ -211,16 +213,27 @@ occupy no majority-water ERA5 grid cell. The provider is reported as
 of that individual lake. Existing fields and source-file hashes remain
 part of the forcing provenance.
 
-This provider currently supports ice-free lake water. Every contributing
-bilinear donor must have zero lake-ice depth; a one-sided numerical-zero
-convention admits only tiny negative source roundoff within
-`2.220446049250313e-16 m`, records its use and retains the raw values.
-Any positive depth, unknown depth, or larger negative depth is refused.
-Frozen or partially frozen lake initialization needs a compatible freshwater
-ice route; lake ice is not reinterpreted as sea ice. Old forcing files that
-lack the lake fields remain readable, but an unsupported lake still refuses
-preparation. Acquire the current ERA5 inventory into a new output directory
-to preserve an older run's inputs.
+The same lake model gives the lake its ice. A lake cell's ice cover is the
+bilinear weight of the ERA5 points around it whose lake ice depth is above
+zero, and its skin temperature is their lake ice temperature. Where that cover
+is larger than ERA5's sea-ice cover, it replaces it, so a frozen lake starts
+frozen instead of as open water near 273 K. With WRF's default
+`fractional_seaice = 0`, a cell is ice at a cover of 0.5 or more, the same
+threshold as sea ice. Like real.exe with a GFS lake's ice, the ice is carried
+as the cell's sea-ice fraction (`XICE`), because the lake model is off by
+default. The preparation log counts the cells that start as lake ice, and the
+receipt's `lake_ice_mapping` lists the rule and the cells where a donor had no
+usable depth or ice temperature. Those cells keep ERA5's sea-ice cover.
+
+Open-water lake temperature needs every contributing bilinear donor to have
+zero lake-ice depth. A one-sided numerical-zero convention admits only tiny
+negative source roundoff within `2.220446049250313e-16 m`, records its use and
+retains the raw values. A lake cell with a partly frozen or unknown donor that
+the lake model does not cover with ice keeps the component skin temperature,
+and the preparation log names those cells. Old forcing files that lack the
+lake fields remain readable and use ERA5's sea-ice cover alone. Acquire the
+current ERA5 inventory into a new output directory to preserve an older run's
+inputs.
 
 ### Supply an explicit preparation donor
 
@@ -243,6 +256,8 @@ gpuwm check CONFIG.toml --json
 ```
 
 The concise report gives the outcome and actionable diagnostics. `--explain` adds detailed estimates and evidence; JSON is available for programs. GPU capacity, currently free VRAM, allocation budget, forecast peak, initialization requirements, and host RAM are different measurements. A large nominal card can be busy. Read measured physical capacity separately from any declared target capacity, and requested allocation budget separately from the effective budget.
+
+When the memory checks pass but the configuration needs unstaged geography, `check` exits 6 and names the missing datasets with the remedy `gpuwm fetch-geog --config CONFIG.toml`. A failing memory check keeps its own exit code. `go`, including `--dry-run`, refuses missing geography before downloading forcing data.
 
 An estimate can report **INCOMPLETE** when only some gates could be evaluated. Exit zero then means those evaluated gates fit; it does not qualify an absent GPU or unevaluated requirements. An unpriced source-decode RAM requirement is unknown, not zero.
 
@@ -413,7 +428,7 @@ Supply `wrfinput_d0*`, `wrfbdy_d01`, and the producing `namelist.input`. For a W
 gpuwm run --met-em MET_EM_DIR --outdir runs/from-met-em
 ```
 
-Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage.
+Supply `met_em.d0*.nc` and the producing `namelist.input`. When its eta levels are absent and you intend native eta initialization, the met_em route accepts `--vertical-grid native`. `--run-seconds` can shorten a directory-input run within its forcing coverage. `--tiles auto` streams a domain the card cannot hold through host memory, and `gpuwm check --met-em MET_EM_DIR --tiles auto` prices it first. A nest may start later than d01: give it its later `start_*` and its met_em at that time (WRF-INPUTS.md).
 
 The directory's geometry, times, and physics evidence are checked. `run --wrfinput` and `run --met-em` use the producing namelist rather than a separate positional TOML. Inspect any radiation substitution before explicitly changing `--rrtmg-variant`.
 
@@ -425,6 +440,8 @@ gpuwm import-namelist namelist.wps namelist.input --output configs/imported.toml
 ```
 
 Without `--output`, the command reports without writing the resolved TOML. An import can substitute an implementation or refuse unsupported settings; read its report. Translation alone neither acquires the declared input data nor qualifies every WRF option. Use the producing files, not a loosely similar namelist.
+
+Which WRF physics options import, and why each other one is refused, is listed in `docs/public/WRF-OPTIONS.md`. That page is generated by putting every option WRF v4.7.1 declares through this command, so it says what the installed importer does.
 
 For a configuration that already declares local inputs in `[case_data]`, the direct route is:
 
@@ -467,7 +484,7 @@ Replace the file operands with real paths. The second form combines compatible f
 Render a compact selection:
 
 ```text
-gpuwm render FRAME_00.nc FRAME_01.nc FRAME_02.nc --series --engine rust --products t2,refl,wind10 --size 1200x900 --out pictures
+gpuwm render FRAME_00.nc FRAME_01.nc FRAME_02.nc --series --engine rust --products t2,refl,wind10 --out pictures
 ```
 
 For hourly files forming a sufficient rain window, request `qpf_1h` or `qpf_6h`. A forecast directory containing separate hourly files must be supplied as actual file operands; the TUI's Plot history guide can discover and review them for you.
@@ -493,7 +510,8 @@ Replace `runs/case` with the actual run directory. Review the selection before d
 | `--products all` | Request the native catalog's available products; output can be large. |
 | `--timeidx N` | Select an index within each file, or each timeline with `--series`; default is all. |
 | `--source-label "Stock WRF"` | Label files produced by a model other than ArWen correctly. |
-| `--size 1600x1200` | Change native PNG dimensions. |
+| `--size 1600x1200` | Draw a fixed canvas of that many pixels. Without it every picture is sized from the domain, so a wide or tall domain fills its picture. |
+| `--compare hrrr` | Draw the run beside HRRR's own fields for the same time, with the difference. `--compare mrms,hrrr --strip` (experimental) draws the observations, HRRR and the run as one picture on one colour scale with one bar; docs/render-output-layout.md. |
 | `--barbs` / `--streamlines` | Choose a wind overlay style. |
 | `--heavy` | Compute additional heavy ECAPE diagnostics at import, with extra CPU cost; this does not supply every absent diagnostic. |
 | `--theme dark` | Use the built-in dark theme. |
@@ -542,13 +560,15 @@ forecast, `captured-config-<run id>.toml` for a supervised run. `--explain`
 prints which of those answered and which did not; when none of them is a
 readable configuration file the refusal names every path it tried.
 
-A downscaled child's run directory is refused instead of resumed. A child is
-integrated by `gpuwm downscale` from an archived parent, and no door
-continues one from its own checkpoint. A child that reached its last frame is
-told there is nothing to resume and given the render line for the frames it
-left; one that stopped inside its forecast is re-run with `gpuwm downscale`.
-Its checkpoints remain useful: they are what the next downscale reads as
-parent evidence.
+A downscaled child's run directory is refused by `gpuwm resume`. A child is
+integrated by `gpuwm downscale` from an archived parent, and that is the
+door that continues one from its own checkpoint: repeat the command that
+started it with `--restart latest` (DOWNSCALE.md, "Continuing a stopped
+child"). A child that reached its last frame is told there is nothing to
+resume and given the render line for the frames it left; one that stopped
+inside its forecast is sent to `gpuwm downscale --restart latest` when it
+wrote a checkpoint, and re-run with `gpuwm downscale` when it did not. Its
+checkpoints are also what the next downscale reads as parent evidence.
 
 The explicit direct-run form is:
 
@@ -642,7 +662,7 @@ gpuwm remote logs --host NODE_ALIAS --python /path/to/venv/bin/python --workspac
 
 Use the log result's cursor with `--cursor` for the next bounded chunk. `--limit` controls the maximum requested bytes; it is not an instruction to download an unbounded log.
 
-To stop the identified job, run `gpuwm remote stop` with the same host, Python, workspace, and `--job` operands. This is an action, not a preview. To review continuation into new output:
+To stop the identified job, run `gpuwm remote stop` with the same host, Python, workspace, and `--job` operands. This is an action, not a preview. The node answers once every process the job owns is gone: interrupted, then terminated, then killed, a few seconds apart. On a busy node that can take up to a minute, and the command waits for it. To review continuation into new output:
 
 ```text
 gpuwm remote resume --host NODE_ALIAS --python /path/to/venv/bin/python --workspace /path/to/workspace --job JOB_ID --outdir /path/to/workspace/runs/continued-case --from latest --dry-run --json
@@ -690,6 +710,7 @@ Keep return codes, exact command arguments, configuration copies, and reported o
 | `prep` | Prepare caller-supplied inputs. | `--dry-run`, `--show-source`, support reports. |
 | `sim` | Run a finished prepared bundle. | `--print-command`. |
 | `go` | Select and execute the preparation/forecast/render chain. | `--dry-run`. |
+| `hydro` | Prepare pinned NextGen inputs or run a complete GPU hydrology realization. | `demo lower-colorado-tx --prepare-only`; see [HYDRO.md](HYDRO.md) for current runtime limits. |
 | `run` | Run declared local case data, WRF real output, or WPS met_em. | Check/import the configuration or producing namelists first. |
 | `import-namelist` | Translate a WRF namelist pair and report substitutions. | Omit `--output`. |
 | `downscale` | Integrate an offline child from archived history. | `--dry-run` writes a derived plan into new output. |

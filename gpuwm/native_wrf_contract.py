@@ -55,6 +55,23 @@ NATIVE_LANDUSE_IDENTITY = {
     "ISICE": 15,
 }
 
+
+def native_landuse_identity(static=None) -> dict:
+    """:data:`NATIVE_LANDUSE_IDENTITY` for one prepared static.
+
+    The native caches carry the MODIS table.  Its 20-category set without
+    the lake class (the 15 arc-second land use geog_data_res = 'modis_15s'
+    selects) has no category 21, and geogrid writes ISLAKE = -1 for it.
+    Handed the constant's 21, RUC's mosaic land use indexed LANDUSEF[20] of
+    a 20-plane static and the forecast stopped ("index 20 is out of bounds
+    for axis 0 with size 20").  Every other static gets the constant.
+    """
+    identity = dict(NATIVE_LANDUSE_IDENTITY)
+    landusef = None if static is None else static.get("LANDUSEF")
+    if landusef is not None and int(np.shape(landusef)[0]) == 20:
+        identity["ISLAKE"] = -1
+    return identity
+
 _NATIVE_STATIC_MASS_2D = frozenset({
     "HGT_M", "LANDMASK", "LU_INDEX", "SCT_DOM", "SCB_DOM", "SNOALB",
     "SOILTEMP", "TMN",
@@ -347,13 +364,17 @@ def native_static_export_fields(
     """
 
     result = dict(fields)
-    generated = {
-        "MAPFAC_M": grid.mapfac_m(),
-        "MAPFAC_U": grid.mapfac_u(),
-        "MAPFAC_V": grid.mapfac_v(),
-    }
-    generated["F"], generated["E"] = grid.coriolis_m()
-    generated["SINALPHA"], generated["COSALPHA"] = grid.rotation_m()
+    from gpuwm.static.projection import ProjectedGrid
+    if isinstance(grid, ProjectedGrid):
+        generated = grid.native_static_geometry()
+    else:
+        generated = {
+            "MAPFAC_M": grid.mapfac_m(),
+            "MAPFAC_U": grid.mapfac_u(),
+            "MAPFAC_V": grid.mapfac_v(),
+        }
+        generated["F"], generated["E"] = grid.coriolis_m()
+        generated["SINALPHA"], generated["COSALPHA"] = grid.rotation_m()
     for name, value in generated.items():
         if name in result:
             stored = np.asarray(result[name], dtype=np.float64)
@@ -398,13 +419,76 @@ def _landuse_category_count(landusef) -> int:
     classes.  The table identity (MMINLU, ISWATER, ISLAKE, ISICE) is the same
     table's; any other count still fails the shape check below.  Which legend
     a run may use is bound by the prepared-static identity, not here.
+
+    The GEOG tree's MODIS land use without its lake class (the 15
+    arc-second set geog_data_res = 'modis_15s' selects) has 20 categories,
+    as geogrid stamps it; the forecast refused that static ("LANDUSEF has
+    shape (20, ...), expected (21, ...)") until 2.9.1, so NOAA's operational
+    HRRR namelist.wps could import and then not prepare.
     """
+    from gpuwm.static.build import _LANDUSE_CATEGORY_COUNTS
+
     count = int(np.shape(landusef)[0])
+    if count in set(_LANDUSE_CATEGORY_COUNTS.values()):
+        return count
     if count != _NATIVE_STATIC_CATEGORY_COUNT["LANDUSEF"]:
         from gpuwm.core.landuse import load_landuse_table
         if count == int(load_landuse_table().lucats):
             return count
     return _NATIVE_STATIC_CATEGORY_COUNT["LANDUSEF"]
+
+
+# Small archives and caller-provided mappings keep their serial read order.
+_NATIVE_STATIC_PARALLEL_BYTES = 32 * 1024 * 1024
+
+
+def _decode_native_static_fields(fields, names):
+    """Decode large NPZ members concurrently without changing validation."""
+    names = sorted(names)
+    workers = 1
+    if type(fields) is np.lib.npyio.NpzFile and len(names) > 1:
+        members = fields.zip.NameToInfo
+        size = sum(members[name if name in members else name + ".npy"].file_size
+                   for name in names)
+        if size >= _NATIVE_STATIC_PARALLEL_BYTES:
+            available = (len(os.sched_getaffinity(0))
+                         if hasattr(os, "sched_getaffinity") else os.cpu_count())
+            workers = min(8, available or 1, len(names))
+    # Each worker reads through its OWN handle on the archive file.  One
+    # NpzFile shared across threads raced on Python 3.12.3: the forecast of
+    # a full-grid HRRR (1797x1057, 1.93 GB native-static.npz) failed at
+    # preflight with "BadZipFile: Overlapped entries: 'CONLS.npy' (possible
+    # zip bomb)" from zipfile's overlap check reading the shared cursor
+    # (test host, 2026-10-19).  An archive with no file path stays serial.
+    path = getattr(getattr(fields, "zip", None), "filename", None)
+    if workers > 1 and not (isinstance(path, (str, os.PathLike))
+                            and os.path.isfile(path)):
+        workers = 1
+    if workers == 1:
+        return {name: np.asarray(fields[name], dtype=np.float64)
+                for name in names}
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    local = threading.local()
+    opened = []
+    opened_lock = threading.Lock()
+
+    def decode(name):
+        handle = getattr(local, "npz", None)
+        if handle is None:
+            handle = local.npz = np.load(path, allow_pickle=False)
+            with opened_lock:
+                opened.append(handle)
+        return np.asarray(handle[name], dtype=np.float64)
+    # map preserves the serial field/error order, and shutdown joins all
+    # readers before their handles close, including on failure.
+    try:
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="native-static") as pool:
+            return dict(zip(names, pool.map(decode, names)))
+    finally:
+        for handle in opened:
+            handle.close()
 
 
 def validate_native_static_fields(
@@ -423,7 +507,12 @@ def validate_native_static_fields(
     missing = sorted(NATIVE_STATIC_REQUIRED - set(fields))
     if missing:
         raise KeyError(f"native static fields are missing {missing}")
-    from gpuwm.static.orographic import OROGRAPHIC_ROWS
+    from gpuwm.static.orographic import GWDO_480_EXTRA_FIELDS, OROGRAPHIC_ROWS
+    # ELVMAX (WRF v4.8.0's gwd_opt = 1) is not a GEOGRID-table row, so it is
+    # retained beside OROGRAPHIC_ROWS: without it the cache dropped the field
+    # the static build had just made, and the forecast refused the prepared
+    # tree (prepared_terrain_drag_missing) on every gwd_opt = 1 run.
+    orographic = tuple(OROGRAPHIC_ROWS) + tuple(GWDO_480_EXTRA_FIELDS)
     chem_fields = set(NATIVE_CHEM_STATIC_PLANES) & set(fields)
     if chem_fields and chem_fields != set(NATIVE_CHEM_STATIC_PLANES):
         raise ValueError(
@@ -437,11 +526,8 @@ def validate_native_static_fields(
                 | ({"LAKE_DEPTH", "LAKEMASK", "SLOPECAT"} & set(fields))
                 | chem_fields
                 | ({"FRC_URB2D"} & set(fields))
-                | (set(OROGRAPHIC_ROWS) & set(fields)))
-    result = {
-        name: np.asarray(fields[name], dtype=np.float64)
-        for name in sorted(retained)
-    }
+                | (set(orographic) & set(fields)))
+    result = _decode_native_static_fields(fields, retained)
     landuse_categories = _landuse_category_count(result["LANDUSEF"])
     expected_shapes = {
         **{name: (ny, nx) for name in _NATIVE_STATIC_MASS_2D},
@@ -458,7 +544,7 @@ def validate_native_static_fields(
         "E": (ny, nx),
         "SINALPHA": (ny, nx),
         "COSALPHA": (ny, nx),
-        **{name: (ny, nx) for name in OROGRAPHIC_ROWS},
+        **{name: (ny, nx) for name in orographic},
         "LAKE_DEPTH": (ny, nx),
         "LAKEMASK": (ny, nx),
         "SLOPECAT": (ny, nx),
@@ -602,7 +688,14 @@ def validate_wps_geometry(exp, wps_namelist: Path, *, source_name: str):
         raise ValueError(f"WPS/experiment domain identity mismatch: WPS {wps_ids}, experiment {expected_ids}")
     slots = {grid_id: slot for slot, grid_id in enumerate(expected_ids, start=1)}
     expected_parents = [slots[domain.parent_id or 1] for domain in exp.domains]
-    observed_parents = wps_values.get("parent_id", [1])[:len(exp.domains)]
+    observed_parents = list(wps_values.get("parent_id", [1])[:len(exp.domains)])
+    # 3.0.2 item 2: the head grid has no parent; WPS asks for 1 there and
+    # namelist generators write WRF's head-grid spelling 0.  import-namelist
+    # and the support report take both and book the 0 as normalized to 1, so
+    # the same file is read the same way here.  Any other d01 value is still
+    # compared, and refused as a parent the head grid cannot have.
+    if observed_parents[:1] == [0]:
+        observed_parents[0] = 1
     if observed_parents != expected_parents:
         raise ValueError(f"WPS/experiment parent-slot identity mismatch: WPS {observed_parents}, experiment {expected_parents}")
 

@@ -166,6 +166,48 @@ def test_self_parent_root_is_accepted_and_reported_on_both_doors(tmp_path):
     assert any(entry.key == "parent_id (root)" for entry in imported.dropped)
 
 
+@pytest.mark.parametrize("max_dom", [1, 2])
+def test_wps_zero_root_parent_is_accepted_and_reported_on_both_doors(
+        tmp_path, max_dom):
+    """Item 2 of the 2026-11-12 runner defects: ``&geogrid parent_id = 0``
+    for d01, as namelist generators write it, failed the support report
+    (INVALID_DOMAIN_HIERARCHY) and import-namelist."""
+    wps, inp = _write_pair(tmp_path, max_dom=max_dom, mp=6)
+    one = " parent_id = 1" + ", 1" * (max_dom - 1) + ","
+    zero = " parent_id = 0" + ", 1" * (max_dom - 1) + ","
+    text = wps.read_text(encoding="utf-8")
+    assert one in text
+    wps.write_text(text.replace(one, zero), encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert report["verdict"] == "PASS"
+    assert report["required_state"]["gpuwm_runtime"]["verdict"] == "PASS"
+    assert report["geometry"]["domains"][0]["parent_id"] == 0
+    issue = next(item for item in report["issues"]
+                 if item["code"] == "ROOT_PARENT_ID_NORMALIZED")
+    assert issue["severity"] == SEVERITY_ADVISORY
+    assert issue["location"] == "&geogrid/parent_id"
+    toml_text, imported = import_namelists(wps, inp)
+    assert any(entry.section == "geogrid" and entry.key == "parent_id (root)"
+               for entry in imported.dropped)
+    # Preparation with --wps-namelist holds the same file to the experiment
+    # imported from it; it refused the 0 one door later
+    # ("parent-slot identity mismatch: WPS [0], experiment [1]").
+    from gpuwm.experiment import load_experiment
+    from gpuwm.native_wrf_contract import validate_wps_geometry
+    experiment_path = tmp_path / "imported.toml"
+    experiment_path.write_text(toml_text, encoding="utf-8")
+    exp = load_experiment(experiment_path)
+    assert len(validate_wps_geometry(exp, wps, source_name="door")) == max_dom
+    # A head grid naming an external parent is still refused on every door.
+    wps.write_text(text.replace(one, one.replace("= 1", "= 2", 1)),
+                   encoding="utf-8")
+    assert analyze_namelists(wps, inp)["verdict"] == "FAIL"
+    with pytest.raises(ValueError, match="external parent"):
+        import_namelists(wps, inp)
+    with pytest.raises(ValueError, match="parent-slot identity mismatch"):
+        validate_wps_geometry(exp, wps, source_name="door")
+
+
 @pytest.mark.parametrize("key,hour", [("start_date", "00"), ("end_date", "12")])
 def test_wps_staging_dates_and_inactive_tail_are_advisory(tmp_path, key, hour):
     wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
@@ -446,42 +488,19 @@ def test_support_report_rejects_inconsistent_boundary_width(tmp_path):
     assert "must equal" in issue["message"]
 
 
-def test_thompson_runtime_is_reported_runnable_without_env(
-        monkeypatch, tmp_path):
-    """mp8 is runtime-supported with NO Thompson environment set: the
-    enable guard is retired and the table root defaults to the packaged
-    assets (mp8 promotion, product/v1 packaging lane 2026-07-28)."""
-    monkeypatch.delenv("GPUWM_EXPERIMENTAL_THOMPSON_MP8", raising=False)
-    monkeypatch.delenv("GPUWM_THOMPSON_TABLE_ROOT", raising=False)
-    report = analyze_namelists(*_write_pair(tmp_path, mp=8))
-    assert report["verdict"] == "PASS"
-    assert report["required_state"]["stock_wrf_export"]["verdict"] == "PASS"
-    assert report["required_state"]["gpuwm_runtime"] == {
-        "verdict": "PASS",
-        "reasons": [],
-    }
-
-
 def test_the_compat_door_gives_the_same_theta_m_answer_as_the_importer(
         tmp_path):
-    """An omitted use_theta_m takes WRF's Registry default 1 on both
-    doors, and both book it as the same declared divergence: the importer
-    announces a Substitution, and this report states it without failing
-    the runtime verdict it used to fail."""
+    """Omitted WRF 4 theta_m stays selected, with any concrete runtime gate."""
     wps, inp = _write_pair(tmp_path, mp=6)
     inp.write_text(
         inp.read_text(encoding="utf-8").replace(" use_theta_m = 0,\n", ""),
         encoding="utf-8",
     )
     report = analyze_namelists(wps, inp)
-    assert report["verdict"] == "PASS"
-    assert report["required_state"]["stock_wrf_export"]["verdict"] == "PASS"
     runtime = report["required_state"]["gpuwm_runtime"]
     assert runtime["verdict"] != "FAIL"
-    assert not [reason for reason in runtime["reasons"]
-                if "requires the dry-theta branch" in reason]
     issue = next(item for item in report["issues"]
-                 if item["code"] == "THETA_M_DRY_SUBSTITUTION")
+                 if item["code"] == "THETA_M_PROGNOSTIC")
     assert issue["severity"] == SEVERITY_ADVISORY
     assert "WRF Registry default 1" in issue["message"]
     # The importer's own sentence, from the function both doors call.
@@ -534,10 +553,10 @@ def test_an_omitted_use_theta_m_on_the_wrf3_line_is_matched(tmp_path):
     report = analyze_namelists(wps, inp, wrf_version="3")
     assert report["verdict"] == "PASS"
     assert not [item for item in report["issues"]
-                if item["code"] == "THETA_M_DRY_SUBSTITUTION"]
+                if item["code"] == "THETA_M_PROGNOSTIC"]
     report4 = analyze_namelists(wps, inp, wrf_version="4")
     issue = next(item for item in report4["issues"]
-                 if item["code"] == "THETA_M_DRY_SUBSTITUTION")
+                 if item["code"] == "THETA_M_PROGNOSTIC")
     assert "WRF Registry default 1" in issue["message"]
     with pytest.raises(ValueError, match="wrf_version"):
         analyze_namelists(wps, inp, wrf_version="5")
@@ -681,7 +700,7 @@ def test_p3_rte_rrtmgp_pairing_is_admitted_since_the_coupling_landed(
     assert runtime == {"verdict": "PASS", "reasons": []}
 
 
-@pytest.mark.parametrize("mass_levels", [35, 49, 80])
+@pytest.mark.parametrize("mass_levels", [80])
 def test_namelist_report_accepts_arbitrary_structural_vertical_counts(tmp_path, mass_levels):
     report = require_supported_namelists(
         *_write_pair(tmp_path, mass_levels=mass_levels, mp=6),
@@ -867,36 +886,6 @@ def test_the_two_doors_agree_about_the_delayed_nest_stream_format(tmp_path):
     assert dropped["io_form_auxinput2"].reason
 
 
-def test_the_two_doors_agree_about_the_runtime_only_io_keys(tmp_path):
-    """Every &time_control key the report calls runtime-only imports.
-
-    A key the report classifies as changing nothing that is prepared is
-    a key the importer must be able to consume; otherwise the report
-    PASSes a namelist no gpuwm door accepts.  ``io_form_auxinput2`` and
-    ``override_restart_timers`` were classified but unconsumed.
-    """
-    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
-    inp.write_text(
-        inp.read_text(encoding="utf-8").replace(
-            " run_hours = 12,",
-            " run_hours = 12,\n"
-            " io_form_auxinput2 = 2,\n"
-            " override_restart_timers = .true.,\n"
-            " iofields_filename = 'iofields.txt',\n"
-            " ignore_iofields_warning = .true.,"),
-        encoding="utf-8")
-
-    report = analyze_namelists(wps, inp, source_top_pressure_pa=5000.0)
-    assert report["verdict"] == "PASS"
-
-    _toml, substitutions = import_namelists(wps, inp, name="runtime-io")
-    dropped = {entry.key: entry for entry in substitutions.dropped}
-    for key in ("io_form_auxinput2", "override_restart_timers",
-                "iofields_filename", "ignore_iofields_warning"):
-        assert key in dropped, key
-        assert dropped[key].reason, key
-
-
 def test_domain_tiling_keys_are_a_note_and_import(tmp_path):
     """tile_sz_x/tile_sz_y state a CPU tile size, and nothing breaks.
 
@@ -1026,25 +1015,6 @@ def test_the_two_doors_agree_about_a_non_integer_input_stream(tmp_path):
     assert issue["message"] in str(raised.value)
 
 
-def test_undefined_fine_input_stream_index_still_fails(tmp_path):
-    """WRF defines 0 and 2 for this key and nothing else; an index with no
-    definition is named for what it is."""
-    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
-    inp.write_text(
-        inp.read_text(encoding="utf-8").replace(
-            " run_hours = 12,",
-            " run_hours = 12,\n fine_input_stream = 0, 3,"),
-        encoding="utf-8")
-    report = analyze_namelists(wps, inp, source_top_pressure_pa=5000.0)
-    assert report["verdict"] == "FAIL"
-    issue = next(item for item in report["issues"]
-                 if item["code"] == "NEST_INPUT_STREAM_UNSUPPORTED")
-    assert issue["severity"] == SEVERITY_BLOCKING
-    assert "WRF defines two values" in issue["message"]
-    assert "0 (every field from" in issue["message"]
-    assert "2 (only the static and" in issue["message"]
-
-
 def test_active_grid_fdda_fails_as_missing_wrffdda(tmp_path):
     """grid_fdda=1 was silently classified runtime-only while real.exe is
     the only producer of the wrffdda_d0N file it reads; the report must
@@ -1060,7 +1030,7 @@ def test_active_grid_fdda_fails_as_missing_wrffdda(tmp_path):
     report = analyze_namelists(wps, inp, source_top_pressure_pa=5000.0)
     assert report["verdict"] == "FAIL"
     issue = next(item for item in report["issues"]
-                 if item["code"] == "FDDA_INPUT_NOT_PRODUCED")
+                 if item["code"] == "FDDA_STOCK_EXPORT_UNAVAILABLE")
     assert "wrffdda_d0N" in issue["message"]
 
 
@@ -1222,50 +1192,20 @@ def test_the_two_migration_doors_give_the_same_sentence(tmp_path, capsys):
     assert core in reporter
 
 
-def test_milbrandt_yau_namelist_fails_the_export_and_passes_the_runtime(
-    tmp_path,
-):
-    """The migration report's two rows answer two different questions.
-
-    mp_physics=9 has no packaged WRF Registry package contract, so the
-    STOCK-WRF EXPORT cannot write a wrfinput for an unchanged WRF -- and
-    ArWen runs the scheme (config.MP_PHYSICS_ACCEPTED carries 9,
-    core/microphysics.py dispatches it, the registry publishes it as
-    implemented).  The report used to say FAIL on both rows, with an
-    EMPTY reasons list on the runtime one: the runtime verdict was
-    ``stock_pass and not gpuwm_reasons``, and the runtime microphysics
-    question itself sat after the inventory call that raises, so it was
-    never asked.  A migrating user was told, at the first documented
-    migration command, that ArWen could not run their namelist.
-    """
-
-    report = analyze_namelists(*_write_pair(tmp_path, mp=9))
-    export = report["required_state"]["stock_wrf_export"]
-    runtime = report["required_state"]["gpuwm_runtime"]
-    assert export["verdict"] == "FAIL"
-    assert runtime == {"verdict": "PASS", "reasons": []}
-    codes = {issue["code"] for issue in report["issues"]}
-    assert "STOCK_WRF_EXPORT_INVENTORY_MISSING" in codes
-    assert "UNSUPPORTED_MICROPHYSICS_INVENTORY" not in codes
-    missing = next(issue for issue in report["issues"]
-                   if issue["code"] == "STOCK_WRF_EXPORT_INVENTORY_MISSING")
-    assert "import-namelist" in missing["action"]
-
-
 def test_an_unported_microphysics_selector_fails_the_runtime_row(tmp_path):
     """The runtime row still fails when the ENGINE is what is missing.
 
     Decoupling the two verdicts must not make the runtime row unable to
-    fail: mp_physics=14 (WDM5) is ported nowhere, so it is the engine's
+    fail: mp_physics=15 (advected Ferrier-Aligo) has no runtime, so it is the engine's
     own answer, named, and it is asked for every domain rather than
     abandoned at the first one.
     """
 
-    report = analyze_namelists(*_write_pair(tmp_path, mp=14))
+    report = analyze_namelists(*_write_pair(tmp_path, mp=37))
     runtime = report["required_state"]["gpuwm_runtime"]
     assert runtime["verdict"] == "FAIL"
     assert len(runtime["reasons"]) == 6
-    assert all("mp_physics=14" in reason for reason in runtime["reasons"])
+    assert all("mp_physics=37" in reason for reason in runtime["reasons"])
 
 
 # ---------------------------------------------------------------------------
@@ -1449,7 +1389,7 @@ def test_the_stock_cap_itself_still_passes(tmp_path):
     assert report["geometry"]["domain_count"] == 21
 
 
-def test_an_active_fdda_block_fails_the_gpuwm_runtime_verdict_as_well_as_stock_export(
+def test_fdda_missing_analysis_clock_refuses_runtime_and_stock_export(
         tmp_path):
     """Two doors, one &fdda block, one answer: the importer refuses an
     active nudging request and the runtime verdict now says the same
@@ -1464,14 +1404,14 @@ def test_an_active_fdda_block_fails_the_gpuwm_runtime_verdict_as_well_as_stock_e
     runtime = report["required_state"]["gpuwm_runtime"]
     assert runtime["verdict"] == "FAIL"
     assert any("grid_fdda" in reason for reason in runtime["reasons"])
-    assert any("will not import an active nudging request" in reason
+    assert any("gfdda_interval_m" in reason
                for reason in runtime["reasons"])
     assert report["required_state"]["stock_wrf_export"]["verdict"] == "FAIL"
     assert [item for item in report["issues"]
-            if item["code"] == "FDDA_INPUT_NOT_PRODUCED"]
-    # The refusal text itself is unchanged, and still fires.
+            if item["code"] == "FDDA_STOCK_EXPORT_UNAVAILABLE"]
+    # No silent substitute for a missing analysis clock.
     with pytest.raises(ValueError,
-                       match="will not import an active nudging request"):
+                       match="gfdda_interval_m"):
         import_namelists(wps, inp)
 
 

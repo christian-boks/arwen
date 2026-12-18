@@ -121,6 +121,8 @@ margin is printed as data and never asserted.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import operator
 from typing import Any, Literal
@@ -283,12 +285,19 @@ class StreamingOptions:
     follower_context: FollowerWindowMemoryContext | None = field(default=None, repr=False, compare=False)
     acoustic_map_factor: float | None = field(default=None, repr=False, compare=False)
     resident_context: ResidentAdmissionContext | None = field(default=None, repr=False, compare=False)
+    #: Whole-domain build cost, set only by the offline child planner.
+    #: The host store drops the device snapshot before it builds buffers.
+    resident_snapshot_bytes: int = field(default=0, repr=False, compare=False)
+    snapshot_released: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.mode not in STREAMING_MODES:
             raise ValueError(
                 f"[tiles] mode = {self.mode!r} is not one of "
                 f"{list(STREAMING_MODES)}")
+        if self.vram_budget_bytes is not None and (
+                type(self.vram_budget_bytes) is not int or self.vram_budget_bytes <= 0):
+            raise ValueError("[tiles] vram_budget_bytes must be a positive integer")
         limit = self.max_redundancy
         if limit is not None and limit is not False:
             if (limit is True or isinstance(limit, str)
@@ -428,6 +437,52 @@ class StreamingOptions:
 OFF = StreamingOptions()
 
 
+def with_vram_budget(options, limit):
+    """Intersect a launch limit with the configured tile budget."""
+    from dataclasses import replace
+
+    if limit is None:
+        return options
+    if options.vram_budget_bytes is not None:
+        limit = min(limit, options.vram_budget_bytes)
+    return replace(options, vram_budget_bytes=limit)
+
+
+_pool_scope = ContextVar("tile_pool_scope", default=None)
+
+
+@contextmanager
+def tile_pool_scope():
+    """Restore the caller's pool limit even when a forecast raises."""
+    with ExitStack() as stack:
+        token = _pool_scope.set(stack)
+        try:
+            yield
+        finally:
+            _pool_scope.reset(token)
+
+
+def limit_tile_pool(options, decision):
+    """Bound cached and active allocations together on a capped stream."""
+    if decision is None or not decision.stream or options.vram_budget_bytes is None:
+        return
+    import cupy as cp
+
+    pool = cp.get_default_memory_pool()
+    # Leave space for the CUDA context, libraries and kernel locals.
+    limit = options.vram_budget_bytes - 1024 ** 3
+    if limit <= 0:
+        raise ValueError(f"Tile budget {options.vram_budget_bytes} bytes cannot "
+                         "cover the 1 GiB CUDA reserve")
+    previous = pool.get_limit()
+    if not previous or previous > limit:
+        stack = _pool_scope.get()
+        if stack is None:
+            raise RuntimeError("Tile allocation requires a forecast pool scope")
+        stack.callback(pool.set_limit, size=previous)
+        pool.set_limit(size=limit)
+
+
 def identity_payload_entry(options: "StreamingOptions | None") -> dict:
     """What ``[tiles]`` contributes to the restart identity: NOTHING.
 
@@ -541,10 +596,11 @@ def _options_with_map_factor(options, state, cfg):
 
 
 def cold_planning_machine(exp):
-    """Capture the device once, before initialization, only for unpinned roads."""
+    """Capture the device once for planning or checking a declared cap."""
     options = getattr(exp, "tiles", None) or OFF
     if not any((choice := options_for_domain(dc, options)).enabled
-               and choice.tile_nx is None for dc in exp.domains):
+               and (choice.tile_nx is None or choice.vram_budget_bytes is not None)
+               for dc in exp.domains):
         return None
     from tilestream.autoplan import Machine
     return Machine.detect(host_bytes=options.host_budget_bytes)
@@ -621,6 +677,14 @@ def admit_resident_road(exp, decision=None, *, machine=None, estimate=None,
     (:func:`gpuwm.core.resident_admission.memory_gate_overridden`), and a
     forecast the envelope over-prices still runs.  The loaders' constructor
     floors below it are exact and are never skipped.
+
+    THE MYNN WIDTH IS A SPEED CHOICE (A3c, as the ranked road prices it).
+    When this function prices the forecast and the width the run would
+    walk does not fit, the forecast is priced at the narrowest width a run
+    may walk; admitted there, the widest width that fits the card is
+    pinned for this process before the build allocates a workspace
+    (:func:`fit_resident_mynn_width`), so the run never holds a wider
+    workspace than the card was priced to hold.
     """
     if decision is not None and (decision.stream
                                  or decision.budget_bytes is not None):
@@ -630,22 +694,85 @@ def admit_resident_road(exp, decision=None, *, machine=None, estimate=None,
     from gpuwm.core import preflight
     from gpuwm.core.resident_admission import admit, resident_forecast_terms
 
-    if estimate is None:
+    def price(width=None):
+        if forcing_intervals is None:
+            return preflight.admission_estimate(
+                exp, machine=machine, source=source,
+                urban_columns=urban_columns, mynn_column_chunk=width)
         from gpuwm.boundary_fields import source_boundary_species
-        estimate = (preflight.admission_estimate(exp, machine=machine,
-                                                 source=source,
-                                                 urban_columns=urban_columns)
-                    if forcing_intervals is None else
-                    preflight.estimate_experiment(
-                        exp, column_chunk=exp.column_chunk,
-                        forcing_intervals=max(1, int(forcing_intervals)),
-                        profile=getattr(machine, "device_profile", None),
-                        boundary_species=source_boundary_species(source),
-                        urban_columns=urban_columns))
-    return admit(what, resident_forecast_terms(estimate),
-                 free_bytes=int(machine.vram_bytes),
-                 stage="while building the domain state or attaching its "
-                       "physics", envelope=True)
+        with preflight.required_mynn_pricing(exp, width, only_given=True):
+            priced = preflight.estimate_experiment(
+                exp, column_chunk=exp.column_chunk,
+                forcing_intervals=max(1, int(forcing_intervals)),
+                profile=getattr(machine, "device_profile", None),
+                boundary_species=source_boundary_species(source),
+                urban_columns=urban_columns,
+                **preflight.single_card_residue_terms(exp))
+        # The history frame's device snapshot only takes the room the card
+        # leaves (preflight.fit_history_snapshot), as the `gpuwm go` gate and
+        # admission_estimate price it.  Priced whole here, the 790 x 630 x 49
+        # HRRR suite was refused on a 32 GB card at 31.91 GiB right after the
+        # gate admitted it at 30.03 (RTX 5090, 26 Nov).  Only the snapshot is
+        # fitted: every other term keeps this door's own pricing.
+        if getattr(priced, "history_snapshot_bytes", 0):
+            priced = preflight.fit_history_snapshot(priced, int(machine.vram_bytes))
+        return priced
+
+    free = int(machine.vram_bytes)
+    narrowed = False
+    if estimate is None:
+        estimate = price()
+        if (estimate.peak_envelope_bytes > free
+                and preflight.mynn_width_adjustable(exp)):
+            from gpuwm.core.mynn_pbl_scratch import (
+                MYNN_PBL_COLUMN_CHUNK_MINIMUM)
+            narrow = price(MYNN_PBL_COLUMN_CHUNK_MINIMUM)
+            if narrow.peak_envelope_bytes <= free:
+                estimate, narrowed = narrow, True
+    record = admit(what, resident_forecast_terms(estimate),
+                   free_bytes=free,
+                   stage="while building the domain state or attaching its "
+                         "physics", envelope=True)
+    if narrowed:
+        record = dict(record, mynn_column_chunk=fit_resident_mynn_width(
+            exp, price, free_bytes=free, what=what))
+    return record
+
+
+def fit_resident_mynn_width(exp, price, *, free_bytes: int, what: str) -> int:
+    """Pin the widest MYNN column width whose envelope fits the card.
+
+    Called once the forecast was admitted at the narrowest width because
+    the width the run would walk did not fit (:func:`admit_resident_road`).
+    ``price(width)`` is the admission's own estimate at one width; the
+    envelope grows with the width, so the widest fitting width is bisected
+    from the narrowest (admitted) to the run's own (refused), and pinned for
+    this process (:func:`gpuwm.core.mynn_pbl_scratch.pin_mynn_column_chunk`)
+    before the build sizes a workspace.  The width changes speed, never a
+    byte of output.
+    """
+    from gpuwm.core.mynn_pbl_scratch import (
+        mynn_rank_chunk_candidates, pin_mynn_column_chunk,
+        resolve_mynn_column_chunk)
+    nz = next(int(dc.run.nz) for dc in exp.domains
+              if int(getattr(dc.run, "bl_pbl_physics", 0) or 0) == 5)
+    own = int(resolve_mynn_column_chunk(nz))
+    ladder = [width for width in mynn_rank_chunk_candidates(nz)
+              if width < own] or [min(mynn_rank_chunk_candidates(nz))]
+    lo, hi = 0, len(ladder) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if price(ladder[mid]).peak_envelope_bytes <= int(free_bytes):
+            lo = mid
+        else:
+            hi = mid - 1
+    width = int(ladder[lo])
+    pin_mynn_column_chunk(width)
+    print(f"{what}: MYNN column width {width} columns, the widest that fits "
+          f"the card's {int(free_bytes) / 2**30:.2f} GiB free (the run's own "
+          f"{own} does not); the width changes speed, never bytes",
+          flush=True)
+    return width
 
 
 def cold_tree_streaming_decision(exp, nodes, *, machine=None, decisions=None,
@@ -694,10 +821,16 @@ def cold_tree_streaming_decision(exp, nodes, *, machine=None, decisions=None,
     pricing = {"machine": machine, "source": source}
     if urban_columns is not None:
         pricing["urban_columns"] = urban_columns
-    return decide_tree(
+    tree = decide_tree(
         nodes, exp.tiles, machine=machine, decisions=decisions,
         resident_estimate=admission_estimate(exp, **pricing),
         source=source)
+    if _pool_scope.get() is not None:
+        for *_, decision in tree.decided:
+            if decision.stream:
+                limit_tile_pool(exp.tiles, decision)
+                break
+    return tree
 
 
 _WARNED_COLD_MAP_FACTOR = False
@@ -1074,13 +1207,15 @@ def _resident_admission(options, machine, estimate=None, *,
     if estimate is None:
         estimate = preflight.estimate_experiment(
             context.experiment, profile=getattr(machine, "device_profile", None))
-    budget = (int(options.vram_budget_bytes)
+    budget = (min(machine.vram_bytes, options.vram_budget_bytes)
               if options.vram_budget_bytes is not None else
               max(0, int(machine.vram_bytes) - preflight.EXTERNAL_MARGIN_BYTES))
     admission = {"envelope_bytes": int(estimate.peak_envelope_bytes),
                  "budget_bytes": max(0, budget - int(withheld_bytes)),
                  "scope": "configured experiment",
                  "basis": estimate.envelope_basis}
+    if getattr(estimate, "hydro_memory", None) is not None:
+        admission["hydro_memory"] = estimate.hydro_memory
     # Absent, not zero, where nothing was withheld: a tree with no moving
     # nest keeps the receipt it had before this term existed.
     if withheld_bytes:
@@ -1168,7 +1303,7 @@ def _pinned_admission(cfg, options, *, halo, ntiles, machine,
     declared = options.vram_budget_bytes is not None
     if declared:
         machine = dataclasses.replace(
-            machine, vram_bytes=int(options.vram_budget_bytes),
+            machine, vram_bytes=min(machine.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
     if resident_estimate is None and options.resident_context is not None:
         from gpuwm.core import preflight
@@ -1191,8 +1326,9 @@ def _pinned_admission(cfg, options, *, halo, ntiles, machine,
             options.vram_budget_bytes)
     if need <= budget:
         return admission
-    where = (f"the declared [tiles] vram_budget_bytes of {_gib(budget)} "
-             f"(the card measured {_gib(measured)} free)" if declared else
+    where = (f"the effective budget of {_gib(budget)} "
+             f"([tiles] vram_budget_bytes = {options.vram_budget_bytes}, "
+             f"card free {_gib(measured)})" if declared else
              f"the {_gib(budget)} this card allows ({_gib(measured)} free, "
              "less the planner's first-use headroom and radiation reserve)")
     tiling = (f"[tiles] pins a {int(options.tile_nx)}x{int(options.tile_ny)} "
@@ -1200,7 +1336,7 @@ def _pinned_admission(cfg, options, *, halo, ntiles, machine,
               f"{nbuffers} buffer(s), whose {shape[0]}x{shape[1]}x"
               f"{int(cfg.nz)} compute windows need {_gib(need)} on the card "
               f"against {where}")
-    if memory_gate_overridden():
+    if not declared and memory_gate_overridden():
         print(f"warning: {tiling}; --no-memory-gate skips that check, so "
               "the run proceeds and the card's own allocation decides",
               file=sys.stderr, flush=True)
@@ -1210,11 +1346,12 @@ def _pinned_admission(cfg, options, *, halo, ntiles, machine,
     fix = (f"The largest tile that fits with {nbuffers} buffer(s) is "
            f"{largest[0]}x{largest[1]}: pin that" if largest is not None else
            f"No tile fits with {nbuffers} buffer(s): pin fewer buffers")
+    override = ("" if declared else
+                f" Or, when you know the buffers fit: {MEMORY_GATE_OVERRIDE_HINT}.")
     raise autoplan.CannotPlan(
         f"{tiling}.  Started, it is expected to stop with a CUDA "
         f"out-of-memory while building its tile buffers.  {fix}, or delete "
-        "tile_nx and tile_ny so [tiles] chooses the tiling itself; or, when "
-        f"you know the buffers fit: {MEMORY_GATE_OVERRIDE_HINT}.",
+        f"tile_nx and tile_ny so [tiles] chooses the tiling itself.{override}",
         "vram", dict(admission, largest_tile=(None if largest is None
                                               else list(largest))))
 
@@ -1282,12 +1419,19 @@ def decide(cfg, options: StreamingOptions | None = None, *, machine=None,
         # (:func:`admit_pinned_road`).
         ntiles, redundancy = tiling_shape(cfg, options.tile_nx,
                                           options.tile_ny, halo)
+        price = {}
+        if machine is not None and options.vram_budget_bytes is not None:
+            admission = _pinned_admission(
+                cfg, options, halo=halo, ntiles=ntiles, machine=machine,
+                resident_estimate=resident_estimate)
+            price = dict(resident_bytes=admission["need_bytes"],
+                         budget_bytes=admission["budget_bytes"])
         return StreamingDecision(
             True, "[tiles] pins the tiling",
             int(options.tile_nx), int(options.tile_ny),
             int(options.nbuffers or 2), int(halo), options.store,
             options.write_mode, detail=acoustic_detail,
-            ntiles=ntiles, redundancy=redundancy)
+            ntiles=ntiles, redundancy=redundancy, **price)
 
     import dataclasses
 
@@ -1346,7 +1490,7 @@ def decide(cfg, options: StreamingOptions | None = None, *, machine=None,
     if options.vram_budget_bytes is not None:
         measured_free_bytes = int(machine.vram_bytes)
         machine = dataclasses.replace(
-            machine, vram_bytes=int(options.vram_budget_bytes),
+            machine, vram_bytes=min(machine.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
     if options.host_budget_bytes is not None:
         machine = dataclasses.replace(
@@ -1747,7 +1891,12 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     terms = dict(fp.terms(window_cells, nbuffers, window_shape))
     terms["host/store_bytes"] = int(store)
     terms["host/arena_bytes"] = int(arena)
-    terms["host/pinned_bytes"] = int(store + arena)
+    # Each part rounded on its own, as StreamedEnvelope.pinned_bytes sums
+    # them: rounding the float sum could land a byte above that figure, so
+    # the document's pinned term and host total disagreed with its own
+    # pinned_bytes by one byte.
+    pinned = int(store) + int(arena)
+    terms["host/pinned_bytes"] = pinned
     boundary = _boundary_series_host_bytes(
         cfg, forcing_interval_seconds, forcing_intervals, source=source)
     terms["host/boundary_table_bytes"] = int(boundary)
@@ -1757,7 +1906,7 @@ def streamed_envelope(cfg, options: "StreamingOptions | None" = None, *,
     ntiles, redundancy = tiling_shape(cfg, tile_nx, tile_ny, halo)
     return StreamedEnvelope(
         vram_bytes=int(vram), store_bytes=int(store), arena_bytes=int(arena),
-        host_bytes=int(store + arena) + int(boundary),
+        host_bytes=pinned + int(boundary),
         boundary_table_bytes=int(boundary),
         host_budget_bytes=(None if host_total is None
                            else int(host_total * autoplan.PINNED_FRACTION)),
@@ -1860,6 +2009,88 @@ def planner_machine(*, vram_bytes: int | None, name: str, device_profile=None):
                             device_profile=device_profile)
 
 
+class _solar_split_as:
+    """Measure a frame plan on ``state`` with its driver's split flag at ``value``.
+
+    The planned state's own driver never steps on a streamed domain, so its
+    ``_swdd_from_scheme`` is the pre-radiation default; the live tile
+    buffers' value is put in for the measurement and taken out after.
+    ``value`` ``None`` changes nothing.
+    """
+
+    def __init__(self, state, value):
+        self.physics = getattr(state, "physics", None) if value is not None else None
+        self.value = value
+
+    def __enter__(self):
+        physics = self.physics
+        if physics is not None:
+            self.owned = "_swdd_from_scheme" in vars(physics)
+            self.previous = getattr(physics, "_swdd_from_scheme", False)
+            physics._swdd_from_scheme = bool(self.value)
+        return self
+
+    def __exit__(self, *exc):
+        physics = self.physics
+        if physics is not None:
+            if self.owned:
+                physics._swdd_from_scheme = self.previous
+            else:
+                del physics._swdd_from_scheme
+        return False
+
+
+def _buffer_lbc_weights(run):
+    """The Davies weights the tile buffers of ``run`` stepped with, on the host.
+
+    ``None`` when no buffer has made them (no specified boundary, or no step
+    yet).  Refused when two buffers hold different weights: they would have
+    consumed different lateral forcing, and one buffer's vector would stand
+    in the digest for both.
+    """
+    import cupy as cp
+    from contextlib import nullcontext
+
+    device = getattr(run, "_device_id", None)
+    values = []
+    with (nullcontext() if device is None else cp.cuda.Device(device)):
+        for tile in getattr(run, "tiles", None) or ():
+            value = getattr(tile, "_scratch", {}).get("lbc_weights_0")
+            if value is not None:
+                values.append(cp.asnumpy(value))
+    if not values:
+        return None
+    if any(value.tobytes() != values[0].tobytes() for value in values[1:]):
+        raise StreamingRefused(
+            "tile buffers hold different Davies weights: they consumed "
+            "different lateral forcing")
+    return values[0]
+
+
+def _carry_buffer_lbc_weights(run, target):
+    """Put the Davies weights the tile buffers of ``run`` stepped with on ``target``.
+
+    The domain state a tiled run keeps never steps, so it never makes them
+    (lateral_bc._resident_weights runs on whichever state steps), and the
+    final ``canonical_state_digest`` of that state, which hashes them on the
+    resident road, left them out: a one-card [tiles] run's final digest never
+    equalled the resident run's (3 km HRRR-route case, 200 x 160 x 49:
+    80a6a532... against dc9de16c... with a host store), with a host store and
+    with a device store alike.  2 x spec_bdy_width words.  Returns the
+    ``(device id, stream)`` the copy was queued on, or ``None`` when there is
+    nothing to copy; the caller synchronizes it.
+    """
+    import cupy as cp
+
+    weights = _buffer_lbc_weights(run)
+    if weights is None or not callable(getattr(target, "scratch", None)):
+        return None
+    held = target.scratch(tuple(weights.shape), "lbc_weights_0")
+    with _array_device_scope(held):
+        held[...] = cp.asarray(weights, dtype=held.dtype)
+        return int(cp.cuda.Device().id), cp.cuda.get_current_stream()
+
+
 class StreamedDomain:
     """One domain integrated tile-by-tile, one sweep per ``__call__``.
 
@@ -1888,8 +2119,9 @@ class StreamedDomain:
                  geography=None, boundaries=None, template=None,
                  inventory_fn=None):
         if getattr(getattr(run, "cfg", None), "chem_sets", ""):
-            from tilestream.sfire_smoke import accepts
-            if not accepts(run.cfg):
+            from tilestream.sfire_smoke import accepts, ranked_accepts
+            allowed = ranked_accepts if getattr(run, "ranked", False) else accepts
+            if not allowed(run.cfg):
                 raise StreamingRefused(
                     "tiled chemistry requires whole-domain accounting for its post-step "
                     "operators; only the source-only bulk SFIRE profile has that owner")
@@ -2002,6 +2234,11 @@ class StreamedDomain:
         """``{name: array}`` of the whole domain, wherever it lives."""
         return self._run.store
 
+    def read_store(self) -> dict:
+        """Read canonical arrays; ranked readers do not dirty the slabs."""
+        reader = getattr(self._run, "read_store", None)
+        return reader() if callable(reader) else self._run.store
+
     @property
     def state(self):
         """The prepared state this domain was attached to.
@@ -2092,6 +2329,20 @@ class StreamedDomain:
         if stochastic is not None and stochastic.enabled:
             from gpuwm.ensemble.stochastic_streaming import attach_stochastic_sweep_lease
             attach_stochastic_sweep_lease(self._run, stochastic)
+        # An IAU forcing (gpuwm.da.iau) and a door's post-step acts ride the
+        # domain state, which a streamed domain never steps: the sweep serves
+        # them to each compute window (IauSweepLease), or the window's step
+        # would integrate the whole IAU window with nothing forced (G10).
+        if (getattr(state, "_iau_forcing", None) is not None
+                or getattr(state, "_iau_after_step", None) is not None
+                or getattr(self._run, "_iau_sweep_lease", None) is not None):
+            if getattr(self._run, "ranked", False):
+                raise StreamingRefused(
+                    "this domain carries an IAU forcing and is split over [devices] "
+                    "ranks; a rank slab carries no forcing, so the increment would "
+                    "never be applied (G10).  Run it resident or on [tiles]")
+            from gpuwm.da.iau import attach_iau_sweep_lease
+            attach_iau_sweep_lease(self._run, state)
 
         if int(getattr(cfg, 'ifire', 0)) == 2 and int(getattr(cfg, 'fire_test_steps', 0)) > 0:
             from gpuwm.sfire_debug import run_streamed_test_steps
@@ -2100,11 +2351,17 @@ class StreamedDomain:
         if smoke_ledger is not None:
             self._run.drain()
             smoke_ledger.begin(self.store)
+        domain_driver = getattr(state, "physics", None)
+        physics_control = PhysicsStepControl.from_driver(domain_driver)
+        if (physics_control is not None
+                and getattr(domain_driver, "force_radiation_next_step", False)):
+            # The sweep carries the same one-step flag as the resident
+            # driver. The regular cadence override remains independent.
+            domain_driver.force_radiation_next_step = False
         with self.allocation_scope():
             self._run.sweep(
                 1, step_kwargs=step_kwargs, report=self.report, live_config=cfg,
-                physics_control=PhysicsStepControl.from_driver(
-                    getattr(state, "physics", None)))
+                physics_control=physics_control)
         if smoke_ledger is not None:
             self._run.drain()
             smoke_ledger.end(self.store)
@@ -2123,7 +2380,7 @@ class StreamedDomain:
             from gpuwm.sfire_debug import report_streamed
             report_streamed(self, cfg)
 
-    def history_fields(self) -> dict:
+    def history_fields(self, *, state=None) -> dict:
         """One wrfout history frame, assembled off the store, host arrays.
 
         Built by :class:`tilestream.output.StoreFrame`, whose classification
@@ -2175,6 +2432,23 @@ class StreamedDomain:
         the statics are the domain's own arrays, and the gate is that a domain
         small enough to run both ways publishes byte-identical files.
         """
+        # THE SOLAR SPLIT ROWS JOIN THE FRAME WHEN THE PRODUCER HANDS THEM
+        # OVER, on a streamed domain as on a resident one.  SWDDIR, SWDDIF and
+        # SWDDNI are written only once a radiation call has handed over its
+        # direct/diffuse split (``io.history_layout``: ``_swdd_from_scheme``),
+        # so a resident run's first frame lacks them and every later frame has
+        # them.  The plan used to be taken once, at the first frame, against a
+        # state whose driver never steps (the prepared template, or the
+        # resident state the store was attached from) -- so a streamed run
+        # published none of the three in any frame.  MEASURED (X12): 5 km CONUS
+        # HRRR recipe, 1 h, the f01 file of a streamed run had 238 variables
+        # against the resident run's 241.  The flag is read off a live tile
+        # buffer, the planned state is measured with it, and the plan is taken
+        # again when it changes.
+        live_split = self._live_solar_split()
+        if (self._frame is not None and live_split is not None
+                and live_split != getattr(self, "_frame_solar_split", None)):
+            self._frame = None
         if self._frame is None:
             from tilestream import output as _output
 
@@ -2182,12 +2456,18 @@ class StreamedDomain:
             # come later, by the frame's own download (_ranked_frame).
             planning = self._planning_store()
             if self._state is not None and self._template is None:
-                plan = _output.frame_plan(
-                    self._state, extra_available=planning.keys())
+                with _solar_split_as(self._state, live_split):
+                    plan = _output.frame_plan(
+                        self._state, extra_available=planning.keys())
             elif self._template is not None:
-                plan = _output.store_frame_plan(
-                    self._template, planning, self._run.cfg,
-                    extra_available=planning.keys())
+                # Resident ranks retain the live producer, while the prepared
+                # template predates the first radiation call and its native
+                # direct/diffuse output flag. Measure against a live rank.
+                template = self.template_state if self._ranked_road() else self._template
+                with _solar_split_as(template, live_split):
+                    plan = _output.store_frame_plan(
+                        template, planning, self._run.cfg,
+                        extra_available=planning.keys())
             else:
                 raise StreamingRefused(
                     "this streamed domain was attached with neither a "
@@ -2204,8 +2484,9 @@ class StreamedDomain:
             self._frame = _output.StoreFrame(plan, planning,
                                              self.output_setup(),
                                              self._run.cfg, scalars=lambda: self.scalars)
+            self._frame_solar_split = live_split
         if self._ranked_road():
-            return self._ranked_frame()
+            return self._ranked_frame(self._state if state is None else state)
         # The frame's non-derived rows are zero-copy VIEWS of the pinned
         # store, so under the deferred sweep seam the previous step's
         # scatter tail must land before they are read.  Idempotent and a
@@ -2213,7 +2494,31 @@ class StreamedDomain:
         drain = getattr(self._run, "drain", None)
         if drain is not None:
             drain()
-        return self._frame.fields()
+        fields = self._frame.fields()
+        if self.steps and "scratch/wrf_history_t" in self._run.store:
+            # WRF's T is the solve-end snapshot; THM follows feedback and
+            # FORCE. The tile hook captured these words before either one.
+            fields = dict(fields)
+            # A host store's own pages; a copy of a device store's member.
+            fields["T"] = self._frame.host_member("scratch/wrf_history_t")
+        state = self._state if state is None else state
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact and state is not None:
+            from gpuwm.core.nest_operands import (
+                NestWindowSource, radiation_canonical_frame,
+                round_tripped_canonical_frame, streamed_chunk_shape)
+            if not hasattr(self, "_strict_frame_destinations"):
+                self._strict_frame_destinations = {}
+            source = NestWindowSource(state)
+            chunks = streamed_chunk_shape(state)
+            fields = radiation_canonical_frame(
+                source, fields, chunk_shape=chunks,
+                destinations=self._strict_frame_destinations)
+            if getattr(state, "_wrf_frame_round_trip_due", False):
+                fields = round_tripped_canonical_frame(
+                    source, self._run.cfg, fields, self._frame.plan,
+                    chunk_shape=chunks, destinations=self._strict_frame_destinations)
+        return fields
 
     # -- the ranked road's output ------------------------------------------
     #
@@ -2227,6 +2532,20 @@ class StreamedDomain:
     # stepping lost per frame against 0.25 s on one card.  A frame needs a
     # few dozen members; the road downloads those, on a stream of its own,
     # and the writer thread assembles the frame once they land.
+
+    def _live_solar_split(self) -> bool | None:
+        """Whether the tile buffers' last radiation call handed over SWDDIR/SWDDIF.
+
+        ``None`` when there is no live buffer driver to ask (the frame plan
+        is then taken exactly as before).
+        """
+        tiles = getattr(self._run, "tiles", None)
+        if not tiles:
+            return None
+        physics = getattr(tiles[0], "physics", None)
+        if physics is None or not hasattr(physics, "_swdd_from_scheme"):
+            return None
+        return bool(physics._swdd_from_scheme)
 
     def _ranked_road(self) -> bool:
         return bool(getattr(self._run, "ranked", False)) and hasattr(
@@ -2242,22 +2561,38 @@ class StreamedDomain:
             return self._run.raw_store
         return self._run.store
 
-    def _frame_keys(self) -> tuple[str, ...]:
-        keys = list(self._frame.store_keys())
+    def _frame_keys(self, *, temperature_snapshot=False) -> tuple[str, ...]:
+        keys = list(self._frame.store_keys(temperature_snapshot=temperature_snapshot))
         if REFL_STORE_KEY in self._store_keys():
             keys.append(REFL_STORE_KEY)
         return tuple(dict.fromkeys(keys))
 
-    def _ranked_frame(self):
+    def _ranked_frame(self, state):
         from tilestream import output as _output
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
 
         run = self._run
-        run.download(self._frame_keys())
+        temperature_snapshot = (
+            wrf_exact and self.steps and getattr(state, "_wrf_history_has_children", False)
+            and "scratch/wrf_history_t" in self._store_keys())
+        run.download(self._frame_keys(temperature_snapshot=temperature_snapshot))
         # This frame's own downloads (its reflectivity's and its members'),
         # captured now: the writer thread waits for exactly these.
         downloads = run.pending_downloads()
+        if wrf_exact and getattr(state, "_wrf_frame_round_trip_due", False):
+            from gpuwm.core.nest_operands import (
+                NestWindowSource, round_tripped_canonical_frame, streamed_chunk_shape)
+            # Capture strict words before the next FORCE changes live ranks.
+            # Bound the temporary CUDA arrays independently of the slab size.
+            run.wait_downloads(downloads)
+            return round_tripped_canonical_frame(
+                NestWindowSource(state, read_only=True), run.cfg,
+                self._frame.fields(temperature_snapshot=temperature_snapshot), self._frame.plan,
+                chunk_shape=tuple(min(128, n) for n in streamed_chunk_shape(state)),
+                destinations={})
         return _output.DeferredStoreFrame(
-            self._frame, lambda: run.wait_downloads(downloads))
+            self._frame, lambda: run.wait_downloads(downloads),
+            temperature_snapshot=temperature_snapshot)
 
     def _stash_domain_refl(self, state) -> None:
         """Hand the assembled domain REFL_10CM to the resident consumer.
@@ -2288,7 +2623,15 @@ class StreamedDomain:
             self._run.download((REFL_STORE_KEY,))
             stash_refl_10cm(state, np.asarray(self._run.raw_store[REFL_STORE_KEY]))
             return
-        stash_refl_10cm(state, np.asarray(self._run.store[REFL_STORE_KEY]))
+        refl = self._run.store[REFL_STORE_KEY]
+        if type(refl).__module__.split(".")[0] == "cupy":
+            # A device store's slot is the state's own scratch, stashed as
+            # the resident road stashes it: the writer stages it off the
+            # card after the frame's drain (``np.asarray`` of a device array
+            # raises, and a copy taken here would race the sweep's tail).
+            stash_refl_10cm(state, refl)
+            return
+        stash_refl_10cm(state, np.asarray(refl))
 
     @property
     def elapsed_seconds(self) -> float:
@@ -2342,8 +2685,17 @@ class StreamedDomain:
             # Device arrays alias the state, but the sweep's clock, call
             # counters and producer ledger are separate scalar carriers.
             # Drain before exposing that generation to an external reader.
+            # The Davies weights are not a store member either: the buffers
+            # made them, so they are put on the state here as on the host
+            # road below (_carry_buffer_lbc_weights).
             self._run.drain()
             target = self._state if state is None else state
+            if target is not None:
+                copied = _carry_buffer_lbc_weights(self._run, target)
+                if copied is not None:
+                    import cupy as cp
+                    with cp.cuda.Device(copied[0]):
+                        copied[1].synchronize()
             if target is not None and self.scalars is not None:
                 from tilestream.physics_inventory import set_carrier_scalars
                 set_carrier_scalars(target, self.scalars)
@@ -2407,6 +2759,11 @@ class StreamedDomain:
                 dst[...] = cp.asarray(src, dtype=dst.dtype)
                 dev = int(cp.cuda.Device().id)
                 copied_streams[dev] = cp.cuda.get_current_stream()
+        # The Davies weights the buffers stepped with
+        # (_carry_buffer_lbc_weights), refreshed with the rest.
+        copied = _carry_buffer_lbc_weights(self._run, target)
+        if copied is not None:
+            copied_streams[copied[0]] = copied[1]
         if self.scalars is not None:
             _physics.set_carrier_scalars(target, self.scalars)
         for dev, stream in copied_streams.items():
@@ -2517,6 +2874,19 @@ class StreamedDomain:
         """One tile buffer.  The restart header's shape/dtype template."""
         return self._run.tiles[0]
 
+    def _nest_archive_state(self):
+        """Where this domain keeps its nest accumulation archive.
+
+        The archive is domain-level: the domain template on a store-direct
+        domain (where a move installs it and the next move reads it,
+        gpuwm.runtime capture_outgoing), else the resident state; a tile
+        buffer only when neither exists.
+        """
+        if self._template is not None:
+            return self._template
+        state = getattr(self, "_state", None)
+        return state if state is not None else self.template_state
+
     def restart_setup(self):
         """The :class:`tilestream.restart_stream.DomainSetup` for the header.
 
@@ -2539,6 +2909,7 @@ class StreamedDomain:
             elif self._geography is not None:
                 self._setup = restart_stream.domain_setup_from_stream(
                     self._geography, self.template_state,
+                    setup_thb=getattr(self, "_original_setup_thb", None),
                     lateral_boundaries=self._boundaries,
                     lateral_boundary_device=getattr(
                         self.template_state, "_lateral_boundary_device", None),
@@ -2592,11 +2963,26 @@ class StreamedDomain:
         from tilestream import checkpoint as _checkpoint
 
         if self._statics_setup is None:
-            if self._state is not None and self._template is None:
+            feedback_owner = self._state if self._state is not None else self._nest_archive_state()
+            feedback_evolved = (getattr(feedback_owner, "_setup_feedback_base", None) is not None
+                                or getattr(feedback_owner, "_setup_feedback_geography", None) is not None)
+            if self._state is not None and self._template is None and not feedback_evolved:
                 self._statics_setup = _checkpoint.DomainSetup.capture(
                     self._state, self._run.cfg)
             else:
                 stream_setup = self.restart_setup()
+                # Restart identity is the preparation; history must expose
+                # the live base after strict two-way feedback.
+                archive_owner = self._state if self._state is not None else self._nest_archive_state()
+                if (getattr(archive_owner, "_setup_feedback_base", None) is not None
+                        or getattr(archive_owner, "_setup_feedback_geography", None) is not None):
+                    import dataclasses
+                    from gpuwm.core.nest_operands import NestWindowSource
+                    source = NestWindowSource(archive_owner)
+                    evolved = dict(getattr(archive_owner, "_setup_feedback_base", None) or {})
+                    evolved.update(getattr(archive_owner, "_setup_feedback_geography", None) or {})
+                    stream_setup = dataclasses.replace(stream_setup, arrays={
+                        **stream_setup.arrays, **{name: source.array(name) for name in evolved}})
                 # The two DomainSetup classes name the same three
                 # passthroughs differently (``restart_stream.DomainSetup`` is
                 # a dataclass, ``checkpoint.DomainSetup`` duck-types a
@@ -2615,7 +3001,7 @@ class StreamedDomain:
         return self._statics_setup
 
     def write_restart(self, path, cfg, *, run_trackers=None, tree_header=None,
-                      extra_scratch_slots=()):
+                      extra_scratch_slots=(), reproducible=False):
         """Write a gpuwm restart file from the store.  No device state.
 
         Byte-for-byte a ``gpuwm.io.restart`` v5 archive -- same header keys
@@ -2630,9 +3016,13 @@ class StreamedDomain:
 
         return restart_stream.write_streamed_restart(
             path, self.store, cfg, scalars=self.scalars,
+            restart_only=StreamedDomain._restart_only_members(self),
             setup=self.restart_setup(), template_state=self.template_state,
+            archive_state=self._nest_archive_state(),
+            feedback_state=getattr(self, "_state", None) or self._nest_archive_state(),
             run_trackers=run_trackers, tree_header=tree_header,
             extra_scratch_slots=extra_scratch_slots,
+            reproducible=reproducible,
             stochastic_binding=StreamedDomain._ensemble_stochastic_binding(self),
             # A device store was never page-locked and never needed to be;
             # the pinned check exists to catch a HOST store that was built
@@ -2641,7 +3031,7 @@ class StreamedDomain:
             check_pinned=bool(self.host_store))
 
     def prepare_restart(self, path, cfg, *, run_trackers=None,
-                        tree_header=None, extra_scratch_slots=()):
+                        tree_header=None, extra_scratch_slots=(), reproducible=False):
         """Snapshot :meth:`write_restart` now and publish it later.
 
         Returns ``(publish, deferrable)``.  ``publish()`` writes the file and
@@ -2659,9 +3049,13 @@ class StreamedDomain:
         store = snapshot() if callable(snapshot) else self.store
         publish = restart_stream.prepare_streamed_restart(
             path, store, cfg, scalars=self.scalars,
+            restart_only=StreamedDomain._restart_only_members(self),
             setup=self.restart_setup(), template_state=self.template_state,
+            archive_state=self._nest_archive_state(),
+            feedback_state=getattr(self, "_state", None) or self._nest_archive_state(),
             run_trackers=run_trackers, tree_header=tree_header,
             extra_scratch_slots=extra_scratch_slots,
+            reproducible=reproducible,
             stochastic_binding=StreamedDomain._ensemble_stochastic_binding(self),
             check_pinned=bool(self.host_store))
         return publish, (bool(getattr(self, "ranked", False))
@@ -2691,8 +3085,26 @@ class StreamedDomain:
         return restart_stream.validate_streamed_restart(
             path, self.store, cfg, setup=self.restart_setup(),
             template_state=self.template_state, scalars=self.scalars,
+            archive_state=self._nest_archive_state(),
+            feedback_state=getattr(self, "_state", None) or self._nest_archive_state(),
             extra_scratch_slots=extra_scratch_slots,
-            stochastic_binding=StreamedDomain._ensemble_stochastic_binding(self))
+            stochastic_binding=StreamedDomain._ensemble_stochastic_binding(self),
+            restart_only_slots=StreamedDomain._restart_only_slots(self))
+
+    def _restart_only_slots(self):
+        """``{key: (shape, dtype)}`` of the restart-only members the stepper
+        restores itself (RankedRun/TiledRun.restart_only_slots), checked
+        against the file at validation."""
+        slots = getattr(getattr(self, "_run", None), "restart_only_slots", None)
+        return slots() if callable(slots) else {}
+
+    def _restart_only_members(self):
+        """What the stepper holds for a checkpoint outside its store: legacy
+        RRTMG's ozone grid, from the ranked road's slabs
+        (RankedRun.restart_only_members) or the tiled road's windows
+        (TiledRun.restart_only_members)."""
+        members = getattr(getattr(self, "_run", None), "restart_only_members", None)
+        return members() if callable(members) else None
 
     def _ensemble_stochastic_binding(self):
         binding = getattr(getattr(self, "_state", None), "_ensemble_stochastic", None)
@@ -2703,12 +3115,22 @@ class StreamedDomain:
 
     def apply_restart(self, validated):
         info = validated.apply()
+        if getattr(validated, "restart_only", None):
+            self._run.install_restart_only_members(validated.restart_only)
+        # The checkpoint's HAILCAST generation, on every buffer that steps
+        # this domain and the template the next checkpoint's header reads.
+        from gpuwm.core.hail import adopt_generation
+        adopt_generation(
+            (*getattr(self._run, "tiles", ()), getattr(self, "_template", None),
+             getattr(self, "_state", None)),
+            getattr(validated, "hailcast_version", None))
         spotting_owner = getattr(self, "_spotting_owner", None)
         if spotting_owner is not None:
             spotting_owner.synchronize()
         if self.scalars is not None:
             self._run.reseed_clock(self.scalars)
-        if getattr(self, '_smoke_ledger', None) is not None:
+        if (getattr(self, '_smoke_ledger', None) is not None
+                or getattr(self._run, 'smoke_ledger', None) is not None):
             from tilestream.sfire_smoke import refresh_history
             refresh_history(self)
         return info
@@ -2747,8 +3169,41 @@ class StreamedDomain:
                 "call counts of nothing -- attach(scalars=None) is the "
                 "gate's CARRY NOTHING control and must not be digested as a "
                 "forecast")
+        arrays, scalars = self.canonical_digest_inputs()
+        return canonical_store_digest(arrays, scalars, clock,
+                                      scope=scope, before_hash=before_hash)
+
+    def canonical_digest_inputs(self):
+        """``(arrays, scalars)`` that :meth:`canonical_digest` hashes, as host
+        arrays, taken now.  For a caller that hands the cards back before it
+        hashes: everything the digest reads is in these two values."""
+        from gpuwm.state_digest import _canonical_extra_manifest
+
+        if self.scalars is None:
+            raise StreamingRefused(
+                "this streamed domain carries no scalars, so its canonical "
+                "digest would be stamped with an elapsed time and physics "
+                "call counts of nothing -- attach(scalars=None) is the "
+                "gate's CARRY NOTHING control and must not be digested as a "
+                "forecast")
         arrays = dict(self._run.canonical_store()
                       if getattr(self, "ranked", False) else self.store)
+        if "scratch/lbc_weights_0" not in arrays:
+            # The Davies weights are made on first FORCE by whichever state
+            # steps (lateral_bc._resident_weights): the resident domain, each
+            # ranked slab (RankedRun.canonical_store), or here each tile
+            # buffer.  They are the same small vector on every buffer, so the
+            # live producer is hashed, as the resident digest hashes its own.
+            # Taken only under wrf_exact before, a one-card [tiles] run's
+            # final digest left this member out in default numerics and so
+            # never equalled the resident run's (3 km HRRR-route case,
+            # 200 x 160 x 49: 80a6a532... against dc9de16c...).
+            weights = _buffer_lbc_weights(self._run)
+            if weights is not None:
+                arrays["scratch/lbc_weights_0"] = weights
+        from gpuwm.io.restart import _feedback_manifest
+        arrays.update(_feedback_manifest(self._state if self._state is not None
+                                         else self._nest_archive_state()))
         if self._state is not None:
             # The nest coupler rebuilds rolling and SINT tables on the domain
             # facade, outside the transported forecast carrier store. Hash
@@ -2758,8 +3213,8 @@ class StreamedDomain:
                 # Joined carriers and rank-derived forcing weights already
                 # name their live owner; a facade cannot overwrite them.
                 arrays.setdefault(name, value)
-        return canonical_store_digest(arrays, self.scalars, clock,
-                                      scope=scope, before_hash=before_hash)
+        return arrays, {key: (dict(value) if isinstance(value, dict) else value)
+                        for key, value in self.scalars.items()}
 
     def add_store_guard(self, guard) -> None:
         """Hand the run a callable to wait on before it writes the store.
@@ -2795,8 +3250,28 @@ class StreamedDomain:
             self._run.zero_scratch(key)
         return True
 
-    def impose_clock(self, seconds: float) -> None:
+    def arm_avgflx_reset(self) -> bool:
+        """Preserve interval means while arming every ranked slab's reset."""
+        if not self._ranked_road():
+            return False
+        key = "scratch/avgflx_clock"
+        if key in self._store_keys():
+            self._run.fill_scratch(key, 1, plane=1)
+        return True
+
+    def impose_clock(self, seconds: float, *,
+                     start_offset: float | None = None) -> None:
         """Set the DOMAIN clock the next sweep imposes on every tile.
+
+        ``start_offset`` is the model second the domain itself started at
+        (``state.domain_start_offset``, set from the same integer ticks).
+        Physics numbers a domain's steps from it: WRF's ITIMESTEP is 1 on a
+        nest's first step, whenever that is.  The tiles are handed it with
+        the clock, because without it each slab of a nest born at 300 s
+        numbered its first 5 s step 61: the first-step radiation, surface
+        and boundary-layer calls were skipped or taken as later ones, and
+        every cell of the nest left the one-card forecast within its first
+        minute (2 m temperature by up to 2.1 K in five, on a 1 km nest).
 
         ``gpuwm.core.clock`` is the calendar authority for a resident domain:
         ``execute_experiment`` calls ``refresh_model_time`` before and after
@@ -2839,8 +3314,13 @@ class StreamedDomain:
 
         bind_streamed_clock(self.scalars, source_store, seconds)
         self.scalars["elapsed_seconds"] = float(seconds)
+        if start_offset is not None:
+            self.scalars["domain_start_offset"] = float(start_offset)
         if getattr(self, "ranked", False):
-            self._run.impose_domain_clock(seconds)
+            self._run.impose_domain_clock(seconds, **(
+                {} if start_offset is None else {"start_offset": start_offset}))
+            if "_nwp_itimestep" in self.scalars:
+                self._run.impose_nwp_itimestep(self.scalars["_nwp_itimestep"])
 
     # -- the store, projected onto the state --------------------------------
     #
@@ -2897,11 +3377,6 @@ class StreamedDomain:
             return live
         return {k: live[k] for k in names if k in live}
 
-    @staticmethod
-    def _window_slices(shape, window) -> tuple:
-        """One slice rule for every consumer; see :func:`window_slices`."""
-        return window_slices(shape, window)
-
     def sync_to_state(self, names=None, *, window=None) -> int:
         """Copy the store onto the attached state.  Returns arrays copied.
 
@@ -2922,7 +3397,7 @@ class StreamedDomain:
             src = store.get(key)
             if src is None or getattr(dev, "shape", None) is None:
                 continue
-            sl = self._window_slices(dev.shape, window)
+            sl = window_slices(dev.shape, window)
             with _array_device_scope(dev):
                 dev[sl] = cp.asarray(src[sl])
             copied += 1
@@ -2955,7 +3430,7 @@ class StreamedDomain:
             dst = store.get(key)
             if dst is None:
                 continue
-            sl = self._window_slices(dev.shape, window)
+            sl = window_slices(dev.shape, window)
             with _array_device_scope(dev):
                 dst[sl] = cp.asnumpy(dev[sl])
             copied += 1
@@ -3050,9 +3525,12 @@ class StreamedDomain:
 #: it is what the history writer emits, and a streamed run whose wrfout
 #: carried the frozen t=0 accumulator would be wrong in a file rather than
 #: in a decision, which is worse.
+from gpuwm.core.output_diagnostics import PERSISTENT as OUTPUT_PERSISTENT
+from gpuwm.core.hail import HISTORY as HAIL_HISTORY
+
 TRACKER_PLANE_CARRIERS: tuple[str, ...] = (
     "scratch/up_heli_max", "scratch/uh_follow_window",
-    "scratch/uh_spawn_window")
+    "scratch/uh_spawn_window") + tuple("scratch/" + slot for slot in (*HAIL_HISTORY, *OUTPUT_PERSISTENT))
 
 
 def _array_device_scope(*arrays):
@@ -3130,6 +3608,8 @@ def make_stepper(state, cfg, options: StreamingOptions | None = None, *,
         decision = decide(cfg, options, machine=machine)
     if not decision.stream:
         return step
+    if getattr(cfg, "umove", 0.0) or getattr(cfg, "vmove", 0.0):
+        raise StreamingRefused("umove/vmove need resident stepping: tile scatter does not carry the initialized wind-frame marker, so tile reuse would subtract translation again")
     if build is None:
         raise StreamingRefused(
             f"{decision.explain()}, but this route wired no streamed-domain "
@@ -3231,7 +3711,10 @@ class StreamedStability:
         self.window = window
         self.boundary_width = boundary_width
         self.blocks_per_tile = int(blocks_per_tile)
-        self.ntiles = len(run.specs)
+        # [devices] hosts: the fold is the domain's, one row block per domain
+        # rank; this host folds its own ranks' rows and takes the others'.
+        self._hosts = bool(getattr(run, "hosts", None))
+        self.ntiles = int(getattr(run, "global_count", len(run.specs)))
         self.folds = 0
         self.tile_launches = 0
         #: How many sweeps have STARTED.  Zero means the domain has not been
@@ -3246,7 +3729,7 @@ class StreamedStability:
             self._partial = cp.zeros(
                 (self.ntiles * self.blocks_per_tile, 9), dtype=cp.float32)
             self._result = cp.zeros((8,), dtype=cp.float32)
-        self._report: dict | None = None
+        self._report = None  # raw eight-word reduction, independent of dt
         self._nz = int(cfg.nz)
         self._dny, self._dnx = int(cfg.ny), int(cfg.nx)
         self._rank_partial = None
@@ -3339,7 +3822,7 @@ class StreamedStability:
 
     # -- the whole-domain half, once per model step -------------------------
 
-    def __call__(self, state=None, cfg=None, *, boundary_width=None) -> dict:
+    def __call__(self, state=None, cfg=None, *, boundary_width=None, store_owner=None) -> dict:
         """:func:`gpuwm.core.dycore.stability_report`'s signature, exactly.
 
         ``state`` is accepted and IGNORED once the domain has been swept,
@@ -3367,25 +3850,29 @@ class StreamedStability:
                 "record.")
         if self.sweeps_begun == 0:
             from gpuwm.core.streamed_state import CanonicalStoreState
-            if isinstance(state, CanonicalStoreState):
+            if store_owner is not None or isinstance(state, CanonicalStoreState):
                 from tilestream import gather
                 from tilestream.driver import geography_inventory
+                from tilestream.global_inventory import global_keys
                 import cupy as cp
-                owner = state._streamed_domain
+                owner = store_owner if store_owner is not None else state._streamed_domain
                 initial_cfg = self.cfg if cfg is None else cfg
                 with owner.allocation_scope():
                     self.begin_sweep()
                     try:
                         if self._rank_partial is not None:
+                            ranks = getattr(self._run, "global_ranks", None)
                             for index, window in enumerate(self._run.specs):
                                 with cp.cuda.Device(self._run.devices[index]):
-                                    self.observe(self._run.tiles[index], window, index,
+                                    self.observe(self._run.tiles[index], window,
+                                                 index if ranks is None else ranks[index],
                                                  self._run.compute_streams[index])
                             return self(state, cfg, boundary_width=boundary_width)
                         tile = self._run.tiles[0]
                         for index, window in enumerate(self._run.specs):
                             gather.gather_tile(owner.store, tile, window,
-                                inventory_fn=streamed_store_inventory(), nz=initial_cfg.nz)
+                                inventory_fn=streamed_store_inventory(), nz=initial_cfg.nz,
+                                global_keys=global_keys(owner.store))
                             gather.gather_tile(owner._geography, tile, window,
                                 inventory_fn=geography_inventory, nz=initial_cfg.nz)
                             self.observe(tile, window, index, cp.cuda.Stream.null)
@@ -3416,8 +3903,11 @@ class StreamedStability:
                 state, self.cfg if cfg is None else cfg,
                 boundary_width=width)
 
-        if len(self._seen) != self.ntiles:
-            missing = sorted(set(range(self.ntiles)) - self._seen)
+        expected = (set(self._run.global_ranks) if self._hosts
+                    else set(range(self.ntiles)))
+        short = (self._seen != expected) if self._hosts else (len(self._seen) != self.ntiles)
+        if short:
+            missing = sorted(expected - self._seen)
             raise StreamingRefused(
                 f"{len(self._seen)} of {self.ntiles} tiles contributed a "
                 f"stability record this sweep (missing {missing[:8]}); "
@@ -3442,7 +3932,9 @@ class StreamedStability:
             if sync is not None:
                 sync()
             if self._rank_partial is not None:
-                for rank, dev in enumerate(self._run.devices):
+                ranks = getattr(self._run, "global_ranks", None)
+                for local, dev in enumerate(self._run.devices):
+                    rank = local if ranks is None else ranks[local]
                     if dev == int(self._partial.device.id):
                         continue
                     rows = slice(rank*self.blocks_per_tile, (rank+1)*self.blocks_per_tile)
@@ -3450,6 +3942,25 @@ class StreamedStability:
                         host_rows = cp.asnumpy(self._rank_partial[dev][rows])
                     with cp.cuda.Device(self._partial.device.id):
                         self._partial[rows].set(host_rows)
+            if self._hosts:
+                # The other hosts' rank rows, exact words: the fold is a
+                # max/OR over rows, so where a row is folded does not matter.
+                from gpuwm.core import multihost
+                with cp.cuda.Device(self._partial.device.id):
+                    mine = {}
+                    for rank in self._run.global_ranks:
+                        rows = slice(rank*self.blocks_per_tile, (rank+1)*self.blocks_per_tile)
+                        mine[rank] = cp.asnumpy(self._partial[rows])
+                    payload = b"".join(mine[r].tobytes() for r in sorted(mine))
+                    everyone = multihost.session().allgather(
+                        "step", "stability-rows", payload, meta=sorted(mine))
+                    for host, (ranks_there, data) in enumerate(everyone):
+                        if host == multihost.session().host_index:
+                            continue
+                        block = np.frombuffer(bytes(data), dtype=np.float32).reshape(-1, 9)
+                        for i, rank in enumerate(ranks_there):
+                            rows = slice(rank*self.blocks_per_tile, (rank+1)*self.blocks_per_tile)
+                            self._partial[rows].set(block[i*self.blocks_per_tile:(i+1)*self.blocks_per_tile])
             from contextlib import nullcontext
             scope = cp.cuda.Device(self._partial.device.id) if self._rank_partial is not None else nullcontext()
             with scope:
@@ -3458,11 +3969,13 @@ class StreamedStability:
                        (self._partial, self._result,
                         np.int32(self.ntiles * self.blocks_per_tile)))
                 host = cp.asnumpy(self._result)
-            self._report = decode_stability_record(
-                host, self.cfg if cfg is None else cfg,
-                boundary_width=width)
+            # A sweep, the history reader and the final report can each
+            # ask about the same wind with a different adaptive time step.
+            # Only the device reduction is common to those observations.
+            self._report = host
             self.folds += 1
-        return dict(self._report)
+        return decode_stability_record(
+            self._report, self.cfg if cfg is None else cfg, boundary_width=width)
 
 
 def stability_observer(stepper):
@@ -3552,7 +4065,9 @@ def domain_field_max(stepper, state, key: str, attr: str) -> float:
     if is_streaming(stepper):
         value = stepper.store.get(key)
         if value is not None:
-            return float(np.asarray(value).max())
+            # A ``store = "device"`` member is a device array, which
+            # ``np.asarray`` refuses; its host copy holds the same words.
+            return float(_as_host_array(value).max())
     return float(cp.max(attr))
 
 
@@ -3719,8 +4234,20 @@ def window_interval(interval, spec, *, width: int, seam: str = "zeros",
                     inert_boundary_table(want), inert_boundary_table(want)))
                 sides[side_name] = SideBoundary(value, tend, law)
         fields_out[name] = FieldBoundary(**sides)
-    return BoundaryInterval(interval.start_seconds, interval.end_seconds,
-                            fields_out)
+    out = BoundaryInterval(interval.start_seconds, interval.end_seconds,
+                           fields_out)
+    # The hydrometeor ring is held from the domain's WHOLE edge and this
+    # window serves its slice (lateral_bc._held_resident_interval): the
+    # domain interval and, per owned edge, the mass-grid slice.
+    my0, my1 = spec.cj0, spec.cj0 + spec.cny
+    mx0, mx1 = spec.ci0, spec.ci0 + spec.cnx
+    object.__setattr__(out, "ring_window", (interval, {
+        side_name: ((slice(None), slice(my0, my1), slice(None))
+                    if side_name in ("west", "east") else
+                    (slice(None), slice(None), slice(mx0, mx1)))
+        for side_name in ("west", "east", "south", "north")
+        if owns[side_name]}))
+    return out
 
 
 def tile_seam_sides(bnd, spec) -> tuple[str, ...]:
@@ -3844,6 +4371,9 @@ class _WindowedIntervals(Sequence):
                 snapshot=self._snapshot)
             if self.validate is not None and position > 0:
                 self.validate(hit)
+            limit = getattr(self._bnd.intervals, "window_cache_size", None)
+            if limit and len(self._windowed) >= limit:
+                del self._windowed[next(iter(self._windowed))]
             self._windowed[position] = hit
         return hit
 
@@ -4161,17 +4691,80 @@ def prime_lazy_carriers(state, cfg) -> tuple:
     report what it did rather than assume.
     """
     primed = []
+    from gpuwm.wrf_exact import ENABLED as strict
+    if strict and state.existing_scratch("wrf_exact_muts") is None:
+        # Allocate transport capacity without claiming that an acoustic loop
+        # already ran. The scalar rides with the clock and is reset before
+        # every reused tile, until the first sweep produces the real mass.
+        state.scratch(state.mup.shape, "wrf_exact_muts")[...] = state.total_mu()
+        state._wrf_mass_carriers_cold = True
+        primed.append("scratch/wrf_exact_muts")
+    if (strict and (cfg.specified or cfg.nested)
+            and state.existing_scratch("wrf_exact_mu_halo") is None):
+        state.scratch(state.mup.shape, "wrf_exact_mu_halo")[...] = state.mup
+        primed.append("scratch/wrf_exact_mu_halo")
     primed.extend(prime_coordinate_reference(state, cfg))
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+    if wrf_exact and state is not None and hasattr(state, "scratch"):
+        # Both are cross-step carriers. Cold values are the same mass that
+        # the absent-slot fallback reads; existing restart values are sacred.
+        if state.existing_scratch("wrf_exact_muts") is None:
+            state.scratch(state.mup.shape, "wrf_exact_muts")[...] = state.mub2d + state.mup
+            # Allocation is not an acoustic update. A cold child must still
+            # diagnose its first forced state before physics consumes it.
+            state._wrf_mass_carriers_ready = False
+            primed.append("scratch/wrf_exact_muts")
+        if state.existing_scratch("wrf_exact_mu_halo") is None:
+            state.scratch(state.mup.shape, "wrf_exact_mu_halo")[...] = state.mup
+            primed.append("scratch/wrf_exact_mu_halo")
+        if state.existing_scratch("wrf_history_t") is None:
+            state.scratch(state.thp.shape, "wrf_history_t")[...] = state.thp
+            primed.append("scratch/wrf_history_t")
     if prime_refl_10cm(state, cfg):
         primed.append(REFL_STORE_KEY)
     primed.extend(prime_hmix_k_diag(state, cfg))
+    primed.extend(prime_hail_size(state, cfg))
     driver = getattr(state, "physics", None)
     cumulus = getattr(driver, "cumulus_callable", None)
     ensure = getattr(cumulus, "ensure_trigger_history", None)
     if ensure is not None:
         ensure(state)
-        primed.append("cumulus/w0avg")
+        from gpuwm.io.restart import CUMULUS_CALLABLE_ARRAYS
+        primed.extend(f"cumulus/{name}" for name in sorted(CUMULUS_CALLABLE_ARRAYS)
+                      if getattr(cumulus, name, None) is not None)
     return tuple(primed)
+
+
+def prime_hail_size(state, cfg) -> tuple:
+    """Make hail-aware Thompson's size rows before the store is sized.
+
+    GRAUPEL_MVD, GRAUPEL_MVD_MAX and GRAUPEL_DENSITY (mp_physics = 38) are
+    written by ``stash_hail_size`` into three scratch slots at initialization
+    and at every output-due reflectivity call, and nothing reads them back,
+    so the transport carries them as output-only diagnostics
+    (tilestream.output._DIAGNOSTIC_PRODUCERS).  The store and every tile
+    buffer must hold them before the first sweep, or the inventories differ
+    and the first frame cannot be published.
+
+    Made by the scheme's own ``stash_hail_size`` rather than as zeros: on a
+    domain or a prepared slab that the initialization did not stash, these
+    are the analysis-time values the first frame publishes; a tile buffer's
+    values are replaced by the store's window at its first gather.  A state
+    that already holds them is left as it is (its values are the run's).
+    """
+    if state is None or not hasattr(state, "existing_scratch"):
+        return ()
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+    family = THOMPSON_AEROSOL_FAMILY.get(int(getattr(cfg, "mp_physics", 0) or 0))
+    if family is None or not family.hail_aware:
+        return ()
+    from gpuwm.io.history_layout import THOMPSON_HAIL_SIZE_DIAGNOSTICS
+    if all(state.existing_scratch(slot) is not None
+           for _, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS):
+        return ()
+    from gpuwm.core.thompson_aerosol_state import stash_hail_size
+    stash_hail_size(state)
+    return tuple(f"diag/{name}" for name, _ in THOMPSON_HAIL_SIZE_DIAGNOSTICS)
 
 
 def prime_coordinate_reference(state, cfg) -> tuple:
@@ -4307,6 +4900,10 @@ def diagnostic_inventory(base):
                 continue
             if names is None or key in names:
                 live[key] = array
+        existing = getattr(obj, "existing_scratch", None)
+        history_t = existing("wrf_history_t") if existing is not None else None
+        if history_t is not None and (names is None or "scratch/wrf_history_t" in names):
+            live["scratch/wrf_history_t"] = history_t
         return live
 
     return inventory
@@ -4345,7 +4942,7 @@ def streamed_store_inventory():
     return diagnostic_inventory(refl_inventory(_physinv.streaming_inventory))
 
 
-def refl_handoff_hook():
+def refl_handoff_hook(*, dry_history_temperature=False):
     """A ``TiledRun`` ``post_step_hook`` that clears each tile's REFL stash.
 
     ``gpuwm.core.refl.stash_refl_10cm`` parks the microphysics call's
@@ -4366,12 +4963,27 @@ def refl_handoff_hook():
     by :meth:`StreamedDomain.__call__` before the first due step rather than
     quietly publishing whatever the slot last held.
     """
+    import numpy as np
     from gpuwm.core.refl import consume_refl_10cm, refl_10cm_is_stashed
 
     def hook(tile_state, tspec, itile, stream):
+        history_t = tile_state.existing_scratch("wrf_history_t")
+        if history_t is not None:
+            with stream:
+                if dry_history_temperature and getattr(tile_state, "use_theta_m", 0):
+                    history_t[...] = tile_state.total_theta() - np.float32(300.0)
+                else:
+                    history_t[...] = tile_state.thp
         if refl_10cm_is_stashed(tile_state):
             consume_refl_10cm(tile_state)
-        if getattr(tile_state, 'chem', None) is not None:
+        # Only on a step that ends on a history time.  Built every step, the
+        # chem history fields (all-cell 4-wavelength GOCART optics for
+        # AOD5502D/EXTCOF55 plus every chem diagnostic) cost each rank
+        # seconds per step: full-CONUS HRRR-Smoke on 8 x RTX 5090 stepped in
+        # 3.50 s with smoke on against 0.295 s off (V61, 2026-10-21).  A state
+        # that never stepped (no flag) keeps the old every-call behaviour.
+        if (getattr(tile_state, 'chem', None) is not None
+                and getattr(tile_state.chem, 'history_due', True)):
             from gpuwm.core.chem_history import streaming_fields
             streaming_fields(tile_state)
 
@@ -4485,6 +5097,8 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
     step without one -- windows once with :func:`tile_boundary_tables` and
     passes the result both ways, rather than windowing twice.
     """
+    if getattr(cfg, "umove", 0.0) or getattr(cfg, "vmove", 0.0):
+        raise StreamingRefused("umove/vmove need resident stepping: tile scatter does not carry the initialized wind-frame marker, so tile reuse would subtract translation again")
     if int(getattr(cfg, "slope_rad", 0) or 0) == 1:
         # Named breakage: the slope radiation (gpuwm.core.topo_radiation)
         # derives the slope from its neighbours and searches up to shadlen
@@ -4497,20 +5111,42 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
             "holds radiation-time state no tile carries, so it cannot run "
             "streamed.  Run this domain resident ([tiles] mode = 'off'), or "
             "set slope_rad = 0.")
-    if int(getattr(cfg, "sf_surface_mosaic", 0) or 0) == 1:
-        # Named breakage: a tile buffer is built by initialize_physics on
-        # neutral geography (prepared_tile_state_factory) and no door runs
-        # on it, so it holds no land-use tiles (gpuwm/core/
-        # noah_mosaic_door.py builds them only at the initialization
-        # doors); its first Noah step would stop with no tile state, or the
-        # carrier inventory would refuse the store's tile arrays first.
-        raise StreamingRefused(
-            f"grid_id = {int(getattr(cfg, 'grid_id', 0))} sets "
-            "sf_surface_mosaic = 1, and a tile buffer is built without the "
-            "domain's land-use tiles (only the initialization doors build "
-            "them from LANDUSEF), so Noah mosaic cannot run streamed.  Run "
-            "this domain resident ([tiles] mode = 'off'), or set "
-            "sf_surface_mosaic = 0.")
+    for key, reads in (
+            ("cloud_shadow_3d", "the ray to the sun crosses up to a hundred "
+             "kilometres of neighbouring columns at a low sun"),
+            ("pbl3d_opt", "the turbulence terms read the neighbouring columns' "
+             "QKE, which no tile halo carries")):
+        if int(getattr(cfg, key, 0) or 0) == 1:
+            raise StreamingRefused(
+                f"grid_id = {int(getattr(cfg, 'grid_id', 0))} sets {key} = 1: "
+                f"{reads}, so it cannot run streamed.  Run this domain resident "
+                f"([tiles] mode = 'off'), or set {key} = 0.")
+    # sf_surface_mosaic = 1 streams: prepared_tile_state_factory builds each
+    # buffer's land-use tiles with the initialization door's own builder
+    # (_attach_tile_noah_mosaic) and the carrier gather fills them from the
+    # domain before a buffer serves a tile.
+    from gpuwm.config import CU_DOMAIN_EDGE_BAND_SCHEMES
+
+    if int(getattr(cfg, "cu_physics", 0) or 0) in CU_DOMAIN_EDGE_BAND_SCHEMES:
+        periodic = [axis for axis, wraps in zip("xy", _periodic_axes(cfg))
+                    if wraps]
+        if periodic:
+            # Named breakage: the scheme writes only the band four columns
+            # in from the DOMAIN's edges, periodic or not, and a tile window
+            # that wraps across a periodic edge computes its own window's
+            # band instead: the streamed tendencies differ from the resident
+            # run's beside every periodic domain edge (see
+            # gpuwm.config.CU_DOMAIN_EDGE_BAND_SCHEMES for the measurement).
+            raise StreamingRefused(
+                f"grid_id = {int(getattr(cfg, 'grid_id', 0))} sets "
+                f"cu_physics = {int(cfg.cu_physics)}, whose convective band "
+                "stops four columns short of the domain's lateral edges even "
+                f"on a periodic axis, and this domain is periodic in "
+                f"{' and '.join(periodic)}: a tile window that wraps across "
+                "that edge would write tendencies the resident run leaves at "
+                "zero, so it cannot run streamed.  Run this domain resident "
+                "([tiles] mode = 'off'), or give it specified or open lateral "
+                "boundaries.")
     from tilestream import driver as _driver
     from tilestream import gather as _gather
     from tilestream import physics_inventory as _physics
@@ -4638,8 +5274,11 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         # stashed something, and making it conditional would mean deciding
         # at ATTACH time a question -- will refl_10cm_due ever be True? --
         # that only the model's history cadence can answer, and getting it
-        # wrong stops the forecast at the first history frame.
-        post_step_hook=refl_handoff_hook(),global_keys=global_keys(store))
+        # wrong stops the forecast at the first history frame.  The solve-end
+        # T it captures is WRF's dry history T under use_theta_m, as on the
+        # ranked road (tilestream.ranks): a [tiles] run under strict numerics
+        # with use_theta_m = 1 wrote the moist theta perturbation as T.
+        post_step_hook=refl_handoff_hook(dry_history_temperature=True),global_keys=global_keys(store))
     # A store-built root has no resident mirror. Bind its declared clock
     # before even the t=0 history/restart setup is captured, not only when the
     # first tile steps. The same hook verifies this identity on every bind.
@@ -4701,12 +5340,6 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
     if smoke_ledger is not None:
         streamed._smoke_ledger = smoke_ledger
     return streamed
-
-
-def _is_periodic(cfg) -> bool:
-    from tilestream.autoplan import is_periodic
-
-    return bool(is_periodic(cfg))
 
 
 # ---------------------------------------------------------------------------
@@ -4790,6 +5423,11 @@ def _twin_rrtmg_legacy(scheme, cls, lat, lon):
         # Rank construction uses neutral geography before the gather replaces
         # it. The deferred provider validates the live adapter grid at use.
         smoke_options["smoke_provider"] = smoke_provider.deferred_rebind(lat, lon)
+    transported = getattr(scheme, "_transported_smoke", None)
+    if transported is not None:
+        # simple_dir_fdb = 1: the NAME of the state attribute the shortwave
+        # reads; each buffer's state carries its own tile of that tracer.
+        smoke_options["transported_smoke"] = transported
     return cls(scheme.start_time, lat, lon,
                p_top=scheme.p_top,
                column_chunk=scheme.column_chunk,
@@ -4803,6 +5441,9 @@ def _twin_rrtmg_legacy(scheme, cls, lat, lon):
                aer_opt=scheme.aer_opt,
                aer3_type_source=getattr(scheme, "aer3_type_source", "rural"),
                trace_gas_overrides=getattr(scheme, "trace_gas_overrides", None),
+               # WRF's ghg_input (2.9.10): a buffer's twin reads the same
+               # CAMtr gases as the domain's adapter.
+               ghg_input=getattr(scheme, "ghg_input", 0),
                **smoke_options)
 
 
@@ -4824,6 +5465,53 @@ def _twin_composed_radiation(scheme, cls, lat, lon):
     return cls(scheme.start_time, tile_lat, tile_lon,
                longwave_adapter=_tile_scheme(scheme.longwave_adapter, tile_lat, tile_lon),
                shortwave_adapter=_tile_scheme(scheme.shortwave_adapter, tile_lat, tile_lon))
+
+
+def _twin_relaxation_radiation(scheme, cls, lat, lon):
+    return cls(scheme.start_time,
+               _tile_geography_like(lat, scheme.latitude_deg),
+               _tile_geography_like(lon, scheme.longitude_deg))
+
+
+def _twin_column_cumulus(scheme, cls, lat, lon):
+    """Rebuild :class:`~gpuwm.core.column_cumulus.ColumnCumulus`.
+
+    Its policy is its row of ``COLUMN_CUMULUS_SCHEMES``, selected by
+    ``cu_physics``; namelist knobs come from ``cfg``. Persistent cloud
+    diagnostics and replay draws use the carrier inventory. OSAS column
+    indices use the geography gather. The tile's own PhysicsDriver binds
+    itself through ``bind_driver`` on the first cumulus call.
+    """
+    twin = cls(scheme.scheme.cu_physics)
+    if getattr(scheme, "_injected", None) is not None:
+        import cupy as cp
+        # Allocate at tile extents before the inventory is frozen. The
+        # domain's retained replay input is filled by the carrier gather.
+        twin.inject_random(cp.empty(lat.shape, dtype=cp.float64))
+    return twin
+
+
+def _twin_gfdleta(scheme, cls, lat, lon):
+    # Tables are rebuilt from the tile's identical vertical grid. Retained
+    # horizontal state belongs to the driver carriers, never this adapter.
+    return cls(scheme.start_time,
+               _tile_geography_like(lat, scheme.latitude_deg),
+               _tile_geography_like(lon, scheme.longitude_deg),
+               p_top=scheme.p_top, co2tf=scheme.co2tf,
+               longwave=scheme.longwave, shortwave=scheme.shortwave,
+               column_chunk=scheme.column_chunk)
+
+
+def _twin_cam3(scheme, cls, lat, lon):
+    # Keep the resolved native table root even if the ambient table setting
+    # changes. Absorption arrays and their clock start private and fresh;
+    # persistent runtime transport is checked separately by the tile inventory.
+    return cls(scheme.start_time,
+               _tile_geography_like(lat, scheme.latitude_deg),
+               _tile_geography_like(lon, scheme.longitude_deg),
+               table_root=scheme.tables.root, column_chunk=scheme.column_chunk,
+               icloud=scheme.icloud, longwave=scheme.longwave,
+               shortwave=scheme.shortwave)
 
 
 @dataclass(frozen=True)
@@ -4863,10 +5551,40 @@ class _TwinRecipe:
 #: rather than a special case because the next such adapter should cost a
 #: recipe, not another rewrite of the dispatch.
 _TWIN_RECIPES = {
+    "gpuwm.core.cam3:Cam3Radiation": _TwinRecipe(
+        build=_twin_cam3,
+        reproduces=frozenset({"start_time", "latitude_deg", "longitude_deg",
+                              "table_root", "column_chunk", "icloud",
+                              "longwave", "shortwave"}),
+        volatile=frozenset({"update_count"}),
+    ),
+    "gpuwm.core.gfdleta:GFDLEtaRadiation": _TwinRecipe(
+        build=_twin_gfdleta,
+        reproduces=frozenset({"start_time", "latitude_deg", "longitude_deg",
+                              "p_top", "co2tf", "longwave", "shortwave",
+                              "column_chunk"}),
+        volatile=frozenset({"update_count"}),
+    ),
+    "gpuwm.core.radiation_composition:NewtonianRelaxationRadiation": _TwinRecipe(
+        build=_twin_relaxation_radiation,
+        reproduces=frozenset({"start_time", "latitude_deg", "longitude_deg",
+                              "momentum_v_active"}),
+        volatile=frozenset({"update_count"}),
+    ),
     "gpuwm.core.radiation_composition:ComposedRadiation": _TwinRecipe(
         build=_twin_composed_radiation,
         reproduces=frozenset({"start_time", "latitude_deg", "longitude_deg",
                               "longwave_adapter", "shortwave_adapter"}),
+    ),
+    # The column-cumulus table's one adapter (New SAS, cu_physics = 96): a
+    # plain class whose constructor requires the table row's cu_physics.
+    "gpuwm.core.column_cumulus:ColumnCumulus": _TwinRecipe(
+        build=_twin_column_cumulus,
+        reproduces=frozenset({"cu_physics"}),
+    ),
+    "gpuwm.core.column_cumulus_r8:ColumnCumulus": _TwinRecipe(
+        build=_twin_column_cumulus,
+        reproduces=frozenset({"cu_physics"}),
     ),
     "gpuwm.core.rrtmg_legacy:RRTMGLegacyRadiation": _TwinRecipe(
         build=_twin_rrtmg_legacy,
@@ -4874,7 +5592,8 @@ _TWIN_RECIPES = {
                               "p_top", "column_chunk", "ozone_parent",
                               "ozone_routing", "o3input", "longwave",
                               "shortwave", "aer_opt", "trace_gas_overrides", "smoke_provider",
-                              "aer3_type_source"}),
+                              "aer3_type_source", "transported_smoke",
+                              "ghg_input"}),
         # WRF's radiation call counter; the domain's adapter has stepped
         # when a buffer is built mid-run, a fresh twin has not, and that
         # difference is not dropped policy.
@@ -5190,9 +5909,9 @@ def _tile_terrain_drag_static(cfg, terrain):
     """
     import numpy as np
 
-    from gpuwm.static.orographic import required_static_fields
+    from gpuwm.static.orographic import required_static_fields_for
 
-    names = required_static_fields(cfg.topo_wind, cfg.gwd_opt)
+    names = required_static_fields_for(cfg)
     if not names:
         return None
     return {"HGT_M": terrain,
@@ -5211,6 +5930,15 @@ def _surface_tile_initialization_inputs(driver, cfg):
     import numpy as np
 
     extra = {}
+    # Resolved Noah tables belong to the prepared domain. Re-loading the
+    # default MODIS legend for a USGS input changes both the column physics
+    # and its checkpoint identity, even though every carrier shape matches.
+    # These frozen parameter tables contain no per-column mutable state.
+    if int(getattr(cfg, "sf_surface_physics", 0) or 0) == 2:
+        params = getattr(driver, "noah_params", None)
+        if params is not None:
+            extra["noah_params"] = params
+            extra["landuse_dataset"] = params.lutype
     # A RunConfig always carries these fields; minimal tile configs used by
     # the terrain-drag and boundary factory tests do not, and select no RUC.
     if int(getattr(cfg, "sf_surface_physics", 0) or 0) == 3:
@@ -5230,6 +5958,50 @@ def _surface_tile_initialization_inputs(driver, cfg):
             fractions[0] = np.float32(1)
             extra[name] = fractions
     return extra
+
+
+def _attach_tile_noah_mosaic(tile, tile_cfg, driver) -> None:
+    """Noah mosaic tile carriers on a buffer, from the door's own builder.
+
+    The domain's tiles were built from LANDUSEF by an initialization door
+    (gpuwm/core/noah_mosaic_door.py), and a buffer is built on neutral
+    geography with no door run on it.  So the buffer takes the SAME builder
+    (:func:`gpuwm.core.noah_mosaic.attach_noah_mosaic`) on a neutral
+    one-category LANDUSEF: every tile carrier the domain holds, at its
+    shapes and dtypes, urban tiles included when the domain has them.  The
+    values are placeholders, like the rest of the buffer: the carrier gather
+    overwrites each with the domain's own before the buffer serves a tile.
+    The setup (mosaic_cat, the category identities, the XICE threshold) is
+    the domain's: it holds no per-column state.
+
+    Named breakage without it: the buffer had no tile arrays, so its first
+    Noah step stopped ("this initialisation door built no tile state"), or
+    the inventory comparison refused the store's tile arrays first.
+    """
+    import numpy as np
+
+    from gpuwm.core.noah_mosaic import attach_noah_mosaic
+    from gpuwm.core.noah_mosaic_door import mosaic_xice_threshold
+
+    setup = driver.noah_mosaic
+    phys = getattr(tile, "physics", None)
+    if phys is None:
+        raise StreamingRefused(
+            "sf_surface_mosaic = 1 on a buffer with no physics driver: the "
+            "domain's land-use tiles would have nowhere to be gathered")
+    lucats = int(driver.noah_params.lucats)
+    mosaic_cat = int(setup.mosaic_cat)
+    neutral = np.zeros((max(lucats, mosaic_cat), int(tile_cfg.ny),
+                        int(tile_cfg.nx)), dtype=np.float32)
+    neutral[0] = np.float32(1)
+    attach_noah_mosaic(
+        phys.fields, landusef=neutral, mosaic_cat=mosaic_cat,
+        categories=setup.categories,
+        fractional_seaice=(float(setup.xice_threshold)
+                           == mosaic_xice_threshold(True)),
+        lucats=lucats,
+        urban=int(getattr(tile_cfg, "sf_urban_physics", 0) or 0) == 1)
+    phys.noah_mosaic = setup
 
 
 def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
@@ -5286,8 +6058,11 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
     # rebuilding it is where a buffer stops being a model of the domain.  See
     # :func:`domain_vertical_coord`.
     coord = domain_vertical_coord(state, cfg)
-    from gpuwm.io.restart import lifecycle_window_slots
-    tracker_slots = lifecycle_window_slots(state)
+    from gpuwm.io.restart import (
+        CHECKPOINTED_CARRIED_SCRATCH_SLOTS, lifecycle_window_slots)
+    tracker_slots = lifecycle_window_slots(state) + tuple(
+        slot for slot in sorted(CHECKPOINTED_CARRIED_SCRATCH_SLOTS)
+        if state.existing_scratch(slot) is not None)
 
     def make(tile_cfg):
         import numpy as np
@@ -5296,11 +6071,11 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
         extra = _surface_tile_initialization_inputs(driver, tile_cfg)
         # No land-surface cold start over the poison: every carrier it
         # would write is gathered from the store before the buffer serves
-        # a tile.  Measured on the 2-card HRRR crop (499x567, box S, 2026-
+        # a tile.  Measured on the 2-card HRRR crop (499x567, a rented box, 2026-
         # 10-06): the ranked road spent its whole 18 s between the second
         # admission pass and "[devices] ON" in ruclsminit's host column
         # loop, one rank after the other; on the full HRRR lattice that is
-        # the 84-92 s gap of the lane/pi-startup-idle profile.
+        # the 84-92 s gap of the development branch profile.
         extra["lsm_cold_start"] = False
         # The same argument for the seeded fields: constant poison, not
         # 16.5 s of host random numbers per HRRR rank (harness.
@@ -5320,9 +6095,16 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
                 twin = _tile_scheme(getattr(driver, attr, None), lat, lon)
                 if twin is not None:
                     extra[key] = twin
+        form_drag = (getattr(tile_cfg, "kim_tofd", False)
+                     and int(getattr(tile_cfg, "sf_sfclay_physics", 0)) == 1)
+        if form_drag and getattr(driver, "sfclay_varf", None) is None:
+            raise StreamingRefused(
+                "kim_tofd = .true. but the prepared domain has no VAR plane "
+                "to gather into its tile buffers")
         if (int(getattr(tile_cfg, "topo_wind", 0))
                 or int(getattr(tile_cfg, "gwd_opt", 0))):
-            from gpuwm.static.orographic import required_static_fields
+            from gpuwm.static.orographic import (drag_static_fields,
+                                                gwdo_version_of)
 
             if getattr(driver, "terrain_drag", None) is None:
                 raise StreamingRefused(
@@ -5335,11 +6117,25 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
                                dtype=np.float32)
             extra["terrain_drag_static"] = {
                 "HGT_M": neutral,
-                **{name: neutral for name in required_static_fields(
-                    int(tile_cfg.topo_wind), int(tile_cfg.gwd_opt))}}
+                **{name: neutral for name in drag_static_fields(
+                    int(tile_cfg.topo_wind), int(tile_cfg.gwd_opt),
+                    gwdo_version_of(tile_cfg))}}
+        if form_drag:
+            # The surface layer's VAR plane (kim_tofd): a neutral plane here,
+            # the domain's own window from the geography gather
+            # (tilestream.driver.geography_inventory, key "sfclay/varf")
+            # before the buffer serves a tile.  Named breakage it replaces:
+            # with no gathered VAR every tile ran the form drag on zeros,
+            # i.e. with no form drag, so this road refused kim_tofd.
+            static = dict(extra.get("terrain_drag_static") or {})
+            static["VAR"] = np.zeros((int(tile_cfg.ny), int(tile_cfg.nx)),
+                                     dtype=np.float32)
+            extra["terrain_drag_static"] = static
         tile, _drv = _harness.make_physics_state(
             tile_cfg, seed, geography=geo, start_time=start_time,
             coord=coord, **extra)
+        if driver is not None and getattr(driver, "noah_mosaic", None) is not None:
+            _attach_tile_noah_mosaic(tile, tile_cfg, driver)
         # Before any step: a buffer walks MYNN at the tile width
         # (mynn_pbl_scratch.resolve_mynn_tile_column_chunk), the width
         # prepared_tile_memory prices it at, and a scratch slot keeps the
@@ -5353,12 +6149,38 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
                 owner.start_time, lat, lon, owner.mode, owner.column_chunk))
         for slot in tracker_slots:
             tile.scratch((int(tile_cfg.ny), int(tile_cfg.nx)), slot)
+        # A domain attached after a strict step carries the previous acoustic
+        # mass and boundary halo. Allocate matching tile destinations before
+        # comparing inventories; gather supplies their actual values. Cold
+        # domains retain their existing first-step initialization semantics.
+        for slot in ("wrf_exact_muts", "wrf_exact_mu_halo"):
+            if state.existing_scratch(slot) is not None:
+                tile.scratch((int(tile_cfg.ny), int(tile_cfg.nx)), slot)
         make.setup_entries_imposed = _impose_domain_setup(tile, state)
         # The buffer's own lazily-allocated carriers, so its inventory matches
         # the store's WITHOUT integrating anything.  See prime_lazy_carriers:
         # the warm-up step this replaces stepped an analytic sounding against
         # the domain's real lateral forcing.
         make.primed = prime_lazy_carriers(tile, tile_cfg)
+        if driver is not None and getattr(tile, "physics", None) is not None:
+            # The sea ice model activates on the DOMAIN's data (ocean ice),
+            # never on this buffer's neutral geography (X12).
+            from gpuwm.ocean.seaice import prime_like
+            make.primed = make.primed + prime_like(
+                tile.physics.fields, driver.fields)
+            # With the domain's ice carriers the buffer's sea ice model
+            # writes xice in place every step, so its Noah-MP surface
+            # identity is no longer static.  initialize_physics judged it on
+            # the neutral, ice-free buffer (its rule: no ice_volume, no
+            # ocean model, no sst_update); the one term priming changes is
+            # ice_volume, so it is applied again here.  Named breakage:
+            # every [devices] split of a Noah-MP domain holding ocean ice
+            # (default seaice_prognostic) compacted its land layout, the ice
+            # model moved xice, and the layout's identity check stopped the
+            # run at step 2 (3.0.12 to 3.0.14).
+            params = getattr(tile.physics, "noahmp_params", None)
+            if params is not None and "ice_volume" in tile.physics.fields:
+                params.static_surface_identity = False
         if tables0 is not None:
             # A buffer retains one interval, whether the host series is
             # sealed or still arriving. The tile hook uses this same mirror
@@ -5418,6 +6240,12 @@ def prepared_domain_builder(node, *, seam: str = "zeros",
     def build(state, cfg, decision):
         from gpuwm.ingest.lateral_bc import LateralBoundaries
         from tilestream import driver as _driver
+        from gpuwm.core.state import adopt_wrf_theta_carrier
+
+        # Canonical carriers and gathered geography must use the same theta
+        # representation as each strict tile. In particular, a cold child
+        # need not have taken a resident diagnosis before this attachment.
+        adopt_wrf_theta_carrier(state)
 
         # Inside build, not beside it: build runs only for a domain whose
         # decision STREAMS, so a tree that configures mode = "auto" and
@@ -5648,7 +6476,7 @@ def store_domain_builder(bundle, *, clock=DERIVE_CLOCK, node=None, seam: str = "
                 "its whole length, and look healthy doing it.  Pass the "
                 "node's clock, or clock=None to ask for the legacy "
                 "semantics deliberately.")
-        return attach(None, cfg, decision, tile_state_factory=factory,
+        owner = attach(None, cfg, decision, tile_state_factory=factory,
                       store=bundle.store, scalars=bundle.scalars,
                       geography=bundle.geography, boundary_tables=tables,
                       boundaries=boundaries, template=bundle.template,
@@ -5657,16 +6485,28 @@ def store_domain_builder(bundle, *, clock=DERIVE_CLOCK, node=None, seam: str = "
                       external_clock=(None if clock is DERIVE_CLOCK
                                       else clock),
                       inventory_fn=streamed_store_inventory())
+        bind_original_setup_thb(owner, bundle)
+        return owner
 
     return build
 
 
-def ranked_halo(cfg, *, max_map_factor=1.0) -> int:
-    """Dependency reach at the adaptive acoustic ceiling plus forcing reach."""
+def ranked_halo(cfg, *, max_map_factor=1.0, stage_exchange=True) -> int:
+    """Dependency reach at the adaptive acoustic ceiling plus forcing reach.
+
+    With ``stage_exchange`` (the threaded ranked road, unless
+    :func:`tilestream.stage_exchange.refusal` names a reason) the ranks
+    exchange the stage-advanced fields between RK stages, so the reach is one
+    stage's (:func:`tilestream.harness.stage_halo_radius`); otherwise it is
+    the whole step's (:func:`tilestream.harness.halo_radius`).
+    """
     from dataclasses import replace
     from gpuwm.core.adaptive_clock import acoustic_step_ceiling
-    from tilestream.harness import halo_radius
+    from tilestream.harness import halo_radius, stage_halo_radius
     from tilestream.realcase import seam_fiction_width
+    from tilestream.stage_exchange import refusal
+    if stage_exchange and refusal(cfg) is None:
+        halo_radius = stage_halo_radius
     padded = replace(cfg, time_step_sound=acoustic_step_ceiling(cfg, max_map_factor))
     # A nest's boundary application writes the same specified zone as a
     # specified domain's (from its parent's rolling tables, zeros on a
@@ -5684,13 +6524,18 @@ def ranked_specs(cfg, options, *, halo):
     gy, gx = options.resolved_grid(cfg.nx, cfg.ny)
     px, py = _periodic_axes(cfg)
     return plan_split(cfg.nx, cfg.ny, halo, gx=gx, gy=gy,
-                      periodic_x=px, periodic_y=py)
+                      periodic_x=px, periodic_y=py,
+                      shares=getattr(options, "shares", None))
 
 
-def ranked_decision(cfg, options, *, max_map_factor=1.0):
+def ranked_decision(cfg, options, *, max_map_factor=1.0, stage_exchange=True):
+    """The ranked road's decision.  ``stage_exchange`` as :func:`ranked_halo` takes it: False
+    for a run whose ranks step in turn on one thread (``step_mode="sequential"``, the rank
+    gate's other road), which cannot meet between RK stages and allocates the whole-step
+    halo; the decision must price that halo, not the stage halo."""
     from gpuwm.core.devices import validate_ranked_physics
     validate_ranked_physics(cfg)
-    halo = ranked_halo(cfg, max_map_factor=max_map_factor)
+    halo = ranked_halo(cfg, max_map_factor=max_map_factor, stage_exchange=stage_exchange)
     specs = ranked_specs(cfg, options, halo=halo)
     return StreamingDecision(
         stream=True, reason="resident ranks", store="host", road="ranks",
@@ -5703,9 +6548,185 @@ def ranked_decision(cfg, options, *, max_map_factor=1.0):
                 "rank_shapes": [[s.cny, s.cnx] for s in specs]})
 
 
+def bind_original_setup_thb(owner, bundle) -> None:
+    """Hand a store-built domain the full-domain base theta its setup identity binds.
+
+    The slabs use WRF's T carrier in strict numerics, so a slab's ``thb`` is the
+    carrier's 300 K and not the preparation's base; checkpoint identity and the
+    end-of-run seal still bind the immutable full-domain preparation, never a
+    tile's or the last slab's base.  Host setup only.
+
+    BREAKAGE PREVENTED: the ranked builder never bound it, so every strict split
+    run's setup fingerprint hashed the carrier's thb, and the run stopped at the
+    seal ("the sealed prepared cache records a different setup fingerprint than
+    the streamed boundaries reproduce") after its history and checkpoints were
+    written.
+    """
+    base = getattr(bundle, "base", None)
+    if getattr(bundle.template, "_setup_thb", None) is not None and base is not None:
+        import numpy as np
+        owner._original_setup_thb = np.asarray(base.thb, dtype=np.float32)
+
+
+def resident_ranked_bundle(state, cfg, *, boundaries=None, slab_rows: int = 64,
+                           device_source: bool = False,
+                           template_rows: int | None = None):
+    """The store bundle :func:`ranked_domain_builder` takes, from a RESIDENT domain.
+
+    ``device_source`` gathers the slabs straight from the state's device
+    carriers instead of from a whole host copy of them (the copy costs one
+    more domain of host RAM while the store is filled).  ``template_rows``
+    keeps, as the template, one extra slab of that many rows instead of the
+    last fill slab (the store road keeps a one-row template).  Both default
+    to what the ranked road has always done.
+
+    A prepared forecast reaches the ranked road store-direct
+    (:class:`gpuwm.ingest.prepared_store.PreparedStore`); a route that has
+    already built its domain whole on one card (the offline child of
+    ``gpuwm downscale``) has the same five things on its state, and this
+    reads them off it: the carriers into a pinned host store, the geography
+    (:func:`tilestream.driver.geography_store`), the carrier scalars, the
+    tabulated forcing, and a SLAB-HEIGHT template built by
+    :func:`prepared_tile_state_factory`.  The store is assembled by
+    gathering each slab window from the domain and scattering its interior,
+    the same construction ``tilestream.ranks_gate`` gates ranked runs on,
+    so its layout is the one a rank scatters into.  Slab buffers are reused
+    by shape: every carrier and geography input is gathered before a
+    scatter reads it.
+    """
+    import cupy as cp
+    from tilestream import driver as _driver
+    from tilestream import gather as _gather
+    from tilestream import harness as _harness
+    from tilestream import multigpu as _multigpu
+    from tilestream import physics_inventory as _physics
+    from tilestream.global_inventory import global_keys
+
+    take = streamed_store_inventory()
+    # The domain's lazy carriers BEFORE its inventory is taken, as the
+    # [tiles] road primes them (pinned_domain_stepper): the slab template
+    # below primes them on every buffer (prepared_tile_state_factory), so a
+    # domain inventory taken without them is shorter than the slab's and the
+    # first gather refuses.  THE BREAKAGE (gpuwm downscale --devices 2 of a
+    # 1 km HRRR-suite child, 11 Dec 2026): "gather: inventories
+    # disagree; only in source [], only in destination
+    # ['scratch/refl_10cm']", before the first frame, on every physics-on
+    # child.  Priming allocates and integrates nothing.
+    prime_lazy_carriers(state, cfg)
+    if device_source:
+        initial = dict(take(state))
+    else:
+        initial = {k: cp.asnumpy(a) for k, a in take(state).items()}
+    store = {k: _gather.pinned_empty(a.shape, a.dtype)
+             for k, a in initial.items()}
+    owned = global_keys(initial)
+    for key in owned:
+        store[key][...] = cp.asnumpy(initial[key])
+    geography = _driver.geography_store(state, host=True)
+    rows = max(1, int(slab_rows))
+    specs = _multigpu.plan_split(int(cfg.nx), int(cfg.ny), 0, gx=1,
+                                 gy=max(1, (int(cfg.ny) + rows - 1) // rows),
+                                 periodic=False)
+    factory = prepared_tile_state_factory(state, cfg)
+    flags = _driver.geography_scalars(geography)
+    def fill(slab, window):
+        _gather.gather_tile(geography, slab, window,
+                            inventory_fn=_driver.geography_inventory,
+                            nz=int(cfg.nz))
+        for name, value in flags.items():
+            setattr(slab, name, value)
+        _gather.gather_tile(initial, slab, window, allow_pageable=True,
+                            inventory_fn=take, nz=int(cfg.nz),
+                            global_keys=owned)
+
+    # Keep at most one fill slab live beside the device source. A nonuniform
+    # split can otherwise leave both slab heights allocated at the build peak.
+    template = None
+    last_shape = None
+    for window in specs:
+        shape = (int(window.cnx), int(window.cny))
+        if shape != last_shape:
+            template = None
+            template = factory(_harness.tile_config(cfg, *shape))
+            _driver._pin_scheme_geography(template)
+            last_shape = shape
+        fill(template, window)
+        _gather.scatter_tile(template, store, window, inventory_fn=take,
+                             nz=int(cfg.nz), global_keys=owned)
+        cp.cuda.runtime.deviceSynchronize()
+    if template_rows is not None:
+        rows = max(1, int(template_rows))
+        window = _multigpu.plan_split(
+            int(cfg.nx), int(cfg.ny), 0, gx=1,
+            gy=max(1, (int(cfg.ny) + rows - 1) // rows), periodic=False)[-1]
+        template = None
+        template = factory(_harness.tile_config(cfg, int(window.cnx), int(window.cny)))
+        _driver._pin_scheme_geography(template)
+        fill(template, window)
+        cp.cuda.runtime.deviceSynchronize()
+    # Release the host copy. `fill` closes over this name, so it is rebound,
+    # not deleted: a `del` of a closure cell is an undefined name to the scan.
+    initial = None
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        store=store, scalars=_physics.carrier_scalars(state),
+        geography=geography,
+        boundaries=(getattr(state, "lateral_boundaries", None)
+                    if boundaries is None else boundaries),
+        template=template)
+
+
+#: Rows of the slab :func:`resident_store_bundle` fills the store through.
+#: It sits on the card beside the whole resident state, so it is part of
+#: that road's build peak (priced by PreparedTileMemory.build_bytes).
+RESIDENT_BUNDLE_SLAB_ROWS = 16
+
+
+def prepare_resident_store(state, cfg) -> None:
+    """Put a resident state in the carrier form a store is filled in.
+
+    The two calls :func:`prepared_domain_builder` makes on the state before
+    it fills a store (:func:`gpuwm.core.state.adopt_wrf_theta_carrier`,
+    :func:`prime_lazy_carriers`), for a route that fills the store itself
+    through :func:`resident_store_bundle`.
+    """
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+
+    adopt_wrf_theta_carrier(state)
+    prime_lazy_carriers(state, cfg)
+
+
+def resident_store_bundle(state, cfg, *, boundaries=None):
+    """A resident domain's [tiles] store bundle, for :func:`store_domain_builder`.
+
+    For a route that built its domain whole on the card and must give that
+    card back to the tile buffers (the offline child of ``gpuwm downscale``).
+    Call :func:`prepare_resident_store` first.  :func:`resident_ranked_bundle`
+    copies the carriers, geography, scalars and forcing to the host, gathering
+    straight from the card, and keeps the store road's one-row template.
+    The caller can then drop its references to the original domain.
+    """
+    return resident_ranked_bundle(state, cfg, boundaries=boundaries,
+                                  slab_rows=RESIDENT_BUNDLE_SLAB_ROWS,
+                                  device_source=True, template_rows=1)
+
+
+def canonical_store_state(bundle, cfg):
+    """A full-grid host view retaining only the bundle's slab on device."""
+    from gpuwm.core.streamed_state import CanonicalStoreState
+    from tilestream.driver import geography_inventory
+
+    template = bundle.template
+    return CanonicalStoreState(
+        template, cfg, store=bundle.store, geography=bundle.geography,
+        scalars=bundle.scalars, inventory=streamed_store_inventory()(template),
+        geography_inventory=geography_inventory(template))
+
+
 def ranked_domain_builder(bundle, *, clock=DERIVE_CLOCK, options, seam="zeros",
                           check_geography=True, step_mode="threads", node=None,
-                          snapshot_limits=None, mynn_column_chunks=None):
+                          snapshot_limits=None, mynn_column_chunks=None,
+                          ready_ranks=None):
     """Build resident slabs directly from a pinned prepared store.
 
     ``node`` is the tree's :class:`gpuwm.core.model.DomainNode` for this
@@ -5758,7 +6779,8 @@ def ranked_domain_builder(bundle, *, clock=DERIVE_CLOCK, options, seam="zeros",
             seam=seam, check_geography=check_geography, step_mode=step_mode,
             nest_hook=nest_hook, snapshot_limits=snapshot_limits,
             mynn_column_chunks=mynn_column_chunks,
-            global_keys=owned_global_keys)
+            global_keys=owned_global_keys, ready_ranks=ready_ranks,
+            halo=None if ready_ranks is None else decision.halo)
         try:
             if smoke_ledger is not None:
                 from tilestream.sfire_smoke import configure_tile
@@ -5775,6 +6797,7 @@ def ranked_domain_builder(bundle, *, clock=DERIVE_CLOCK, options, seam="zeros",
                 inventory_fn=streamed_store_inventory())
             streamed.ranked = True
             streamed.devices_report = run.devices_report
+            bind_original_setup_thb(streamed, bundle)
             if spotting_owner is not None:
                 streamed._spotting_owner = spotting_owner
             if smoke_ledger is not None:
@@ -5803,6 +6826,14 @@ def radiation_footprint(cfg, options=None, *, resident_estimate=None, machine=No
     if prepared is not None:
         fp = replace(fp, prepared_memory=prepared,
                      source="itemized independent prepared buffers; unfused RTE peak retained per stream")
+    snapshot = int(getattr(options, "resident_snapshot_bytes", 0) or 0)
+    if snapshot and prepared is None:
+        # The measured rung's affine fit has no term for a whole-domain
+        # state the route keeps on the card; its domain-fixed term is the
+        # one charged once per process, so the snapshot rides there.  The
+        # itemized model charges it itself (PreparedTileMemory.fixed_terms).
+        fp = replace(fp, domain_fixed_bytes=fp.domain_fixed_bytes + snapshot,
+                     source=fp.source + "; the route's resident snapshot")
     return fp
 
 
@@ -5824,6 +6855,8 @@ def options_for_domain(domain_cfg, tree_options: "StreamingOptions | None"
     """
     own = getattr(domain_cfg, "tiles", None)
     options = own if own is not None else OFF if tree_options is None else tree_options
+    if own is not None and own.enabled and tree_options is not None:
+        options = with_vram_budget(own, tree_options.vram_budget_bytes)
     context = options.radiation_context
     if context is not None and context.cam_ozone_domains:
         from dataclasses import replace
@@ -6127,27 +7160,72 @@ def refuse_unrouted_streaming(exp, route: str, *,
 
 
 def refuse_streamed_nests(exp, *, source: str = "<config>") -> None:
-    """Moving stores use the host reconstruction ownership contract."""
-    relocation = getattr(exp, "relocation", None)
-    if relocation is None or not getattr(relocation, "enabled", False):
+    """Refuse a moving domain that streams from a device store.
+
+    Every grid that can move -- the ``[relocation]`` mover, its
+    ``[relocation.containment]`` ancestor, and each ``[[domain]].follow``
+    storm follower -- is the one union
+    :func:`gpuwm.static.corridor.moving_grid_ids` answers, the same set
+    the corridor planner and the streamed relocation road read.
+
+    The breakage this prevents: a move captures the OUTGOING child's
+    arrays and closes its tile owner, and the reconstruction road
+    publishes a pinned HOST store.  A device store frees the donor the
+    overlap transplant still has to read (keeping it alive would hold two
+    whole domain stores on the card), so such a run loaded, fetched,
+    prepared and then stopped at its first move.  A device store saves no
+    card memory on a mover, so neither remedy costs capability.
+
+    ``mode = 'on'`` with a device store is refused wherever the store
+    comes from.  Under ``mode = 'auto'`` only a device store the domain's
+    own ``tiles`` table declares is refused: auto never selects a device
+    store itself, and a domain with no table of its own inherits the
+    tree-wide table whole (:func:`options_for_domain` replaces rather than
+    merges), which is not a declaration about this domain.
+    """
+    from gpuwm.static.corridor import moving_grid_ids
+
+    movers = moving_grid_ids(exp)
+    if not movers:
         return
-    if (not getattr(relocation, "moves", ())
-            and getattr(relocation, "follow", None) is None):
-        return
-    moving = int(relocation.grid_id)
     options = getattr(exp, "tiles", None) or OFF
-    domains = tuple(getattr(exp, "domains", ()) or ())
-    target = next((dc for dc in domains if int(dc.grid_id) == moving), None)
-    if target is None:
-        return
-    choice = options_for_domain(target, options)
-    if choice.mode != "on" or choice.store == "host":
-        return
-    raise StreamingRefused(
-        f"{source}: [relocation] follow domain d{moving:02d} is configured "
-        "with a device store; moving a streamed child requires the canonical "
-        "host store and its reconstruction reservation. remedy: set "
-        f"tiles.store = 'host' on [[domain]] grid_id = {moving}.")
+    domains = {int(dc.grid_id): dc for dc in (getattr(exp, "domains", ()) or ())}
+    relocation = getattr(exp, "relocation", None)
+    relocated = (None if relocation is None
+                 or not getattr(relocation, "enabled", False)
+                 else getattr(relocation, "grid_id", None))
+    containment = (getattr(relocation, "containment", None)
+                   if relocated is not None else None)
+    for moving in sorted(movers):
+        target = domains.get(moving)
+        if target is None:
+            continue
+        choice = options_for_domain(target, options)
+        if choice.store != "device":
+            continue
+        declared = getattr(target, "tiles", None) is not None
+        if not (choice.mode == "on" or (choice.mode == "auto" and declared)):
+            continue
+        if relocated is not None and int(relocated) == moving:
+            what = "[relocation] follow domain"
+        elif containment is not None and int(containment.grid_id) == moving:
+            what = "[relocation.containment] domain"
+        else:
+            what = "[[domain]].follow domain"
+        where = ("its own [[domain]] tiles table" if declared
+                 else "the tree-wide [tiles] table")
+        raise StreamingRefused(
+            f"{source}: {what} d{moving:02d} is configured with a device "
+            f"store (tiles.store = 'device' from {where}, mode = "
+            f"'{choice.mode}'); moving a streamed child requires the "
+            "canonical host store and its reconstruction reservation.  A "
+            "move closes the outgoing domain's tile owner and rebuilds it "
+            "into the pinned host store, so a device store frees the arrays "
+            "the overlap transplant still has to read and the run would "
+            "stop at its first move. remedy: set tiles.store = 'host' on "
+            f"[[domain]] grid_id = {moving} (a device store saves no card "
+            f"memory on a moving domain), or tiles.mode = 'off' there to "
+            f"keep d{moving:02d} resident.")
 
 
 def _CannotPlan():
@@ -7557,13 +8635,13 @@ def _decide_tree(nodes, options=None, *, machine=None,
     # number lives.
     if consults_planner and options.vram_budget_bytes is not None:
         machine0 = dataclasses.replace(
-            machine0, vram_bytes=int(options.vram_budget_bytes),
+            machine0, vram_bytes=min(machine0.vram_bytes, options.vram_budget_bytes),
             vram_headroom=0.0)
     if consults_planner and options.host_budget_bytes is not None:
         machine0 = dataclasses.replace(
             machine0, host_bytes=int(options.host_budget_bytes),
             pinned_fraction=1.0)
-    if consults_planner:
+    if consults_planner or options.vram_budget_bytes is not None:
         per_domain = [dataclasses.replace(o, vram_budget_bytes=None,
                                           host_budget_bytes=None)
                       if (o.vram_budget_bytes is not None
@@ -7707,11 +8785,30 @@ def _decide_tree(nodes, options=None, *, machine=None,
                           allow_resident=gid not in forced_stream)
         if decision.stream and reserve:
             budget_before = int(decision.budget_bytes or 0)
-            tile_machine = reduced(spent + overhead_offset + int(reserve),
-                                   host_spent, own_transient)
+            def within(held):
+                return decide(cfg, node_options,
+                              machine=reduced(spent + overhead_offset + int(held),
+                                              host_spent, own_transient),
+                              allow_resident=gid not in forced_stream)
             try:
-                decision = decide(cfg, node_options, machine=tile_machine,
-                                  allow_resident=gid not in forced_stream)
+                try:
+                    decision = within(reserve)
+                except _CannotPlan():
+                    # A domain under mode 'on' always streams, and its floor
+                    # above is its resident price wherever that fits the card.
+                    # Where that leaves this domain no tile, hold what the
+                    # domains below can stream in instead.  Breakage (3 km
+                    # 960x960 d01 over a 301x301 d02, mode 'on', 9 GiB): the
+                    # resident 2.42 GiB of d02 was held and the tree refused,
+                    # while 8.5 GiB and 9.5 GiB both ran.
+                    floor = _tree_reservations(
+                        nodes, claim_budget, per_domain, machine=machine0,
+                        forced_stream=frozenset(forced_stream) | {
+                            int(n.cfg.grid_id) for n, o in zip(nodes, per_domain)
+                            if o.mode == "on"})[len(decided)][0]
+                    if floor >= reserve:
+                        raise
+                    decision, reserve = within(floor), floor
             except _CannotPlan() as exc:
                 raise StreamingRefused(
                     f"d{gid:02d} streams, and the domains still undecided "
@@ -7737,7 +8834,16 @@ def _decide_tree(nodes, options=None, *, machine=None,
             from gpuwm.core.nest_stream import corridor_claim_bytes
 
             corridor = corridor_claim_bytes(node, decision=decision)
-            if (decision.stream and node_options.mode == "auto"
+            # Mode 'on' under a declared budget reserves it too: the check
+            # below refuses a tree over that budget, so a child tile chosen
+            # without its corridor refused a run that fits.  Breakage (3 km
+            # d01 over a 1 km d02, gpuwm run --met-em --tiles on
+            # --tiles-vram-gib 8): "The tiled tree needs 8,667,194,786 bytes
+            # ... against a budget of 8,589,934,592", while --tiles auto
+            # planned the same tree inside the same 8 GiB.
+            if (decision.stream
+                    and (node_options.mode == "auto"
+                         or options.vram_budget_bytes is not None)
                     and node_options.tile_nx is None and consults_planner
                     and tree_overhead + spent + claim + corridor + reserve > total_budget):
                 # Packed per-buffer coupling belongs beside this child's tile,
@@ -7835,6 +8941,18 @@ def _decide_tree(nodes, options=None, *, machine=None,
         if decisions is not None:
             decisions[gid] = decision
         decided.append((node, cfg, node_options, node_machine, decision))
+    if options.vram_budget_bytes is not None and any(d.stream for *_, d in decided):
+        cap = options.vram_budget_bytes
+        if machine0 is not None:
+            cap = min(cap, machine0.vram_bytes)
+        peak = spent + tree_overhead + tree_transient
+        if peak > cap:
+            raise StreamingRefused(
+                f"The tiled tree needs {peak:,} bytes including the shared "
+                f"workspace against a budget of {cap:,} bytes",
+                resource="vram", budget_bytes=cap)
+        if not consults_planner:
+            total_budget = max(0, cap - tree_transient)
     return TreeDecision(
         decided=decided, priced=True,
         process_overhead_bytes=int(tree_overhead),
@@ -8790,6 +9908,42 @@ def is_streaming(stepper) -> bool:
     ``tilestream.test_history`` is the gate that would have caught it.
     """
     return isinstance(stepper, StreamedDomain)
+
+
+def defer_step_health(stepper, state, cfg, *, boundary_width: int,
+                      grid_id: int, step_count: int) -> bool:
+    """Record resident stability failures without reading a device scalar.
+
+    Streamed sweeps already own their store health reduction. Their existing
+    report remains authoritative. Resident callers can poll the ledger and
+    must drain it before publishing output or returning a completed run.
+    """
+    from gpuwm.core import health_ledger
+    ledger = health_ledger.active()
+    if (ledger is None or is_streaming(stepper)
+            or not hasattr(getattr(state, 'u', None), '__cuda_array_interface__')):
+        return False
+    import cupy as cp
+    from gpuwm.core.dycore import stability_device_record
+
+    record = stability_device_record(state, cfg, boundary_width=boundary_width)
+    flags = (cp.logical_not(cp.isfinite(record[:3]).all()).astype(cp.uint32)
+             | (cp.logical_not(cp.isfinite(record[5])).astype(cp.uint32) << 1))
+
+    def refuse(bits):
+        from gpuwm.core.health import StepStabilityError
+        detail = ("a non-finite state" if bits & 1 else
+                  "a non-finite vertical Courant number: a model layer's "
+                  "live thickness is non-positive or non-finite")
+        # Typed, so the nested health recovery sees it (jacobbieker/woof#115).
+        raise StepStabilityError(
+            f"d{grid_id:02d} integration produced {detail} by model step "
+            f"{step_count}" + health_ledger.deferred_note(),
+            grid_id=grid_id, step=step_count,
+            variable="u/w/theta'" if bits & 1 else "vertical Courant number")
+
+    ledger.record(f"d{grid_id:02d}.integration", flags.reshape(1), refuse)
+    return True
 
 
 def step_health(stepper, state, cfg, *, boundary_width: int):

@@ -96,6 +96,20 @@ def _layer(sequence, k, nsnow: int = NSNOW):
 def _refuse_unadmitted(ice, ist):
     """``ICE != 0`` and ``IST != 1`` are refused, with the column named."""
     import cupy as cp
+    from gpuwm.core import health_ledger
+
+    ledger = health_ledger.active()
+    if ledger is not None:
+        def refuse(flags):
+            branch = "glacier (ICE != 0)" if flags & 1 else "lake (IST != 1)"
+            raise NotImplementedError(
+                f"Noah-MP land ENERGY received a {branch} column; "
+                "its dedicated solver must own that column"
+                + health_ledger.deferred_note())
+        flags = ((cp.asarray(ice) != 0).any().astype(cp.uint32)
+                 | ((cp.asarray(ist) != 1).any().astype(cp.uint32) << 1))
+        ledger.record("noahmp.energy.land_identity", flags.reshape(1), refuse)
+        return
 
     bad_ice = cp.asnumpy(cp.asarray(ice) != 0)
     if bad_ice.any():
@@ -116,13 +130,22 @@ def _refuse_unadmitted(ice, ist):
 # seg1: entry (:2033) to the THERMOPROP call (:2119)
 # ---------------------------------------------------------------------------
 
-def energy_seg1(s):
+def energy_seg1(s, *, tanh_profile="glibc_2_39", opt_scf=1):
     """UR, VAI, FSNO, the roughness geometry, the urban override, ZLVL, CWP.
 
     ``s`` maps the scalar generator's argument names to CuPy arrays over the
     column axis.  The returned dict is what seg2 and the THERMOPROP batch read.
+
+    ``opt_scf = 2`` replaces the land-type SCFFAC/MFSNO with the scale-aware
+    parameters of :mod:`gpuwm.core.noahmp_scf` (re-implemented from published
+    descriptions, not bitwise to upstream), read from ``s["scf_dx"]``.
+    ``opt_scf = 1`` is the unchanged statement sequence.
     """
     import cupy as cp
+
+    if type(opt_scf) is not int or opt_scf not in (1, 2):
+        raise ValueError("Noah-MP opt_scf must be 1 (Niu-Yang table) or 2 "
+                         "(scale-aware, Abolafia-Rosenzweig et al. 2025)")
 
     _refuse_unadmitted(s["ice"], s["ist"])
 
@@ -144,9 +167,19 @@ def energy_seg1(s):
     has_snow = snowh > _ZERO
     safe_snowh = cp.where(has_snow, snowh, _ONE)
     bdsno = sneqv / safe_snowh
-    fmelt = slab_powf(bdsno / _f32(100.0), s["mfsno"])
+    if opt_scf == 2:
+        # Abolafia-Rosenzweig et al. 2025, Eq. 4-5: SCfactor and m from the
+        # column's grid spacing replace the land-type table values; Eq. 1-3
+        # (the two statements below) are unchanged.
+        from gpuwm.core.noahmp_scf import scale_aware_parameters
+        # The land step checked the spacing once (noahmp_runtime); no
+        # per-step host read-back here.
+        scffac, mfsno = scale_aware_parameters(s["scf_dx"], check=False)
+    else:
+        scffac, mfsno = s["scffac"], s["mfsno"]
+    fmelt = slab_powf(bdsno / _f32(100.0), mfsno)
     fsno = cp.where(has_snow,
-                    slab_tanhf(safe_snowh / (s["scffac"] * fmelt)),
+                    slab_tanhf(safe_snowh / (scffac * fmelt), profile=tanh_profile),
                     _ZERO)
 
     # -- :2077-2085  ground roughness length (IST == 1 leg) ------------------
@@ -183,12 +216,19 @@ def energy_seg1(s):
 # seg2: RADIATION's return (:2139) to the VEGE_FLUX call (:2238)
 # ---------------------------------------------------------------------------
 
-def energy_seg2(s, g):
+def energy_seg2(s, g, *, opt_rsf=1, opt_btr=1):
     """The emissivities, BTRAN, RSURF/RHSUR and the psychrometric constants.
 
     ``g`` is seg1's output; ``s`` is the entry state plus RADIATION's.
+    RSF=4 requires actual transferred ``s['rsurf_snow']``; it blends the
+    SZ09 resistance with snow before the native dry and urban caps.
     """
     import cupy as cp
+
+    if type(opt_rsf) is not int or opt_rsf not in (1, 2, 3, 4):
+        raise ValueError("ENERGY opt_rsf must be scalar int in (1, 2, 3, 4)")
+    if type(opt_btr) is not int or opt_btr not in (1, 2, 3):
+        raise ValueError("ENERGY opt_btr must be scalar int in (1, 2, 3)")
 
     fsno = g["fsno"]
 
@@ -196,7 +236,7 @@ def energy_seg2(s, g):
     emv = _ONE - slab_expf(-(s["elai"] + s["esai"]) / _ONE)
     emg = (s["eg"] * (_ONE - fsno)) + (s["snow_emis"] * fsno)
 
-    # -- :2151-2173  BTRAN (OPT_BTR == 1, Noah) ------------------------------
+    # -- :2151-2173  BTRAN (Noah, CLM or SSiB) ------------------------------
     # The layer loop stays a loop: FP32 addition is not associative and NROOT
     # varies per column, so the accumulation runs in layer order with the
     # out-of-root layers contributing an exact +0.0.
@@ -204,26 +244,36 @@ def energy_seg2(s, g):
     sh2o = s["sh2o"]
     smcwlt, smcref = s["smcwlt"], s["smcref"]
     from gpuwm.core.noahmp_slab_libm import root_fraction_slabs
-    btran, btrani = root_fraction_slabs(s, NSNOW, NSOIL, MPE)
+    btran, btrani = root_fraction_slabs(s, NSNOW, NSOIL, MPE, opt_btr=opt_btr)
 
-    # -- :2177-2206  ground surface resistance (IST == 1, OPT_RSF == 1) ------
+    # -- :2177-2206  ground surface resistance (IST == 1, RSF == 1..4) ------
     smcmax0 = s["smcmax"][:, 0]
     sh2o0 = sh2o[:, 0]
-    sat = fmn(_ONE, sh2o0 / smcmax0)
-    l_rsurf = ((-s["zsoil"][:, 0])
-               * (slab_expf(slab_powf(_ONE - sat, s["rsurf_exp"])) - _ONE)) \
-        / (_f32(2.71828) - _ONE)
-    d_rsurf = ((_f32(2.2e-5) * smcmax0) * smcmax0) \
-        * slab_powf(_ONE - (s["smcwlt"][:, 0] / smcmax0),
-                    _f32(2.0) + (_f32(3.0) / s["bexp"][:, 0]))
-    rsurf = l_rsurf / d_rsurf
+    if opt_rsf in (2, 3):
+        from gpuwm.core.noahmp_slab_libm import sellers_surface_resistance
+        rsurf = sellers_surface_resistance(sh2o0, smcmax0, fsno, opt_rsf=opt_rsf)
+    else:
+        sat = fmn(_ONE, sh2o0 / smcmax0)
+        l_rsurf = ((-s["zsoil"][:, 0])
+                   * (slab_expf(slab_powf(_ONE - sat, s["rsurf_exp"])) - _ONE)) \
+            / (_f32(2.71828) - _ONE)
+        d_rsurf = ((_f32(2.2e-5) * smcmax0) * smcmax0) \
+            * slab_powf(_ONE - (s["smcwlt"][:, 0] / smcmax0),
+                        _f32(2.0) + (_f32(3.0) / s["bexp"][:, 0]))
+        rsurf = l_rsurf / d_rsurf
+    if opt_rsf == 4:
+        from gpuwm.core.noahmp_slab_libm import snow_surface_resistance
+        rsurf = snow_surface_resistance(rsurf, fsno, s["rsurf_snow"])
     # :2199
     rsurf = cp.where((sh2o0 < _f32(0.01)) & (s["snowh"] == _ZERO),
                      _f32(1.0e6), rsurf)
     psi = (-s["psisat"][:, 0]) \
         * slab_powf(fmx(_f32(0.01), sh2o0) / smcmax0, -s["bexp"][:, 0])
-    rhsur = fsno + ((_ONE - fsno)
-                    * slab_expf((psi * _f32(GRAV)) / (_f32(RW) * s["tg"])))
+    from gpuwm.core.noahmp_slab_libm import slab_add_product
+    # The exponential may be subnormal. CuPy's multiply would flush it
+    # before BARE_FLUX scales RHSUR into QSFC; retain both WRF roundings.
+    rhsur = slab_add_product(fsno, _ONE - fsno,
+                            slab_expf((psi * _f32(GRAV)) / (_f32(RW) * s["tg"])))
     # :2204-2206
     rsurf = cp.where(s["urban_flag"] & (s["snowh"] == _ZERO),
                      _f32(1.0e6), rsurf)
@@ -267,12 +317,24 @@ def energy_seg3(s, g, e, v, b):
 
     result = energy_average_slabs(s, g, e, v, b, SB)
     fire = result.pop("_fire")
-    bad = cp.asnumpy(fire <= _ZERO)
-    if bad.any():
-        raise ValueError(
-            f"land column {int(np.argmax(bad))}: emitted longwave <= 0: "
-            "SHDFAC is inconsistent with LAI "
-            "(module_sf_noahmplsm.F:2323-2329 calls wrf_error_fatal here)")
+    from gpuwm.core.noahmp_surface_device import active_probe
+    from gpuwm.core import health_ledger
+    ledger = health_ledger.active()
+    if ledger is not None:
+        def refuse(_flags):
+            raise ValueError(
+                "Noah-MP emitted longwave <= 0: SHDFAC is inconsistent "
+                "with LAI (module_sf_noahmplsm.F:2323-2329)"
+                + health_ledger.deferred_note())
+        ledger.record("noahmp.energy.longwave",
+                      active_probe(fire <= _ZERO).any().astype(cp.uint32).reshape(1), refuse)
+    else:
+        bad = cp.asnumpy(active_probe(fire <= _ZERO))
+        if bad.any():
+            raise ValueError(
+                f"land column {int(np.argmax(bad))}: emitted longwave <= 0: "
+                "SHDFAC is inconsistent with LAI "
+                "(module_sf_noahmplsm.F:2323-2329 calls wrf_error_fatal here)")
     result["trad"] = slab_powf(result.pop("_trad_base"), _f32(0.25))
     return result
 
@@ -281,7 +343,79 @@ def energy_seg3(s, g, e, v, b):
 # seg4: PHASECHANGE's return to ENERGY's return
 # ---------------------------------------------------------------------------
 
+
+_ENERGY_MASK_KERNELS = {}
+
+
 def energy_seg4(s, g, e, out):
+    """Batch snow, root and night masks, preserving the existing arithmetic."""
+    import cupy as cp
+    from gpuwm.core.noahmp_kernel_sources import compile_generated_slab_kernel
+
+    names = ("hcpct", "imelt", "snicev", "snliqv", "epore",
+             "fsrv", "fsrg", "bgap", "wgap")
+    n = int(s["isnow"].size)
+    nlay = NSNOW + NSOIL
+    # Preserve the general array spelling for wider or unusual carriers.
+    if (any(out[k].dtype != (cp.int32 if k == "imelt" else cp.float32)
+            for k in names) or e["btrani"].dtype != cp.float32
+            or s["isnow"].dtype != cp.int32 or s["nroot"].dtype != cp.int32
+            or s["isnow"].shape != (n,) or s["nroot"].shape != (n,)
+            or s["cosz"].shape != (n,)
+            or any(out[k].shape != (n, width) for k, width in
+                   (("hcpct", nlay), ("imelt", nlay), ("snicev", NSNOW),
+                    ("snliqv", NSNOW), ("epore", NSNOW)))
+            or e["btrani"].shape != (n, NSOIL)
+            or any(out[k].shape != (n,) for k in names[-4:])):
+        return _energy_seg4_reference(s, g, e, out)
+
+    # Keep these exact CuPy operations, including their rounding and FTZ
+    # behavior. The generated kernel below performs only predicate tests and
+    # word copies, so signed zeros and NaN payloads pass through unchanged.
+    result = {"eflxb": out["eflxb"] * e["dt_soil"]}
+    night = cp.ascontiguousarray(s["cosz"] <= _ZERO)
+    values = tuple(cp.ascontiguousarray(out[k]) for k in names)
+    roots = cp.ascontiguousarray(e["btrani"])
+    isnow = cp.ascontiguousarray(s["isnow"])
+    nroot = cp.ascontiguousarray(s["nroot"])
+    result.update({k: cp.empty_like(v) for k, v in zip(names, values)})
+    result["btrani"] = cp.empty_like(roots)
+    if n:
+        device = cp.cuda.runtime.getDevice()
+        key = (device, NSNOW, NSOIL)
+        kernel = _ENERGY_MASK_KERNELS.get(key)
+        if kernel is None:
+            args = ", ".join(f"const unsigned int* v{k}, unsigned int* o{k}"
+                             for k in range(len(names)))
+            lines = []
+            for k, width in enumerate((nlay, nlay, NSNOW, NSNOW, NSNOW)):
+                for j in range(width):
+                    lines.append(
+                        f"o{k}[{width}LL*c+{j}] = "
+                        f"({j-NSNOW+1} > isnow[c]) ? "
+                        f"v{k}[{width}LL*c+{j}] : 0u;")
+            for k in range(5, len(names)):
+                lines.append(f"o{k}[c] = night[c] ? 0u : v{k}[c];")
+            for j in range(NSOIL):
+                lines.append(
+                    f"rout[{NSOIL}LL*c+{j}] = ({j+1} <= nroot[c]) ? "
+                    f"roots[{NSOIL}LL*c+{j}] : 0u;")
+            source = ('extern "C" __global__ void noahmp_energy_masks('
+                      'int n, const int* isnow, const int* nroot, '
+                      'const bool* night, const unsigned int* roots, '
+                      f'unsigned int* rout, {args}) {{ '
+                      'int c=blockDim.x*blockIdx.x+threadIdx.x; '
+                      'if(c>=n)return; ' + "\n".join(lines) + '}')
+            kernel = compile_generated_slab_kernel(source, "noahmp_energy_masks")
+            _ENERGY_MASK_KERNELS[key] = kernel
+        arrays = tuple(a for k, v in zip(names, values)
+                       for a in (v, result[k]))
+        kernel(((n+127)//128,), (128,),
+               (np.int32(n), isnow, nroot, night, roots, result["btrani"], *arrays))
+    return result
+
+
+def _energy_seg4_reference(s, g, e, out):
     """EFLXB's scaling and the slots WRF leaves undefined.
 
     WRF does not initialise the layers above ISNOW; gpuwm produces the defined

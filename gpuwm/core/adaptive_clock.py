@@ -146,8 +146,9 @@ def wrf_num_sound_steps(dt: float, dx: float, dy: float,
     Upstream's own comment: "gives 4 for 6*dx and 6 for 10*dx, and returns
     even numbers only".
     """
+    from gpuwm.core.storm_scale_fast import sound_speed_override
     spacing = min(dx, dy) / max(max_msft, 1.0e-6)
-    return max(2 * (int(300.0 * dt / spacing - 0.01) + 1), 4)
+    return max(2 * (int(sound_speed_override() * dt / spacing - 0.01) + 1), 4)
 
 
 def sound_steps_floor(run) -> int:
@@ -362,10 +363,12 @@ class AdaptiveClockDriver:
 
     def __init__(self, model, *, cfl_source, tick_den: int,
                  restart_dt: dict[int, Fraction] | None = None,
-                 carrier_source=None, map_factor_source=None):
+                 carrier_source=None, map_factor_source=None,
+                 deadline_source=None):
         self.model = model
         self.cfl_source = cfl_source
         self.carrier_source = carrier_source
+        self.deadline_source = deadline_source
         self.tick_den = int(tick_den)
         self.controllers: dict[int, AdaptiveTimestepController] = {}
         self.order: list[int] = []
@@ -502,11 +505,24 @@ class AdaptiveClockDriver:
             saved_baseline = (Fraction(int(resumed["last_dt_num"]),
                                        int(resumed["last_dt_den"]))
                               if resumed else None)
+            from gpuwm.core.storm_scale_fast import (
+                IEVA_LONG_STEP_ENV,
+                ieva_long_step_enabled,
+                max_dt_override,
+                max_inc_pct_override,
+                refuse_if_nested,
+                target_cfl_override,
+                target_hcfl_override,
+            )
+            if ieva_long_step_enabled() and (len(self.order) > 1 or bool(getattr(run, "nested", False))):
+                refuse_if_nested(IEVA_LONG_STEP_ENV, context="nested trees")
+            max_dt = max_dt_override(max_dt)
             if resumed:
                 start = min(start, max_dt)
             ctl = AdaptiveTimestepController(
-                target_cfl=run.target_cfl, target_hcfl=run.target_hcfl,
-                max_step_increase_pct=run.max_step_increase_pct,
+                target_cfl=target_cfl_override(run.target_cfl),
+                target_hcfl=target_hcfl_override(run.target_hcfl),
+                max_step_increase_pct=max_inc_pct_override(run.max_step_increase_pct),
                 starting_dt=start, min_dt=min_dt, max_dt=max_dt)
             if resumed:
                 if resumed.get("radiation_seen") is not None:
@@ -676,9 +692,26 @@ class AdaptiveClockDriver:
                 # `.not. grid%nested` (:321-322) -- a nest lands on its
                 # parent's boundary by dividing it, not by shortening
                 # itself.
+                to_alarm = self._to_next_alarm_anywhere(clocks)
                 dt, stepping = ctl.step_to_time(
-                    dt, self._to_next_alarm_anywhere(clocks),
-                    quantise=self._quantise_root)
+                    dt, to_alarm, quantise=self._quantise_root)
+                # A NESTED TREE PICKS THE TWO-STEP LANDING WITH THE LEAST
+                # WORK.  Upstream halves a remainder between one and two
+                # root steps.  On a tree each half is then divided into
+                # ceil(half / nest step) nest steps, so with d02 output
+                # every minute the 1 km nest took 552 steps an hour against
+                # 477 at hourly output: a 24 s root landing every 60 s as 24 + 18 + 18
+                # gives the nest 3 + 3 + 3 steps where 24 + 24 + 12 gives
+                # 3 + 3 + 2.  See _landing_split; a root with no nests, and
+                # any landing where halving is already the cheapest, keep
+                # upstream's halving exactly.
+                landing_full_step = False
+                if (stepping and lattice_proposals
+                        and unshortened_root_dt < to_alarm
+                        < 2 * unshortened_root_dt):
+                    dt, stepping = self._landing_split(
+                        unshortened_root_dt, to_alarm, dt, lattice_proposals)
+                    landing_full_step = not stepping
                 root_stepping = stepping
                 # THE RUN END IS A TIME TO LAND ON TOO.  The executor
                 # loops `while root.ticks < run_ticks` and takes whatever
@@ -714,7 +747,8 @@ class AdaptiveClockDriver:
                 # path. Selection never feeds back into controller memory.
                 if lattice_proposals:
                     dt = self._bounded_nest_step(dt, lattice_proposals)
-                if optimize_lattice and lattice_proposals and not root_stepping:
+                if (optimize_lattice and lattice_proposals and not root_stepping
+                        and not landing_full_step):
                     dt = self._nest_lattice_step(dt, lattice_proposals)
                 if root_stepping:
                     unshortened_root_dt = min(
@@ -754,6 +788,9 @@ class AdaptiveClockDriver:
 
             self._apply(node, clock, dt, baseline=ctl.last_dt)
             self._last_applied[gid] = dt
+            from gpuwm.core.storm_scale_fast import log_step as _ls_log_step
+            _ls_log_step(period, gid, float(dt), float(proposed), vert, horiz,
+                         int(node.cfg.run.time_step_sound))
             if _TRACE:
                 print(f"ADT p{period:04d} d{gid:02d} cfl_v={vert:.4f} "
                       f"cfl_h={horiz:.4f} dt={float(dt):.4f} "
@@ -945,6 +982,10 @@ class AdaptiveClockDriver:
         physics = getattr(node.state, "physics", None)
         if physics is None or not hasattr(physics, "stepbl"):
             return
+        if getattr(node.cfg.run, "bl_pbl_physics", 0) == 17:
+            # The KEPS reset is keyed on the first two MODEL steps. A
+            # shortened/adaptive dt cannot reconstruct that from elapsed/dt.
+            physics.keps_itimestep_override = int(node.clock.step_count) + 1
         due = _physics_deadline_due(node, "bldt")
         if due is not None:
             physics.surface_pbl_due_override = due
@@ -1132,26 +1173,7 @@ class AdaptiveClockDriver:
                     candidates.add(candidate)
 
         def cost(dt):
-            steps = {root_gid: ticks_of(dt, self.tick_den)}
-            total = Fraction(0)
-            for gid in self.order:
-                if gid not in proposals:
-                    continue
-                node = self.model.node(gid)
-                if node.parent is not None:
-                    parent_gid = int(node.parent.cfg.grid_id)
-                    if parent_gid not in steps:
-                        continue
-                    steps[gid] = nest_ticks_from_parent(
-                        steps[parent_gid], ticks_of(proposals[gid], self.tick_den),
-                        subtree_lattice=self.subtree_lattice.get(gid, 1),
-                        max_substeps=MAX_NEST_SUBSTEP_FACTOR * max(1, int(
-                            getattr(node.cfg, "parent_time_step_ratio", 1) or 1)),
-                        grid_id=gid)
-                run = node.cfg.run
-                total += Fraction(int(run.nx) * int(run.ny) * int(run.nz),
-                                  steps[gid])
-            return total
+            return self._cell_step_rate(dt, proposals)
 
         best = proposal
         try:
@@ -1171,6 +1193,107 @@ class AdaptiveClockDriver:
         if best_cost is None:
             cost(proposal)
         return best
+
+    def _cell_step_rate(self, dt: Fraction,
+                        proposals: dict[int, Fraction]) -> Fraction:
+        """Cell-steps per tick of model time with a root step of ``dt``.
+
+        Each domain divides its parent's step exactly as the period will
+        (:func:`nest_ticks_from_parent`), so this is the work the tree
+        actually does. Exact rationals: the comparison is independent of
+        timing and summation order. Raises :class:`NestDivideRefusal` for a
+        root step the nests cannot divide.
+        """
+        root_gid = int(self.model.root.cfg.grid_id)
+        steps = {root_gid: ticks_of(dt, self.tick_den)}
+        total = Fraction(0)
+        for gid in self.order:
+            if gid not in proposals:
+                continue
+            node = self.model.node(gid)
+            if node.parent is not None:
+                parent_gid = int(node.parent.cfg.grid_id)
+                if parent_gid not in steps:
+                    continue
+                steps[gid] = nest_ticks_from_parent(
+                    steps[parent_gid], ticks_of(proposals[gid], self.tick_den),
+                    subtree_lattice=self.subtree_lattice.get(gid, 1),
+                    max_substeps=MAX_NEST_SUBSTEP_FACTOR * max(1, int(
+                        getattr(node.cfg, "parent_time_step_ratio", 1) or 1)),
+                    grid_id=gid)
+            run = node.cfg.run
+            total += Fraction(int(run.nx) * int(run.ny) * int(run.nz),
+                              steps[gid])
+        return total
+
+    def _landing_work(self, first: Fraction, to_alarm: Fraction,
+                      full: Fraction, proposals: dict[int, Fraction]):
+        """Cell-steps to reach the alarm when the root steps ``first`` now.
+
+        Replays what the driver will apply: each step floored to the root
+        lattice and bounded for the nests, every later step taking the
+        remainder. A remainder above ``full`` gives ``None``: that split is
+        not a two-step landing. The nests keep their current proposals, the
+        same assumption the period itself makes.
+        """
+        work = Fraction(0)
+        left = to_alarm
+        step = first
+        for _ in range(4):
+            if left <= 0:
+                return work
+            if step > full:
+                return None
+            applied = min(step, self._quantise_root(step))
+            applied = self._bounded_nest_step(applied, proposals)
+            work += self._cell_step_rate(applied, proposals) * ticks_of(
+                applied, self.tick_den)
+            left -= applied
+            step = left
+        return None if left > 0 else work
+
+    def _landing_split(self, full: Fraction, to_alarm: Fraction,
+                       halved: Fraction, proposals: dict[int, Fraction]
+                       ) -> tuple[Fraction, bool]:
+        """The root's first step of a two-step landing, and whether it is
+        shortened.
+
+        ``full`` is the root's sanctioned step and ``to_alarm`` lies between
+        one and two of it, so two steps reach the alarm whatever the split.
+        Upstream's split is two halves (``halved``, already floored to the
+        lattice). The candidates are that, the full step (the remainder
+        follows), and every multiple of a nest's proposal between
+        ``to_alarm - full`` and ``full``, which leaves that nest whole
+        steps. None raises any domain's step above its proposal: the root
+        never exceeds ``full`` and each nest divides its parent as always.
+        The least exact cell-step count wins; a tie keeps upstream's halves,
+        so a landing that halving already does cheapest moves no bit.
+        """
+        try:
+            best_work = self._landing_work(halved, to_alarm, full, proposals)
+        except NestDivideRefusal:
+            best_work = None
+        if best_work is None:
+            return halved, True
+        best = halved
+        candidates = {full}
+        root_gid = int(self.model.root.cfg.grid_id)
+        low = to_alarm - full
+        for gid, own in proposals.items():
+            if gid == root_gid or own <= 0:
+                continue
+            for multiple in range(1, int(full // own) + 1):
+                candidate = own * multiple
+                if low <= candidate <= full:
+                    candidates.add(candidate)
+        for candidate in sorted(candidates, reverse=True):
+            try:
+                work = self._landing_work(candidate, to_alarm, full, proposals)
+            except NestDivideRefusal:
+                continue
+            if work is not None and work < best_work:
+                best, best_work = candidate, work
+        return best, best < full
 
     def _quantise_root(self, dt: Fraction) -> Fraction:
         """Snap the root's step DOWN to a SMOOTH multiple of the lattice.
@@ -1251,10 +1374,25 @@ class AdaptiveClockDriver:
                     best = clock.spec.start_ticks
                 continue
             alarms = [
-                (clock.spec.history_ticks, clock.spec.start_ticks
-                 + clock.spec.history_begin_ticks, True),
                 (clock.spec.restart_ticks, 0, False),
                 (clock.spec.lbc_interval_ticks, 0, False)]
+            # Only a cadence-changing spec (history_interval2_ticks set) uses
+            # the offset resolver. Every DomainTicks has the method, so asking
+            # for the method sent single-cadence specs with history off
+            # (history_ticks=0) into an integer division by zero (2fa7960471).
+            if getattr(clock.spec, "history_interval2_ticks", None) is None:
+                # Single-cadence specs retain their original alarm contract.
+                # Only cadence-changing specs need the offset resolver.
+                alarms.append((clock.spec.history_ticks,
+                               clock.spec.start_ticks + clock.spec.history_begin_ticks,
+                               True))
+            else:
+                history_due = clock.spec.start_ticks + clock.spec.next_history_offset(
+                    clock.ticks - clock.spec.start_ticks)
+                if (clock.spec.history_end_ticks is None
+                        or history_due - clock.spec.start_ticks <= clock.spec.history_end_ticks):
+                    if best is None or history_due < best:
+                        best = history_due
             # Positive physics cadences are deadlines too. A shortened
             # history step must neither re-phase them nor round their
             # requested period to a multiple of the nominal dt.
@@ -1280,6 +1418,13 @@ class AdaptiveClockDriver:
                     continue
                 if best is None or due < best:
                     best = due
+        # Moving/track deadlines live on the route runner rather than a
+        # domain's output spec. Stepping across one silently loses that
+        # consultation because the runner uses exact tick divisibility.
+        if self.deadline_source is not None:
+            due = self.deadline_source(clocks)
+            if due is not None and (best is None or due < best):
+                best = due
         if best is None or now is None:
             return Fraction(0)
         return Fraction(best - now, self.tick_den)

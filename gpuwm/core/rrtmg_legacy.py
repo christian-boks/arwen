@@ -40,7 +40,7 @@ call must run the device McICA twin and the batched CUDA engines, never
 the NumPy compute chain.
 
 The implemented option envelope (dossier section 1) is pinned here and
-fails closed on anything else: ``icloud=1``, ``cldovrlp=2`` (McICA
+fails closed on anything else: ``icloud=1 or 2``, ``cldovrlp=2`` (McICA
 maximum-random), ``idcor=0``, ``o3input in {0, 2}``, ``ghg_input=0``,
 ``aer_opt=0``, ``swint_opt=0``.  ``o3input=0`` selects the wrapper's
 O3DATA branch; ``o3input=2`` selects CAM climatology.
@@ -106,8 +106,9 @@ per-band optics on the device from the radiation inputs and the Thompson
 numbers state.nwfa/state.nifa for each day-column chunk
 (gpuwm.core.rrtmg_aerosol_optics, held word for word to the fork's
 gt_aod and calc_aerosol_rrtmg_sw) and hands them to the engine, which
-feeds them to spcvmc unchanged (iaer = 10).  aer_opt 1 and 2 stay
-refused (SW-audit item 1).  The longwave takes no aerosol in that fork
+feeds them to spcvmc unchanged (iaer = 10).  aer_opt=1 uses the WRF six-type
+climatology and iaer=6 device optics on the root domain; aer_opt=2 takes the
+user AOD/Angstrom/ssa/asymmetry inputs (gpuwm.core.aer_opt2).  The longwave takes no aerosol in that fork
 under any aer_opt without chemistry.
 
 Sequencing/VRAM shape: the LW and SW pipelines run SEQUENTIALLY per
@@ -121,11 +122,17 @@ exactly that shape.
 
 from __future__ import annotations
 
+from gpuwm.config import P3_MP_PHYSICS
 from gpuwm.core.device_cache import cuda_cache
+from gpuwm.wrf_exact import ENABLED as WRF_EXACT
+from gpuwm.core.mp_column_schemes import SIX_MASS_TABLE_SCHEMES
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import lru_cache, partial
 from pathlib import Path
+
+import math
 
 import numpy as np
 
@@ -134,21 +141,25 @@ from gpuwm.core.mynn_radiation import (
     MERGE_QC_BELOW,
     MERGE_QI_BELOW,
     mynn_bl_cloud_active,
+    preserve_resolved_cloud,
     wrf_itimestep,
+    phase_elapsed,
 )
 
 from gpuwm.core import rrtmg_legacy_prep as _prep
+from gpuwm.core import transient_block as _transient
 from gpuwm.core import rrtmg_legacy_device as _prep_device
 from gpuwm.core import rrtmg_lw as _lw
 from gpuwm.core import rrtmg_mcica as _mcica
 from gpuwm.core import rrtmg_sw as _sw
 from gpuwm.core import rrtmg_aerosol_optics as _aer3
+from gpuwm.core import aer_opt2 as _aer2
 
 __all__ = [
     "MAX_LONGWAVE_LAYERS", "MAX_SHORTWAVE_LAYERS",
     "ParentOzoneProvider", "RRTMGLegacyRadiation",
     "legacy_radiation_layer_counts", "legacy_radiation_vram_bytes",
-    "radconst", "calc_coszen",
+    "radconst", "calc_coszen", "solar_geometry_device",
 ]
 
 F = np.float32
@@ -177,18 +188,30 @@ _DPD = F(F(360.0) / F(365.0))
 #: driver carries (gpuwm.core.swint) and the adapter's call is the same
 #: for 0 and 1.  aer_opt = 3 (Thompson aerosol shortwave optics) is
 #: implemented by this adapter; validate_radiation_driver_options admits
-#: 0 and 3 and refuses 1 and 2 by name before a run starts.
-_PINNED_OPTIONS = {"icloud": 1, "cldovrlp": 2, "idcor": 0,
-                   "ghg_input": 0}
-_ADMITTED_AER_OPT = (0, 3)
+#: 0, 1, 2 and 3; resident-nest aer_opt=1 refuses with its missing parent forcing path.
+_PINNED_OPTIONS = {"cldovrlp": 2, "idcor": 0}
+#: ghg_input 0 (fixed gases, CO2 a REAL(4) function of year) and 1 (the
+#: CAMtr table re-interpolated at every call, gpuwm.core.camtr_gases).
+_ADMITTED_GHG_INPUT = (0, 1)
+_ADMITTED_AER_OPT = (0, 1, 2, 3)
 
 
 # ---------------------------------------------------------------------------
 # Solar geometry: FP32 statement transcription of radconst / calc_coszen
 # (module_radiation_driver.F:3469-3541).  numpy transcendentals stand in
-# for the compiler libm -- dossier section 9.1 documents why this is a
-# seam with no bitwise oracle (ifx/gfortran/numpy differ at ~1 ulp).
+# for the preserved wrf_461 host calculations (NumPy's float32 sin/cos/arcsin
+# round differently from the libm gfortran calls: COSZEN up to 64 ULP off on
+# the column oracle). The corrected wrf_480 consumers use the shared device
+# sun and its word-for-word source oracle, and a strict (GPUWM_WRF_EXACT=1)
+# wrf_461 run takes solar_geometry_device below (WOOF's own float32 trig,
+# kernels/rrtmg_legacy_solar.cu), which matches WRF bit for bit.
 # ---------------------------------------------------------------------------
+
+def _driver_rthraten_total(cfg, longwave, shortwave):
+    """RTHRATEN as the driver forms it, LW plus the wrapper's own SW, or
+    None where the caller re-forms it (default dry theta)."""
+    return longwave + shortwave if cfg.use_theta_m or WRF_EXACT else None
+
 
 def radconst(julian):
     """(declin, solcon) from WRF ``radconst`` at the FP32 julian."""
@@ -201,7 +224,11 @@ def radconst(julian):
         sxlong = _DPD * (j + F(285.0))
     sxlong = sxlong * _DEGRAD
     arg = sinob * np.sin(sxlong)
-    declin = np.arcsin(arg)
+    # One correctly rounded binary32 arcsine on every host: the C library's binary64 asin, rounded once.
+    # NumPy's float32 np.arcsin is host-dependent: SVML on an AVX-512 host, else the C library's asinf,
+    # which is correctly rounded only from glibc 2.41.  One word of DECLIN parted two otherwise identical
+    # forecasts on two hosts at the first radiation call it fell on (tests/test_radconst_declin.py).
+    declin = np.float32(math.asin(float(arg)))
     djul = (j * F(360.0)) / F(365.0)
     rjul = djul * _DEGRAD
     two = F(2.0) * rjul
@@ -213,17 +240,17 @@ def radconst(julian):
     return F(declin), F(solcon)
 
 
-def calc_coszen(julian, xtime, gmt, xlat, xlon, declin):
+def calc_coszen(julian, xtime, gmt, xlat, xlon, declin, *, generation="wrf_480"):
     """WRF ``calc_coszen`` per point; returns float32 coszen (n,).
 
     ``xtime`` is the minutes value WRF passes (the driver hands
     ``xtime + radt*0.5`` for the interval-midpoint hour angle while
     ``julian``/``declin`` stay at call time; driver lines 1206-1208).
     """
-    return calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin)[0]
+    return calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin, generation=generation)[0]
 
 
-def calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin):
+def calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin, *, generation="wrf_480"):
     """WRF ``calc_coszen``'s two outputs, ``(coszen, hrang)``, float32.
 
     HRANG is the hour angle WRF stores beside COSZEN (grid%hrang,
@@ -231,6 +258,13 @@ def calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin):
     both (module_surface_driver.F TOPO_RAD_ADJ).
     """
     j = F(julian)
+    from gpuwm.core.solar import solar_generation, solar_geometry_device
+    solar_generation(generation)
+    if generation == "wrf_480":
+        import cupy as cp
+        _ds, cz, ha = solar_geometry_device(julian, xtime, gmt, xlat, xlon,
+            generation=generation, declination=declin)
+        return cp.asnumpy(cz), cp.asnumpy(ha)
     xt = F(xtime)
     g = F(gmt)
     d = F(declin)
@@ -251,6 +285,55 @@ def calc_coszen_hrang(julian, xtime, gmt, xlat, xlon, declin):
               + (np.cos(xxlat) * np.cos(d)) * np.cos(hrang))
     return (np.minimum(np.maximum(coszen, F(-1.0)), F(1.0)).astype(np.float32),
             np.asarray(hrang, dtype=np.float32))
+
+
+def solar_geometry_device(julian, xtime, gmt, xlat, xlon):
+    """WRF v4.6.1 ``radconst`` + ``calc_coszen`` on the device.
+
+    ``kernels/rrtmg_legacy_solar.cu`` holds the two routines statement for
+    statement with WOOF's own float32 sinf, cosf and asinf and explicit
+    single-rounded arithmetic, so the result is WRF's Fortran bit for bit
+    (tests/test_rrtmg_legacy_column_oracle.py).  ``xtime`` is the minutes
+    value WRF passes (``xtime + radt*0.5`` on a radiation call).  ``xlat``
+    and ``xlon`` are float32 device or host arrays of one shape.
+
+    Returns ``(coszen, hrang, declin, solcon)``: two flat float32 device
+    arrays and two float32 scalars.  :func:`radconst` and
+    :func:`calc_coszen_hrang` remain the NumPy statement twins.
+    """
+    import cupy as cp
+    from gpuwm.core.kernels import load_module
+
+    mod = load_module("rrtmg_legacy_solar")
+    lat = cp.ascontiguousarray(cp.asarray(xlat, dtype=cp.float32).reshape(-1))
+    lon = cp.ascontiguousarray(cp.asarray(xlon, dtype=cp.float32).reshape(-1))
+    if lat.shape != lon.shape:
+        raise ValueError("solar geometry latitude/longitude shapes must match")
+    pair = cp.empty(2, dtype=cp.float32)
+    from gpuwm.wrf_exact import ENABLED as exact
+    if exact:
+        # WRF's scalar intrinsic has its own binary32 rounding contract.
+        # Share the already-qualified terrain boundary, using the computed
+        # device argument. Default device math and its routines are unchanged.
+        from gpuwm.static.rust_bridge import scalar_reference_asin_f32
+        argument = cp.empty(1, dtype=cp.float32)
+        mod.get_function("rls_radconst_with_argument")(
+            (1,), (1,), (F(julian), _DEGRAD, _DPD, pair, argument))
+        native = scalar_reference_asin_f32(cp.asnumpy(argument))
+        pair[0] = native[0]
+    else:
+        mod.get_function("rls_radconst")(
+            (1,), (1,), (F(julian), _DEGRAD, _DPD, pair))
+    n = int(lat.size)
+    coszen = cp.empty(n, dtype=cp.float32)
+    hrang = cp.empty(n, dtype=cp.float32)
+    if n:
+        mod.get_function("rls_calc_coszen")(
+            ((n + 127) // 128,), (128,),
+            (np.int64(n), lat, lon, F(julian), F(xtime), F(gmt), _DEGRAD,
+             np.int32(0), pair, coszen, hrang))   # solar_480 = 0: WRF 4.6.1
+    declin, solcon = (F(v) for v in cp.asnumpy(pair))
+    return coszen, hrang, declin, solcon
 
 
 # ---------------------------------------------------------------------------
@@ -308,10 +391,25 @@ def _t8w_columns(t3d, z_at_w, fnm, fnp):
 #: for the campaign's nssl_2moment_on=1 configuration (the only NSSL
 #: form gpuwm runs).
 _MP_DECLARES_RADII = {
+    96: False,
     30: False,
+    55: True,  # WRF module_physics_init.F:1017 and :1027-1033
+
+    7: True,  # module_physics_init.F:1015 and radiation_driver.F:1140-1152
+    95: False,
     0: False,
     1: False,
+    2: False,
+    # WSM3.  WSM3SCHEME is in the use_mp_re disjunction
+    # (module_physics_init.F:1008) and not in the P3 has_reqs=0 override,
+    # so all three radii reach RRTMG; effectRad_wsm3 clamps them to
+    # [2.51, 50], [10.01, 125] and [25, 999] um (module_mp_wsm3.F:1553-1571).
+    3: True,
+    4: True,     # WSM5, module_physics_init.F use_mp_re
     6: True,     # WSM6
+    # WSM6R: NOT in WRF's use_mp_re list, so has_reqc = 0 and RRTMG
+    # computes its own radii, as WRF does.
+    106: False,
     8: True,     # Thompson
     # Milbrandt-Yau: NOT in WRF's use_mp_re list either
     # (module_physics_init.F:1004-1023 names THOMPSON, THOMPSONAERO,
@@ -322,6 +420,15 @@ _MP_DECLARES_RADII = {
     # own radii exactly as it does under any has_reqc=0 scheme.
     9: False,
     10: False,   # Morrison two-moment: NOT in WRF's use_mp_re list
+    # Goddard GCE: GSFCGCESCHEME is NOT in the use_mp_re disjunction
+    # (module_physics_init.F:1004-1023), and the scheme writes no radii, so
+    # RRTMG computes its own exactly as under any has_reqc=0 scheme.
+    97: False,
+    # SBU-YLin: SBU_YLINSCHEME is absent from the use_mp_re disjunction
+    # (module_physics_init.F:1004-1023) and the scheme computes no radii,
+    # so has_reqc = has_reqi = has_reqs = 0 and RRTMG derives its own.
+    13: False,
+    40: False,  # aercu_opt=0 does not publish EFCG/EFIG/EFSG
     # WDM6.  WRF lists WDM6SCHEME explicitly in the use_mp_re disjunction
     # (module_physics_init.F:1013, beside WSM6SCHEME at :1010) and the
     # P3/Jensen-Ishmael has_reqs=0 override (:1027-1033) does not name it,
@@ -331,8 +438,18 @@ _MP_DECLARES_RADII = {
     # (:3220), snow to [25, 999] um (:3229).  The ice bound is what matters
     # here -- cldprmc's [5, 140] um fatal is the reason Morrison (EFFI to
     # 525 um) is False above, and WDM6's 125 um cap sits inside it.
+    14: True,    # WDM5SCHEME, effectRad_wdm5
     16: True,    # WDM6 (WDM6SCHEME)
+    # WDM7: WDM7SCHEME is in the same use_mp_re disjunction
+    # (module_physics_init.F:1014) and effectRad_wdm7 applies WDM6's clamps.
+    26: True,    # WDM7 (WDM7SCHEME)
+    27: False,   # UDM is absent from WRF 4.7.1 use_mp_re; radius flags stay zero.
     18: True,    # NSSL 2-moment (nssl_2moment_on=1)
+    # WSM7.  module_physics_init.F:1011 lists WSM7SCHEME in the use_mp_re
+    # disjunction beside WSM6SCHEME and the P3 has_reqs=0 override does
+    # not name it; effectRad_wsm7 (module_mp_wsm7.F:2964-3064) clamps
+    # the radii exactly as WSM6's does (ice to [10.01, 125] um).
+    24: True,    # WSM7 (WSM7SCHEME)
     # Thompson aerosol-aware.  WRF lists it EXPLICITLY and SEPARATELY from
     # THOMPSON in the same disjunction:
     #   module_physics_init.F:1005  config_flags%mp_physics .eq. THOMPSON
@@ -349,6 +466,10 @@ _MP_DECLARES_RADII = {
     # mp_gt_driver is ONE driver serving both packages.  So the upper bounds
     # that keep Morrison out of this table (cldprmc's [5,140] um fatal) are
     # satisfied by construction for mp=28 exactly as they are for mp=8.
+    # THOMPSONGH is absent from WRF v4.7.1 module_physics_init.F:985-1024.
+    # Sharing the Thompson module does not give MP38 MP28's radius flags.
+    38: False,
+    29: True,    # RCON native RE_CLOUD/RE_ICE/RE_SNOW.
     28: True,    # Thompson aerosol-aware (THOMPSONAERO)
     # P3 one-category.  WRF names P3_1CATEGORY in the use_mp_re
     # disjunction (module_physics_init.F:1017, beside THOMPSON at :1005),
@@ -372,13 +493,32 @@ _MP_DECLARES_RADII = {
     # (module_ra_rrtmg_lw.F:12519-12522), so cldprmc's [5, 140] fatal is
     # unreachable however large P3's lookup-table effective radius grows
     # (the shipped p3_lookupTable_1.dat-v5.4_2momI reaches 2.1e4 um).
+    52: True,    # Registry.EM_COMMON:3040, prognostic category 2
     50: True,    # P3 one-category (P3_1CATEGORY)
+    # Ferrier-Aligo (FER_MP_HIRES) is absent from the use_mp_re
+    # disjunction (module_physics_init.F:1004-1023): has_reqc/i/s stay 0
+    # and the wrappers compute their own radii, as for Kessler.
+    5: False,
+    # P3 with predicted droplet number: the same has_reqc/has_reqi/has_reqs
+    # triple (module_physics_init.F:1017-1033 list P3_1CATEGORY_NC beside
+    # P3_1CATEGORY), so the same coupling.
+    51: True,    # P3 one-category, predicted Nc (P3_1CATEGORY_NC)
+    # P3 three-moment ice (P3_1CAT_3MOM): in the same use_mp_re disjunction
+    # (module_physics_init.F:1020) and the same has_reqs=0 override
+    # (:1030), so the same (1, 1, 0) triple and the same snow-slot remap.
+    52: True,
+    53: True,
+    15: False,
+    # NTU: not in WRF's use_mp_re disjunction (module_physics_init.F:
+    # 1004-1023), so has_reqc/has_reqi/has_reqs stay 0 and RRTMG
+    # computes its own radii, exactly as for mp=9/10.
+    56: False,   # NTU has qi/qs, but is absent from WRF use_mp_re.
 }
 
 
 from gpuwm.microphysics_schemes import NAMED_SCHEMES as _NAMED_MP_SCHEMES
 # Named schemes declare radii (their adapters write effc/effi/effs).
-_MP_DECLARES_RADII.update({_s.mp_id: True for _s in _NAMED_MP_SCHEMES.values()})
+_MP_DECLARES_RADII.update({_s.mp_id: _s.mp_id != 11 for _s in _NAMED_MP_SCHEMES.values()})
 
 def _require_agreement_with_the_registry() -> None:
     """``_MP_DECLARES_RADII`` is the registry's ``cloud_optics.legacy_declares_radii``.
@@ -441,14 +581,12 @@ def legacy_scheme_declares_radii(mp_physics, use_mp_re):
 #: state could produce that triple and the transcribed branch was
 #: unreachable.
 #:
-#: Of WRF's P3/Jensen-Ishmael family only mp=50 is selectable here:
-#: mp=51 and mp=52 are refused by name in
-#: ``gpuwm.config._P3_UNPORTED_VARIANTS`` and Jensen-Ishmael (mp=55) is
-#: outside ``gpuwm.config.MP_PHYSICS_ACCEPTED`` entirely.
-_MP_SNOW_RADII_SUPPRESSED = frozenset((50,))
+#: P3 selectors share their radius ownership, including both ice categories.
+#: 55 is JENSEN_ISHMAEL, named in the same block (module_physics_init.F:1029).
+_MP_SNOW_RADII_SUPPRESSED = frozenset(P3_MP_PHYSICS + (55,))
 
 
-def legacy_scheme_has_req(mp_physics, use_mp_re):
+def legacy_scheme_has_req(mp_physics, use_mp_re, *, nssl_2moment_on=1):
     """WRF's ``(has_reqc, has_reqi, has_reqs)`` triple, both blocks.
 
     Read in WRF's own order (``module_physics_init.F:987-1033``): the
@@ -460,6 +598,11 @@ def legacy_scheme_has_req(mp_physics, use_mp_re):
     ``(1, 1, 0)`` -- so the adapter asks for the triple and never for one
     boolean.
     """
+    # module_physics_init.F:1007: the generalized NSSL package declares
+    # radii only with predicted concentrations. MP19/21 canonicalize to
+    # MP18 with this selector zero; their PRESENT radius arrays are unwritten.
+    if int(mp_physics) == 18 and int(nssl_2moment_on) == 0:
+        return 0, 0, 0
     declares = legacy_scheme_declares_radii(mp_physics, use_mp_re)
     flag = int(bool(declares))
     has_reqs = 0 if int(mp_physics) in _MP_SNOW_RADII_SUPPRESSED else flag
@@ -487,11 +630,13 @@ def legacy_scheme_has_req(mp_physics, use_mp_re):
 #: would assert a ``qs`` its Registry package never declares.  Resolve the
 #: pair through :func:`legacy_cloud_fraction_flags`, never by reading one
 #: boolean into both flags.
-_LEGACY_ICE_ACTIVE_MICROPHYSICS = frozenset((6, 8, 9, 10, 16, 18, 28, 30))
+_LEGACY_ICE_ACTIVE_MICROPHYSICS = frozenset((2, 4, 6, 7, 8, 9, 10, 13, 14, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 56, 96, 106))
 # Named schemes carrying both qi and qs (capability row).
 _LEGACY_ICE_ACTIVE_MICROPHYSICS = _LEGACY_ICE_ACTIVE_MICROPHYSICS | frozenset(
     _s.mp_id for _s in _NAMED_MP_SCHEMES.values()
     if {"qi", "qs"} <= set(_s.ice_mass_species))
+
+_LEGACY_ICE_ACTIVE_MICROPHYSICS |= frozenset(SIX_MASS_TABLE_SCHEMES)
 
 #: WRF Registry ``F_QI and not F_QS``: schemes whose package carries ``qi``
 #: in ``moist`` and no ``qs`` at all.  P3 one-category (mp=50) is the
@@ -512,17 +657,24 @@ _LEGACY_ICE_ACTIVE_MICROPHYSICS = _LEGACY_ICE_ACTIVE_MICROPHYSICS | frozenset(
 #: from the ``F_QI .and. F_QC .and. F_QS`` arm at :3870-3877.
 #:
 #: mp=51 (``p3_1category_nc``, Registry.EM_COMMON:3039) is the same WRF
-#: arm and is deliberately NOT listed: ``gpuwm/config.py`` does not accept
-#: 51, so it is refused by name at admission rather than half-answered
-#: here.
-_LEGACY_ICE_ONLY_MICROPHYSICS = frozenset((50,))
+#: arm (its own comment, :3879: "for P3, mp option 50 or 51"), so both
+#: ported P3 variants are listed (gpuwm.config.P3_MP_PHYSICS).
+#: Ferrier-Aligo (mp=5) is the second member on the same reading:
+#: Registry.EM_COMMON:3019 declares ``package fer_mp_hires mp_physics==5 -
+#: moist:qv,qc,qr,qi`` (qi is the total ice) with no qs, so cal_cldfra1
+#: takes the P3 arm and then WRF's Ferrier selector arm (:3926-3937),
+#: which ``cal_cldfra1(..., mp_physics=5)`` applies.
+_LEGACY_ICE_ONLY_MICROPHYSICS = frozenset((5, 15, 55) + P3_MP_PHYSICS)
 
 #: WRF Registry ``not F_QI and not F_QS``: no frozen species in the package
 #: at all -- ``passiveqv`` (mp=0, Registry.EM_COMMON:3014, ``moist:qv``)
-#: and ``kesslerscheme`` (mp=1, :3015, ``moist:qv,qc,qr``).  These take
-#: ``cal_cldfra1``'s qc-only arm with its 273.15 K phase threshold
-#: (module_radiation_driver.F:3891-3899).
-_LEGACY_NO_ICE_MICROPHYSICS = frozenset((0, 1))
+#: ``kesslerscheme`` (mp=1, :3015, ``moist:qv,qc,qr``) and ``wsm3scheme``
+#: (mp=3, :3017, ``moist:qv,qc,qr``; WSM3's cloud ice and snow live inside
+#: qc and qr).  These take ``cal_cldfra1``'s qc-only arm with its 273.15 K
+#: phase threshold (module_radiation_driver.F:3891-3899).
+_LEGACY_NO_ICE_MICROPHYSICS = frozenset((0, 1, 3))
+
+_LEGACY_SNOW_ONLY_MICROPHYSICS = frozenset((95,))
 
 
 def legacy_ice_active(mp_physics: int) -> bool:
@@ -555,7 +707,7 @@ def legacy_cloud_fraction_flags(mp_physics: int) -> tuple[bool, bool]:
     CLDFRA 0.0 (clear sky) where WRF's own P3 arm returns 1.0 (overcast).
 
     FAILS CLOSED.  Every selector ``gpuwm/config.py`` accepts has a row in
-    one of the three sets; an unmapped one raises instead of inheriting
+    one of the four sets; an unmapped one raises instead of inheriting
     Kessler's ice-free arm.
     """
 
@@ -564,6 +716,8 @@ def legacy_cloud_fraction_flags(mp_physics: int) -> tuple[bool, bool]:
         return (True, True)
     if selector in _LEGACY_ICE_ONLY_MICROPHYSICS:
         return (True, False)
+    if selector in _LEGACY_SNOW_ONLY_MICROPHYSICS:
+        return (False, True)
     if selector in _LEGACY_NO_ICE_MICROPHYSICS:
         return (False, False)
     raise NotImplementedError(
@@ -626,9 +780,7 @@ def unsized_mynn_radii(re_cloud, re_ice, supplied_liquid, supplied_ice, *,
     return re_cloud, re_ice
 
 
-def _r512(nbytes):
-    """CuPy's 512-byte pool allocation quantum."""
-    return (int(nbytes) + 511) & ~511
+_r512 = _lw._r512
 
 
 @lru_cache(maxsize=1)
@@ -649,20 +801,26 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
                                 ncol_day=None, lw_coefficients=None,
                                 longwave=True, shortwave=True,
                                 resident_threads=None, o3input=2,
-                                aer_opt=0):
+                                aer_opt=0, chem_optics_rows=0, fast=False):
     """Peak transient device bytes of ONE adapter call.
 
     Composes the engines' own accurate pricing functions
     (``lw_batched_vram_bytes`` + ``lw_batched_const_bytes``,
     ``sw_batched_vram_bytes``) and the McICA device pricing
-    (``mcica_device_vram_bytes``) with the adapter-held device arrays the
-    engine functions do not price: the McICA output slabs and radii
-    pass-throughs that stay alive as engine inputs.  The LW and SW
-    pipelines run sequentially per adapter chunk with chunk storage freed
-    in between, so the estimate is the max over the four allocation
-    phases (LW generate, LW engine, SW generate, SW engine). Both engines'
-    immutable coefficients remain resident across those phases and are
-    added once outside the maximum. ``ncol_day`` bounds the SW day-column count (default:
+    (``mcica_device_vram_bytes``, fused column layout) with the
+    adapter-held device arrays the engine functions do not price.
+
+    The adapter runs each spectrum in SPANS (:data:`ADAPTER_SPAN_COLUMNS`,
+    :func:`adapter_span`) and each span in engine-chunk WINDOWS.  A span
+    holds its prep profiles (the engine inputs plus the cloud profiles
+    the McICA windows read) for the whole span; a window adds its McICA
+    slabs and radii pass-throughs, then either the generator's transient
+    (generate phase) or the engine's (engine phase).  The LW and SW
+    pipelines run sequentially with span storage freed in between, so the
+    estimate is the max over the four allocation phases (LW generate, LW
+    engine, SW generate, SW engine). Both engines' immutable coefficients
+    remain resident across those phases and are added once outside the
+    maximum. ``ncol_day`` bounds the SW day-column count (default:
     ``ncol``, the preflight upper bound).
 
     Whole-call result storage and the reusable ozone grid are priced
@@ -673,8 +831,16 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
     device and prices the unchanged workspace ceilings; None retains the
     engines' live-device behavior for existing direct callers.
 
-    ``aer_opt = 3`` adds what the SW chunk holds for the aerosol: the
-    three (14 x nlay) optics slabs alive through the engine call, the
+    ``fast`` prices GPUWM_RRTMG_FAST's fused kernels, which hold none of
+    the ordinary solvers' per-g-point slots.  False (the default) prices
+    the ordinary modules; None asks this process which the call will run
+    (:func:`gpuwm.core.rrtmg_fast.legacy_fused`), which is what gpuwm's own
+    estimator does; True prices the fused kernels wherever their layer
+    ceilings allow.  The chunk width is not the question here: the call
+    and :func:`legacy_wide_chunk_width` choose it on the ordinary price.
+
+    ``aer_opt = 3`` adds what the SW span holds for the aerosol: the
+    three (14 x nlay) optics slabs alive through the engine windows, the
     layer AOD and the two gathered Thompson number blocks (an upper bound:
     the engine's own zero-aerosol constants are priced by the engine
     function and not allocated on this path).
@@ -684,14 +850,26 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
     nlay_lw = _prep.compute_lw_nlayers(nz + 1, p_top)
     nlay_sw = nz + 1
     nday = ncol if ncol_day is None else int(ncol_day)
+    from gpuwm.core import rrtmg_fast as _fast
+    if fast is None:
+        sw_fused, lw_fused = _fast.legacy_fused(nlay_sw, nlay_lw)
+    elif fast:
+        sw_fused = _fast.sw_fused_fits(nlay_sw, limit=_fast.SW_DEFAULT_DYNAMIC_SMEM)
+        lw_fused = nlay_lw <= _fast.LW_FUSED_MAXLAY
+    else:
+        sw_fused = lw_fused = False
     chunk = None if column_chunk is None else int(column_chunk)
-    nc_lw = min(chunk or _lw.batch_column_chunk(
+    chunk_lw = chunk or _lw.batch_column_chunk(
         _lw.NGPTLW, _lw.LW_BATCH_COLUMN_CHUNK_CEILING,
-        resident_threads=resident_threads), ncol)
+        resident_threads=resident_threads)
+    nc_lw = min(chunk_lw, ncol)
+    span_lw = adapter_span(chunk_lw, ncol) if ncol else 0
     # Host-side pricing passes no free-VRAM figure, so this is the
     # saturation width: an upper bound on the width a device run picks.
-    nc_sw = min(chunk or _sw.sw_batch_column_chunk(
-        nlay_sw, resident_threads=resident_threads), max(nday, 0))
+    chunk_sw = chunk or _sw.sw_batch_column_chunk(
+        nlay_sw, resident_threads=resident_threads)
+    nc_sw = min(chunk_sw, max(nday, 0))
+    span_sw = adapter_span(chunk_sw, nday) if nday > 0 else 0
     f = 4
     estimate = 0
     constants = legacy_shortwave_constant_bytes() if shortwave else 0
@@ -699,49 +877,166 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
         C = lw_coefficients if lw_coefficients is not None else _lw_coeffs()
         constants += _lw.lw_batched_const_bytes(C)
 
+        # Span-held LW prep profiles: play tlay h2o o3 and the eight
+        # other gas profiles (12 x nlay), hgt and the seven cloud profiles
+        # the McICA windows read (8 x nlay), plev tlev (nlay+1), emis
+        # (16), tauaer (nlay x 16) and tsfc.
+        sp_nl = _r512(span_lw * nlay_lw * f)
+        span_held_lw = (20 * sp_nl + 2 * _r512(span_lw * (nlay_lw + 1) * f)
+                        + _r512(span_lw * _lw.NBNDLW * f)
+                        + _r512(span_lw * nlay_lw * _lw.NBNDLW * f)
+                        + _r512(span_lw * f)
+                        # the span's McICA stream states (16 B per subcolumn)
+                        + _r512(span_lw * _lw.NGPTLW * 16))
+        # One window's McICA slabs and its rei/rel/res pass-through copies.
         s_mcl = _r512(nc_lw * _lw.NGPTLW * nlay_lw * f)
         s_nl = _r512(nc_lw * nlay_lw * f)
-        held_lw = 5 * s_mcl + 3 * s_nl        # mcl slabs + rei/rel/res
-        # The device-resident prep outputs the engine reads, alive for the
-        # whole engine call: play tlay and the ten gas profiles (nlay),
-        # plev tlev (nlay+1), emis (16), tauaer (nlay x 16), tsfc.
-        held_lw += (12 * s_nl + 2 * _r512(nc_lw * (nlay_lw + 1) * f)
-                    + _r512(nc_lw * _lw.NBNDLW * f)
-                    + _r512(nc_lw * nlay_lw * _lw.NBNDLW * f)
-                    + _r512(nc_lw * f))
-        lw_gen = (held_lw + 5 * s_nl          # play cldfrac ciwp clwp cswp
+        window_lw = 5 * s_mcl + 3 * s_nl
+        lw_gen = (span_held_lw + window_lw
                   + _r512(_mcica.NBNDLW * nc_lw * nlay_lw * f)   # tauc
                   + _mcica.mcica_device_vram_bytes(
                       min(nc_lw, _mcica.MCICA_DEVICE_COLUMN_CHUNK),
-                      nlay_lw, _lw.NGPTLW))
-        lw_eng = held_lw + _lw.lw_batched_vram_bytes(
-            nc_lw, nlay_lw, mcica_layout="column")
+                      nlay_lw, _lw.NGPTLW, layout="column"))
+        lw_eng = span_held_lw + window_lw + _lw.lw_batched_vram_bytes(
+            nc_lw, nlay_lw, mcica_layout="column", fused=lw_fused)
+        if chem_optics_rows:
+            # Selected rows/met, Mie LW tau and padded LW tau coexist.
+            extra = _r512(nc_lw * nz * (chem_optics_rows + 20) * f)
+            extra += _r512(nc_lw * nlay_lw * 16 * f)
+            extra += _r512(chem_optics_rows * 64 * f)
+            lw_gen += extra
+            lw_eng += extra
         estimate = max(lw_gen, lw_eng)
 
     if shortwave and nc_sw:
+        # Span-held SW prep profiles: play tlay h2o o3 and four gas
+        # profiles (8 x nlay), hgt and the seven cloud profiles (8 x
+        # nlay), plev tlev (nlay+1), and the per-column tsfc, four
+        # albedos, coszen, scon and the prep's solcon/obscur fills.
+        sp_nl_s = _r512(span_sw * nlay_sw * f)
+        span_held_sw = (16 * sp_nl_s + 2 * _r512(span_sw * (nlay_sw + 1) * f)
+                        + 9 * _r512(span_sw * f)
+                        + _r512(span_sw * _sw.NGPTSW * 16))   # McICA states
+        if int(aer_opt) == 2:
+            span_held_sw += (3 * _r512(span_sw * _sw.NBNDSW * nlay_sw * f)
+                             + _r512(span_sw * nz * f)
+                             + 2 * _r512(span_sw * 4 * f))
+        if int(aer_opt) == 1:
+            span_held_sw += (3 * _r512(span_sw * _sw.NBNDSW * nlay_sw * f)
+                             + _r512(ncol * nz * 6 * f) + _r512(ncol * 72 * f))
+        if int(aer_opt) == 3:
+            span_held_sw += (3 * _r512(span_sw * _sw.NBNDSW * nlay_sw * f)
+                             + 3 * _r512(span_sw * nz * f))
         s_mcl_s = _r512(nc_sw * _sw.NGPTSW * nlay_sw * f)
         s_nl_s = _r512(nc_sw * nlay_sw * f)
-        held_sw = 8 * s_mcl_s + 3 * s_nl_s
-        # The device-resident prep outputs the engine reads: play tlay and
-        # six gas profiles (nlay), plev tlev (nlay+1), and the per-column
-        # tsfc, four albedos, coszen and scon.
-        held_sw += (8 * s_nl_s + 2 * _r512(nc_sw * (nlay_sw + 1) * f)
-                    + 7 * _r512(nc_sw * f))
-        if int(aer_opt) == 3:
-            held_sw += (3 * _r512(nc_sw * _sw.NBNDSW * nlay_sw * f)
-                        + 3 * _r512(nc_sw * nz * f))
-        sw_gen = (held_sw + 5 * s_nl_s
-                  + 4 * _r512(_mcica.NBNDSW * nc_sw * nlay_sw * f)
+        window_sw = 8 * s_mcl_s + 3 * s_nl_s
+        sw_gen = (span_held_sw + window_sw
+                  + 2 * _r512(_mcica.NBNDSW * nc_sw * nlay_sw * f)  # 0 and 1 bands
                   + _mcica.mcica_device_vram_bytes(
                       min(nc_sw, _mcica.MCICA_DEVICE_COLUMN_CHUNK),
-                      nlay_sw, _sw.NGPTSW))
-        sw_eng = held_sw + _sw.sw_batched_vram_bytes(nc_sw, nlay_sw, mcica_layout="column")
+                      nlay_sw, _sw.NGPTSW, layout="column"))
+        sw_eng = span_held_sw + window_sw + _sw.sw_batched_vram_bytes(
+            nc_sw, nlay_sw, mcica_layout="column", fused=sw_fused)
+        if chem_optics_rows:
+            # Four Mie wavelengths, converted bands and padded SW optics.
+            extra = _r512(nc_sw * nz * (chem_optics_rows + 58) * f)
+            extra += _r512(nc_sw * nlay_sw * 42 * f)
+            extra += _r512(chem_optics_rows * 64 * f)
+            sw_gen += extra
+            sw_eng += extra
         estimate = max(estimate, sw_gen, sw_eng)
-    # Whole-call storage is separate from the per-chunk McICA terms.
+    # Whole-call storage is separate from the per-window McICA terms.
     # SWDOWN is allocated after the engines and does not raise this peak.
     result_bytes = 2 * _r512(nz * ncol * f) + 3 * _r512(ncol * f)
     ozone_bytes = _r512(nz * ncol * f) if int(o3input) == 2 else 0
+    if int(aer_opt) == 2:
+        # Held history plus the current radiation call's diagnostics.
+        result_bytes += 2 * (_r512(nz*ncol*f) + 4*_r512(ncol*f))
     return estimate + result_bytes + ozone_bytes + constants
+
+
+#: How many saturation widths one engine chunk may span when the card has
+#: the room, widest first (see :func:`legacy_wide_chunk_width`).
+WIDE_CHUNK_FACTORS = (4, 2)
+#: Free device memory kept back beyond the priced transient.
+WIDE_CHUNK_MARGIN_BYTES = 1 << 30
+
+
+def legacy_borrowed_take_bytes(*, ncol, nz, p_top, resident_threads=None,
+                               longwave=True, shortwave=True):
+    """The most bytes one legacy engine window borrows from a transient
+    block (gpuwm.core.transient_block) at the one-wave width a borrowing
+    call keeps: the window's McICA slabs plus the SW ``SWBatchScratch.take``
+    slots (the ``sw_batched_scratch_bytes`` slots less its three constant
+    slabs and the zero snow pair), or the McICA slabs plus the LW march
+    slots (``LW_SCRATCH_SLOTS``), whichever is larger."""
+    f = 4
+    nlay_lw = _prep.compute_lw_nlayers(nz + 1, p_top)
+    nlay_sw = nz + 1
+    take = 0
+    if longwave:
+        nc = min(int(ncol), _lw.batch_column_chunk(
+            _lw.NGPTLW, _lw.LW_BATCH_COLUMN_CHUNK_CEILING,
+            resident_threads=resident_threads))
+        g = nc * nlay_lw * _lw.NGPTLW
+        # The window's five McICA slabs carve the same lease first.
+        take = max(take, 5 * _r512(g * f)
+                   + 4 * _r512(g * f) + _r512(g) + 2 * _r512(nc * _lw.NGPTLW * f))
+    if shortwave:
+        nc = min(int(ncol), _sw.sw_batch_column_chunk(
+            nlay_sw, resident_threads=resident_threads))
+        s_nl = _r512(nc * nlay_sw * f)
+        s_gnl = _r512(nc * _sw.NGPTSW * nlay_sw * f)
+        s_bnl = _r512(nc * _sw.NBNDSW * nlay_sw * f)
+        # The window's eight McICA slabs carve the same lease first.
+        take = max(take, 8 * s_gnl + _sw.sw_batched_scratch_bytes(nc, nlay_sw)
+                   - s_gnl - s_nl - 3 * s_bnl)
+    return int(take)
+
+
+def legacy_saturation_chunk(resident_threads=None):
+    """The one-wave engine width a wide chunk is a multiple of: the LW
+    saturation width of the device (``rrtmg_lw.LW_BATCH_COLUMN_CHUNK`` on
+    the live card).  ``resident_threads`` prices another card's width
+    without a CUDA context."""
+    return _lw.batch_column_chunk(_lw.NGPTLW, _lw.LW_BATCH_COLUMN_CHUNK_CEILING,
+                                  resident_threads=resident_threads)
+
+
+def legacy_wide_chunk_width(*, ncol, nz, p_top, ncol_day, base, free_bytes,
+                            factors=WIDE_CHUNK_FACTORS,
+                            margin_bytes=WIDE_CHUNK_MARGIN_BYTES, **pricing):
+    """The engine chunk width a legacy call takes when it is WIDER than one
+    wave, or ``None`` for the one-wave width.
+
+    ``base`` times the first of ``factors`` whose priced transient
+    (:func:`legacy_radiation_vram_bytes` at that width) plus
+    ``margin_bytes`` fits ``free_bytes``.  ``None`` when one wave already
+    covers the columns, when no free figure is known, or when nothing
+    wider fits.
+
+    ONE RULE FOR THE CALL AND FOR ITS PRICE.  The live call
+    (:meth:`RRTMGLegacyRadiation._wide_chunk`) asks it with the bytes the
+    card has free at the call; the estimator
+    (:func:`gpuwm.core.preflight.estimate_experiment`) asks it with the
+    card's free bytes less what the forecast holds besides the call.
+    Breakage it prevents: the estimator priced the one-wave width while a
+    card with room ran four waves, so ``gpuwm check --met-em`` priced the
+    150 x 150 x 49 OKC case at 6.29 GiB and the process reached 10.40 GiB
+    on an RTX 5090 (the SW call at 8,192 columns: 6.0 GiB live against
+    the 2.0 GiB priced).
+    """
+    base = int(base)
+    if base >= int(ncol) or free_bytes is None:
+        return None
+    for factor in factors:
+        width = base * int(factor)
+        need = legacy_radiation_vram_bytes(
+            ncol=ncol, nz=nz, p_top=p_top, column_chunk=width,
+            ncol_day=ncol_day, **pricing)
+        if need + int(margin_bytes) <= int(free_bytes):
+            return width
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -804,15 +1099,22 @@ def _lw_static_tables():
     """
     global _LW_STATICS_CACHE
     if _LW_STATICS_CACHE is None:
-        import hashlib
         import io
         try:
-            payload = _LW_STATICS_PATH.read_bytes()
+            from gpuwm.tables import table_path, _file_state
+            from gpuwm.file_digest import sha256_file
+            path = table_path("rrtmg-lw", _LW_STATICS_PATH)
+            before = _file_state(path)
+            payload = path.read_bytes()
+            digest = sha256_file(path)
+            if _file_state(path) != before:
+                raise RuntimeError(
+                    f"RRTMG table {path} changed while being read; refusing mixed "
+                    "lookup coefficients; run gpuwm fetch-tables --schemes rrtmg-lw --from DIR --replace-damaged")
         except OSError as exc:
             raise RuntimeError(
                 "packaged LW module-DATA asset is missing: "
                 f"{_LW_STATICS_PATH} ({exc})") from exc
-        digest = hashlib.sha256(payload).hexdigest()
         if digest != RRTMG_LW_STATICS_SHA256:
             raise RuntimeError(
                 "packaged LW module-DATA asset is corrupt: sha256 "
@@ -995,6 +1297,28 @@ def adapter_gpu_preflight(force=False):
 _LW_PREP_EXTRAS = ("o31d", "hgt", "cldfrac", "pdel")
 _SW_PREP_EXTRAS = ("o31d", "pdel", "coszr", "mcica_inputs")
 
+#: Columns one adapter SPAN covers.  The wrapper glue of a span -- the
+#: column gather, t8w, the cloud fraction, the radii and the prep kernel
+#: -- runs once over the whole span, so its one-thread-per-column kernels
+#: fill the card and its launches are paid once per span; the McICA slabs
+#: and the engines then run one engine chunk (WINDOW) at a time inside the
+#: span, so the (column, layer, g-point) slabs never exist for more than
+#: one window.  Every stage is per column (the prep kernel and the glue
+#: by construction, the McICA stream by its per-column seed, the engines
+#: by their own gated contracts), so a span is bitwise invisible.  The
+#: span holds about 15 KB of prep profiles per column on top of one
+#: window's engine transient (legacy_radiation_vram_bytes prices both).
+ADAPTER_SPAN_COLUMNS = 16384
+
+
+def adapter_span(chunk, ncol):
+    """Columns per adapter span: the largest whole number of engine
+    chunks within ADAPTER_SPAN_COLUMNS (at least one chunk), never more
+    than the ``ncol`` columns there are."""
+    chunk = int(chunk)
+    span = chunk * max(1, ADAPTER_SPAN_COLUMNS // chunk)
+    return max(1, min(span, int(ncol)))
+
 
 def _grid_launch(n):
     return ((int(n) + _ADAPTER_BLOCK - 1) // _ADAPTER_BLOCK,), (_ADAPTER_BLOCK,)
@@ -1022,13 +1346,6 @@ def _device_flat(a):
     return cp.asarray(np.ascontiguousarray(h.reshape(-1)))
 
 
-def _device_columns(grid, sel):
-    """Rows ``sel`` (a slice or a device index array over columns) of a
-    (nk, ncol) device grid as a C-contiguous (nc, nk) column block."""
-    import cupy as cp
-    return cp.ascontiguousarray(grid[:, sel].T)
-
-
 class _ColumnGather:
     """Column blocks of several (nk, ncol) device grids, one launch a chunk.
 
@@ -1047,9 +1364,16 @@ class _ColumnGather:
             if g.dtype != cp.float32 or not g.flags.c_contiguous or                     g.shape[1] != self.ncol:
                 raise ValueError("gathered grids must be C-contiguous float32 "
                                  "(nk, ncol) device arrays")
-        self.src = cp.asarray(np.asarray([g.data.ptr for g in self.grids],
-                                         dtype=np.uint64))
-        self.nk_d = cp.asarray(np.asarray(self.nk, dtype=np.int32))
+        if cp.cuda.get_current_stream().is_capturing():
+            self.src = cp.empty(len(self.grids),cp.uint64)
+            self.nk_d = cp.empty(len(self.grids),cp.int32)
+            for i,(grid,nk) in enumerate(zip(self.grids,self.nk)):
+                self.src[i:i+1].fill(np.uint64(grid.data.ptr))
+                self.nk_d[i:i+1].fill(np.int32(nk))
+        else:
+            self.src = cp.asarray(np.asarray([g.data.ptr for g in self.grids],
+                                             dtype=np.uint64))
+            self.nk_d = cp.asarray(np.asarray(self.nk, dtype=np.int32))
 
     def __call__(self, sel):
         cp = self.cp
@@ -1210,6 +1534,22 @@ def release_waiting_ozone_links(outgoing, waiting) -> None:
 # The adapter.
 # ---------------------------------------------------------------------------
 
+def _borrowing_transient_block(method):
+    """Run a legacy radiation call borrowing its domain's transient block
+    where MYNN borrows it too (gpuwm.core.transient_block.radiation_borrows):
+    the engines' per-window slots then share MYNN's bytes."""
+    from functools import wraps
+
+    @wraps(method)
+    def call(self, *, atmosphere, fields, state, cfg):
+        from gpuwm.core.transient_block import borrowing, radiation_borrows
+        with borrowing(state.transient_block()
+                       if radiation_borrows(state, cfg) else None):
+            return method(self, atmosphere=atmosphere, fields=fields,
+                          state=state, cfg=cfg)
+    return call
+
+
 def _with_deferred_device_checks(method):
     """Run ``method`` inside one :func:`gpuwm.core.deferred_device_checks.deferred` scope."""
     from functools import wraps
@@ -1243,6 +1583,8 @@ class RRTMGLegacyRadiation:
     bitwise at any width -- their own gated contracts).
     """
 
+    native_eclipse = True  # WRF dims incoming SCON before SW transport.
+
     #: RRTMG_LWRAD's ``OLR`` (TOA outgoing longwave, W m-2) is
     #: ``TOTUFLUX`` at the top level -- ``lwrad_outputs_batch`` already maps
     #: it out of ``uflx`` -- so this adapter fills the driver's OLR slot and
@@ -1263,10 +1605,14 @@ class RRTMGLegacyRadiation:
                  p_top=None, column_chunk=None, ozone_parent=None,
                  o3input=2, longwave=True, shortwave=True, trace_gas_overrides=None,
                  ozone_routing=None, aer_opt=0, smoke_provider=None,
-                 aer3_type_source="rural"):
+                 aer3_type_source="rural", transported_smoke=None,
+                 ghg_input=0):
         if not isinstance(start_time, datetime):
             raise TypeError("radiation_start_time must be a datetime")
         self.start_time = start_time
+        if int(ghg_input) not in _ADMITTED_GHG_INPUT:
+            raise ValueError(f"ghg_input must be 0 or 1, got {ghg_input!r}")
+        self.ghg_input = int(ghg_input)
         self.longwave = bool(longwave)
         self.shortwave = bool(shortwave)
         if not (self.longwave or self.shortwave):
@@ -1304,7 +1650,24 @@ class RRTMGLegacyRadiation:
                 "prescribed smoke follows the HRRR fork's rural optics; the "
                 "NOAA MPAS land/water aerosol type has no smoke coupling")
         self.aer3_type_source = aer3_type_source
+        self.publishes_aodtot = self.shortwave and self.aer_opt == 1
         self._smoke_provider = smoke_provider
+        #: simple_dir_fdb = 1: the state attribute of the forecast's own
+        #: transported smoke, whose layer AOD joins the aer_opt = 3 aerosol
+        #: at every shortwave call (HRRR v4.1.21 module_radiation_driver.F
+        #: :979-984, rural optics, MIN(3, layer AOD)).
+        if transported_smoke is not None:
+            if not (self.shortwave and self.aer_opt == 3):
+                raise ValueError("simple_dir_fdb=1 (transported smoke) acts "
+                                 "on the legacy shortwave with aer_opt=3")
+            if smoke_provider is not None:
+                raise ValueError("transported smoke and a prescribed smoke "
+                                 "profile would count the plume twice")
+            if aer3_type_source != "rural":
+                raise ValueError(
+                    "transported smoke follows the HRRR fork's rural optics; "
+                    "the NOAA MPAS land/water aerosol type has no smoke coupling")
+        self._transported_smoke = transported_smoke
         self.publishes_olr = self.longwave
         from gpuwm.core.trace_gases import (
             LEGACY_LW_GASES, LEGACY_SW_GASES, validate_trace_gas_overrides)
@@ -1338,6 +1701,8 @@ class RRTMGLegacyRadiation:
             raise ValueError(
                 "o3input=0 constructs ozone inside the legacy wrapper and "
                 "must not receive a parent o3rad provider")
+        if self.aer_opt == 1 and ozone_parent is not None:
+            raise ValueError("aer_opt=1 resident nest requires domain-1 aerod parent forcing; child-grid climatology would change WRF routing")
         self._ozone_provider = ozone_parent
         #: How this adapter obtains ozone, in the one vocabulary
         #: gpuwm.core.cam_ozone owns.  Derived from the construction unless
@@ -1366,7 +1731,7 @@ class RRTMGLegacyRadiation:
                 "packaged RRTMG_LW_DATA coefficients cannot be "
                 f"loaded/built: {exc}") from exc
         try:
-            self._sw_tables = _sw_tables() if self.shortwave else None
+            self._sw_tables = ((_sw.load_sw_tables(aer_opt=1) if self.aer_opt == 1 else _sw_tables()) if self.shortwave else None)
         except Exception as exc:
             raise RuntimeError(
                 "ra_rrtmg_variant='rrtmg_legacy' is selected but the "
@@ -1468,26 +1833,40 @@ class RRTMGLegacyRadiation:
             return a.get()
         return np.asarray(a)
 
-    def _cols(self, a, nk):
-        """(nk, ny, nx) device/host -> host float32 (ny*nx, nk) columns."""
-        h = np.asarray(self._host(a), np.float32)
-        return np.ascontiguousarray(
-            h.transpose(1, 2, 0).reshape(-1, nk))
+    @contextmanager
+    def computing_columns(self, columns):
+        """Compute only ``columns`` (sorted flat indices into this call's
+        ny * nx grid) in the calls made inside this block.
 
-    @staticmethod
-    def _flat(a):
-        """(ny, nx) device/host -> host float32 (ny*nx,)."""
-        h = RRTMGLegacyRadiation._host(a)
-        return np.ascontiguousarray(np.asarray(h, np.float32).reshape(-1))
+        The result keeps the grid's shapes.  The other columns hold the
+        filler a skipped column gets (zero tendencies and fluxes, the
+        driver's own boundary-flux and GLW words), and the caller fills them
+        before anything reads them: a split run's ranks exchange them from
+        the neighbours that own them (gpuwm.core.radiation_columns).  Every
+        stage is per column (the class docstring and :data:`ADAPTER_SPAN_COLUMNS`),
+        so a computed column is the word the whole-grid call writes there.
+        """
+        previous = self.__dict__.get("_columns")
+        selected = np.ascontiguousarray(np.asarray(columns, dtype=np.int64))
+        if selected.ndim != 1 or (selected.size and (
+                np.any(np.diff(selected) <= 0) or selected[0] < 0)):
+            raise ValueError("radiation columns must be sorted, unique, "
+                             "non-negative flat indices")
+        self.__dict__["_columns"] = selected
+        try:
+            yield
+        finally:
+            self.__dict__["_columns"] = previous
 
-    def _grid3(self, cols, nz, ny, nx):
+    @classmethod
+    def _vertical_weight_device(cls, value):
+        """Keep canonical float32 weights on the device without conversion."""
         import cupy as cp
+        if isinstance(value, cp.ndarray) and value.dtype == cp.float32:
+            return cp.ascontiguousarray(value)
+        # Preserve the host conversion semantics for noncanonical callers.
         return cp.asarray(np.ascontiguousarray(
-            cols.reshape(ny, nx, nz).transpose(2, 0, 1)))
-
-    def _grid2(self, flat, ny, nx):
-        import cupy as cp
-        return cp.asarray(np.ascontiguousarray(flat.reshape(ny, nx)))
+            np.asarray(cls._host(value), np.float32)))
 
     # ------------------------------------------------------------------
     def restart_identity(self):
@@ -1514,7 +1893,7 @@ class RRTMGLegacyRadiation:
             "icld": 2,
             "idcor": 0,
             "o3input": self.o3input,
-            "ghg_input": 0,
+            "ghg_input": self.ghg_input,
             "aer_opt": self.aer_opt,
             "column_chunk": self.column_chunk,
             "p_top": self.p_top,
@@ -1523,6 +1902,13 @@ class RRTMGLegacyRadiation:
                 "rrtmg_lw_statics.npz": RRTMG_LW_STATICS_SHA256,
             },
         }
+        if self.aer_opt == 2:
+            identity["aer2_tables_sha256"] = _aer2.TABLES_SHA256
+        if self.aer_opt == 1:
+            from gpuwm.ingest.rrtmg_coeffs import DATA_DIR
+            import json
+            identity["aer1_tables"] = json.loads((DATA_DIR / "rrtmg_aer1_manifest.json").read_text())
+            identity["aer1_routing"] = "domain-1-climatology"
         if self.aer_opt == 3:
             from gpuwm.core.rrtmg_aerosol_optics import AER3_TABLES_SHA256
             identity["aer3_tables_sha256"] = AER3_TABLES_SHA256
@@ -1536,6 +1922,11 @@ class RRTMGLegacyRadiation:
                     AER3_MARITIME_TABLES_SHA256)
         if getattr(self, "_smoke_provider", None) is not None:
             identity["prescribed_smoke"] = self._smoke_provider.identity()
+        if getattr(self, "_transported_smoke", None) is not None:
+            identity["transported_smoke"] = {
+                "state": self._transported_smoke,
+                "optics": ("HRRR v4.1.21 simple_dir_fdb=1: 1e-6*4.5 m2/g*ug/kg*"
+                           "(1/ALT)*dz8w, MIN(3, AOD), rural aer_opt=3")}
         if self.o3input == 2:
             # Constant pins only -- importing wrf_ozone performs no file I/O;
             # a child adapter still never CALLS its climatology chain.
@@ -1551,11 +1942,17 @@ class RRTMGLegacyRadiation:
             identity["spectra"] = {"lw": self.longwave, "sw": self.shortwave}
         if self.trace_gas_overrides:
             identity["trace_gas_overrides"] = dict(self.trace_gas_overrides)
+        if self.ghg_input == 1:
+            from gpuwm.core.camtr_gases import camtr_identity
+            identity["ghg_source"] = camtr_identity()
         return identity
 
     # ------------------------------------------------------------------
     def _check_pins(self, cfg):
         """Fail closed on any option outside the ported combination."""
+        if int(getattr(cfg, "icloud", 1)) not in (1, 2, 3):
+            raise NotImplementedError(
+                "icloud=0 lacks a recorded legacy clear-sky solve")
         for name, pinned in _PINNED_OPTIONS.items():
             value = getattr(cfg, name, pinned)
             if int(value) != pinned:
@@ -1563,11 +1960,16 @@ class RRTMGLegacyRadiation:
                     f"rrtmg_legacy implements only {name}={pinned} "
                     f"(dossier section 1); got {name}={value!r} -- no "
                     "silent option substitution is applied")
+        if int(getattr(cfg, "ghg_input", 0)) != self.ghg_input:
+            raise ValueError(
+                f"adapter was constructed for ghg_input={self.ghg_input} but "
+                f"the run config requests ghg_input={cfg.ghg_input}; rebuild "
+                "the adapter so its gases and restart identity match")
         aer_opt = int(getattr(cfg, "aer_opt", 0))
         if aer_opt not in _ADMITTED_AER_OPT:
             raise NotImplementedError(
                 f"rrtmg_legacy implements aer_opt in {_ADMITTED_AER_OPT} "
-                f"(0: no aerosol; 3: Thompson water- and ice-friendly "
+                f"(0: no aerosol; 1: root-domain six-type climatology; 3: Thompson water- and ice-friendly "
                 f"aerosol shortwave optics); got aer_opt={aer_opt!r} -- no "
                 "silent option substitution is applied")
         if self.shortwave and aer_opt != self.aer_opt:
@@ -1586,6 +1988,10 @@ class RRTMGLegacyRadiation:
         if self.shortwave and bool(getattr(cfg, "rrtmg_smoke_manifest", "")) != (
                 getattr(self, "_smoke_provider", None) is not None):
             raise ValueError("prescribed smoke configuration differs from the bound radiation adapter")
+        if self.shortwave and bool(int(getattr(cfg, "simple_dir_fdb", 0) or 0)) != (
+                getattr(self, "_transported_smoke", None) is not None):
+            raise ValueError("simple_dir_fdb differs from the bound radiation "
+                             "adapter's transported smoke; rebuild the adapter")
         requested_o3input = int(getattr(cfg, "o3input", 2))
         if requested_o3input != self.o3input:
             raise ValueError(
@@ -1633,6 +2039,55 @@ class RRTMGLegacyRadiation:
         from gpuwm.core.deferred_device_checks import check
         check(cp.where(mask, eff_um, cp.float32(-np.inf)).max(), verdict)
 
+    #: How many saturation widths one engine chunk may span when the card
+    #: has the room (see :meth:`_wide_chunk`).
+    WIDE_CHUNK_FACTORS = WIDE_CHUNK_FACTORS
+    #: Free device memory kept back beyond the priced transient.
+    WIDE_CHUNK_MARGIN_BYTES = WIDE_CHUNK_MARGIN_BYTES
+
+    def _wide_chunk(self, ncol, nz, p_top, nday):
+        """Engine chunk width for this call: wider than one wave when it fits.
+
+        THE BREAKAGE THIS PREVENTS (radiation-ranks, V61 8 x RTX 5090,
+        nsys of a full-CONUS HRRR radiation step, 2026-10-21): the default
+        width is one resident-thread wave (2,048 LW / 2,560 SW columns on a
+        5090), so a 238,000-column rank slab runs 116 LW and 93 SW engine
+        chunks, about 26,000 CUDA API calls (12,500 launches) per call.
+        The card finished its 0.75 s of radiation kernels inside a 1.6-3.8 s
+        span because the rank's host thread could not issue the chunks
+        fast enough beside seven other rank threads.  Chunk width is
+        workspace shape only (per-column results are bitwise identical at
+        any width: the engines' own contract), so where the priced
+        transient of a 4x or 2x width fits in the memory the card has free
+        now, the call takes it and issues a quarter or half of the chunks.
+        An explicit ``column_chunk`` is used as given; a card without the
+        room keeps the one-wave width, exactly as before.
+
+        The rule is :func:`legacy_wide_chunk_width`, which the memory
+        estimator asks too, so the width the check prices is this one.
+        """
+        if self.column_chunk is not None:
+            return self.column_chunk
+        from gpuwm.core.transient_block import current_block
+        if current_block() is not None:
+            # A call that borrows the domain's transient block (MYNN's
+            # workspace between its calls) keeps the one-wave width: a wide
+            # chunk would grow the block past MYNN's bytes for the whole run
+            # (gpuwm.core.transient_block.radiation_borrows_config prices it).
+            return None
+        import cupy as cp
+        base = int(_lw.LW_BATCH_COLUMN_CHUNK)
+        if base >= ncol:
+            return None
+        return legacy_wide_chunk_width(
+            ncol=ncol, nz=nz, p_top=p_top, ncol_day=nday, base=base,
+            free_bytes=_sw.sw_batch_free_device_bytes(cp),
+            factors=self.WIDE_CHUNK_FACTORS,
+            margin_bytes=self.WIDE_CHUNK_MARGIN_BYTES,
+            lw_coefficients=self._C, longwave=self.longwave,
+            shortwave=self.shortwave, o3input=self.o3input,
+            aer_opt=self.aer_opt)
+
     def _mcica_generator(self, gpu_entry):
         """Device McICA twin, resolved through the module attribute at
         call time so the wiring booby-traps can intercept it."""
@@ -1650,6 +2105,70 @@ class RRTMGLegacyRadiation:
     # (gpuwm.core.deferred_device_checks, A3).  A failed guard raises the
     # same error before any result leaves this call.
     @_with_deferred_device_checks
+    def prepare_graph_times(self,cfg,times,*,model_levels,p_top):
+        """Stage immutable calendar/climatology inputs for a finite DFI graph.
+
+        Pressure interpolation, optics, clouds and all radiation solves still
+        read the live atmosphere inside the graph. No model step is run here.
+        """
+        import cupy as cp
+        from gpuwm.wrf_exact import ENABLED
+        adapter_gpu_preflight()
+        _mcica.prepare_graph_tables()
+        _prep_device.gpu_preflight()
+        _prep_device._tables(cp.cuda.runtime.getDevice())
+        if self.longwave:
+            _lw._lw_dev_consts(cp,self._C)
+        lat = self.latitude_deg.reshape(-1)
+        lon = self.longitude_deg.reshape(-1)
+        self._graph_lat = cp.asarray(lat)
+        self._graph_lon = cp.asarray(lon)
+        prepared = {}
+        for elapsed in times:
+            valid = self.start_time+timedelta(seconds=float(elapsed))
+            julday = int(valid.timetuple().tm_yday)
+            hour = (valid.hour+valid.minute/60.+valid.second/3600.+valid.microsecond/3.6e9)
+            julian = F((julday-1)+hour/24.)
+            gmt = F(self.start_time.hour+self.start_time.minute/60.+
+                self.start_time.second/3600.+self.start_time.microsecond/3.6e9)
+            xt_mid = F(float(elapsed)/60.)+F(cfg.radt if cfg.radt>0 else cfg.radt_minutes)*F(.5)
+            generation = getattr(cfg,'solar_generation','wrf_480')
+            if generation == 'wrf_480':
+                # WRF's frame JULIAN/XTIME/GMT (gpuwm.core.solar.radiation_calendar).
+                from gpuwm.core.solar import radiation_calendar
+                julian,xtime_w,gmt = radiation_calendar(self.start_time,float(elapsed))
+                xt_mid = F(xtime_w+F(cfg.radt if cfg.radt>0 else cfg.radt_minutes)*F(.5))
+            if ENABLED and generation == 'wrf_461':
+                coszen_d,_,declin,solcon = solar_geometry_device(
+                    julian,xt_mid,gmt,self._graph_lat,self._graph_lon)
+                coszen = cp.asnumpy(coszen_d)
+            elif generation == 'wrf_480':
+                from gpuwm.core.solar import solar_geometry_device as solar480
+                ds,coszen_d,_ = solar480(julian,xt_mid,gmt,lat,lon)
+                declin,solcon = map(F,cp.asnumpy(ds))
+                coszen = cp.asnumpy(coszen_d)
+            else:
+                declin,solcon = radconst(julian)
+                coszen = calc_coszen(julian,xt_mid,gmt,lat,lon,declin,generation='wrf_461')
+                coszen_d = cp.asarray(coszen)
+            record = dict(coszen=coszen,coszen_d=coszen_d,declin=declin,solcon=solcon,
+                day=cp.asarray(np.nonzero(coszen>F(0))[0].astype(np.int64)),
+                night=cp.asarray(np.nonzero(coszen<=F(0))[0].astype(np.int64)))
+            if self.o3input and self._ozone_provider is None:
+                pin = np.asarray(self._ozone_climo.plev)
+                if pin.dtype != np.float32 or not np.all(np.diff(pin)>0):
+                    raise ValueError('OZN_P_INT: invalid climatology pressure')
+                ozmixt = self._ozone.ozn_latitude_time_int(julday,julian,lat,self._ozone_climo)
+                record.update(pin=cp.asarray(pin),ozmixt=cp.asarray(np.ascontiguousarray(ozmixt)))
+            prepared[float(elapsed)] = record
+        self._graph_times = prepared
+
+    # The forecast call itself reads its guards once at its end too: the
+    # scope above had come to wrap prepare_graph_times alone, so every
+    # radiation call read each chunk's guard flags at once (56 host waits a
+    # call at 40,000 columns).
+    @_with_deferred_device_checks
+    @_borrowing_transient_block
     def __call__(self, *, atmosphere, fields, state, cfg):
         import cupy as cp
 
@@ -1660,6 +2179,17 @@ class RRTMGLegacyRadiation:
         pressure = atmosphere["pressure"]
         nz, ny, nx = pressure.shape
         ncol = ny * nx
+        # computing_columns: the columns this call computes (None: all).
+        columns = self.__dict__.get("_columns")
+        inside = columns_d = None
+        if columns is not None:
+            if columns.size and int(columns[-1]) >= ncol:
+                raise ValueError("radiation columns exceed this call's grid")
+            inside = np.zeros(ncol, dtype=bool)
+            inside[columns] = True
+            columns_d = cp.asarray(columns)
+        from gpuwm.core.chem_radiation import prepare
+        chem_aerosols = prepare(state, cfg)
         if self.latitude_deg.shape != (ny, nx):
             raise ValueError(
                 "radiation latitude/longitude must match state grid")
@@ -1680,6 +2210,7 @@ class RRTMGLegacyRadiation:
 
         mp_physics = int(getattr(cfg, "mp_physics", 0))
         warm_rain = mp_physics == 1
+        icloud = int(getattr(cfg, "icloud", 1))
         # cal_cldfra1's two Registry package flags, resolved SEPARATELY.
         # One fused boolean cannot express P3's F_QI=true/F_QS=false, and
         # collapsing it sent mp=50 to the qc-only arm.
@@ -1719,11 +2250,27 @@ class RRTMGLegacyRadiation:
                 del smoke_mass, dry_density
             smoke_gather = _ColumnGather((_device_grid(smoke_aod, nz),), ncol)
             del profile, smoke_aod
+        transported = getattr(self, "_transported_smoke", None)
+        if transported is not None:
+            smoke_mass = getattr(state, transported, None)
+            if smoke_mass is None:
+                raise ValueError(
+                    f"simple_dir_fdb=1 reads transported smoke from "
+                    f"state.{transported} and this state carries none; the "
+                    "plume would not dim the sun")
+            smoke_aod = _aer3.smoke_aod_from_transported_device(
+                smoke_mass, state.alt, atmosphere["dz"])
+            smoke_gather = _ColumnGather((_device_grid(smoke_aod, nz),), ncol)
+            del smoke_mass, smoke_aod
 
         g_moist = {}
         f_flags = {}
         for name in ("qv", "qc", "qr", "qi", "qs", "qg"):
-            value = getattr(state, name, None)
+            if name == "qi":
+                from gpuwm.core.physics_inventory import registered_ice_mass_for_radiation
+                value = registered_ice_mass_for_radiation(state)
+            else:
+                value = getattr(state, name, None)
             if value is None:
                 g_moist[name] = None
                 f_flags[name] = False
@@ -1748,7 +2295,7 @@ class RRTMGLegacyRadiation:
                 g_aer.append(_device_grid(value, nz))
             aer_gather = _ColumnGather(g_aer, ncol)
 
-        # ---- radii: MICRON state contract -> meters for the wrapper ---
+        # ---- radii: retain the MICRON state contract through prep -----
         # has_req* follows WRF v4.6.1's SCHEME TABLE, not field presence
         # (module_physics_init.F:987-1033, gated on use_mp_re=1, the
         # Registry default and the campaign setting): Thompson, NSSL
@@ -1767,7 +2314,8 @@ class RRTMGLegacyRadiation:
         # single boolean here would have to either invent a P3 snow radius
         # or throw away the two radii P3 does predict.
         has_reqc, has_reqi, has_reqs = legacy_scheme_has_req(
-            mp_physics, getattr(cfg, "use_mp_re", 1))
+            mp_physics, getattr(cfg, "use_mp_re", 1),
+            nssl_2moment_on=getattr(cfg, "nssl_2moment_on", 1))
         g_radii = {}
         has_req = {}
         for name, key, q, scheme_declares in (
@@ -1798,13 +2346,21 @@ class RRTMGLegacyRadiation:
                              "snow")}
         lat_flat = self.latitude_deg.reshape(-1)
         lon_flat = self.longitude_deg.reshape(-1)
-        lat_d = cp.asarray(lat_flat)
-        fnm_d = cp.asarray(np.ascontiguousarray(
-            np.asarray(self._host(state.fnm), np.float32)))
-        fnp_d = cp.asarray(np.ascontiguousarray(
-            np.asarray(self._host(state.fnp), np.float32)))
+        graph_time = (self._graph_times[float(state.elapsed_seconds)]
+            if cp.cuda.get_current_stream().is_capturing() else None)
+        if graph_time is not None and columns is not None:
+            # BREAKAGE PREVENTED: under capture the day and night column
+            # lists come from graph_time (every column) while the loop bound
+            # is the subset's day count, so the shortwave would compute the
+            # wrong columns and leave owned ones at zero.
+            raise ValueError(
+                "a radiation column subset (computing_columns) cannot be "
+                "captured; the caller must make the whole-grid call")
+        lat_d = self._graph_lat if graph_time is not None else cp.asarray(lat_flat)
+        fnm_d = self._vertical_weight_device(state.fnm)
+        fnp_d = self._vertical_weight_device(state.fnp)
 
-        active_bl = mynn_bl_cloud_active(
+        active_bl = icloud == 1 and mynn_bl_cloud_active(
             getattr(cfg, "bl_pbl_physics", 0), getattr(cfg, "icloud_bl", 0))
         if active_bl:
             g_bl = {}
@@ -1814,7 +2370,7 @@ class RRTMGLegacyRadiation:
                         "MYNN radiation coupling requires QC_BL, QI_BL, "
                         "and CLDFRA_BL")
                 g_bl[name] = _device_grid(fields[name], nz)
-            itimestep = wrf_itimestep(state.elapsed_seconds, cfg.dt)
+            itimestep = wrf_itimestep(phase_elapsed(state), cfg.dt)
             if type(itimestep) is not int or itimestep < 1:
                 raise ValueError(
                     "MYNN radiation itimestep must be a positive int")
@@ -1831,19 +2387,58 @@ class RRTMGLegacyRadiation:
                 + valid_time.second / 3600.0
                 + valid_time.microsecond / 3.6e9)
         julian = F((julday - 1) + hour / 24.0)
+        _wrf_frame = getattr(cfg, "solar_generation", "wrf_480") == "wrf_480"
+        if _wrf_frame:
+            # WRF's frame JULIAN/XTIME/GMT for the whole call: solar, ozone
+            # and aerosol read one word (gpuwm.core.solar.radiation_calendar).
+            from gpuwm.core.solar import radiation_calendar
+            julian, _frame_xtime, _frame_gmt = radiation_calendar(
+                self.start_time, float(state.elapsed_seconds))
+        aer1_grid = None
+        aodtot = None
+        if self.shortwave and self.aer_opt == 1:
+            monthly = getattr(state, "aerodm", None)
+            if monthly is None:
+                monthly = _aer3.aer1_climatology_device(
+                    cp.asarray(self.latitude_deg.ravel()), cp.asarray(self.longitude_deg.ravel()),
+                    self._sw_tables.aer1_climatology)
+                state.aerodm = monthly
+            aer1_grid, aodtot, _ = _aer3.aer1_time_pressure_device(
+                monthly, julian, cp.ascontiguousarray(g_p3d.T), cp.ascontiguousarray(g_p8w.T),
+                self._sw_tables.aer1_climatology)
         gmt = F(self.start_time.hour + self.start_time.minute / 60.0
                 + self.start_time.second / 3600.0
                 + self.start_time.microsecond / 3.6e9)
         xtime = F(float(state.elapsed_seconds) / 60.0)
+        if _wrf_frame:
+            xtime, gmt = _frame_xtime, _frame_gmt
         radt_minutes = F(cfg.radt if cfg.radt > 0.0 else cfg.radt_minutes)
-        declin, solcon = radconst(julian)
         # WRF: hour angle at the interval midpoint, declination/solcon at
-        # call time (module_radiation_driver.F:1206-1208).
+        # call time (module_radiation_driver.F:1206-1208).  Evaluated on the
+        # device with WOOF's own float32 sinf/cosf/asinf: the NumPy twins
+        # (radconst, calc_coszen) differ from WRF's Fortran by up to 64 ULP
+        # in COSZEN (tools/rrtmg_legacy_column_oracle).
         xt_mid = xtime + radt_minutes * F(0.5)
-        coszen = calc_coszen(julian, xt_mid, gmt, lat_flat, lon_flat,
-                             declin)
-        coszen_d = cp.asarray(coszen)
-
+        generation = getattr(cfg, "solar_generation", "wrf_480")
+        from gpuwm.wrf_exact import ENABLED
+        if graph_time is not None:
+            coszen_d,coszen,declin,solcon = (graph_time[k] for k in
+                ('coszen_d','coszen','declin','solcon'))
+        else:
+            if ENABLED and generation == "wrf_461":
+                coszen_d, _hrang_d, declin, solcon = solar_geometry_device(
+                    julian, xt_mid, gmt, lat_d, cp.asarray(lon_flat))
+                coszen = cp.asnumpy(coszen_d)
+            elif generation == "wrf_480":
+                from gpuwm.core.solar import solar_geometry_device as _solar_device
+                ds, coszen_d, _hrang = _solar_device(julian, xt_mid, gmt, lat_flat, lon_flat)
+                declin, solcon = map(F, cp.asnumpy(ds))
+                coszen = cp.asnumpy(coszen_d)
+            else:
+                declin, solcon = radconst(julian)
+                coszen = calc_coszen(julian, xt_mid, gmt, lat_flat, lon_flat,
+                                     declin, generation='wrf_461')
+                coszen_d = cp.asarray(coszen)
         # ---- o33d: WRF's root-compute + parent->child routing ----------
         # Keep the interpolated grid for all chunk gathers. The retained
         # host field remains the provider and restart contract.
@@ -1859,44 +2454,60 @@ class RRTMGLegacyRadiation:
             if owner is not None and owner.mode == "parent-interpolated":
                 if driver.call_counts.get("cam_ozone", 0) == 0:
                     raise RuntimeError("child radiation ran before parent CAM ozone FORCE")
-                grid = cp.asnumpy(driver.o3rad)
-                o33d = np.ascontiguousarray(grid.transpose(1, 2, 0).reshape(-1, nz))
+                source = driver.o3rad
+                if (isinstance(source, cp.ndarray)
+                        and source.dtype == cp.float32
+                        and source.shape == (nz, ny, nx)):
+                    # Retain a snapshot, not an alias: a later parent FORCE
+                    # can update the carrier before this child radiates again.
+                    snapshot = source.copy(order="C")
+                    self.__dict__["_o33d_host"] = None
+                    self.__dict__["_o33d_device"] = snapshot
+                    grid_o3 = snapshot.reshape(nz, ncol)
+                else:
+                    grid = cp.asnumpy(source)
+                    o33d = np.ascontiguousarray(grid.transpose(1, 2, 0).reshape(-1, nz))
             else:
                 o33d = np.asarray(self._ozone_provider(), np.float32)
-            if o33d.shape != (ncol, nz):
-                raise ValueError(
-                    f"ozone_parent provider returned shape {o33d.shape}; "
-                    f"this child grid needs ({ncol}, {nz})")
-            # Retain for child domains (their providers read this field,
-            # so a nest's ozone updates exactly when its parent's does).
-            self._o33d_grid = np.ascontiguousarray(
-                o33d.reshape(ny, nx, nz).transpose(2, 0, 1))
-            grid_o3 = cp.asarray(self._o33d_grid.reshape(nz, ncol))
+            if grid_o3 is None:
+                if o33d.shape != (ncol, nz):
+                    raise ValueError(
+                        f"ozone_parent provider returned shape {o33d.shape}; "
+                        f"this child grid needs ({ncol}, {nz})")
+                # Host providers retain their existing conversion contract.
+                self._o33d_grid = np.ascontiguousarray(
+                    o33d.reshape(ny, nx, nz).transpose(2, 0, 1))
+                grid_o3 = cp.asarray(self._o33d_grid.reshape(nz, ncol))
         else:
             # One host buffer for every call (the native route fills it in
             # place): a fresh ~200 MB array per call per rank was faulted in
             # at every 1 km radiation step (A3).
-            ozmixt = np.asarray(self._ozone.ozn_latitude_time_int(
-                julday, julian, self.latitude_deg.reshape(-1), self._ozone_climo,
-                out=self.__dict__.get("_ozmixt_buf")))
-            self.__dict__["_ozmixt_buf"] = ozmixt
-            pin = np.asarray(self._ozone_climo.plev)
-            if pin.dtype != np.float32 or pin.ndim != 1:
-                raise ValueError("pin must be float32 (levsiz,)")
-            if not np.all(np.diff(pin) > 0):
-                # WRF's runtime guard (ozn_p_int's kount > ncol check).
-                raise ValueError("OZN_P_INT: Bad ozone data: "
-                                 "non-monotonicity suspected")
-            if (ozmixt.dtype != np.float32
-                    or ozmixt.shape != (ncol, pin.size)):
-                raise ValueError("ozmixt must be float32 (ncol, levsiz)")
-            ozmixt = np.ascontiguousarray(ozmixt)
-            pin_d = cp.asarray(pin)
-            levsiz = int(pin.size)
-            # ozn_p_int on the device over the (nz, ncol) grid, once, for
-            # the field children and restarts retain and chunks reuse.
-            grid_o3 = cp.empty((nz, ncol), dtype=cp.float32)
-            ozmixt_d = cp.asarray(ozmixt)
+            if graph_time is not None:
+                pin_d,ozmixt_d = graph_time['pin'],graph_time['ozmixt']
+                levsiz = int(pin_d.size)
+                grid_o3 = cp.empty((nz,ncol),dtype=cp.float32)
+            else:
+                ozmixt = np.asarray(self._ozone.ozn_latitude_time_int(
+                    julday, julian, self.latitude_deg.reshape(-1), self._ozone_climo,
+                    out=self.__dict__.get("_ozmixt_buf")))
+                self.__dict__["_ozmixt_buf"] = ozmixt
+                pin = np.asarray(self._ozone_climo.plev)
+                if pin.dtype != np.float32 or pin.ndim != 1:
+                    raise ValueError("pin must be float32 (levsiz,)")
+                if not np.all(np.diff(pin) > 0):
+                    # WRF's runtime guard (ozn_p_int's kount > ncol check).
+                    raise ValueError("OZN_P_INT: Bad ozone data: "
+                                     "non-monotonicity suspected")
+                if (ozmixt.dtype != np.float32
+                        or ozmixt.shape != (ncol, pin.size)):
+                    raise ValueError("ozmixt must be float32 (ncol, levsiz)")
+                ozmixt = np.ascontiguousarray(ozmixt)
+                pin_d = cp.asarray(pin)
+                levsiz = int(pin.size)
+                # ozn_p_int on the device over the (nz, ncol) grid, once, for
+                # the field children and restarts retain and chunks reuse.
+                grid_o3 = cp.empty((nz, ncol), dtype=cp.float32)
+                ozmixt_d = cp.asarray(ozmixt)
             _adapter_kernel("rla_ozn_p_int")(
                 ((ncol + 127) // 128,), (128,),
                 (np.int32(ncol), np.int32(nz), np.int32(levsiz),
@@ -1910,7 +2521,7 @@ class RRTMGLegacyRadiation:
             del pin_d
 
         shared = dict(
-            icloud=1, warm_rain=warm_rain, cldovrlp=2, idcor=0,
+            icloud=icloud, warm_rain=warm_rain, cldovrlp=2, idcor=0,
             o3input=self.o3input,
             rrtmg_cloud_optics_form=getattr(cfg, "rrtmg_cloud_optics_form", "wrf_461"),
             has_reqc=has_req["effc"], has_reqi=has_req["effi"],
@@ -1923,14 +2534,69 @@ class RRTMGLegacyRadiation:
         # Every grid a chunk reads, gathered in one launch per chunk.
         gather_grids = {"p3d": g_p3d, "t3d": g_t3d, "zw": g_zw,
                         "p8w": g_p8w, "dz8w": g_dz8w}
+        if mp_physics == 95:
+            phase = getattr(state, "f_ice_phy", None)
+            if phase is None:
+                raise ValueError("mp_physics=95 radiation requires carried F_ICE_PHY")
+            gather_grids["f_ice_phy"] = _device_grid(phase, nz)
         if grid_o3 is not None:
             gather_grids["o33d"] = grid_o3
         gather_grids.update((name, g) for name, g in g_moist.items()
                             if g is not None)
+        if atmosphere.get("cumulus_feedback") is not None and cfg.aercu_opt>0:
+            for key,name in (("re_cloud","efcg"),("re_ice","efig"),("re_snow","efsg")):
+                g_radii[key]=_device_grid(getattr(state,name),nz)
         gather_grids.update((key, g) for key, g in g_radii.items()
                             if g is not None)
         if active_bl:
             gather_grids.update(g_bl)
+        cup_active = int(getattr(cfg, "cu_physics", 0)) == 10
+        if cup_active:
+            from gpuwm.core.kfcup_radiation import merge_kfcup_clouds
+            zero = cp.zeros_like(g_p3d)
+            liquid = zero.copy() if g_moist["qc"] is None else g_moist["qc"].copy()
+            if icloud == 1:
+                cup_cf, cup_flags = _rrtmgp.cal_cldfra1(g_moist["qv"], liquid,
+                    zero if g_moist["qi"] is None else g_moist["qi"],
+                    zero if g_moist["qs"] is None else g_moist["qs"],g_t3d,g_p3d,
+                    f_qc=True,f_qi=f_qi,f_qs=f_qs,mp_physics=mp_physics,return_flags=True)
+            else:
+                cup_flags=None
+                cup_cf=_rrtmgp.cal_cldfra2(liquid,zero if g_moist["qi"] is None else g_moist["qi"],
+                    f_qc=mp_physics != 0,f_qi=f_qi) if icloud else zero.copy()
+            liquid,cup_cf=merge_kfcup_clouds(liquid,cup_cf,cup_flags,fields,cfg,level_major=True)
+            gather_grids["qc"]=liquid
+            gather_grids["cup_cldfra"]=cup_cf
+        active_bmj_cloud = (getattr(cfg, "cu_physics", 0) == 2
+                            and getattr(cfg, "bmj_rad_feedback", False))
+        if int(getattr(cfg, 'shcu_physics', 0)) == 5:
+            for name in ('cw_rad', 'cldfra_sh'):
+                gather_grids[name] = _device_grid(fields[name], nz)
+        if active_bmj_cloud:
+            # BMJ's carried clouds join the same bounded device gather as
+            # the prognostic moisture. They are merged after MYNN, as in
+            # module_radiation_driver.F:1583-1587, without changing state.
+            for name in ("qcconv", "qiconv", "ccldfra"):
+                gather_grids[name] = _device_grid(fields[name], nz)
+
+        if mp_physics == 11:
+            for name in ("lradius", "iradius", "cldfra_mp_all"):
+                gather_grids["cam_" + name] = getattr(state, name).reshape(nz, ncol)
+        if "radiation_cldfra3" in fields:
+            gather_grids["binary_cldfra"] = fields["radiation_cldfra3"].reshape(nz,ncol)
+        elif icloud == 2:
+            # One driver CLDFRA field is shared by LW and SW. Gather only
+            # repacks it into each prep's column window; it never recomputes
+            # the threshold on separate moisture buffers.
+            zero_cloud = cp.zeros((nz, ncol), dtype=cp.float32)
+            gather_grids["binary_cldfra"] = _rrtmgp.cal_cldfra2(
+                zero_cloud if g_moist["qc"] is None else g_moist["qc"],
+                zero_cloud if g_moist["qi"] is None else g_moist["qi"],
+                f_qc=mp_physics != 0, f_qi=f_qi)
+            del zero_cloud
+        feedback=atmosphere.get("cumulus_feedback")
+        if feedback is not None:
+            gather_grids.update({"cu_"+key:_device_grid(value,nz) for key,value in feedback.items()})
         gather_names = list(gather_grids)
         gather = _ColumnGather(gather_grids.values(), ncol)
 
@@ -1938,7 +2604,7 @@ class RRTMGLegacyRadiation:
             """The prep keyword set for columns ``sel`` (a slice or a device
             index array), built
             on the device in the host adapter's order:
-            columns, t8w, cal_cldfra1 on the raw moisture, radii in meters,
+            columns, t8w, cal_cldfra1 on the raw moisture, radii in microns,
             then the MYNN merge (supplied masks first, then fraction, mass
             and radii).  Every step is per column, so a chunk equals the
             same columns of a whole-grid evaluation bitwise."""
@@ -1960,12 +2626,27 @@ class RRTMGLegacyRadiation:
             # cal_cldfra1 (icloud=1), the WRF transcription already gated
             # on the RTE+RRTMGP path -- imported, not copied; fed the raw
             # moisture before the MYNN merge writes qc/qi.
-            cldfra = _rrtmgp.cal_cldfra1(
-                moist["qv"], moist["qc"], moist["qi"], moist["qs"], t3d,
-                p3d, f_qc=True, f_qi=f_qi, f_qs=f_qs)
-            radii = _radius_meters_blocks({
+            if cup_active:
+                cldfra = blocks["cup_cldfra"]
+            elif "binary_cldfra" in blocks:
+                cldfra = blocks["binary_cldfra"]
+            else:
+                cldfra = _rrtmgp.cal_cldfra1(
+                    moist["qv"], moist["qc"], moist["qi"], moist["qs"], t3d,
+                    p3d, f_qc=True, f_qi=f_qi, f_qs=f_qs, mp_physics=mp_physics,
+                    f_ice_phy=blocks.get("f_ice_phy"))
+            # Microphysics already applied the stock wrapper's metre to
+            # micron multiply. Undoing and redoing it loses one ULP in
+            # some radii on the next radiation call, so a strict run's prep
+            # accepts these canonical microns directly. MYNN only resets
+            # supplied cloud radii to zero, so its operation is unit
+            # independent.
+            radii = {
                 key: None if g is None else blocks[key]
-                for key, g in g_radii.items()})
+                for key, g in g_radii.items()}
+            # Default retains its original metre conversion and rounding.
+            if not ENABLED:
+                radii = _radius_meters_blocks(radii)
             if active_bl:
                 bl = {k: blocks[k] for k in g_bl}
                 n = moist["qc"].size
@@ -1973,9 +2654,25 @@ class RRTMGLegacyRadiation:
                 # The source cloud driver merges mass without rewriting
                 # microphysics radii (v4.1.21 radiation_driver.F:1256-1304).
                 source_bl = getattr(cfg, "bl_mynn_version", "wrf_461") == "gsd_41"
-                keep_source_radii = source_bl or getattr(
+                # Strict mode follows the native wrapper's sizing policy:
+                # adding MYNN water does not rewrite the supplied radii.
+                # The ordinary arm retains its unsized-cloud policy.
+                keep_source_radii = ENABLED or source_bl or getattr(
                     cfg, "rrtmg_cloud_optics_form", "wrf_461") == "noaa_wrf39"
-                if source_bl:
+                if preserve_resolved_cloud():
+                    # EXPERIMENTAL, opt-in (GPUWM_MYNN_RADIATION_CLOUD=
+                    # preserve): the merge keeps the resolved cloud.
+                    _adapter_kernel("rla_mynn_preserve")(
+                        *blk(n),
+                        (np.int64(n), moist["qc"], moist["qi"], bl["qc_bl"],
+                         bl["qi_bl"], bl["cldfra_bl"], t3d,
+                         np.int32(1 if source_bl else 0), cldfra,
+                         null if keep_source_radii or radii["re_cloud"] is None
+                         else radii["re_cloud"],
+                         null if keep_source_radii or radii["re_ice"] is None
+                         else radii["re_ice"],
+                         np.int32(1 if ice_rule else 0)))
+                elif source_bl:
                     # GSD MYNN v4.1 hands radiation in-cloud QC_BL; its
                     # merge multiplies by CLDFRA_BL and splits the phase
                     # at radiation time (rla_mynn_gsd41).
@@ -2005,9 +2702,33 @@ class RRTMGLegacyRadiation:
                          F(MERGE_QC_BELOW), F(MERGE_QI_BELOW),
                          F(MERGE_CLDFRA_BL_ABOVE)))
                 del bl
+            if active_bmj_cloud or int(getattr(cfg, 'shcu_physics', 0)) == 5:
+                from gpuwm.core.column_cumulus import merge_column_cumulus_clouds
+                moist["qc"], moist["qi"], cldfra = merge_column_cumulus_clouds(
+                    moist["qc"], moist["qi"], cldfra,
+                    fields=blocks, cfg=cfg, columns=lambda value: value)
+
+            if mp_physics == 11:
+                cam_step = wrf_itimestep(phase_elapsed(state), cfg.dt)
+                if cam_step != 1:
+                    cldfra = cp.where(blocks["cam_cldfra_mp_all"] < F(.01),
+                                     F(0), blocks["cam_cldfra_mp_all"])
+
+            if feedback is not None:
+                from gpuwm.core.cumulus_feedback import merge_cumulus_feedback
+                packed={key:blocks["cu_"+key] for key in feedback}
+                background=dict(zip(("effc","effi","effs"),
+                    (blocks.get(key) for key in ("re_cloud","re_ice","re_snow"))))
+                moist["qc"],moist["qi"],moist["qs"],cldfra,blended=merge_cumulus_feedback(
+                    moist["qc"],moist["qi"],moist["qs"],cldfra,packed,
+                    aerosol=cfg.aercu_opt>0,radii=background if cfg.aercu_opt>0 else None)
+                if cfg.aercu_opt>0:
+                    radii=_radius_meters_blocks(dict(zip(("re_cloud","re_ice","re_snow"),
+                        (blended[key] for key in ("effc","effi","effs")))))
             o33d = (blocks["o33d"] if grid_o3 is not None else
                     cp.zeros((nc, nz), dtype=cp.float32))
             sel_kw = dict(
+                radii_units="microns" if ENABLED else "meters",
                 p3d=p3d, p8w=blocks["p8w"], t3d=t3d, t8w=t8w,
                 dz8w=blocks["dz8w"], qv3d=moist["qv"],
                 qc3d=moist["qc"], qr3d=moist["qr"], qi3d=moist["qi"],
@@ -2018,21 +2739,57 @@ class RRTMGLegacyRadiation:
             for key in ("re_cloud", "re_ice", "re_snow"):
                 if radii[key] is not None:
                     sel_kw[key] = radii[key]
+            if mp_physics == 11:
+                sel_kw.update(cam_lradius=blocks["cam_lradius"],
+                              cam_iradius=blocks["cam_iradius"])
             return sel_kw
 
         from gpuwm.core.trace_gases import LEGACY_LW_GASES, LEGACY_SW_GASES, trace_gas_subset
         lw_gases = trace_gas_subset(self.trace_gas_overrides, LEGACY_LW_GASES) or None
         sw_gases = trace_gas_subset(self.trace_gas_overrides, LEGACY_SW_GASES) or None
+        file_gases = None
+        if self.ghg_input == 1:
+            # RRTMG_LWRAD/RRTMG_SWRAD: IF (GHG_INPUT .EQ. 1) CALL
+            # read_CAMgases(yr, julian, ...) at every call
+            # (module_ra_rrtmg_lw.F:11968, module_ra_rrtmg_sw.F:10553).
+            # Explicit overrides still win, as they win over ghg_input=0.
+            from gpuwm.core.camtr_gases import camtr_trace_gases
+            from gpuwm.core.trace_gases import FileGases
+            file_gases = camtr_trace_gases(yr, julian)
+            lw_gases = FileGases({**trace_gas_subset(file_gases, LEGACY_LW_GASES),
+                                  **(lw_gases or {})})
+            sw_gases = FileGases({**trace_gas_subset(file_gases, LEGACY_SW_GASES),
+                                  **(sw_gases or {})})
         day_seconds = F(86400.0)
 
         # ---- LW: all columns, adapter chunk == engine chunk -----------
-        chunk_lw = self.column_chunk or _lw.LW_BATCH_COLUMN_CHUNK
+        # Chunk width is workspace shape only (_wide_chunk), sized here to
+        # the columns this call computes.
+        lw_columns = ncol if columns is None else int(columns.size)
+        wide = self._wide_chunk(lw_columns, nz, p_top, int(np.count_nonzero(
+            (coszen > F(0.0)) if inside is None else ((coszen > F(0.0)) & inside))))
+        chunk_lw = wide or _lw.LW_BATCH_COLUMN_CHUNK
         # Result grids live on the device for the whole call. Night SW
         # columns retain the driver's positive zero initialization.
         rthratenlw = cp.zeros((nz, ncol), dtype=cp.float32)
         glw = cp.zeros(ncol, dtype=cp.float32)
         olr = cp.zeros(ncol, dtype=cp.float32)
+        from gpuwm.core.physics_inventory import RADIATION_BOUNDARY_FLUXES
+        boundary_fluxes = {
+            name: (fields[name].reshape(-1) if name in fields else cp.zeros(ncol,dtype=cp.float32))
+            for name in RADIATION_BOUNDARY_FLUXES
+            if (self.longwave if name.startswith("lw") else self.shortwave)}
+        for name,value in boundary_fluxes.items():
+            if name.startswith("sw"):
+                value.fill(0)
         rthratensw = cp.zeros((nz, ncol), dtype=cp.float32)
+        spectral_bindings = (("swvisdir", "sibvisdir", "asdir", "alswvisdir"),
+                             ("swvisdif", "sibvisdif", "asdif", "alswvisdif"),
+                             ("swnirdir", "sibnirdir", "aldir", "alswnirdir"),
+                             ("swnirdif", "sibnirdif", "aldif", "alswnirdif"))
+        spectral = ({n: cp.zeros(ncol, dtype=cp.float32)
+                     for n, _, _, _ in spectral_bindings}
+                    if all(a in fields for _, _, _, a in spectral_bindings) else None)
         gsw = cp.zeros(ncol, dtype=cp.float32)
         # SWDDIR/SWDDIF, rrtmg_swrad's swdkdir/swdkdif at the surface
         # (module_ra_rrtmg_sw.F, the driver's jararias 2013 arm;
@@ -2054,58 +2811,115 @@ class RRTMGLegacyRadiation:
         # covers only daylight ones, so it builds the cloud inputs for all
         # columns once more (cost only: chunk_inputs is per column and
         # touches nothing outside its own gathered blocks).
-        cldfra_cols = cp.empty((ncol, nz), dtype=cp.float32)
-        for c0 in range(0, 0 if self.longwave else ncol, chunk_lw):
-            c1 = min(c0 + chunk_lw, ncol)
-            kw = chunk_inputs(slice(c0, c1))
-            cldfra_cols[c0:c1] = kw["cldfra3d"]
+        # Under computing_columns the skipped columns hold zero, not
+        # allocation words, until the caller fills them.
+        cldfra_cols = (cp.empty((ncol, nz), dtype=cp.float32) if columns is None
+                       else cp.zeros((ncol, nz), dtype=cp.float32))
+        span_lw = adapter_span(chunk_lw, lw_columns)
+        for c0 in range(0, 0 if self.longwave else lw_columns, span_lw):
+            c1 = min(c0 + span_lw, lw_columns)
+            part = slice(c0, c1) if columns_d is None else columns_d[c0:c1]
+            kw = chunk_inputs(part)
+            cldfra_cols[part] = kw["cldfra3d"]
             del kw
-        for c0 in range(0, ncol if self.longwave else 0, chunk_lw):
-            c1 = min(c0 + chunk_lw, ncol)
+        # The longwave output kernel maps a contiguous run of columns; under
+        # computing_columns it writes compact grids over the computed
+        # columns (Exner gathered to match), scattered after the loop.
+        if columns_d is None:
+            lw_pi3d, lw_rth, lw_glw, lw_olr = g_pi3d, rthratenlw, glw, olr
+        else:
+            lw_pi3d = cp.ascontiguousarray(g_pi3d[:, columns_d])
+            lw_rth = cp.zeros((nz, lw_columns), dtype=cp.float32)
+            lw_glw = cp.zeros(lw_columns, dtype=cp.float32)
+            lw_olr = cp.zeros(lw_columns, dtype=cp.float32)
+        for c0 in range(0, lw_columns if self.longwave else 0, span_lw):
+            c1 = min(c0 + span_lw, lw_columns)
+            # ``sel`` is the span's column selector, and the ONE site
+            # gpuwm/ensemble/batch_physics_init.py's member adapter rewrites
+            # (to the member-interleaved device indices of logical columns
+            # [c0, c1)); every per-column read of the span goes through it,
+            # and the windows below pass logical offsets c0 + w0 to the
+            # output kernel, which the adapter's kernel source interleaves.
             sel = slice(c0, c1)
+            if columns_d is not None:
+                sel = columns_d[c0:c1]
             kw = chunk_inputs(sel)
-            cldfra_cols[c0:c1] = kw["cldfra3d"]
+            cldfra_cols[slice(c0, c1) if columns_d is None else sel] = kw["cldfra3d"]
             # The wrapper glue on the device: rrtmg_legacy_device holds
             # lwrad_prep_batch's statements bitwise
-            # (tests/test_rrtmg_legacy_prep_device.py).
+            # (tests/test_rrtmg_legacy_prep_device.py).  The McICA slabs
+            # are deferred to the engine windows below.
             pl = _prep_device.lwrad_prep_batch_device(
                 **kw, emiss=surf["emiss"][sel],
                 nlayers=nlayers, trace_gas_overrides=lw_gases,
                 subcolumn_generator=self._mcica_generator(
                     _mcica.gpu_generate_lw_subcolumns),
-                **shared)
+                defer_subcolumns=True, **shared)
             del kw
+            window = pl.pop("mcica_window")
             # The WRF-level extras are not engine inputs: drop them before
             # the engine runs (legacy_radiation_vram_bytes prices what the
             # engine phase holds).
             for extra in _LW_PREP_EXTRAS:
                 pl.pop(extra, None)
-            res = _lw.gpu_rrtmg_lw_batched_device(
-                pl["ncol"], pl["nlay"], pl["icld"], pl["play"],
-                pl["plev"], pl["tlay"], pl["tlev"], pl["tsfc"],
-                pl["h2ovmr"], pl["o3vmr"], pl["co2vmr"], pl["ch4vmr"],
-                pl["n2ovmr"], pl["o2vmr"], pl["cfc11vmr"],
-                pl["cfc12vmr"], pl["cfc22vmr"], pl["ccl4vmr"],
-                pl["emis"], pl["inflglw"], pl["iceflglw"],
-                pl["liqflglw"], pl["cldfmcl"], pl["taucmcl"],
-                pl["ciwpmcl"], pl["clwpmcl"], pl["cswpmcl"],
-                pl["reicmcl"], pl["relqmcl"], pl["resnmcl"],
-                pl["tauaer"], self._C, column_chunk=chunk_lw, mcica_layout="column",
-                _stage_probe=self._stage_probe)
-            del pl
-            nc = c1 - c0
-            nl = int(res["hr"].shape[1])
-            # Map directly into the global grids and read Exner there.
-            _adapter_kernel("rla_lw_out_grid")(
-                *blk(nc * nz),
-                (np.int32(nc), np.int32(nz), np.int32(nl), res["hr"],
-                 res["uflx"], res["dflx"], g_pi3d, day_seconds,
-                 np.int64(ncol), np.int64(c0), rthratenlw, glw, olr))
-            del res
+            if self._stage_probe is not None:
+                self._stage_probe("prep")
+            for w0 in range(0, c1 - c0, chunk_lw):
+                w1 = min(w0 + chunk_lw, c1 - c0)
+                rows = slice(w0, w1)
+                nc = w1 - w0
+                # The window's columns through the span selector, so a
+                # member adapter's interleaved indices reach the chemistry
+                # optics and the boundary-flux rows as they did per chunk.
+                wsel = (slice(c0 + w0, c0 + w1) if isinstance(sel, slice)
+                        else sel[w0:w1])
+                tauaer = (pl["tauaer"][rows] if chem_aerosols is None else
+                          chem_aerosols.legacy(wsel, int(pl["nlay"]), "lw"))
+                engine_window = _transient.open_window("rrtmg_lw_window")
+                mc = window(w0, w1)
+                res = _lw.gpu_rrtmg_lw_batched_device(
+                    nc, pl["nlay"], pl["icld"], pl["play"][rows],
+                    pl["plev"][rows], pl["tlay"][rows], pl["tlev"][rows],
+                    pl["tsfc"][rows], pl["h2ovmr"][rows], pl["o3vmr"][rows],
+                    pl["co2vmr"][rows], pl["ch4vmr"][rows],
+                    pl["n2ovmr"][rows], pl["o2vmr"][rows],
+                    pl["cfc11vmr"][rows], pl["cfc12vmr"][rows],
+                    pl["cfc22vmr"][rows], pl["ccl4vmr"][rows],
+                    pl["emis"][rows], pl["inflglw"], pl["iceflglw"],
+                    pl["liqflglw"], mc["cldfmcl"], mc["taucmcl"],
+                    mc["ciwpmcl"], mc["clwpmcl"], mc["cswpmcl"],
+                    mc["reicmcl"], mc["relqmcl"], mc["resnmcl"],
+                    tauaer, self._C, column_chunk=chunk_lw,
+                    mcica_layout="column", _stage_probe=self._stage_probe)
+                del mc, tauaer
+                nl = int(res["hr"].shape[1])
+                # Map directly into the global grids and read Exner there.
+                _adapter_kernel("rla_lw_out_grid")(
+                    *blk(nc * nz),
+                    (np.int32(nc), np.int32(nz), np.int32(nl), res["hr"],
+                     res["uflx"], res["dflx"], lw_pi3d, day_seconds,
+                     np.int64(lw_columns), np.int64(c0 + w0), lw_rth, lw_glw,
+                     lw_olr))
+                for suffix, key, level in (
+                        ("upt","uflx",-1),("uptc","uflxc",-1),
+                        ("dnt","dflx",-1),("dntc","dflxc",-1),
+                        ("upb","uflx",0),("upbc","uflxc",0),
+                        ("dnb","dflx",0),("dnbc","dflxc",0)):
+                    boundary_fluxes["lw"+suffix][wsel] = res[key][:,level]
+                del res
+                _transient.close_window(engine_window)
+            del pl, window
+        if columns_d is not None:
+            rthratenlw[:, columns_d] = lw_rth
+            glw[columns_d] = lw_glw
+            olr[columns_d] = lw_olr
+            del lw_pi3d, lw_rth, lw_glw, lw_olr
 
         # ---- SW: driver-level zeroing (dossier section 3) + day gather
-        day_idx = np.nonzero(coszen > F(0.0))[0]
-        night_idx = np.nonzero(coszen <= F(0.0))[0]
+        day_idx = np.nonzero((coszen > F(0.0)) if inside is None
+                             else ((coszen > F(0.0)) & inside))[0]
+        night_idx = np.nonzero((coszen <= F(0.0)) if inside is None
+                               else ((coszen <= F(0.0)) & inside))[0]
         if self.shortwave and night_idx.size:
             # Wrapper-level night contract: COSZR + the SW_NIGHT_ZEROED
             # list.  None of these reach RadiationResult, but the write
@@ -2117,12 +2931,43 @@ class RRTMGLegacyRadiation:
         # The engine sizes the chunk to this device once per layer count
         # (swrad_prep_batch's nlay is kte + 1 = nz + 1, as the pricing
         # assumes); an explicit column_chunk is untouched.
-        chunk_sw = (self.column_chunk
+        chunk_sw = (wide
                     or (_cuda_sw(self._sw_tables).batch_column_chunk(nz + 1)
                         if self.shortwave else _sw.SW_BATCH_COLUMN_CHUNK))
-        day_idx_d = cp.asarray(day_idx.astype(np.int64))
-        for c0 in range(0, day_idx.size if self.shortwave else 0, chunk_sw):
-            sel = day_idx_d[c0:c0 + chunk_sw]
+        stock_aer3 = self.aer_opt == 3 and cfg.rrtmg_aer3_source == "wrf_461"
+        aerosol_aod = cp.zeros((nz,ncol),cp.float32) if stock_aer3 or (columns is not None and self.aer_opt==2) else (cp.empty((nz,ncol),cp.float32) if self.aer_opt==2 else None)
+        aerosol_diag = (cp.empty((ncol,4),cp.float32) if columns is None else cp.zeros((ncol,4),cp.float32)) if self.aer_opt==2 or stock_aer3 else None
+        user_inputs = _aer2.auxiliary_inputs(cfg,self.start_time,state.elapsed_seconds,(ny,nx)) if self.aer_opt==2 else {}
+        def user_optics(kw,sel):
+            if self.aer_opt != 2:
+                return None
+            selected = {key:cp.asarray(value,dtype=cp.float32).reshape(-1)[sel]
+                        for key,value in user_inputs.items()}
+            produced = _aer2.optics_device(
+                kw["p3d"],kw["t3d"],kw["qv3d"],kw["dz8w"],_device_flat(state.ht)[sel],
+                aer_type=cfg.aer_type,options=tuple(getattr(cfg,k) for k in _aer2.OPTION_KEYS),
+                values=tuple(getattr(cfg,k) for k in _aer2.VALUE_KEYS),
+                inputs=selected,nlayers=nz+1)
+            aerosol_aod[:,sel] = produced[3].T
+            aerosol_diag[sel,:] = produced[4]
+            return produced[0],produced[2],produced[1]
+        def stock_optics(kw,sel):
+            from gpuwm.core.wrf_stock_aer3 import optics_device
+            nwfa_c,nifa_c=aer_gather(sel)
+            optics,aod,diagnostics=optics_device(kw["p3d"],kw["t3d"],kw["qv3d"],
+                kw["dz8w"],nwfa_c,nifa_c)
+            # Native leaves AOD5503D at its allocation words for option 3.
+            aerosol_diag[sel,:]=diagnostics[cp.asarray([2,3,0,1])].T
+            return optics
+        if self.aer_opt == 2 or stock_aer3:
+            for off in range(0,night_idx.size,chunk_sw):
+                sel=(graph_time['night'][off:off+chunk_sw] if graph_time is not None else
+                     cp.asarray(night_idx[off:off+chunk_sw].astype(np.int64)))
+                (stock_optics if stock_aer3 else user_optics)(chunk_inputs(sel),sel)
+        day_idx_d = graph_time['day'] if graph_time is not None else cp.asarray(day_idx.astype(np.int64))
+        span_sw = adapter_span(chunk_sw, day_idx.size)
+        for a0 in range(0, day_idx.size if self.shortwave else 0, span_sw):
+            sel = day_idx_d[a0:a0 + span_sw]
             kw = chunk_inputs(sel)
             # Optional qualification hook. Off, no extra arrays or transfers.
             # It records all/clear flux at the same radiation-call sun; a
@@ -2131,8 +2976,10 @@ class RRTMGLegacyRadiation:
             diagnostic_sink = getattr(self, "_sw_diagnostic_sink", None)
             diagnostic_cloud = (kw["cldfra3d"] if diagnostic_sink else None)
             diagnostic_aerosol = None
-            aerosol = None
-            if aer_gather is not None:
+            aerosol = user_optics(kw,sel)
+            if stock_aer3:
+                aerosol = stock_optics(kw,sel)
+            elif aer_gather is not None:
                 # The driver builds the optics from its own p, t, qv and
                 # dz8w before RRTMG_SWRAD runs (module_radiation_driver.F
                 # :975, :1890); the wrapper's layer above the model top
@@ -2158,56 +3005,111 @@ class RRTMGLegacyRadiation:
                 del smoke_options
                 del aerosol_result
                 del nwfa_c, nifa_c
+            if aer1_grid is not None:
+                aerosol = _aer3.aer1_sw_optics_device(
+                    cp.ascontiguousarray(aer1_grid[sel]), nz + 1, self._sw_tables)
+                if diagnostic_sink is not None:
+                    diagnostic_aerosol = dict(aerod=aer1_grid[sel], aodtot=aodtot[sel])
             ps = _prep_device.swrad_prep_batch_device(
                 **kw, albedo=surf["albedo"][sel],
                 xcoszen=coszen_d[sel], solcon=solcon,
                 sf_surface_physics=sf_surface_physics, trace_gas_overrides=sw_gases,
+                **({} if spectral is None else {"spectral_albedo":
+                    {key: _device_flat(fields[a])[sel] for _, _, key, a in spectral_bindings}}),
                 subcolumn_generator=self._mcica_generator(
                     _mcica.gpu_generate_sw_subcolumns),
-                **shared)
+                defer_subcolumns=True, **shared)
             del kw
+            if "ecobsc" in fields:
+                # Native RRTMG_SWRAD:10872 scales the incoming solar constant,
+                # before the spectral solution and its heating differences.
+                ps["scon"] *= (F(1.0)-fields["ecobsc"].reshape(-1)[sel])
+            window = ps.pop("mcica_window")
             for extra in _SW_PREP_EXTRAS:
                 ps.pop(extra, None)
-            nc = int(ps["ncol"])
-            adjes = np.full(nc, ps["adjes"], np.float32)
-            res = _cuda_sw(self._sw_tables).rrtmg_sw_batched_device(
-                nc, ps["nlay"], ps["icld"], ps["play"], ps["plev"],
-                ps["tlay"], ps["tlev"], ps["tsfc"], ps["h2ovmr"],
-                ps["o3vmr"], ps["co2vmr"], ps["ch4vmr"], ps["n2ovmr"],
-                ps["o2vmr"], ps["asdir"], ps["asdif"], ps["aldir"],
-                ps["aldif"], ps["coszen"], adjes, int(ps["dyofyr"]),
-                ps["scon"], ps["inflgsw"], ps["iceflgsw"],
-                ps["liqflgsw"], ps["cldfmcl"], ps["taucmcl"],
-                ps["ssacmcl"], ps["asmcmcl"], ps["fsfcmcl"],
-                ps["ciwpmcl"], ps["clwpmcl"], ps["cswpmcl"],
-                ps["reicmcl"], ps["relqmcl"], ps["resnmcl"],
-                aer_opt=0 if aerosol is None else 3, aerosol=aerosol,
-                column_chunk=chunk_sw, _stage_probe=self._stage_probe, mcica_layout="column")
-            del ps, aerosol
-            if diagnostic_sink is not None:
-                diagnostic_sink(
-                    elapsed_seconds=float(state.elapsed_seconds), shape=(ny, nx),
-                    indices=day_idx[c0:c0 + chunk_sw],
-                    coszen=coszen[day_idx[c0:c0 + chunk_sw]],
-                    swdnb=res["swdflx"][:, 0], swdnbc=res["swdflxc"][:, 0],
-                    cloud_fraction=diagnostic_cloud, aerosol=diagnostic_aerosol,
-                    adapter=self)
-            del diagnostic_cloud, diagnostic_aerosol
-            if swddif is not None:
-                swddif[sel] = res["swdflx"][:, 0] - res["swdkdir"][:, 0]
-            nlay_sw = int(res["swhr"].shape[1])
-            if int(res["swdflx"].shape[1]) != nlay_sw + 1:
-                raise ValueError("SW engine flux/heating-rate layer counts "
-                                 "disagree")
-            _adapter_kernel("rla_sw_out_grid")(
-                *blk(nc * nz),
-                (np.int32(nc), np.int32(nz), np.int32(nlay_sw),
-                 res["swdflx"], res["swuflx"], res["swhr"], g_pi3d,
-                 day_seconds, np.int64(ncol), sel, rthratensw, gsw))
-            if swddir is not None:
-                # SWDDIR at the surface for BEP+BEM: rrtmg_swrad's swdkdir.
-                swddir[sel] = res["swdkdir"][:, 0]
-            del res
+            if self._stage_probe is not None:
+                self._stage_probe("prep")
+            nspan = int(ps["ncol"])
+            for w0 in range(0, nspan, chunk_sw):
+                w1 = min(w0 + chunk_sw, nspan)
+                rows = slice(w0, w1)
+                nc = w1 - w0
+                selw = sel[rows]
+                if chem_aerosols is not None:
+                    aerosol_w = chem_aerosols.legacy(selw, int(ps["nlay"]), "sw")
+                else:
+                    aerosol_w = (None if aerosol is None
+                                 else tuple(a[rows] for a in aerosol))
+                engine_window = _transient.open_window("rrtmg_sw_window")
+                mc = window(w0, w1)
+                # Built on the card: a host array here was one pinned-staged
+                # upload (and one CUDA event) per SW window (_window_tables).
+                adjes = cp.full(nc, np.float32(ps["adjes"]), dtype=cp.float32)
+                res = _cuda_sw(self._sw_tables).rrtmg_sw_batched_device(
+                    nc, ps["nlay"], ps["icld"], ps["play"][rows],
+                    ps["plev"][rows], ps["tlay"][rows], ps["tlev"][rows],
+                    ps["tsfc"][rows], ps["h2ovmr"][rows], ps["o3vmr"][rows],
+                    ps["co2vmr"][rows], ps["ch4vmr"][rows],
+                    ps["n2ovmr"][rows], ps["o2vmr"][rows], ps["asdir"][rows],
+                    ps["asdif"][rows], ps["aldir"][rows], ps["aldif"][rows],
+                    ps["coszen"][rows], adjes, int(ps["dyofyr"]),
+                    ps["scon"][rows], ps["inflgsw"], ps["iceflgsw"],
+                    ps["liqflgsw"], mc["cldfmcl"], mc["taucmcl"],
+                    mc["ssacmcl"], mc["asmcmcl"], mc["fsfcmcl"],
+                    mc["ciwpmcl"], mc["clwpmcl"], mc["cswpmcl"],
+                    mc["reicmcl"], mc["relqmcl"], mc["resnmcl"],
+                    aer_opt=(1 if chem_aerosols is not None else
+                             (0 if aerosol_w is None else self.aer_opt)),
+                    aerosol=aerosol_w,
+                    column_chunk=chunk_sw, _stage_probe=self._stage_probe,
+                    mcica_layout="column")
+                if spectral is not None:
+                    for key, output, _, _ in spectral_bindings:
+                        # The device engine returns total and direct spectral
+                        # fluxes. Diffuse is the WRF post-pass subtraction, not
+                        # a key returned by its device API.
+                        if output == "sibvisdif":
+                            value = res["puvfd"][:, 0] - res["sibvisdir"][:, 0]
+                        elif output == "sibnirdif":
+                            value = res["pnifd"][:, 0] - res["sibnirdir"][:, 0]
+                        else:
+                            value = res[output][:, 0]
+                        spectral[key][selw] = value
+                del mc, aerosol_w
+                if diagnostic_sink is not None:
+                    idx = day_idx[a0 + w0:a0 + w1]
+                    diagnostic_sink(
+                        elapsed_seconds=float(state.elapsed_seconds), shape=(ny, nx),
+                        indices=idx, coszen=coszen[idx],
+                        swdnb=res["swdflx"][:, 0], swdnbc=res["swdflxc"][:, 0],
+                        cloud_fraction=diagnostic_cloud[rows],
+                        aerosol=(None if diagnostic_aerosol is None else
+                                 {key: value[rows] for key, value
+                                  in diagnostic_aerosol.items()}),
+                        adapter=self)
+                if swddif is not None:
+                    swddif[selw] = res["swdflx"][:, 0] - res["swdkdir"][:, 0]
+                nlay_sw = int(res["swhr"].shape[1])
+                if int(res["swdflx"].shape[1]) != nlay_sw + 1:
+                    raise ValueError("SW engine flux/heating-rate layer counts "
+                                     "disagree")
+                _adapter_kernel("rla_sw_out_grid")(
+                    *blk(nc * nz),
+                    (np.int32(nc), np.int32(nz), np.int32(nlay_sw),
+                     res["swdflx"], res["swuflx"], res["swhr"], g_pi3d,
+                     day_seconds, np.int64(ncol), selw, rthratensw, gsw))
+                if swddir is not None:
+                    # SWDDIR at the surface for BEP+BEM: rrtmg_swrad's swdkdir.
+                    swddir[selw] = res["swdkdir"][:, 0]
+                for suffix, key, level in (
+                        ("upt","swuflx",-1),("uptc","swuflxc",-1),
+                        ("dnt","swdflx",-1),("dntc","swdflxc",-1),
+                        ("upb","swuflx",0),("upbc","swuflxc",0),
+                        ("dnb","swdflx",0),("dnbc","swdflxc",0)):
+                    boundary_fluxes["sw"+suffix][selw] = res[key][:,level]
+                del res
+                _transient.close_window(engine_window)
+            del ps, window, aerosol, diagnostic_cloud, diagnostic_aerosol
         if self.shortwave:
             # The engine's per-chunk workspace served every chunk of this
             # event; handing it back here lets the model's step-boundary
@@ -2224,6 +3126,22 @@ class RRTMGLegacyRadiation:
                     shape=(ny, nx), coszen=coszen, adapter=self, finish=True,
                     **smoke_receipt)
 
+        # Preserve native RTHRATEN before the diagnostic subtraction. The
+        # rounded LW + SW residual need not recover this same total.
+        # Dry theta keeps the established output and numerical contract;
+        # strict mode keeps WRF's total there too.  The driver's RTHRATEN
+        # is LW plus the wrapper's SW (module_radiation_driver.F:2690-2696)
+        # and only the published RTHRATENSW is the residual; re-adding the
+        # residual to LW lost a word where the subtraction rounded
+        # (0x38000000 against 0x37ffffff at 19:36 on the 3 km case).
+        rthraten_total = _driver_rthraten_total(cfg, rthratenlw, rthratensw)
+        # WRF v4.6.1 module_radiation_driver.F:2870 recovers SW from the
+        # rounded total after the SW routine adds its heating to LW.
+        # This diagnostic round trip is also part of the wrapper contract.
+        if self.shortwave:
+            _adapter_kernel("rla_driver_sw_tendency")(
+                *blk(nz * ncol), (np.int64(nz * ncol), rthratenlw, rthratensw))
+
         # ---- driver-level SWDOWN = GSW/(1-ALBEDO) (driver line 2877) --
         swdown = cp.empty(ncol, dtype=cp.float32)
         _adapter_kernel("rla_swdown")(
@@ -2231,6 +3149,9 @@ class RRTMGLegacyRadiation:
 
         self.update_count += 1
         return RadiationResult(
+            rthraten_total=(None if rthraten_total is None else
+                            rthraten_total.reshape(nz, ny, nx)),
+            boundary_fluxes={name:value.reshape(ny,nx) for name,value in boundary_fluxes.items()},
             rthratenlw=rthratenlw.reshape(nz, ny, nx),
             rthratensw=rthratensw.reshape(nz, ny, nx),
             swdown=swdown.reshape(ny, nx),
@@ -2242,4 +3163,9 @@ class RRTMGLegacyRadiation:
                  else None),
             swddir=(None if swddir is None else swddir.reshape(ny, nx)),
             swddif=(None if swddif is None else swddif.reshape(ny, nx)),
-            cldfra=cp.ascontiguousarray(cldfra_cols.T).reshape(nz, ny, nx))
+            cldfra=cp.ascontiguousarray(cldfra_cols.T).reshape(nz, ny, nx),
+            spectral_surface=(None if spectral is None else
+                              {k: v.reshape(ny, nx) for k, v in spectral.items()}),
+            aodtot=None if aodtot is None else aodtot.reshape(ny, nx),
+            aod5503d=None if aerosol_aod is None else aerosol_aod.reshape(nz,ny,nx),
+            aerosol2d=None if aerosol_diag is None else {key:cp.ascontiguousarray(aerosol_diag[:,i]).reshape(ny,nx) for i,key in enumerate(_aer2.INPUT_FIELDS)})

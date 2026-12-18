@@ -5,6 +5,8 @@ from pathlib import Path
 import dataclasses
 
 import pytest
+from source_parameter_examples import source_parameter_args
+from route_fixture_windows import route_cycle, route_start
 
 from gpuwm import cli, fetch, fetch_routes, runplan
 from gpuwm.filesystem_paths import canonical_path
@@ -322,7 +324,10 @@ def test_c015_staged_chain_consumes_local_manifest_without_network(tmp_path, mon
     # A stationary experiment: the chain reads its relocation contract
     # before it composes the preparation.
     from gpuwm.experiment import RelocationConfig
-    exp = SimpleNamespace(relocation=RelocationConfig(), domains=())
+    # One domain with no chem sets: the chain's chem fetch (f6fdd81d3d)
+    # reads the first domain's run before it composes the preparation.
+    exp = SimpleNamespace(relocation=RelocationConfig(),
+                          domains=(SimpleNamespace(run=SimpleNamespace(chem_sets=None)),))
     with pytest.raises(Prepared):
         runplan._staged_chain(plan, exp=exp, config_path=config,
                               run_dir=tmp_path / "run", observer=observer)
@@ -1040,8 +1045,14 @@ def test_r_no_source_branch_reads_the_window_before_it_is_checked(hours):
 
 def test_r_single_analysis_remains_valid_acquisition():
     for source in fetch.fetch_front_door_sources():
-        fetch.validate_fetch_hints({"source": source, "cycle": _archive_test_cycle(source), "hours": 0},
-                                  source="unit")
+        table = {"source": source, "cycle": _archive_test_cycle(source), "hours": 0}
+        if source in fetch_routes.route_ids() and route_start(source):
+            # A route's one analysis is its first published lead.
+            table["forecast_start_hour"] = route_start(source)
+        from source_parameter_examples import source_parameters_value
+        if source_parameters_value(source) is not None:
+            table["source_parameters"] = source_parameters_value(source)
+        fetch.validate_fetch_hints(table, source="unit")
 
 
 def test_r_a_whole_cadence_still_plans_its_window():
@@ -1076,7 +1087,8 @@ def _no_transport(monkeypatch):
     monkeypatch.setattr(socket, "socket", contact)
     monkeypatch.setattr(fetch, "require_published_cycle", contact)
     monkeypatch.setattr(fetch, "resolve_latest_cycle", contact)
-    from gpuwm import era5_acquisition, era5_arco
+    from gpuwm import era5_acquisition, era5_arco, earth2_run
+    monkeypatch.setattr(earth2_run, "run_model", contact)
     monkeypatch.setattr(era5_acquisition, "_client", contact)
     monkeypatch.setattr(era5_arco, "retrieve_era5_arco", contact)
 
@@ -1085,10 +1097,21 @@ def _archive_test_cycle(source):
     from gpuwm import cf_archive_fetch
     if fetch.native_cf_fetch_contract(source) is not None:
         return cf_archive_fetch.row(fetch_routes.canonical_source(source))["coverage_start"][:13]
+    if source in fetch_routes.route_ids():
+        # The route's own publication period (GEFS v11 ends in 2020, the
+        # 0.1 degree IFS opens on 2026-10-20).
+        return f"{route_cycle(source, 0):%Y-%m-%dT%H}"
     return "2026-08-17T00"
 
 
-def _emit_domain(tmp_path, source):
+def _start_args(source):
+    """--forecast-start-hour for a route with no f000 (the GEFS reforecast)."""
+    if source in fetch_routes.route_ids() and route_start(source):
+        return ("--forecast-start-hour", str(route_start(source)))
+    return ()
+
+
+def _emit_domain(tmp_path, source, accepted=()):
     """`gpuwm domain` for SOURCE, at a point inside its own coverage."""
 
     from gpuwm.source_adapters import source_coverage_window
@@ -1099,7 +1122,9 @@ def _emit_domain(tmp_path, source):
     rc = cli.main([
         "domain", f"--point={centre[0]:.4f},{centre[1]:.4f}",
         "--card", "16gb", "--root-dx", "3", "--hours", "6",
-        "--source", source, "--cycle", _archive_test_cycle(source), "--out", str(out)])
+        "--source", source, "--cycle", _archive_test_cycle(source), "--out", str(out),
+        *source_parameter_args(source), *_start_args(source),
+        *[token for name in accepted for token in ("--accept-licence", name)]])
     assert rc == 0, f"{source} did not plan"
     return out
 
@@ -1110,9 +1135,26 @@ def _planable_sources():
     return wizard_planable_source_ids()
 
 
+@pytest.fixture
+def accepted_planning_licence(source):
+    """This transport-cut test exercises geometry, with explicit row consent.
+
+    Default licence refusals are covered by test_earth2_licensing; nothing
+    here downloads weights or treats restricted weights as a default.
+    """
+    from gpuwm.source_adapters import get_source_adapter
+    from gpuwm.earth2_licensing import licence_scope
+    row = get_source_adapter(source).model_row or {}
+    accepted = []
+    if row and row.get("licence_class") != "permissive":
+        accepted = [(row.get("weights") or {}).get("licence", "unresolved weight licence")]
+    with licence_scope(accepted):
+        yield accepted
+
+
 @pytest.mark.parametrize("source", _planable_sources())
 def test_r_a_wizard_emission_is_never_refused_by_its_own_fetch(
-        tmp_path, monkeypatch, capsys, source):
+        tmp_path, monkeypatch, capsys, source, accepted_planning_licence):
     """What `gpuwm domain` writes, `gpuwm fetch` must accept.
 
     The emitted ``[fetch]`` table becomes an argv at stage 1 of every
@@ -1133,7 +1175,7 @@ def test_r_a_wizard_emission_is_never_refused_by_its_own_fetch(
 
     import tomllib
 
-    out = _emit_domain(tmp_path / source, source)
+    out = _emit_domain(tmp_path / source, source, accepted_planning_licence)
     capsys.readouterr()
     table = tomllib.loads(out.read_text(encoding="utf-8")).get("fetch")
     assert table, f"{source} emitted no [fetch] table"
@@ -1146,7 +1188,10 @@ def test_r_a_wizard_emission_is_never_refused_by_its_own_fetch(
 
     argv = runplan._fetch_arguments_from_hints(  # noqa: SLF001
         dict(table), out=tmp_path / "out")
-    namespace = cli.build_parser().parse_args(["fetch", *argv])
+    namespace = cli.build_parser().parse_args([
+        "fetch", *argv,
+        *[token for name in accepted_planning_licence
+          for token in ("--accept-licence", name)]])
     _no_transport(monkeypatch)
     try:
         fetch.fetch_main(namespace)

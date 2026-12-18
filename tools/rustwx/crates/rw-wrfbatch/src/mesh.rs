@@ -67,10 +67,11 @@ use std::path::{Path, PathBuf};
 pub use rustwx_products::viewer::{display_exponent, grams_per_kilogram, scaled_units};
 
 use rustwx_render::{
-    ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey, DiscreteColorScale,
-    ExtendMode, MapRenderRequest, MeshCell, MeshCellsLayer, PngWriteOptions, ProductVisualMode,
+    ColorScale, CoreField2D, CoreGridShape, CoreLatLonGrid, CoreProductKey,
+    MapRenderRequest, MeshCell, MeshCellsLayer, PngWriteOptions, ProductVisualMode,
     ProjectedDomain, ProjectedMapBuildOptions, RenderTheme, build_projected_map_with_options,
     map_frame_aspect_ratio_for_mode, project_geographic_points_with_options,
+    project_geographic_rings_with_options,
     resolved_projection_for_options, save_png_profile_with_options,
 };
 
@@ -311,12 +312,10 @@ pub struct MeshGeometry {
     /// Cell centres, degrees.
     pub lat_cell_deg: Vec<f32>,
     pub lon_cell_deg: Vec<f32>,
-    /// One boundary ring per DRAWN polygon, `(lat, lon)` in degrees,
-    /// longitudes unwrapped so a ring never spans the whole map.  A mesh
-    /// that wraps the globe carries a second ring for each cell the
-    /// antimeridian cuts, shifted by 360 degrees, so both halves draw.
+    /// One boundary ring per cell, `(lat, lon)` in degrees. The map's
+    /// projector splits rings at its actual cut before drawing them.
     pub rings_deg: Vec<Vec<(f64, f64)>>,
-    /// Which cell each ring belongs to; the identity plus the seam copies.
+    /// Which cell each ring belongs to.
     pub ring_cell: Vec<usize>,
     /// `bdyMaskCell` when the file carries one: non-zero marks a regional
     /// mesh's relaxation ring.
@@ -510,7 +509,6 @@ pub fn read_mesh_geometry(path: &Path) -> Result<MeshGeometry, String> {
 
     let mut rings_deg = Vec::with_capacity(n_cells);
     let mut ring_cell: Vec<usize> = Vec::with_capacity(n_cells);
-    let mut seam: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
     for cell in 0..n_cells {
         let count = (n_edges_on_cell.get(cell).copied().unwrap_or(0.0) as usize).min(max_edges);
         let centre_lon = f64::from(lon_cell_deg[cell]);
@@ -532,28 +530,6 @@ pub fn read_mesh_geometry(path: &Path) -> Result<MeshGeometry, String> {
             let lon = unwrap_longitude(to_deg(lon_vertex[index]), centre_lon);
             ring.push((lat, lon));
         }
-        // A cell the antimeridian cuts has vertices past +/-180 after the
-        // unwrap.  On a frame that wraps the globe the far half of that cell
-        // is a real part of the map, so it is drawn a second time shifted by
-        // a full turn; on a regional frame the copy falls outside the clip
-        // and costs one bounding-box test.
-        let past_east = ring.iter().any(|(_, lon)| *lon > 180.0);
-        let past_west = ring.iter().any(|(_, lon)| *lon < -180.0);
-        if past_east {
-            seam.push((
-                cell,
-                ring.iter().map(|(lat, lon)| (*lat, lon - 360.0)).collect(),
-            ));
-        } else if past_west {
-            seam.push((
-                cell,
-                ring.iter().map(|(lat, lon)| (*lat, lon + 360.0)).collect(),
-            ));
-        }
-        rings_deg.push(ring);
-        ring_cell.push(cell);
-    }
-    for (cell, ring) in seam {
         rings_deg.push(ring);
         ring_cell.push(cell);
     }
@@ -769,6 +745,8 @@ pub struct MeshRenderConfig<'a> {
     /// A directory of the other leg's frames, or a single file.
     pub reference: Option<&'a Path>,
     pub labels: (String, String),
+    /// The canvas in pixels, or `rw_wrfbatch::panel::PLANNED` for both: a canvas planned from the mesh's own
+    /// projected shape (or the requested window's), as every other map of a run is.
     pub width: u32,
     pub height: u32,
     pub source_label: String,
@@ -858,10 +836,11 @@ pub fn render_mesh_products(
         .map_err(|err| format!("create {}: {err}", config.out_dir.display()))?;
 
     let bounds = config.bounds.unwrap_or_else(|| config.grid.bounds());
+    let (width, height) = mesh_canvas(config, bounds)?;
     let target_ratio = map_frame_aspect_ratio_for_mode(
         ProductVisualMode::FilledMeteorology,
-        config.width,
-        config.height,
+        width,
+        height,
         true,
         true,
     );
@@ -873,22 +852,22 @@ pub fn render_mesh_products(
     )
     .map_err(|err| format!("project the mesh: {err}"))?;
 
-    // Every ring vertex through the SAME projector the basemap was built
-    // with: a second, hand-rolled projection is how a mesh ends up drawn on
-    // a map of somewhere else.
-    let mut flat: Vec<(f64, f64)> = Vec::new();
-    let mut ring_starts: Vec<(usize, usize)> = Vec::with_capacity(config.grid.rings_deg.len());
-    for ring in &config.grid.rings_deg {
-        ring_starts.push((flat.len(), ring.len()));
-        flat.extend(ring.iter().copied());
-    }
-    let projected_points = project_geographic_points_with_options(
+    // Split at the SAME projection cut as the basemap. Normalizing each
+    // vertex independently reconnects opposite map edges across its interior.
+    let pieces = project_geographic_rings_with_options(
         &config.grid.lat_cell_deg,
         &config.grid.lon_cell_deg,
         &map_options,
-        &flat,
+        &config.grid.rings_deg,
     )
     .map_err(|err| format!("project the mesh cells: {err}"))?;
+    let mut flat: Vec<(f64, f64)> = Vec::new();
+    let mut ring_starts: Vec<(usize, usize, usize)> = Vec::with_capacity(pieces.len());
+    for (ring_index, ring) in pieces {
+        ring_starts.push((flat.len(), ring.len(), config.grid.ring_cell[ring_index]));
+        flat.extend(ring);
+    }
+    let projected_points = flat;
     let resolved = resolved_projection_for_options(
         &config.grid.lat_cell_deg,
         &config.grid.lon_cell_deg,
@@ -963,6 +942,7 @@ pub fn render_mesh_products(
                     &placeholder_domain,
                     &resolved,
                     bounds,
+                    (width, height),
                     &slug,
                 )
             })();
@@ -981,6 +961,31 @@ pub fn render_mesh_products(
     Ok((rendered, failed))
 }
 
+/// The pass's canvas: the asked pixels, or one planned from the drawn window's projected shape and registered, so
+/// every panel of the pass is laid out on it.
+fn mesh_canvas(config: &MeshRenderConfig<'_>, bounds: (f64, f64, f64, f64)) -> Result<(u32, u32), String> {
+    use rw_wrfbatch::panel::PLANNED;
+    if (config.width, config.height) != (PLANNED, PLANNED) {
+        return Ok((config.width, config.height));
+    }
+    let mut domain = ProjectedMapBuildOptions::from_bounds(bounds, 1.0).domain;
+    domain.fit_to_target_aspect = false;
+    let drawn = rustwx_render::build_projected_domain(
+        &config.grid.lat_cell_deg,
+        &config.grid.lon_cell_deg,
+        &domain,
+    )
+    .map_err(|err| format!("plan the mesh canvas: {err}"))?;
+    let aspect = (drawn.extent.x_max - drawn.extent.x_min) / (drawn.extent.y_max - drawn.extent.y_min);
+    let (class, scale) = match rustwx_render::layout_mode() {
+        rustwx_render::LayoutMode::Auto { class, scale } => (class, scale),
+        rustwx_render::LayoutMode::Fixed => (rustwx_render::SizeClass::Standard, 1.0),
+    };
+    let plan = rustwx_render::LayoutTable::builtin().plan_map(aspect, class, scale);
+    rustwx_render::register_canvas_plan(plan);
+    Ok((plan.canvas_w, plan.canvas_h))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_one(
     product: &MeshProduct,
@@ -989,20 +994,20 @@ fn render_one(
     units: &str,
     valid_label: &str,
     projected_points: &[(f64, f64)],
-    ring_starts: &[(usize, usize)],
+    ring_starts: &[(usize, usize, usize)],
     projected: &rustwx_render::ProjectedMap,
     placeholder_domain: &ProjectedDomain,
     resolved: &rustwx_render::georeference::ResolvedProjection,
     bounds: (f64, f64, f64, f64),
+    (width, height): (u32, u32),
     slug: &str,
 ) -> Result<PathBuf, String> {
     let boundary = config.grid.boundary_mask.as_deref();
     let mut finite_min = f64::INFINITY;
     let mut finite_max = f64::NEG_INFINITY;
     let mut cells = Vec::with_capacity(ring_starts.len());
-    for (ring_index, (start, count)) in ring_starts.iter().enumerate() {
-        let index = config.grid.ring_cell[ring_index];
-        let ring: Vec<(f64, f64)> = projected_points[*start..*start + *count].to_vec();
+    for &(start, count, index) in ring_starts {
+        let ring: Vec<(f64, f64)> = projected_points[start..start + count].to_vec();
         // A regional mesh's outer relaxation ring is not a forecast: it is
         // the lateral boundary being blended in.  Drawing its values as if
         // they were the model's answer is the one thing a limited-area panel
@@ -1058,7 +1063,9 @@ fn render_one(
 
     let category = mesh_category_style(product, &band);
     let scale = if product.difference {
-        diverging_scale(finite_min.abs().max(finite_max.abs()))
+        let values: Vec<f32> = cells.iter().filter_map(|cell| cell.value).map(|value| value as f32).collect();
+        let named_reach = product.range.map(|_| finite_min.abs().max(finite_max.abs()));
+        mesh_difference_scale(&product.field, &display_units, &values, named_reach)?
     } else if let Some(style) = category.as_ref() {
         style.scale.clone()
     } else {
@@ -1102,8 +1109,8 @@ fn render_one(
 
     let labels = (config.labels.0.as_str(), config.labels.1.as_str());
     let mut request = MapRenderRequest::from_core_field(field, scale);
-    request.width = config.width;
-    request.height = config.height;
+    request.width = width;
+    request.height = height;
     request.visual_mode = ProductVisualMode::FilledMeteorology;
     request.title = Some(product.title(&display_units, labels));
     request.cbar_tick_step = None;
@@ -1127,6 +1134,7 @@ fn render_one(
     request.projected_domain = Some(placeholder_domain.clone());
     request.projected_lines = projected.lines.clone();
     request.projected_polygons = projected.polygons.clone();
+    request.projected_place_labels.extend(projected.labels.iter().cloned());
     request.resolved_projection = Some(resolved.clone());
     request.geographic_bounds = Some(bounds);
 
@@ -1257,47 +1265,26 @@ fn mesh_band(
     }
 }
 
-/// A zero-centred diverging scale over `max_abs`, on the theme's diverging
-/// ramp when it names one.
+/// The colour bar of a mesh difference: the one every other difference map
+/// has (`rustwx-render/data/difference.json`), so it is fitted to the 99th
+/// percentile of the cells' differences rather than to the largest one, the
+/// band on each side of zero is neutral, and both sides read alike.  A range
+/// named in the product (`@LO..HI`) sets the bar's reach instead.
 ///
-/// The one ramp a difference panel invents, and therefore one of the two a
-/// theme may replace wholesale.  Symmetric by construction: a difference
-/// plot whose zero is not the ramp's midpoint reports a sign that is not
-/// there.
-pub fn diverging_scale(max_abs: f64) -> ColorScale {
-    const BANDS: usize = 16;
-    const FALLBACK: [[u8; 3]; 9] = [
-        [5, 48, 97],
-        [33, 102, 172],
-        [67, 147, 195],
-        [146, 197, 222],
-        [247, 247, 247],
-        [244, 165, 130],
-        [214, 96, 77],
-        [178, 24, 43],
-        [103, 0, 31],
-    ];
-    let span = nice_ceiling(max_abs);
-    let levels: Vec<f64> = (0..=BANDS)
-        .map(|index| -span + 2.0 * span * index as f64 / BANDS as f64)
-        .collect();
-    let colors = rustwx_render::active_theme()
-        .diverging_colors(BANDS)
-        .unwrap_or_else(|| {
-            rustwx_render::theme::resample(
-                &FALLBACK
-                    .iter()
-                    .map(|[r, g, b]| rustwx_render::Rgba::with_alpha(*r, *g, *b, 255))
-                    .collect::<Vec<_>>(),
-                BANDS,
-            )
-        });
-    ColorScale::Discrete(DiscreteColorScale {
-        levels,
-        colors,
-        extend: ExtendMode::Both,
-        mask_below: None,
-    })
+/// `values` and `named_reach` are in the units the bar is labelled in.
+pub fn mesh_difference_scale(
+    field: &str,
+    units: &str,
+    values: &[f32],
+    named_reach: Option<f64>,
+) -> Result<ColorScale, String> {
+    use rustwx_render::difference::{DifferenceTable, difference_scale, half_range};
+    let table = DifferenceTable::active().map_err(|err| err.to_string())?;
+    let reach = match named_reach {
+        Some(reach) => nice_ceiling(reach),
+        None => half_range(table, field, units, values).0,
+    };
+    Ok(ColorScale::Discrete(difference_scale(table, reach)))
 }
 
 /// `(YYYYMMDD, HH, YYYYMMDD_HHMMSS)` from a valid-time label, for the output
@@ -1423,16 +1410,37 @@ mod tests {
         assert_eq!(normalize_longitude(190.0), -170.0);
     }
 
+    /// The bar of 1,000 small rain differences and one large one: fitted to the small ones, neutral at zero, the same
+    /// on both sides. Before, the one large cell set the reach, and the bar was pale blue just below zero and near
+    /// white just above it.
     #[test]
-    fn the_diverging_scale_is_symmetric_about_zero_on_a_nice_step() {
-        let ColorScale::Discrete(scale) = diverging_scale(0.00083) else {
+    fn a_mesh_difference_has_the_bar_every_difference_map_has() {
+        let mut values: Vec<f32> = (0..1000).map(|cell| if cell % 2 == 0 { 0.9 } else { -0.9 }).collect();
+        values.push(-20.4);
+        let ColorScale::Discrete(scale) = mesh_difference_scale("rainnc", "mm", &values, None).unwrap() else {
             panic!("a discrete scale");
         };
-        assert_eq!(scale.levels.len(), 17);
-        assert!((scale.levels[0] + 0.001).abs() < 1.0e-12, "{:?}", scale.levels[0]);
-        assert!((scale.levels[16] - 0.001).abs() < 1.0e-12);
-        let middle = scale.levels[8];
-        assert!(middle.abs() < 1.0e-12, "the midpoint is zero, not {middle}");
+        assert_eq!((scale.levels[0], scale.levels[5], scale.levels[10]), (-1.0, 0.0, 1.0));
+        for style in [rustwx_render::StaticPlotStyle::OperationalFast, rustwx_render::StaticPlotStyle::Default] {
+            let cmap = rustwx_render::build_colormap(
+                &ColorScale::Discrete(scale.clone()),
+                rustwx_render::ColormapBuildOptions {
+                    render_density: style.render_density(Default::default()),
+                    legend: Default::default(),
+                },
+            );
+            let neutral = rustwx_render::Rgba::new(247, 247, 247);
+            assert_eq!(cmap.map(0.0), neutral);
+            let reach = |sign: f64| (1..=1000).take_while(|part| cmap.map(sign * 1.0e-3 * f64::from(*part)) == neutral).count();
+            assert!(reach(1.0) > 50 && reach(1.0).abs_diff(reach(-1.0)) <= 1, "{} {}", reach(-1.0), reach(1.0));
+            let bar = cmap.legend_colors_for_display();
+            assert_eq!((bar.len(), bar[4], bar[5]), (10, neutral, neutral));
+        }
+        // A named range is the reach asked for.
+        let ColorScale::Discrete(named) = mesh_difference_scale("rainnc", "mm", &values, Some(20.0)).unwrap() else {
+            panic!("a discrete scale");
+        };
+        assert_eq!((named.levels[0], named.levels[10]), (-20.0, 20.0));
         assert_eq!(nice_ceiling(0.0), 1.0);
         assert_eq!(nice_ceiling(3.0), 5.0);
         assert_eq!(nice_ceiling(12.0), 20.0);

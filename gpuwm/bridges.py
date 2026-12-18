@@ -55,12 +55,14 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 
 #: Bridge executable -> the environment variable that names a prebuilt
 #: copy.  The same variables drive the sealed-runtime decoder binding in
 #: :mod:`gpuwm.source_cli`, so one mechanism serves both install modes.
 BRIDGE_ENV = {
     "grib1_bridge": "GPUWM_GRIB1_BRIDGE",
+    "met_intermediate": "GPUWM_MET_INTERMEDIATE",
     "gfs_grib2_bridge": "GPUWM_GFS_GRIB2_BRIDGE",
     "hrrr_grib2_bridge": "GPUWM_HRRR_DECODER",
     "grib2_inventory": "GPUWM_GRIB2_INVENTORY",
@@ -91,7 +93,7 @@ CRATE_RELATIVE = "tools/grib1_bridge"
 #: diagnostic, and `gpuwm doctor` therefore reported it `ok` -- and then
 #: every preparation died with `series line 1 must be HOUR<TAB>GRIB2`,
 #: a message that blames the series file gpuwm had just written
-#: correctly.  A node-7 validation run found the cause only by diffing
+#: correctly.  A test host G validation run found the cause only by diffing
 #: two git tags.
 #:
 #: Each marker is a literal the CURRENT contract compiles into the
@@ -109,14 +111,37 @@ CRATE_RELATIVE = "tools/grib1_bridge"
 # Optional contracts are probed by their caller. They must not make a
 # library with a working base contract unusable for its existing entry points.
 BRIDGE_OPTIONAL_ABI_MARKERS = {
-    "static_fields": {"extra_continuous": b"gpuwm_static_extra_continuous_v1"},
+    "static_fields": {"extra_continuous": b"gpuwm_static_extra_continuous_v1",
+                      "snow_papers": b"gpuwm_snow_optics_load_v1",
+                      "snow_lap": b"gpuwm_snow_lap_optics_load_v1"},
 }
 
 BRIDGE_ABI_MARKERS = {
+    "gpuwm_tslist": b"gpuwm_tslist_validate",
+    "rw_history_grib2": (b"table=woof.grib2-parameters/v1 receipt=woof.history-grib2.receipt/v1 "
+                         b"packing=ieee32,exact-integer verify=every-message grids=3.30,3.20,3.10,3.0"),
+    "rw_icechunk": (b"rw_icechunk --request REQUEST.json schema=icechunk-output.request/v1 "
+                    b"modes=run,append,finalize progress=jsonl native-arrays=v1"),
+    "rw_ice_verify": b"gpuwm-ice-observation-binding.v1",
+    "rw_fire_indices": b"GPUWM_FIRE_INDICES_V1",
+    "rw_ocean": b"gpuwm.ocean.prepared/v1",
+    "rw_waves_data": b"gpuwm.waves.prepared/v1",
+    "rw_waves_coupled_prepare": b"gpuwm.waves.coupled-preparation/v1",
+    "rw_bathy": b"gpuwm-rw-bathy-v1",
+    "rw_ocean_verify": b"gpuwm-ocean-sst-verify-v1\tdaily-mean\tndbc-WTMP\tgreat-circle\tpaired-change",
+    "rw_tc_fields": b"gpuwm.tc-fields.v1 inspect extract tempest table-units masked-quarter-degree",
+    "nextgen_hydrofabric": b"arwen_hydrofabric_read_into",
+    "arwen_nextgen_forcing": b"arwen_forcing_read_packet",
+    "rw_nextgen_verify": b"nextgen-gauge-table-v1",
+    "rw_soundings": b"gpuwm-soundings.v1 plain-run png json html",
     "rw_globe_pack": b"gpuwm-rw-globe-pack-v1",
     "rw_ensbatch": (
         b"gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\t"
-        b"member-order\tsha256"),
+        b"member-order\tsha256\tmember-weights-v1"),
+    "rw_probgrid": b"gpuwm-rw-probgrid-products-v1\tsevere\tprobability\tlow",
+    # The NBM snow-to-liquid ratio step's command line and outputs; its
+    # ``--abi`` prints it and the binary carries it as bytes.
+    "rw_nbm_slr": b"gpuwm-rw-nbm-slr.v1 --frame --hours snowlr_index.json GPUWM_NBM_SNOW_RATIO_DIR",
     "rw_verify": b"gpuwm.verify-visuals.request.v1",
     "rw_scorecard": b"gpuwm.obs-scorecard.manifest.v1",
     "rw_compare": b"gpuwm.reference-input.v1",
@@ -139,8 +164,14 @@ BRIDGE_ABI_MARKERS = {
     # "Hectopascal(hPa)") refused every request before the first chunk,
     # and a 30 s whole-request timeout cut every 80 MB chunk off on a slow
     # link.  A build older than both still carried the schema literal and
-    # passed; this literal arrived with the later of the two fixes.
-    "rw_zarr": b"http transfer failed after ",
+    # passed; that literal ("http transfer failed after ") arrived with the
+    # later of the two fixes.  The marker now is the deep-soil temperature
+    # producer's receipt schema: fetch-geog builds the default
+    # soiltemp_era5_1deg with `rw_zarr soiltemp-climatology`, which an
+    # older build answers with its usage line.
+    # Older cached readers lack `coverage`, so live hydro requests ERA5 beyond
+    # the published boundary instead of carrying its spin-up to live NWM soil.
+    "rw_zarr": b"gpuwm.zarr-coverage.v1",
     "arwen-tui": b"Usage: arwen-tui [--config FILE] [--python EXECUTABLE]",
     "grib1_bridge": b"usage: grib1_bridge INPUT.grb OUTPUT_DIR",
     "gfs_grib2_bridge": (
@@ -218,7 +249,8 @@ BRIDGE_ABI_MARKERS = {
     # mapped_engine::ABI_CONTRACT; tests bind all three.
     "gpuwm_mapped_engine": (
         b"gpuwm-mapped-engine-abi frameset=gpuwm-mapped-frameset-v1 "
-        b"height-interfaces=1 grib2-drt=0,2,3,4,40,41,42,50,51,61,200"),
+        b"height-interfaces=1 window-fields=omega bound-clocks=window-start "
+        b"grib2-drt=0,2,3,4,40,41,42,50,51,61,200,40000,40010"),
     # The static-field builder cdylib (tools/rustwx/crates/static-fields),
     # the default engine for the WPS-geogrid-equivalent statics from the
     # static-rust-port lanes on.  A library, so the literal is an
@@ -236,6 +268,7 @@ BRIDGE_ABI_MARKERS = {
     # Rust engine as present.
     "obs_regrid": b"gpuwm_obsregrid_build_plan",
     "obs_score": b"gpuwm_obsscore_masked_fss",
+    "met_intermediate": b"usage: met_intermediate --vtable VTABLE --date YYYY-MM-DD_HH:MM:SS",
     "rw_mpas_geometry": b"rw_mpas_geometry --protocol hex-geometry-v1",
     "rw_mpas_hostprep": b"rw_mpas_hostprep --protocol hex-hostprep-v1",
     # The isobaric-height reader cdylib (tools/rustwx/crates/rw-isobaric),
@@ -247,6 +280,19 @@ BRIDGE_ABI_MARKERS = {
     # Spelled to match gpuwm.isobaric_bridge.ABI_MARKER; a test binds the
     # two.
     "rw_isobaric": b"gpuwm_isobaric_heights",
+    # The TEMPO tempo_init port's ctypes seam (gpuwm.core.tempo_rust): the
+    # blob-layout contract symbol, which changes when the blob does.
+    "rw_tempo": b"gpuwm_tempo_init_v1",
+    "rw_p3": b"gpuwm_p3_init_3mom",
+    # Fast CAM reads its REAL32 state through this symbol; a library built
+    # before it answers the version probe and then refuses every fast CAM
+    # forecast at its first radiation call ("Fast CAM requires the REAL32
+    # state reader", the 3.0 timing box, 2026-11-02).
+    "rw_cam_tables": b"cam_tables_copy_state_fast",
+    # The MPAS point renderer: its --abi line (output schema and stdout
+    # tokens).  Spelled to match gpuwm.mpas_mesh.POINTS_ABI_MARKER.
+    "rw_hex_points": (
+        b"gpuwm-rw-hex-points-v1\tPOINT\tSOUNDING\tMETEOGRAM\tFINISHED"),
     # The radar superob cdylib (tools/rustwx/crates/rw-superob), behind
     # the DEFAULT superob stage of every radar observation build (gate
     # placement, QC, the alias masks, the multi-radar merge and the
@@ -299,20 +345,49 @@ BRIDGE_ABI_MARKERS = {
     "rw_mpas_init": (
         b"rw_mpas_init --met MET --static STATIC.nc --capsule CAPSULE.nc"),
     # The lateral-boundary producer, the fifth binary out of the same
-    # crate.  Truncated at the head for the reason the initial-condition
-    # builder's is: the crate's literal is four usage lines with embedded
+    # crate.  The crate's literal is four usage lines with embedded
     # newlines between them, and a marker that has to reproduce one
-    # exactly breaks on a reflow that changed nothing.  The head names
-    # the four arguments whose meaning a stale build would get wrong.
-    # Spelled to match gpuwm.mpas_mesh.LBC_ABI_MARKER; a test binds them.
+    # exactly breaks on a reflow that changed nothing, so this is the
+    # whole FIRST line and no more.  It runs through the physics-mode
+    # switch (2.9.0, correct by default, so spelled default first):
+    # unknown flags are read without complaint, so a build from before
+    # the switch takes --physics-mode correct, writes native case-9
+    # boundary winds (IN4) from any first-guess time (IN5), and a caller
+    # relying on the default gets exact while 2.9.0 says correct.
+    # Spelled to match gpuwm.mpas_mesh.LBC_ABI_MARKER; a test binds them,
+    # and binds both to the crate's literal.
+    # The RRFS-MPAS initializer behind `gpuwm-hex init --physics-suite
+    # hrrrv5` (the fork's init_atmosphere cases 7 and 9, its static and its
+    # vertical grid, in Rust).  Its --abi line, the literal that changes
+    # when its job contract does: a build from before the hex-init-job/v1
+    # stages would take the door's JSON and write an init under another
+    # contract.  Spelled to match the crate's rrfs_init::job::ABI_MARKER.
+    "rw_mpas_init_v831": (
+        b"rw_mpas_init_v831 stdin: hex-init-job/v1 JSON; stage=case7|case9|"
+        b"static|terrain|vertical|artifact|prepare|gwd|surface"),
+    # The GSL orographic statistics generator (ugwp_oro_data.nc for the
+    # RRFS suites' bl_ugwp_gwdo drag), the head of its usage line.
+    "rw_mpas_gsl_oro": (
+        b"rw_mpas_gsl_oro --grid MESH.nc --geog WPS_GEOG --out ORO.nc"),
     "rw_mpas_lbc": (
         b"rw_mpas_lbc --grid INIT.nc --out-dir DIR "
-        b"--start-time YYYY-MM-DD_HH:MM:SS --stop-time YYYY-MM-DD_HH:MM:SS"),
+        b"--start-time YYYY-MM-DD_HH:MM:SS --stop-time YYYY-MM-DD_HH:MM:SS "
+        b"--interval YYYY-MM-DD_HH:MM:SS=MET_PATH [--interval ...] "
+        b"--nfglevels N --fg-interval-seconds N --extrap-airtemp MODE "
+        b"--use-spechumd yes|no --theta-adv-order N --coef-3rd-order X "
+        b"--oned-underflow preserve|reproduce-ifx-ftz "
+        b"[--physics-mode correct|exact]"),
     # The history converter.  Its marker is the OUTPUT SCHEMA name and
     # the progress tokens, like the mapped engine's, because that is the
-    # literal which changes exactly when the tape contract changes.
+    # literal which changes exactly when the tape contract changes, and the
+    # flags a caller passes that an older build refuses (--remap with its
+    # REMAP/BUDGET lines, --jobs): without them a pre-2.9.0 converter
+    # matched and the gpuwm-hex product stage died on "unknown flag --remap".
     "rw_mpas_convert": (
-        b"gpuwm-rw-mpas-convert-v1\tCONVERTED\tWINDOW\tWEIGHTS\tFINISHED"),
+        b"gpuwm-rw-mpas-convert-v1\tCONVERTED\tWINDOW\tWEIGHTS\tFINISHED"
+        b"\tREMAP\tBUDGET\t--remap nearest|product\t--jobs N"
+        b"\t--terrain-authority FILE\t--window latlon:S,N,W,E,SPACING"
+        b"\t--field-set record\t--views all|NAME,...\t--plan FILE"),
     # The ML dataset exporter behind `gpuwm ml-export`.  The marker is the
     # request schema, the modes and the progress grammar, the literal that
     # changes when the contract does: a build predating it would read a
@@ -323,7 +398,7 @@ BRIDGE_ABI_MARKERS = {
                       b"interpolate_to_reports columns=WFSBCOL1"),
     "rw_mlexport": (
         b"rw_mlexport --request REQUEST.json schema=ml-export.request/v1 "
-        b"modes=run,append,finalize progress=jsonl"),
+        b"modes=run,append,finalize progress=jsonl earth2=per-channel-v1"),
     # The clean-room GRIB2 exporter (2.8.7) behind `export-grib2`, `go
     # --grib2`, run_options.grib2 and `render --grib2-out`.  The marker
     # names the request schema, the WOOF catalog, the post device choice
@@ -338,6 +413,13 @@ BRIDGE_ABI_MARKERS = {
         b"grid_geometry=wrf-native-locations/v1 surface_catalog=woof-post/v1 "
         b"post_device=auto,gpu,cpu definitions=woof,renderer extrema_window=seconds "
         b"composite_level=200,10 gust=auto,similarity,tke"),
+    # The projected MET intermediate cdylib (tools/rw_wps/crates/
+    # projected-intermediate) behind `gpuwm-hex intermediate` on HRRR and
+    # every other projected source.  A library, so the literal is an
+    # exported symbol name: the decoder-crop entry is the newest of the
+    # four gpuwm-hex resolves, so a build that predates it is refused here
+    # rather than by gpuwm-hex after the fetch.
+    "rw_projected_intermediate": b"gpuwm_projected_window_v1",
 }
 
 #: True when the shell a remedy will be pasted into is Windows
@@ -372,6 +454,12 @@ def _parent_hops(*parts: str) -> str:
 #: here so all three artifacts share one shell-correctness rule.
 RUSTWX_CRATE_RELATIVE = "tools/rustwx"
 
+# These workspaces use locked registry dependencies without a vendor config.
+# Source remedies must populate the cache before promising an offline build.
+_CARGO_REGISTRY_WORKSPACES = frozenset({
+    "tools/nextgen_forcing", "tools/nextgen_verify",
+})
+
 
 def cargo_build_one_liner(crate_relative: str = CRATE_RELATIVE) -> str:
     """``cd <crate>``, the offline build, and the ``cd`` back -- one line.
@@ -393,8 +481,10 @@ def cargo_build_one_liner(crate_relative: str = CRATE_RELATIVE) -> str:
     """
 
     separator = ";" if WINDOWS_SHELL else " &&"
+    fetch = (f"cargo fetch --locked{separator} "
+             if crate_relative in _CARGO_REGISTRY_WORKSPACES else "")
     return (f"cd {_shell_path(crate_relative)}{separator} "
-            f"cargo build --release --locked --offline{separator} "
+            f"{fetch}cargo build --release --locked --offline{separator} "
             f"cd {_parent_hops(crate_relative)}")
 
 
@@ -478,7 +568,7 @@ def rustwx_build_hint() -> str:
 #: ``CARGO_BUILD_HINT`` is the one-liner that builds every bridge, run
 #: from a source checkout's own root, spelled when it is read
 #: (:func:`lazy_build_hints`).  ``--offline`` works because the crate
-#: vendors its dependencies (``tools/grib1_bridge/vendor/crates-io``
+#: vendors its dependencies (``tools/rustwx/vendor/crates-io``
 #: plus that workspace's ``.cargo/config.toml``): no network, no
 #: registry.
 __getattr__ = lazy_build_hints(__name__, CARGO_BUILD_HINT=CRATE_RELATIVE)
@@ -486,7 +576,7 @@ __getattr__ = lazy_build_hints(__name__, CARGO_BUILD_HINT=CRATE_RELATIVE)
 #: Where a pip user gets the sources the wheel does not carry.  Same URL
 #: and same clone directory as README's install section, so the two
 #: cannot drift into telling different stories.
-REPOSITORY_URL = "https://github.com/FahrenheitResearch/arwen"
+REPOSITORY_URL = "https://github.com/recastsystems/arwen"
 CLONE_DIR = "gpuwm"
 
 
@@ -629,6 +719,8 @@ def build_from_clone_hint(
         "  # this line repeats; a second clone into it just errors.",
         f"  git clone {REPOSITORY_URL} {CLONE_DIR}",
         f"  cd {_shell_path(CLONE_DIR, crate_relative)}",
+        *(["  cargo fetch --locked"]
+          if crate_relative in _CARGO_REGISTRY_WORKSPACES else []),
         "  cargo build --release --locked --offline",
         "  # back out to where you started, so the next block's relative",
         "  # paths still mean what they say.",
@@ -752,9 +844,18 @@ def sources_present(crate_relative: str = CRATE_RELATIVE) -> bool:
     the caller is actually going to name: this used to answer for
     ``tools/grib1_bridge`` whatever it was asked, so a tree carrying one
     crate and not the other got a ``cd`` into the missing one.
+
+    The crate's own ``Cargo.toml`` is the evidence, not the folder: a wheel
+    ships package data under some crate folders (tools/hydro_world/data and
+    tools/hydro_world_params/data, read by the default-on hydro door), so on a
+    pip install those folders exist with no sources in them.  Breakage it
+    prevents (2.9.4 R11 from the packet's Linux wheel, 2026-10-22): the doctor
+    took the data folder for a checkout, withheld the on-demand row of
+    rw_hydro_world and rw_hydro_params and told a pip user to run
+    ``cd site-packages/tools/hydro_world && cargo build``.
     """
 
-    return (_package_parent() / Path(crate_relative)).is_dir()
+    return (_package_parent() / Path(crate_relative) / "Cargo.toml").is_file()
 
 
 def install_aware_build_hint(one_liner: str,
@@ -935,14 +1036,32 @@ def legacy_bridge_dir() -> Path:
 
     It is shared by every gpuwm install under this home, which is the
     defect the versioned layout closes: on 2026-10-05 a PyPI 2.8.0 venv
-    on node-2 found the flat ``rw_netcdf`` stamped by a local build
+    on test host B found the flat ``rw_netcdf`` stamped by a local build
     (``fc5b34e26``), auto-fetched 2.8.0's bundle and overwrote all 31
     files, breaking the other install that relied on them.  A pinned
     install now only READS a file here, and only when its bytes are the
     ones that install's own release pinned; it never writes here.
+
+    ``GPUWM_BRIDGE_DIR`` (:data:`BRIDGE_DIR_ENV`) moves this folder, and
+    with it every versioned staging folder beneath it.  The breakage it
+    prevents: until 3.0.5 the folder was fixed under each account's
+    home, so a second account sharing one install on a shared host found
+    no bridges (``gpuwm-global doctor`` exit 1, ten gaps) and had to
+    download the same 452 MB again.  One account fetches into a shared
+    folder once, and every account that sets the variable to it reads
+    the same pinned bytes.
     """
 
+    override = (os.environ.get(BRIDGE_DIR_ENV) or "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path.home() / ".gpuwm" / "bridges"
+
+
+#: Override for :func:`legacy_bridge_dir`, the folder ``gpuwm
+#: fetch-bridges`` stages into and every ladder reads.  ``gpuwm doctor``
+#: names it beside the folder in use.
+BRIDGE_DIR_ENV = "GPUWM_BRIDGE_DIR"
 
 
 #: Characters allowed in a versioned staging directory name.  A release
@@ -1006,12 +1125,30 @@ def staging_location_note() -> str:
 
     own = default_bridge_dir()
     if staged_version_tag() is None:
-        return (f"this engine stages bridges in {own} (the flat layout: "
+        note = (f"this engine stages bridges in {own} (the flat layout: "
                 "this install carries no release pins to version it by)")
-    return (f"this engine stages bridges in {own}, its own versioned "
-            f"directory; the shared flat {legacy_bridge_dir()} is read only "
-            "for a file whose bytes are this release's pin, and never "
-            "written")
+    else:
+        note = (f"this engine stages bridges in {own}, its own versioned "
+                f"directory; the shared flat {legacy_bridge_dir()} is read "
+                "only for a file whose bytes are this release's pin, and "
+                "never written")
+    return note + "; " + bridge_dir_override_note()
+
+
+def bridge_dir_override_note() -> str:
+    """Whether ``GPUWM_BRIDGE_DIR`` chose the folder, in one clause.
+
+    For ``gpuwm doctor``: an account on a shared host reads this line to
+    learn it can use another account's copy instead of downloading its
+    own.
+    """
+
+    if (os.environ.get(BRIDGE_DIR_ENV) or "").strip():
+        return (f"{BRIDGE_DIR_ENV} chose this folder; unset it to use "
+                f"{Path.home() / '.gpuwm' / 'bridges'}")
+    return (f"set {BRIDGE_DIR_ENV} to a folder every account can read to "
+            "share one staged copy between the accounts of a shared host "
+            "(one account runs gpuwm fetch-bridges into it)")
 
 
 def legacy_bridge_candidates(filename: str) -> tuple[Path, ...]:
@@ -1593,33 +1730,109 @@ def _dep_info_inputs(binary: Path) -> tuple[Path, ...] | None:
             continue
         if "target" in relative.parts:
             continue
+        if ".git" in relative.parts:
+            # The build scripts' rerun-if-changed on HEAD, packed-refs and
+            # the branch ref (tools/grib1_bridge/build.rs and the rustwx
+            # crates': they keep the revision stamp fresh in an incremental
+            # target).  Cargo writes those into this record, and they move
+            # on EVERY commit: a Python-only commit made the CPU library
+            # "older than its sources" and `gpuwm go` refused until 15
+            # workspaces were rebuilt (V60, 2026-10-21).  Git metadata is
+            # not a source the bytes are compiled from.
+            continue
         if not path.is_file():
             return None
         inputs.append(path)
     return tuple(inputs) or None
 
 
+#: How long the content comparison may take before the file-time verdict
+#: stands (a git that hangs must not hang a run).
+_CONTENT_CHECK_TIMEOUT_S = 30.0
+
+
+def _inputs_match_stamped_revision(binary: Path, roots: tuple[Path, ...]) -> bool:
+    """True when every input under ``roots`` has the content it had at the
+    revision stamped into ``binary``.
+
+    The build scripts stamp ``GPUWM_BRIDGE_SOURCE_REV`` only from a tree
+    whose workspace has no tracked modifications, so the stamp names the
+    exact source content the bytes were compiled from; ``git diff --quiet
+    <stamp> -- <inputs>`` compares that content (git's content hashes)
+    with the files as they are now.  File times alone condemned a build
+    whose sources were byte-identical: a checkout, a revert or a rebase
+    rewrites a file's time without changing a byte of it.  False whenever
+    it cannot answer (no single stamp, no git, the revision not in this
+    repository, a timeout): the file-time verdict then stands.
+    """
+
+    import subprocess
+
+    try:
+        from gpuwm import bridge_assets
+
+        revisions = set(bridge_assets.embedded_source_revisions(binary.read_bytes()))
+    except Exception:                                # noqa: BLE001
+        return False
+    if len(revisions) != 1:
+        return False
+    revision = revisions.pop()
+    root = _package_parent().resolve()
+    paths = []
+    for item in roots:
+        try:
+            relative = Path(item).resolve().relative_to(root)
+        except (OSError, ValueError):
+            return False
+        paths.append(relative.as_posix())
+    if not paths:
+        return False
+    try:
+        # git diff does not see untracked files, so an input git does not
+        # track leaves the file-time verdict standing.
+        untracked = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard",
+             "--", *paths],
+            capture_output=True, timeout=_CONTENT_CHECK_TIMEOUT_S, check=False)
+        if untracked.returncode != 0 or untracked.stdout.strip():
+            return False
+        answer = subprocess.run(
+            ["git", "-C", str(root), "diff", "--quiet", revision, "--", *paths],
+            capture_output=True, timeout=_CONTENT_CHECK_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return answer.returncode == 0
+
+
 class CheckoutBuildStatus:
     """One checkout-built artifact, measured against its own sources."""
 
     __slots__ = ("artifact", "binary", "workspace", "built_at",
-                 "newest_source", "newest_at")
+                 "newest_source", "newest_at", "roots", "_content_current")
 
     def __init__(self, artifact: str, binary: Path, workspace: Path,
                  built_at: float, newest_source: Path | None,
-                 newest_at: float):
+                 newest_at: float, roots: tuple[Path, ...] = ()):
         self.artifact = artifact
         self.binary = binary
         self.workspace = workspace
         self.built_at = built_at
         self.newest_source = newest_source
         self.newest_at = newest_at
+        self.roots = tuple(roots)
+        self._content_current: bool | None = None
 
     @property
     def current(self) -> bool:
-        """Cargo's own question: is every input older than the output?"""
+        """Is every input older than the output, or, where a file time
+        says otherwise, unchanged in content since the stamped revision?"""
 
-        return self.newest_source is None or self.newest_at <= self.built_at
+        if self.newest_source is None or self.newest_at <= self.built_at:
+            return True
+        if self._content_current is None:
+            self._content_current = _inputs_match_stamped_revision(
+                self.binary, self.roots)
+        return self._content_current
 
     def built_from(self) -> str:
         """The revision stamped into the bytes, in words.
@@ -1755,7 +1968,7 @@ def checkout_build_status(path: Path) -> CheckoutBuildStatus | None:
             roots = (workspace,)
     newest_source, newest_at = _newest_build_input(roots)
     return CheckoutBuildStatus(artifact, binary, workspace, built_at,
-                               newest_source, newest_at)
+                               newest_source, newest_at, roots)
 
 
 def require_current_checkout_build(path: Path) -> Path:
@@ -1817,11 +2030,12 @@ def executable_name(name: str) -> str:
     return f"{name}.exe" if os.name == "nt" else name
 
 
-def artifact_candidates(env_var: str, filename: str) -> tuple[Path, ...]:
+def artifact_candidates(env_var: str, filename: str, *,
+                        crate_relative: str | None = None) -> tuple[Path, ...]:
     """Deterministic candidate paths for one built artifact, best first.
 
-    THE resolution order for everything ``tools/grib1_bridge`` builds
-    (bridge executables and the CPU preprocessing library alike):
+    The resolution order for the selected crate (``tools/grib1_bridge``
+    by default, for bridge executables and the CPU preprocessing library):
     environment override, checkout release, checkout debug, ``libexec``
     beside the package, the wheel-bundled :func:`packaged_bridge_dir`,
     user-level default directory.  The environment override comes first;
@@ -1834,9 +2048,10 @@ def artifact_candidates(env_var: str, filename: str) -> tuple[Path, ...]:
     if override:
         candidates.append(Path(override))
     root = _package_parent()
+    crate = crate_dir() if crate_relative is None else root / crate_relative
     candidates.extend((
-        crate_dir() / "target" / "release" / filename,
-        crate_dir() / "target" / "debug" / filename,
+        crate / "target" / "release" / filename,
+        crate / "target" / "debug" / filename,
         root / "libexec" / "bridges" / filename,
         packaged_bridge_dir() / filename,
         default_bridge_dir() / filename,
@@ -1845,7 +2060,9 @@ def artifact_candidates(env_var: str, filename: str) -> tuple[Path, ...]:
     return tuple(candidates)
 
 
-def find_artifact(env_var: str, filename: str) -> Path | None:
+def find_artifact(env_var: str, filename: str, *,
+                  crate_relative: str | None = None,
+                  executable: bool = True) -> Path | None:
     """First existing candidate, or None.
 
     An environment override that names a missing file is a hard error:
@@ -1854,9 +2071,14 @@ def find_artifact(env_var: str, filename: str) -> Path | None:
     """
 
     override = os.environ.get(env_var)
-    for candidate in artifact_candidates(env_var, filename):
+    candidates = (artifact_candidates(env_var, filename) if crate_relative is None
+                  else artifact_candidates(env_var, filename,
+                                           crate_relative=crate_relative))
+    for candidate in candidates:
         if candidate.is_file():
-            return accept_resolved(candidate.resolve())
+            resolved = candidate.resolve()
+            return (accept_resolved(resolved) if executable else
+                    accept_resolved(resolved, executable=False))
         if override and candidate == Path(override):
             raise FileNotFoundError(
                 f"{env_var} names a missing file: {candidate}")
@@ -2199,14 +2421,154 @@ def bridge_abi_matches(name: str, path: Path) -> tuple[bool, str]:
         "correctly; rebuild it from a matching checkout")
 
 
-def fetched_on_demand(artifact: str | None) -> bool:
-    """Is ``artifact`` one the platform wheel leaves to ``gpuwm fetch-bridges``?
+# Additive entry points do not necessarily change the integer ABI. Check
+# them in the loaded function table, including the symbols used as static
+# markers by doctor. A string in a binary need not be an exported function.
+_REQUIRED_EXPORTS = {
+    "gpuwm_preprocess_cpu": (
+        "gpuwm_lake_state_coverage_f64", "gpuwm_lake_state_sample_f64",
+        "gpuwm_lake_state_nearest_f64", "gpuwm_lake_state_scores_f64",
+        "gpuwm_lake_state_diagnostic_f64", "gpuwm_lake_state_zero_roundoff_f64",
+        "gpuwm_lake_ndbc_temperature_f64", "gpuwm_lake_water_nearest_f64",
+        "gpuwm_regular_interp_f32", "gpuwm_surface_match_reach_f32",
+        "gpuwm_wrf_vert_interp_f32", "gpuwm_wps_masked_chain_reach_f64",
+        "gpuwm_wps_land_unit_scan_f64", "gpuwm_masked_bilinear_stencil_f64",
+        "gpuwm_masked_bilinear_blend_f64", "gpuwm_water_bodies_f64",
+        "gpuwm_water_repair_f64", "gpuwm_component_owner_f64"),
+    "netcdf_writer": ("gpuwm_ncwrite_write_record", "gpuwm_ncwrite_create_netcdf4",
+                      "gpuwm_ncwrite_nc4_write_record", "gpuwm_ncwrite_resume"),
+    "arwen_dfi": ("aw_dfi_submit_compiled_pass", "aw_dfi_weights", "aw_dfi_lifecycle"),
+    "rw_nextgen_output": ("rw_nextgen_output_call", "rw_nextgen_output_free"),
+    "rw_cu99_launch": ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step"),
+    "rw_p3": ("gpuwm_p3_init_2mom", "gpuwm_p3_init_table2", "gpuwm_p3_last_error"),
+    "tc_frames_io": ("tc_frames_read", "tc_frames_publish", "tc_frames_overlay"),
+}
 
-    True for the artifacts :func:`gpuwm.bridge_assets.on_demand_artifacts`
-    declares: they are in the release bundle and its pins and not in the
-    wheel, so on a fresh pip install their absence is the expected state
-    and one command ends it.  A refusal and a doctor line both read this,
-    so neither calls that state a broken install.
+
+def _bridge_refusal(name: str, path: Path, reason: str) -> StaleBridgeError:
+    override = _artifact_env_var(name)
+    remedy = ("Reinstall the matching gpuwm platform wheel or replace this "
+              "file with the matching build.")
+    if override and os.environ.get(override):
+        remedy = f"Unset {override} or point it at the matching build."
+    return StaleBridgeError(f"Native bridge {name} at {path} {reason}. {remedy}")
+
+
+def checked_library(name: str, path: Path):
+    """Return the checked library handle and its reported ABI version."""
+    import ctypes
+    from gpuwm import bridge_assets
+
+    version, required = bridge_assets.library_abi_for(name)
+    try:
+        with quiet_loader_errors():
+            library = ctypes.CDLL(str(path))
+    except OSError as error:
+        raise _bridge_refusal(name, path, f"cannot load ({error})") from None
+    entries = _REQUIRED_EXPORTS.get(name, ())
+    if name in BRIDGE_ABI_MARKERS:
+        entries += (BRIDGE_ABI_MARKERS[name].decode("ascii"),)
+    for symbol in (version, *entries):
+        if not hasattr(library, symbol):
+            raise _bridge_refusal(name, path, f"lacks function {symbol}")
+    probe = getattr(library, version)
+    probe.argtypes = []
+    probe.restype = ctypes.c_uint32
+    observed = probe()
+    if observed != required:
+        raise _bridge_refusal(name, path, f"has ABI {observed}, requires ABI {required}")
+    return library, observed
+
+
+def _check_manifest(artifact, path: Path, manifest: Path) -> None:
+    """Check the selected file, even if it replaces a missing wheel file."""
+    import json
+    from gpuwm import bridge_assets
+
+    if not manifest.is_file():
+        return
+    try:
+        bundle = json.loads(manifest.read_bytes())
+        if (bundle["schema"] != "gpuwm-wheel-bridge-bundle-v1"
+                or bundle["platform"] != bridge_assets.host_platform()):
+            raise ValueError("wrong schema or platform")
+        row, = (item for item in bundle["artifacts"]
+                if item["artifact"] == artifact.name)
+        if (row["filename"] != path.name or row["kind"] != artifact.kind
+                or row["bytes"] != path.stat().st_size
+                or row["sha256"] != bridge_assets.sha256_file(path)):
+            raise ValueError("wrong file or digest")
+    except (KeyError, TypeError, ValueError, OSError):
+        raise _bridge_refusal(artifact.name, path, f"does not match {manifest}") from None
+
+
+def check_startup_bridges() -> None:
+    """Validate first choices before preparation, worker launch or GPU use.
+
+    Leave absent optional artifacts to their consumers. Never refresh a
+    stale selection or try a lower candidate to make this check pass.
+    """
+    from gpuwm import bridge_assets
+    from gpuwm.netcdf_bridge import NETCDF_NAME, netcdf_candidates, reader_abi_problem
+
+    fallback = []
+    pins = None
+    platform = bridge_assets.host_platform() or (
+        "win-x86_64" if os.name == "nt" else "linux-x86_64")
+    for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+        name = artifact.name
+        if name == NETCDF_NAME:
+            candidates = netcdf_candidates()
+        elif artifact.kind == "library":
+            filename = bridge_assets.artifact_filename(artifact, platform)
+            if sys.platform == "darwin":
+                filename = f"lib{name}.dylib"
+            candidates = artifact_candidates(artifact.env_var, filename,
+                                             crate_relative=artifact.crate)
+        else:
+            continue
+        if os.environ.get(artifact.env_var) and not candidates[0].is_file():
+            raise _bridge_refusal(name, candidates[0], f"set by {artifact.env_var} is missing")
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
+            continue
+        status = checkout_build_status(path)
+        if status is not None and not status.current:
+            raise _bridge_refusal(name, path, "predates its checkout sources")
+        if _staged_rung(path.parent) or _staged_rung(path):
+            # Match the selected artifact, even when a shared symlink
+            # points outside the staging directory or renames its target.
+            if pins is None:
+                try:
+                    pins = bridge_assets.load_pins()
+                except bridge_assets.BridgeAssetError:
+                    raise _bridge_refusal(name, path, "has no readable release pins") from None
+            bundle = pins.bundle_for(bridge_assets.host_platform())
+            if pins.release and bundle:
+                pin = next((p for p in bundle.binaries if p.artifact == name), None)
+                if pin is None or not bridge_assets.matches_pin(path, pin):
+                    raise _bridge_refusal(name, path, "does not match this release's checksum")
+            if not artifact.on_demand:
+                _check_manifest(artifact, path, packaged_bridge_dir() / "BUNDLE.json")
+            fallback.append(str(path))
+        _check_manifest(artifact, path, path.parent / "BUNDLE.json")
+        if name == NETCDF_NAME:
+            problem = reader_abi_problem(path.resolve())
+            if problem:
+                raise _bridge_refusal(name, path, problem)
+        else:
+            checked_library(name, path.resolve())
+    if fallback:
+        print("gpuwm: using verified fallback bridges: " + ", ".join(fallback),
+              file=sys.stderr)
+
+
+def fetched_on_demand(artifact: str | None) -> bool:
+    """Is ``artifact`` one the platform wheel leaves to the bundle?
+
+    True for :func:`gpuwm.bridge_assets.on_demand_artifacts`: pinned in the
+    release bundle and not carried in the wheel, so on a fresh pip install
+    its absence is the expected state and its first use stages it.
     """
 
     if artifact is None:
@@ -2221,18 +2583,12 @@ def fetched_on_demand(artifact: str | None) -> bool:
 
 def on_demand_fetch_offered(artifact: str | None,
                             crate_relative: str = RUSTWX_CRATE_RELATIVE) -> bool:
-    """Would ``gpuwm fetch-bridges`` install the absent ``artifact`` HERE?
+    """Can this install stage the absent on-demand ``artifact`` by download?
 
-    True only where :func:`artifact_remedy` leads with the fetch for an
-    on-demand artifact: the artifact is declared on demand, this install
-    carries no Rust sources for its crate, and the pins this install
-    carries name a bundle for this platform that holds it.  Breakage this
-    prevents: doctor read the roster flag alone, so in a source checkout,
-    on an install without pins and on a platform with no bundle it called
-    the absence ``opt-in`` and said ``gpuwm fetch-bridges`` installs it,
-    where that command refuses or the remedy printed beside it is a cargo
-    build.  That is the circular remedy :func:`prebuilt_bundle_offer`
-    exists to stop.
+    True only where it can: the artifact is declared on demand, this install
+    carries no Rust sources for its crate (a checkout builds it instead), and
+    the pins this install carries name a bundle for this platform that holds
+    it.  Anywhere else a fetch would refuse, so nothing offers one.
     """
 
     if not fetched_on_demand(artifact):
@@ -2242,6 +2598,82 @@ def on_demand_fetch_offered(artifact: str | None,
                 and _offer_for(artifact) is not None)
     except Exception:                                # noqa: BLE001
         return False
+
+
+#: On-demand artifacts this process already tried to stage, with the failure
+#: text when it did not work.  One attempt per artifact per run, so a box
+#: with no route to the release assets does not re-dial for every resolve.
+_ON_DEMAND_ATTEMPTS: dict[str, str | None] = {}
+# Held across the whole fetch: concurrent callers (a scoring pool's threads)
+# used to all pass the "already tried" check before the first finished, so
+# each warned and dialled the bundle again (rw_mrms warned 12 times in hex
+# scoring).  Waiters see the first caller's result instead.
+_ON_DEMAND_LOCK = threading.Lock()
+
+
+def on_demand_failure(artifact: str) -> str | None:
+    """Why this process's automatic staging of ``artifact`` failed, if it did."""
+
+    return _ON_DEMAND_ATTEMPTS.get(artifact)
+
+
+def fetch_on_demand(artifact: str) -> bool:
+    """Stage the on-demand ``artifact`` now; True when it was staged.
+
+    Called by a door that is about to run and found nothing on the ladder.
+    It downloads the one pinned ZIP member by HTTP range from this release's
+    bundle (:func:`gpuwm.bridge_partial.fetch_partial`), verifies its size,
+    SHA-256 and contract marker against the pins packaged with this install,
+    and installs it in :func:`default_bridge_dir`, the rung the ladder
+    already reads.  Never inside :func:`inspection_only` (doctor and the
+    receipt writers report the estate; they never download), never for an
+    artifact the wheel carries, and never where the fetch could not deliver
+    it (:func:`on_demand_fetch_offered`).  A failure is remembered and
+    returned by :func:`on_demand_failure` so the door's refusal can say
+    what happened.
+    """
+
+    if _INSPECTION_ONLY:
+        return False
+    with _ON_DEMAND_LOCK:
+        if artifact in _ON_DEMAND_ATTEMPTS:
+            # Tried already in this process: True when that attempt staged
+            # it (a waiter re-reads the ladder), False when it failed and
+            # on_demand_failure() holds the reason.
+            return _ON_DEMAND_ATTEMPTS[artifact] is None
+        if not on_demand_fetch_offered(artifact):
+            return False
+        return _fetch_on_demand_locked(artifact)
+
+
+def _fetch_on_demand_locked(artifact: str) -> bool:
+    from gpuwm import bridge_assets
+    from gpuwm.bridge_partial import fetch_partial
+    destination = default_bridge_dir()
+    # Ordinary first-use staging, said as a progress line.  It was a
+    # `warning:` (3.0.11 fresh-install walk: every first run printed
+    # "warning: rw_soundings is fetched on demand ..."), which read as
+    # something wrong with a run that was doing what it should.  A failure
+    # is still said, by the door's own refusal (on_demand_failure).
+    print(f"note: staging {artifact} on first use: the platform wheel does "
+          f"not carry it, so its pinned copy is fetched from this release's "
+          f"bundle into {destination}", file=sys.stderr, flush=True)
+    bundle = None
+    try:
+        pins = bridge_assets.load_pins()
+        bundle = pins.bundle_for(bridge_assets.host_platform())
+        fetch_partial(pins, bundle, destination, [artifact],
+                      progress=lambda message: print(message, file=sys.stderr))
+    except (bridge_assets.BridgeAssetError, OSError) as error:
+        # The failure names the way round it: a site that cannot reach the
+        # release (offline, or before its assets are published) points
+        # gpuwm at a local copy of the bundle.
+        _ON_DEMAND_ATTEMPTS[artifact] = (
+            f"staging it from this release's bundle failed ({error}); "
+            + bridge_assets.offline_bundle_remedy(bundle))
+        return False
+    _ON_DEMAND_ATTEMPTS[artifact] = None
+    return True
 
 
 def artifact_remedy(*, env_var: str, filename: str, subject: str,
@@ -2326,12 +2758,16 @@ def artifact_remedy(*, env_var: str, filename: str, subject: str,
             f"{source_route}")
     if fetched_on_demand(artifact):
         # The expected state of a fresh pip install, so it is said as one:
-        # nothing is broken, and the download is the whole remedy.
+        # nothing is broken, and the one-file download is the whole remedy.
         return (
             f"# {subject} is fetched on demand: the platform wheel does not\n"
-            "# carry it, and this one command installs it with the rest of\n"
-            "# this release's prebuilt bundle:\n"
-            + "\n".join(offer) + "\n"
+            "# carry it, and this one command stages it from this release's\n"
+            "# prebuilt bundle, verified against the packaged pins:\n"
+            f"  gpuwm fetch-bridges --partial --artifact {artifact}\n"
+            "  # (plain `gpuwm fetch-bridges` stages the whole bundle instead;\n"
+            "  # offline, or before this release's assets are published, add\n"
+            "  # --from FOLDER holding the bundle zip, or set\n"
+            "  # GPUWM_BRIDGE_ASSET_URL_BASE=FOLDER for every run)\n"
             "  # Or build it from source instead -- the route that works on\n"
             "  # every platform, including ones with no published bundle.\n"
             "  # Uncomment these to take it:\n"
@@ -2481,6 +2917,7 @@ __all__ = [
     "BRIDGE_ABI_MARKERS", "bridge_abi_matches",
     "CheckoutBuildStatus", "StaleCheckoutBuildError", "checkout_build_status",
     "checkout_workspace_of", "require_current_checkout_build",
+    "BRIDGE_DIR_ENV", "bridge_dir_override_note",
     "BRIDGE_ENV", "CARGO_BUILD_HINT", "CLONE_DIR", "CRATE_RELATIVE",  # noqa: F822 -- module __getattr__
     "CPU_BRIDGE_ARTIFACT", "CPU_BRIDGE_ENV", "cpu_bridge_remedy",
     "REPOSITORY_URL", "RUSTWX_CRATE_RELATIVE", "WINDOWS_SHELL",

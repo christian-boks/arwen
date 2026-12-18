@@ -15,6 +15,10 @@ pub struct ArmSpec {
     pub label: String,
     pub kind: String,
     pub path: PathBuf,
+    /// Record within a native NetCDF history file. Other formats use their
+    /// existing selectors. Zero preserves single-frame requests.
+    #[serde(default)]
+    pub time_index: usize,
     #[serde(default)]
     pub grid_path: Option<PathBuf>,
     #[serde(default)]
@@ -515,8 +519,16 @@ pub fn load_station_observations(
                 .as_f64()
                 .ok_or_else(|| format!("station {id} has no {key}"))
         };
-        let values: BTreeMap<String, f64> =
+        let mut values: BTreeMap<String, f64> =
             serde_json::from_value(report["values"].clone()).map_err(|e| e.to_string())?;
+        if !generic {
+            if let (Some(&t), Some(&td)) = (values.get("temperature_2m"), values.get("dewpoint_2m")) {
+                let (heat, apparent) = rustwx_calc::derived_heat::screen_heat(t, td, values.get("wind_speed_10m").copied());
+                for (name, value) in [("heat_index_2m", heat), ("apparent_temperature_2m", apparent)] {
+                    if value.is_finite() { values.insert(name.into(), value); }
+                }
+            }
+        }
         let observation_time = report["observation_time"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -827,6 +839,11 @@ pub fn hourly_messages(
 }
 
 pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
+    load_arm_at(spec, spec.time_index)
+}
+
+/// Read one native history record; other formats retain their native selector.
+pub fn load_arm_at(spec: &ArmSpec, time_index: usize) -> Result<ArmData, String> {
     let fields = if spec.fields.is_empty() {
         standard_fields()
     } else {
@@ -908,10 +925,17 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
         "netcdf" | "wrfout" => {
             let file = netcrust::open(&spec.path).map_err(|e| e.to_string())?;
             let wrf = wrf_core::WrfFile::open(&spec.path).ok();
-            result.provenance["metadata"] = serde_json::json!({"valid_time":file.read_strings("Times").ok().and_then(|v|v.into_iter().next()).map(|s|s.replace('_',"T")),"init_time":file.attribute("SIMULATION_START_DATE").or_else(||file.attribute("START_DATE")).and_then(|a|a.as_string().map(|s|s.replace('_',"T"))),"dx_km":file.attribute("DX").and_then(|a|a.as_f64()).map(|v|v*0.001),"dy_km":file.attribute("DY").and_then(|a|a.as_f64()).map(|v|v*0.001)});
+            // Share the renderer's exact time-axis reader. NetCDF-4 char
+            // matrices can decode as one string per character; selecting
+            // read_strings()[time_index] would label a whole frame "2".
+            let axis = crate::local_import::netcdf_source_times(&file, &spec.path)
+                .map_err(|e| e.to_string())?;
+            let valid = &axis.records.get(time_index)
+                .ok_or("verification record is outside the native time axis")?.label;
+            result.provenance["metadata"] = serde_json::json!({"valid_time":valid.replace('_',"T"),"init_time":file.attribute("SIMULATION_START_DATE").or_else(||file.attribute("START_DATE")).and_then(|a|a.as_string().map(|s|s.replace('_',"T"))),"dx_km":file.attribute("DX").and_then(|a|a.as_f64()).map(|v|v*0.001),"dy_km":file.attribute("DY").and_then(|a|a.as_f64()).map(|v|v*0.001)});
             let read = |name: &str| -> Result<Array, String> {
                 let a = file
-                    .read_array_f64_first_record_or_all(name)
+                    .read_array_f64_record_or_all(name, time_index as u64)
                     .map_err(|e| e.to_string())?;
                 Ok(Array {
                     shape: a.shape().to_vec(),
@@ -928,7 +952,20 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
                 serde_json::to_value(result.grid.as_ref().unwrap().projection.as_ref())
                     .map_err(|e| e.to_string())?;
             let cells = result.grid.as_ref().unwrap().nx * result.grid.as_ref().unwrap().ny;
+            let requested: BTreeSet<_> = fields.keys().cloned().collect();
+            if requested.iter().any(|q|q.starts_with("ivt_") || q=="integrated_water_vapour") {
+                let native=crate::wrf_column_planes::read_vapour_integrals(wrf.as_ref().ok_or("IVT requires native WRF model levels")?,time_index)?;
+                for (quantity,values) in [
+                    ("ivt_1000_300",native.magnitude),("ivt_eastward_1000_300",native.eastward),
+                    ("ivt_northward_1000_300",native.northward),("integrated_water_vapour",native.iwv),
+                    ("ivt_full_column",native.full_magnitude),("ivt_eastward_full_column",native.full_eastward),
+                    ("ivt_northward_full_column",native.full_northward)] {
+                    if requested.contains(quantity) { result.fields.insert(quantity.into(),values.into_iter().map(f64::from).collect()); }
+                }
+                result.provenance["vapour_integral"]=serde_json::json!({"method":"native-pressure trapezoids; specific humidity; earth-relative winds", "operational_bounds_hpa":[1000,300],"reference_bounds":"surface to finite model lid; ERA5 reference surface to atmosphere top"});
+            }
             for (quantity, key) in fields {
+                if (quantity.starts_with("ivt_") || quantity=="integrated_water_vapour") && result.fields.contains_key(&quantity) { continue; }
                 if let Ok(array) = read(&key) {
                     let values =
                         if quantity == "composite_reflectivity" && array.values.len() > cells {
@@ -956,7 +993,7 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
                         ..Default::default()
                     };
                     if let Ok(output) = crate::wrf_process::isolate_panics("2 m dewpoint", || {
-                        wrf_core::getvar(wrf, "td2", Some(0), &opts).map_err(|e| e.to_string())
+                        wrf_core::getvar(wrf, "td2", Some(time_index), &opts).map_err(|e| e.to_string())
                     }) {
                         result.fields.insert("dewpoint_2m".into(), output.data);
                     }
@@ -980,13 +1017,10 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
                     let now_time = result.provenance["metadata"]["valid_time"].as_str().ok_or(
                         "hourly precipitation needs the current frame's native valid time",
                     )?;
-                    let old_time = previous
-                        .read_strings("Times")
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .next()
-                        .ok_or("previous frame has no valid time")?
-                        .replace('_', "T");
+                    let old_axis = crate::local_import::netcdf_source_times(&previous, before)
+                        .map_err(|e| e.to_string())?;
+                    let old_time = old_axis.records.first()
+                        .ok_or("previous frame has no valid time")?.label.replace('_', "T");
                     if (crate::verification::parse_time(now_time)?
                         - crate::verification::parse_time(&old_time)?)
                     .num_seconds()
@@ -1070,6 +1104,7 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
             }
             let selector = |q: &str| -> Option<FieldSelector> {
                 Some(match q {
+                    "solar_ghi" => FieldSelector::surface(CanonicalField::DownwardShortwaveRadiationFlux),
                     "temperature_2m" => FieldSelector::height_agl(CanonicalField::Temperature, 2),
                     "dewpoint_2m" => FieldSelector::height_agl(CanonicalField::Dewpoint, 2),
                     "wind_u_10m" => FieldSelector::height_agl(CanonicalField::UWind, 10),
@@ -1206,6 +1241,9 @@ pub fn load_arm(spec: &ArmSpec) -> Result<ArmData, String> {
 }
 
 pub fn load_radar(spec: &RadarSpec) -> Result<RadarData, String> {
+    if matches!(spec.path.extension().and_then(|s|s.to_str()),Some("nc"|"nc4")) {
+        return crate::gridded_verification::load(spec);
+    }
     fn pack(
         path: &Path,
     ) -> Result<(Value, Vec<u8>, BTreeMap<String, rw_obs::pack::ArrayEntry>), String> {
@@ -1555,6 +1593,13 @@ mod tests {
         writer
             .write_record(0, td, VarData::F32(&[290.; 4]))
             .unwrap();
+        writer
+            .write_record(1, times, VarData::Char(b"2030-01-01_02:00:00"))
+            .unwrap();
+        writer.write_record(1, lat, VarData::F32(&[30., 30., 30.009, 30.009])).unwrap();
+        writer.write_record(1, lon, VarData::F32(&[-100., -99.9896, -100., -99.9896])).unwrap();
+        writer.write_record(1, t, VarData::F32(&[301.; 4])).unwrap();
+        writer.write_record(1, td, VarData::F32(&[291.; 4])).unwrap();
         writer.finish().unwrap();
         let spec:ArmSpec=serde_json::from_value(serde_json::json!({"label":"A","kind":"netcdf","path":path,"fields":{"temperature_2m":"T2","dewpoint_2m":"Td2"}})).unwrap();
         let arm = load_arm(&spec).unwrap();
@@ -1576,8 +1621,40 @@ mod tests {
                    vec![290.0_f64.to_bits();4]);
         validate_arm_time(&spec, &arm, "2030-01-01T01:00:00").unwrap();
         assert!(validate_arm_time(&spec, &arm, "2030-01-01T02:00:00").is_err());
+        let mut next = spec.clone();
+        next.time_index = 1;
+        let second = load_arm(&next).unwrap();
+        validate_arm_time(&next, &second, "2030-01-01T02:00:00").unwrap();
+        assert!(validate_arm_time(&next, &second, "2030-01-01T01:00:00").is_err());
+        assert_eq!(second.fields["temperature_2m"], vec![301.; 4]);
+        assert_eq!(second.fields["dewpoint_2m"], vec![291.; 4]);
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn verification_reads_full_netcdf4_char_and_string_timestamps() {
+        for name in ["times_char_netcdf4_cut.nc", "times_string_netcdf4_cut.nc"] {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/time_axis_fixtures").join(name);
+            let spec: ArmSpec = serde_json::from_value(serde_json::json!({
+                "label":"forecast", "kind":"netcdf", "path":path,
+                "fields":{"temperature_2m":"T2"}
+            })).unwrap();
+            let arm = load_arm(&spec).unwrap();
+            validate_arm_time(&spec, &arm, "2025-03-16T00:00:00Z").unwrap();
+            assert!(validate_arm_time(&spec, &arm, "2025-03-15T12:00:00Z").is_err());
+            assert_eq!(arm.fields["temperature_2m"], vec![291., 291., 292., 293.]);
+            // The previous-frame path must use the same complete time axis,
+            // rather than accepting the first character as a timestamp.
+            let mut same_frame = spec.clone();
+            same_frame.previous_path = Some(spec.path.clone());
+            let error = match load_arm(&same_frame) {
+                Ok(_) => panic!("same-time previous frame must be refused"),
+                Err(error) => error,
+            };
+            assert!(error.contains("not exactly one hour apart"), "{error}");
+        }
+    }
+
     #[test]
     fn spacing_is_measured_from_native_one_kilometre_geometry() {
         let unit = (1.0 / 111.195) as f32;
@@ -1686,5 +1763,26 @@ mod tests {
         };
         assert_eq!(g.sample(&[1., f64::NAN, 3., 4.], (0., 0.)), Some(1.));
         assert!(g.sample(&[1., f64::NAN, 3., 4.], (0.5, 0.5)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod derived_heat_observation_tests {
+    #[test]
+    fn decoded_asos_rows_supply_heat_quantities_without_inventing_missing_wind() {
+        let path = std::env::temp_dir().join(format!("asos-heat-{}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let record = serde_json::json!({
+            "schema":"gpuwm-obs.asos-surface.v2", "provenance":{"is_stub":false},
+            "stations":[{"station_id":"SCREEN","latitude":40.,"longitude":-100.,"elevation_m":300.}],
+            "reports":[{"station_id":"SCREEN","valid_time":"2026-08-19T00:00:00","observation_time":"2026-08-18T23:53:00", "values":{"temperature_2m":308.15,"dewpoint_2m":303.15}}]
+        });
+        std::fs::write(&path,serde_json::to_vec(&record).unwrap()).unwrap();
+        let rows=super::load_station_observations(&path,"2026-08-19T00:00:00").unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(rows.len(),1);
+        assert!(rows[0].values["heat_index_2m"]>45.0);
+        assert!(!rows[0].values.contains_key("apparent_temperature_2m"));
+        assert!(!rows[0].values.contains_key("wbgt_2m"));
+        assert_eq!(rows[0].observation_time,"2026-08-18T23:53:00");
     }
 }

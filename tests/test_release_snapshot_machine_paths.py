@@ -430,18 +430,29 @@ def test_nothing_shipped_imports_the_excluded_campaign_harness():
 
 
 # ---------------------------------------------------------------------
-# Private machine names in the data files a wheel carries (A154)
+# Private machine names in the files a wheel carries (A154)
 # ---------------------------------------------------------------------
 # 2.8.1's fetch route table named the lab host that watched the posting
 # times in 20 measured rows: a private machine's name published in a
-# wheel.  Built from fragments, like the paths above.
-HOST = "no" + "de-4"
-WEATHER_HOST = "weather-" + "no" + "de-1"
+# wheel.  2.9.0's wheel carried lab host and internal folder names in 61
+# members, nearly all code, because code was out of scope.  The lab hosts'
+# names are private, so the controls read them from the never-shipped
+# work/release_private_markers.py; every test using them needs the builder,
+# which is in work/ too, so a published snapshot skips them.
+from tools.release_exclusions import private_test_controls
+
+_CONTROLS = private_test_controls()
+HOST = _CONTROLS.get("host", "")
+WEATHER_HOST = _CONTROLS.get("site_host", "")
 LAN = "192." + "168.68.50"
+FOLDER = "Down" + "loads/"
 
 
+# Replaces test_private_machine_names_are_refused_in_shipped_data_files
+# (122ce03da): the rule reads every shipped file, code included, because the
+# 2.9.0 wheel carried lab host names in code the data-only rule never read.
 @requires_builder
-def test_private_machine_names_are_refused_in_shipped_data_files(tmp_path):
+def test_private_machine_names_are_refused_in_shipped_files(tmp_path):
     snap = _snap()
     files = {
         # Shipped data: refused.
@@ -450,12 +461,18 @@ def test_private_machine_names_are_refused_in_shipped_data_files(tmp_path):
         "configs/demo.toml": "# Linux (" + WEATHER_HOST + ")\n",
         "gpuwm/data/oracle/PROVENANCE.md": "recorded on " + HOST + "\n",
         "tools/release/identities.json": '{"box": "' + LAN + '"}\n',
-        # Code, a document outside every wheel, and words that are not a
-        # host: read for machine paths only.
+        # Shipped code: refused too.
         "gpuwm/core/timing.py": "# measured on " + WEATHER_HOST + "\n",
+        "tools/probe.py": "# see " + FOLDER + "RUN-REPORT/REPORT.md\n",
+        # A document outside every wheel, a tools subpackage the wheel does
+        # not carry, the engine's own lower-case cache folder and words that
+        # are not a host: read for machine paths only.
+        "gpuwm/go_cli.py": "# downloads/<key>/<object>.part\n",
+        "tools/release/cut/drivers/probe.py": "# on " + HOST + "\n",
         "docs/public/receipts/run.json": '{"host": "' + HOST + '"}\n',
         "tools/battery/list.txt": HOST + "\n",
-        "gpuwm/data/governor.json": '{"note": "the node-wide governor, node_4"}\n',
+        "gpuwm/data/governor.json": ('{"note": "the node-wide governor, '
+                                     + _CONTROLS.get("host_identifier", "") + '"}\n'),
     }
     for rel, text in files.items():
         target = tmp_path / rel
@@ -472,8 +489,29 @@ def test_private_machine_names_are_refused_in_shipped_data_files(tmp_path):
         ("configs/demo.toml", "private machine name"),
         ("configs/real/terrain.nc", "private machine name"),
         ("gpuwm/authorities/routes.json", "private machine name"),
+        ("gpuwm/core/timing.py", "private machine name"),
         ("gpuwm/data/oracle/PROVENANCE.md", "private machine name"),
+        ("tools/probe.py", "internal folder name"),
         ("tools/release/identities.json", "private network address")]
+
+
+def test_every_frozen_kernel_allowance_still_matches_its_file():
+    """A kernel-source allowance whose file has moved on is spent.
+
+    The allowance is by digest, so an edited kernel is already refused if it
+    still names a host; this keeps a spent entry from lingering in the table.
+    """
+
+    import hashlib
+
+    from tools.release_exclusions import PINNED_KERNEL_SOURCES
+
+    spent = {rel: digest for rel, digest in PINNED_KERNEL_SOURCES.items()
+             if not (REPO / rel).is_file()
+             or hashlib.sha256((REPO / rel).read_bytes()).hexdigest() != digest}
+    assert spent == {}, (
+        "these kernel sources no longer carry the bytes the host-name "
+        f"allowance names; drop the entry (and any host name left): {spent}")
 
 
 @requires_builder
@@ -490,7 +528,7 @@ def test_the_host_rule_covers_every_package_data_declaration():
     from tools.release_exclusions import CODE_SUFFIXES, ships_as_wheel_data
 
     declared = []
-    for project, root in ((REPO, ""), (REPO / "gpuwm-data", "gpuwm-data/")):
+    for project, root in ((REPO, ""), (REPO / "gpuwm-data", "gpuwm-data/"), (REPO / "gpuwm-kernels", "gpuwm-kernels/"), (REPO / "gpuwm-kernels-startup", "gpuwm-kernels-startup/")):
         pyproject = project / "pyproject.toml"
         if not pyproject.is_file():
             continue
@@ -556,3 +594,121 @@ def test_the_host_rule_allowance_is_live_and_names_one_shipped_config():
         assert len(shipped.get(digest, [])) == 1, (
             f"the WRF reference pinned at {digest} names no single shipped "
             f"config: {shipped.get(digest)}")
+
+
+#: The owner's identity, from the private controls so this file carries none of it.
+OWNER_NAME = _CONTROLS.get("owner_name", "")
+OWNER_MAIL = _CONTROLS.get("owner_mail", "")
+
+
+@requires_builder
+def test_the_owners_mail_is_refused_and_the_first_name_is_a_word(tmp_path):
+    """Code is read too: a comment is published text (ruling 2026-09-10).
+
+    The e-mail is refused wherever it sits.  The owner's first name is not
+    read in any spelling (ruling 2026-10-17): it is an English verb, and the
+    scan that read it blocked cuts over renderer sentences.  Replaces
+    test_the_owners_name_and_mail_are_refused_in_every_shipped_file.
+    """
+
+    snap = _snap()
+    files = {
+        "gpuwm/namelist_chem.py": "# " + OWNER_NAME + "'s ruling (2026-10-12)\n",
+        "tests/test_door.py": "# ---- &chem (" + OWNER_NAME + ", 2026-10-12) ----\n",
+        "docs/public/receipts/run.json": '{"author": "' + OWNER_MAIL + '"}\n',
+        "tools/rustwx/crates/x/src/gwd.rs": ('attr("PROPOSED FOR ' + OWNER_NAME.upper()
+                                             + ': case-specific sign-off required");\n'),
+        "gpuwm/render.py": ("# the renderer " + OWNER_NAME.lower()
+                            + " 43 pictures; with" + OWNER_NAME.lower() + "; An" + OWNER_NAME.lower()
+                            + "sville\n"),
+    }
+    for rel, text in files.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    hits = snap.machine_path_hits(str(tmp_path))
+    assert sorted((rel, kind) for rel, _where, kind, _ in hits) == [
+        ("docs/public/receipts/run.json", "owner's e-mail")]
+
+
+_RESTRICTED_SAMPLES = dict(_CONTROLS.get("restricted_source_samples", {}))
+
+
+@requires_builder
+@pytest.mark.skipif(not _RESTRICTED_SAMPLES, reason="no private markers file (public checkout)")
+def test_the_restricted_source_is_refused_in_every_public_file(tmp_path):
+    """A source we may not ship under, its case and its folders, in code, docs or tests, is refused by name."""
+
+    snap = _snap()
+    for rel, text in _RESTRICTED_SAMPLES.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    hits = snap.machine_path_hits(str(tmp_path))
+    assert sorted({rel for rel, _where, kind, _ in hits if kind.startswith(("restricted", "setting attributed"))}) \
+        == sorted(_RESTRICTED_SAMPLES)
+
+
+# The private DA system's names come from the private controls so this file
+# carries none of them (tools/release_exclusions.py, rulings 2026-10-14 and
+# 2026-10-16).
+_J = _CONTROLS.get("da_framework", "")
+_DA_SAMPLES = dict(_CONTROLS.get("da_samples", {}))
+_DA_KINDS = {
+    "gpuwm/obs/cli.py": "private DA repository",
+    "tools/rustwx/crates/rw-goes/src/glm.rs": "JCSDA DA framework (the private DA system)",
+    "tools/rustwx/crates/rw-radar-feeds/Cargo.toml": "private DA tooling",
+    "tools/box/run.sh": "private DA tooling",
+    "docs/da-cycle.md": "private LETKF orchestration",
+    "configs/rows/case.json": "private DA case row",
+}
+
+
+@requires_builder
+def test_the_private_da_system_is_refused_in_every_public_file(tmp_path):
+    """The planted sample: every kind of private DA content fails the scan.
+
+    The breakage: 2.9.2's compose merged a GLM door that wrote the DA side's
+    zero-lightning observations and errors and named the private DA
+    repository, and the 2.9.0 export carried a stock JCSDA build recipe and
+    rented-box DA kits, while no scan read for any of it.
+    """
+
+    snap = _snap()
+    for rel, text in _DA_SAMPLES.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    hits = snap.machine_path_hits(str(tmp_path))
+    assert {rel: kind for rel, _where, kind, _ in hits} == _DA_KINDS
+    # One sample per marker, so a marker nobody exercises cannot rot.
+    from tools.release_exclusions import da_tooling_kinds
+    assert set(_DA_KINDS.values()) | {"JCSDA observation-data format (the private DA system's writers)"} \
+        == set(da_tooling_kinds())
+    assert snap.da_violations("x.md", ("an " + "IO" + "DA file\n").encode())[0][1].startswith("JCSDA observation")
+
+
+@requires_builder
+def test_the_public_local_da_and_upstream_names_are_not_the_private_system(tmp_path):
+    """The engine's own local DA vocabulary and upstream names pass.
+
+    gpuwm.da is public (LETKF, EnKF, superobs, RTPS, ``gpuwm local-da``), a
+    "WOOF DA" panel label names a product, and the RRFS v2 application and
+    MPAS's namelist option contain the framework's name without being it.
+    """
+
+    snap = _snap()
+    files = {
+        "gpuwm/da/letkf.py": "# local LETKF with RTPS; EnKF moments; radar superob\n",
+        "docs/local-da.md": "gpuwm local-da run --da-root $DA_ROOT (WOOF DA member 0 panel)\n",
+        "tools/build_registry.py": '"pinned_by": "RRFS v2 (rrfs-workflow rrfs-mpas-' + _J.lower() + ')"\n',
+        "tests/test_namelist.py": '{"' + _J.lower() + '_da": "false", "config_' + _J.lower() + '_da": false}\n',
+    }
+    for rel, text in files.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    assert snap.machine_path_hits(str(tmp_path)) == []
+    # Masking an upstream name leaves the rest of the line read.
+    line = "rrfs-mpas-" + _J.lower() + " and " + _CONTROLS.get("da_repository", "")
+    assert snap.da_violations("tools/x.py", line.encode())[0][1] == "private DA repository"

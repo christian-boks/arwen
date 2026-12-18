@@ -1,6 +1,6 @@
-"""Named member land-scheme and fixed surface-state controls.
+"""Named member physics selections and fixed surface-state controls.
 
-This roster changes existing land selectors and initial surface state.
+This roster changes existing single-run selectors and initial surface state.
 Preparation remains the ordinary source chain. A prepared authority is
 shared only when its trajectory and complete preparation configuration
 match; different soil layouts never borrow each other's prepared cache.
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
+import functools
 import hashlib
 import json
 from numbers import Real
@@ -18,11 +19,31 @@ import struct
 from gpuwm.ensemble.surface_controls import DEFAULTS, OPTIONS, validate_surface_recipe
 
 LAND_KEYS = frozenset({"sf_surface_physics", "num_soil_layers"})
-LAND_LAYOUTS = frozenset({(3, 6), (3, 9), (2, 4)})
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
-def normalize_member_variants(value, count):
+@functools.cache
+def member_physics_keys():
+    """Use the ordinary schema, keeping source layout and draws out of arms.
+
+    Computed once: the answer is fixed by the RunConfig class, and the roster
+    check asks it for every member."""
+    from gpuwm.config import RunConfig
+    from gpuwm.experiment import _SHARED_FORBIDDEN
+    source = SOURCE_RUN_FIELDS | frozenset(_SHARED_FORBIDDEN) | frozenset({
+        "eta_levels", "map_proj", "terrain_opt", "hill_height", "hill_halfwidth",
+        "open_x", "open_y", "time_step_sound", "min_time_step_sound",
+        "use_adaptive_time_step", "step_to_output_time", "adaptation_domain",
+        "target_cfl", "target_hcfl", "max_step_increase_pct", "starting_time_step",
+        "starting_time_step_den", "max_time_step", "max_time_step_den",
+        "min_time_step", "min_time_step_den", "adaptive_nest_lattice",
+    })
+    # Stochastic settings retain their own configuration and RNG owners.
+    return frozenset(item.name for item in fields(RunConfig)
+        if item.name not in source and not item.name.startswith(("spp_", "inflow_perturbation")))
+
+
+def normalize_member_variants(value, count, *, ladder=False):
     """Validate a complete named roster without importing numerical code."""
     if not isinstance(value, (tuple, list)) or len(value) != count:
         raise ValueError("member_variants must contain one named record for every requested member")
@@ -30,8 +51,12 @@ def normalize_member_variants(value, count):
     names = set()
     descriptors = {}
     for number, row in enumerate(value):
-        if not isinstance(row, dict) or set(row) - {"name", "physics", "surface"}:
-            raise ValueError(f"member variant {number} takes name, physics and surface")
+        if not isinstance(row, dict) or set(row) - {"name", "physics", "surface", "wind", "anomaly"}:
+            raise ValueError(f"member variant {number} takes name, physics, surface, wind and anomaly")
+        anomaly = row.get("anomaly")
+        if anomaly is not None and not (isinstance(anomaly, str) and re.fullmatch(r"[0-9a-f]{64}", anomaly)):
+            raise ValueError(f"member variant {number} anomaly must be its declaration's sha256 "
+                             "(gpuwm.ensemble.roster_anomaly)")
         name = row.get("name")
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ValueError(f"member variant {number} needs a single identifier of at most 64 characters")
@@ -39,16 +64,34 @@ def normalize_member_variants(value, count):
             raise ValueError(f"member variant names must be unique: {name}")
         names.add(name)
         physics = row.get("physics", {})
-        if not isinstance(physics, dict) or set(physics) - LAND_KEYS:
-            raise ValueError(f"member variant {name} physics takes existing land selectors only: "
-                             "sf_surface_physics and num_soil_layers")
-        if physics:
-            if set(physics) != LAND_KEYS or any(type(item) is not int for item in physics.values()):
+        if not isinstance(physics, dict):
+            raise ValueError(f"member variant {name} physics must be a table")
+        unknown = set(physics) - member_physics_keys()
+        if unknown:
+            raise ValueError(f"member variant {name} physics has unsupported keys {sorted(unknown)}; "
+                             "use existing single-run physics selectors. Geometry and clocks stay "
+                             "source-bound, and stochastic controls keep their own admission; "
+                             "otherwise the member would borrow the wrong prepared grid or bypass a refusal")
+        if set(physics) & LAND_KEYS:
+            if not LAND_KEYS <= set(physics) or any(type(physics[key]) is not int for key in LAND_KEYS):
                 raise ValueError(f"member variant {name} must name both integer land selectors")
-            layout = (physics["sf_surface_physics"], physics["num_soil_layers"])
-            if layout not in LAND_LAYOUTS:
-                raise ValueError(f"member variant {name} needs an existing RUC six/nine-layer or Noah four-layer "
-                                 "soil layout; another pairing would initialize the wrong land column")
+            from types import SimpleNamespace
+            from gpuwm.config import soil_layer_count
+            try:
+                soil_layer_count(SimpleNamespace(**{key: physics[key] for key in LAND_KEYS}))
+            except ValueError as exc:
+                raise ValueError(f"member variant {name}: {exc}; another pairing would initialize "
+                                 "the wrong land column") from exc
+            except ModuleNotFoundError as exc:
+                # The preparation-only RW-WPS package stages no forecast-side
+                # soil contract (gpuwm.config defers scheme 3's read for that
+                # reason; tools/build_rw_wps_release.py names why). The pairing
+                # is checked again by the forecast door that runs the member,
+                # which carries the contract; a preparation install cannot run
+                # the column the check protects. Any other missing module is a
+                # packaging defect and still raises.
+                if not (exc.name or "").startswith("gpuwm.core."):
+                    raise
         surface = row.get("surface", {})
         if not isinstance(surface, dict) or set(surface) - set(OPTIONS):
             raise ValueError(f"member variant {name} surface takes soil_moisture_scale and sst_offset_k")
@@ -58,12 +101,22 @@ def normalize_member_variants(value, count):
         surface = {**DEFAULTS, **surface}
         surface = validate_surface_recipe({"kind": "surface-state", **surface})
         surface.pop("kind")
+        wind = row.get("wind", 0.0)
+        if wind:
+            from gpuwm.ensemble.initial_perturbation import validate_initial_perturbation
+            wind = validate_initial_perturbation({"kind": "uniform-wind", "amplitude": wind})["amplitude"]
+        elif isinstance(wind, bool) or not isinstance(wind, Real) or wind != 0:
+            raise ValueError("member wind amplitude must be finite nonnegative m/s")
         descriptor = (_canonical(physics), surface_binding_key(surface))
-        if descriptor in descriptors:
+        if anomaly is not None:
+            # The roster's anomaly declaration makes the member, on its shared trajectory.
+            descriptor += (anomaly,)
+        if descriptor in descriptors and not ladder:
             raise ValueError(f"member variants {descriptors[descriptor]} and {name} select identical "
-                             "FP32 land and surface controls; repeating them would fabricate ensemble size")
+                             "FP32 physics and surface controls; repeating them would fabricate ensemble size")
         descriptors[descriptor] = name
-        result.append({"name": name, "physics": dict(physics), "surface": surface})
+        result.append({"name": name, "physics": dict(physics), "surface": surface, **({"wind": wind} if wind else {}),
+                       **({"anomaly": anomaly} if anomaly is not None else {})})
     return tuple(result)
 
 
@@ -81,7 +134,11 @@ def member_surface_options(request, member_id):
 
 
 def variant_configuration(raw, variant):
-    """Override existing land selectors on every domain through config tables."""
+    """Override ordinary physics selectors through the existing config tables.
+
+    The ordinary loader validates the complete resolved combination before
+    preparation. No selector is translated into a separate scheme adapter.
+    """
     changed = deepcopy(raw)
     physics = variant["physics"]
     if physics:
@@ -112,6 +169,10 @@ SOURCE_RUN_FIELDS = frozenset({
 class PreparationBinding:
     source_key: str
     physics_tail: str
+    #: Run selectors preparation never reads (the prepared cache's own
+    #: ``PREPARATION_INERT_RUN_FIELDS``), applied when the member starts as
+    #: the forecast's runtime overrides.  Not part of either key.
+    start_selectors: tuple = ()
 
     @property
     def key(self):
@@ -119,16 +180,69 @@ class PreparationBinding:
             "source_key": self.source_key, "physics_tail": self.physics_tail})).hexdigest()
 
 
-def preparation_binding_parts(trajectory_identity, raw, *, experiment=None):
+@functools.cache
+def preparation_inert_run_fields():
+    """RunConfig fields no preparation stage reads, by the prepared cache's own table.
+
+    The prepared-cache comparison already drops them (a cache prepared
+    under one value IS the cache every value runs from), and the forecast
+    door applies them to a verified prepared state as runtime overrides
+    (``prepared_single_domain_forecast._apply_runtime_run_overrides``).
+    Every other RunConfig field stays bound: mp_physics, the PBL and
+    surface-layer selectors, aer_init_opt and the land pair change
+    prepared arrays (species, number closure, aerosol, soil columns).
+    """
+    from gpuwm.ingest.prepared_cache import PREPARATION_INERT_RUN_FIELDS
+    return frozenset(path.removeprefix("run.") for path in PREPARATION_INERT_RUN_FIELDS
+                     if path.startswith("run."))
+
+
+def _single_domain(raw, experiment):
+    if experiment is not None:
+        return len(experiment.domains) == 1
+    return len(raw.get("domain", ()) or ()) <= 1
+
+
+def _anomaly_binding(fetch, base_dir=None):
+    """A roster member's anomaly declaration, by content.
+
+    The anomaly is added after the horizontal step (gpuwm.mapped_direct,
+    ``build_forcing_time``), so fetch, decode and the horizontal step are
+    the start's; only the column stages are the member's.
+    """
+    from pathlib import Path
+    path = Path(str(fetch["anomaly"]))
+    if not path.is_absolute() and base_dir is not None:
+        path = Path(base_dir) / path
+    try:
+        return {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    except OSError:
+        return {"path": str(fetch["anomaly"])}
+
+
+def preparation_binding_parts(trajectory_identity, raw, *, experiment=None, base_dir=None):
     """Separate immutable source composition from member initialization.
 
     The pair still binds every scientific table. Only registered run
     selectors leave the source half; geometry, vertical coordinates, fetch
     inputs and the complete time window remain there. A land arm can reuse
     composed source words, but cannot borrow another arm's prepared arrays.
+
+    One prepared set per start (ens-startup share-prep): on a single
+    domain, selectors preparation never reads leave both halves and are
+    returned as ``start_selectors``; a roster anomaly declaration leaves
+    the source half for the tail, so its members share the start's
+    download, decode and horizontal step.
     """
     authority = deepcopy(raw)
     authority.pop("ensemble", None)
+    inert = preparation_inert_run_fields() if _single_domain(raw, experiment) else frozenset()
+    start = {}
+    fetch = authority.get("fetch")
+    anomaly = None
+    if isinstance(fetch, dict) and fetch.get("anomaly"):
+        anomaly = _anomaly_binding(fetch, base_dir)
+        fetch.pop("anomaly")
     if experiment is not None:
         from gpuwm.ingest.prepared_cache import prepared_domain_config_identity
         # Resolve inherited and explicit selectors through the same identity
@@ -143,6 +257,9 @@ def preparation_binding_parts(trajectory_identity, raw, *, experiment=None):
     tail = {}
 
     def split(table, label):
+        for key in tuple(table):
+            if key in inert:
+                start.setdefault(label, {})[key] = table.pop(key)
         selected = {key: table.pop(key) for key in tuple(table) if key in tail_fields}
         if selected:
             tail[label] = selected
@@ -158,15 +275,31 @@ def preparation_binding_parts(trajectory_identity, raw, *, experiment=None):
             for name in ("chem_table_identity", "orographic_sampling_contract"):
                 if name in domain:
                     tail[f"domain-{number}.{name}"] = domain.pop(name)
+    if anomaly is not None:
+        tail["anomaly"] = anomaly
     return PreparationBinding(
         hashlib.sha256(_canonical({"schema": "ensemble-source-v1",
             "trajectory": trajectory_identity, "configuration": authority})).hexdigest(),
-        hashlib.sha256(_canonical(tail)).hexdigest())
+        hashlib.sha256(_canonical(tail)).hexdigest(),
+        tuple(sorted((label, tuple(sorted(values.items(), key=lambda item: item[0])))
+                     for label, values in start.items())))
 
 
 def preparation_binding_key(trajectory_identity, raw, *, experiment=None):
     """Complete source plus physics/land binding for prepared-bank consumers."""
     return preparation_binding_parts(trajectory_identity, raw, experiment=experiment).key
+
+
+def start_overrides(leader_experiment, member_experiment):
+    """The member's runtime run overrides over the set ``leader_experiment`` prepared.
+
+    Only fields in :func:`preparation_inert_run_fields`, read off the two
+    loaded root domains; ``{}`` when the member starts exactly as its
+    preparation's own config says.
+    """
+    leader, member = leader_experiment.root.run, member_experiment.root.run
+    return {name: getattr(member, name) for name in sorted(preparation_inert_run_fields())
+            if hasattr(member, name) and getattr(member, name) != getattr(leader, name)}
 
 
 def surface_binding_key(surface):
@@ -178,14 +311,41 @@ def surface_binding_key(surface):
                  for name in OPTIONS)
 
 
-def require_distinct_variants(raw, variants, *, experiments):
-    """Labels cannot turn identical ordinary initial states into extra members."""
+def require_distinct_variants(raw, variants, *, experiments, trajectories=(), fetches=()):
+    """Labels cannot turn identical ordinary initial states into extra members.
+
+    ``fetches``: each member's own ``[fetch]`` table, when members name
+    their own (a roster's member_fetches): two rows on one boundary run
+    with different starts (the centre's HRRR blend and an RRFS blend) are
+    different members.
+    """
     previous = {}
     if len(experiments) != len(variants):
         raise ValueError("member diversity must be checked against every loaded member experiment")
-    for variant, experiment in zip(variants, experiments):
-        key = (preparation_binding_key("shared-source", variant_configuration(raw, variant), experiment=experiment),
-               surface_binding_key(variant["surface"]))
+    # The binding drops [ensemble] (the roster itself); dropping it before the
+    # per-member copy keeps this check linear in members.
+    raw = {key: value for key, value in raw.items() if key != "ensemble"}
+    # One binding per (physics arm, loaded experiment object): members that
+    # share a load and an arm share the key; ``experiments`` holds them alive.
+    bound = {}
+    for index, (variant, experiment) in enumerate(zip(variants, experiments)):
+        arm = (_canonical(variant["physics"]), id(experiment))
+        if arm not in bound:
+            # The selectors a member applies at its start keep it distinct
+            # although it shares the prepared arrays.
+            parts = preparation_binding_parts(
+                "shared-source", variant_configuration(raw, variant), experiment=experiment)
+            bound[arm] = (parts.key, parts.start_selectors)
+        key = (bound[arm], surface_binding_key(variant["surface"]))
+        if trajectories:
+            key = (key, trajectories[index].identity)
+        if fetches:
+            key = (key, _canonical({name: value for name, value in fetches[index].items()
+                                    if name != "anomaly"}))
+        if variant.get("wind"):
+            key = (key, index)  # the member seed owns the actual offset
+        if variant.get("anomaly"):
+            key = (key, variant["anomaly"])
         if key in previous:
             raise ValueError(f"member variants {previous[key]} and {variant['name']} select identical "
                              "land and surface states; repeating them would fabricate ensemble size")
@@ -194,4 +354,5 @@ def require_distinct_variants(raw, variants, *, experiments):
 
 __all__ = ["normalize_member_variants", "member_surface_options", "variant_configuration",
            "PreparationBinding", "preparation_binding_parts", "preparation_binding_key",
+           "preparation_inert_run_fields", "start_overrides",
            "surface_binding_key", "require_distinct_variants"]

@@ -8,21 +8,29 @@ import pytest
 #: and 50 (P3 one-category) were admitted by production while this tuple
 #: still read the pre-1.9 eight, so the three cross-checks that iterate it
 #: had quietly stopped covering two schemes.  RE-DERIVED by running the
-#: production validator over range(0, 60), exactly as
+#: production validator over range(0, 107), exactly as
 #: ``test_the_accepted_selector_list_this_module_uses_is_the_real_one``
 #: does; not hand-extended.
-_ACCEPTED_MP_PHYSICS = (0, 1, 6, 8, 9, 10, 16, 18, 28, 30, 50, 900)
+_ACCEPTED_MP_PHYSICS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 50, 51, 52, 53, 55, 56, 95, 96, 97, 106, 900)
+
+#: Coupled selectors the run door still holds for a named guard.  Empty:
+#: RCON (29) was held by RCON-SPEED-01 until 3.0.2, when that speed guard
+#: was retired; it is accepted and couples through its Thompson row.
+_HELD_COUPLED_MP_PHYSICS: tuple[int, ...] = ()
 
 #: The admitted selectors without a cloud-optics coupling: FAST_SBM (30)
 #: alone, refused against the 4/4 pair with the legacy-RRTMG remedy until
 #: its bin effective-radius integrals are qualified.  Before it this was
-#: empty.  P3 (50) left this tuple when its single-ice
+#: empty.  Purdue Lin (2) joins it: Lin produces no effective radii
+#: (Registry.EM_COMMON:3016), so the legacy engine diagnoses its radii.  P3 (50) left this tuple when its single-ice
 #: remap row landed; Milbrandt-Yau (9) left it when its own-radii row
 #: landed (``9: "milbrandt2"``: the block WRF ships commented out at
 #: module_mp_milbrandt2mom.F:3351-3378, evaluated over the transported
 #: number moments).  The tuple stays so the partition checks below keep
 #: asserting that nothing is admitted and uncoupled.
-_NO_RTE_RRTMGP_CLOUD_OPTICS = (30,)
+# 3.0 ports UDM (27), old Eta Ferrier (95) and MAD-WRF (96) carry recorded
+# exclusions in gpuwm.core.rrtmgp too: legacy RRTMG serves them.
+_NO_RTE_RRTMGP_CLOUD_OPTICS = (2, 13, 27, 30, 56, 95, 96)
 
 #: The selectors the RTE+RRTMGP cross-checks below may actually drive.
 #: Derived, so a scheme cannot be dropped from coverage by hand.
@@ -47,11 +55,11 @@ def test_every_accepted_selector_is_judged():
     coupled = set(_MP_CLOUD_OPTICS_SCHEME)
     uncoupled = set(_NO_RTE_RRTMGP_CLOUD_OPTICS)
     assert coupled.isdisjoint(uncoupled)
-    assert coupled | uncoupled == set(_ACCEPTED_MP_PHYSICS), (
+    assert coupled | uncoupled == set(_ACCEPTED_MP_PHYSICS) | set(_HELD_COUPLED_MP_PHYSICS), (
         "these accepted selectors are neither coupled nor refused: "
         f"{sorted(set(_ACCEPTED_MP_PHYSICS) - coupled - uncoupled)}")
-    assert uncoupled == {30}, (
-        "the only accepted selector refused against RTE+RRTMGP is FAST_SBM; "
+    assert uncoupled == {2, 13, 27, 30, 56, 95, 96}, (
+        "the accepted selectors refused against RTE+RRTMGP are FAST_SBM, SBU, NTU and Lin; "
         "50, then 9, were retired by writing their rows")
 
     # Every coupled selector validates against the 4/4 pair on the DEFAULT
@@ -59,7 +67,7 @@ def test_every_accepted_selector_is_judged():
     # in this loop now; it used to be the one refusal, and with the
     # variant defaulting to rte-rrtmgp that refusal fired on every bare
     # mp=9 run.
-    for mp_physics in sorted(coupled):
+    for mp_physics in sorted(coupled - set(_HELD_COUPLED_MP_PHYSICS)):
         if mp_physics == 0:
             continue
         cfg = validate_run_config(RunConfig(
@@ -80,15 +88,18 @@ def test_the_uncoupled_selectors_are_a_decision_in_the_module_that_raises():
     coupled = set(_MP_CLOUD_OPTICS_SCHEME)
     recorded = set(_NO_CLOUD_OPTICS_COUPLING)
     assert coupled.isdisjoint(recorded)
-    assert coupled | recorded == set(_ACCEPTED_MP_PHYSICS), (
+    assert coupled | recorded == set(_ACCEPTED_MP_PHYSICS) | set(_HELD_COUPLED_MP_PHYSICS), (
         "these accepted selectors have neither a cloud-optics row nor a "
         "recorded reason for not having one: "
         f"{sorted(set(_ACCEPTED_MP_PHYSICS) - coupled - recorded)}")
     assert (tuple(sorted(_NO_CLOUD_OPTICS_COUPLING))
             == tuple(sorted(_NO_RTE_RRTMGP_CLOUD_OPTICS)))
-    assert set(_NO_CLOUD_OPTICS_COUPLING) == {30}, (
-        "the one recorded exclusion is FAST_SBM; mp=9 was retired by "
-        "writing the scheme's own row")
+    assert set(_NO_CLOUD_OPTICS_COUPLING) == {2, 13, 27, 30, 56, 95, 96}, (
+        "the recorded exclusions are Lin, SBU-YLin, NTU and FAST_SBM; implemented "
+        "couplings retire their own refusal rows")
+    assert "Lin supplies no effective radii" in _NO_CLOUD_OPTICS_COUPLING[2]
+    with pytest.raises(NotImplementedError, match="Lin supplies no effective radii"):
+        cloud_optics_scheme(2)
 
     # 2. The remedy sentence still exists for the refusal path an UNJUDGED
     #    selector takes (checked at 5.), and still names both live doors.
@@ -114,7 +125,7 @@ def test_the_uncoupled_selectors_are_a_decision_in_the_module_that_raises():
     # 5. The record does not soften the gate.  An unjudged selector still
     #    fails closed, and is told how to make the omission speak.
     with pytest.raises(NotImplementedError) as unjudged:
-        cloud_optics_scheme(51)
+        cloud_optics_scheme(37)
     assert "add a row" in str(unjudged.value)
     assert "_NO_CLOUD_OPTICS_COUPLING" in str(unjudged.value)
 
@@ -180,12 +191,10 @@ def test_the_accepted_selector_list_this_module_uses_is_the_real_one():
         return True
 
     from gpuwm.microphysics_schemes import NAMED_MP_IDS
-    admitted = tuple(mp for mp in (*range(0, 60), *NAMED_MP_IDS) if admits(mp))
+    admitted = tuple(mp for mp in dict.fromkeys((*range(0, 107), *NAMED_MP_IDS)) if admits(mp))
     assert admitted == _ACCEPTED_MP_PHYSICS
-    # The named refusals are the reason the helper cannot key on one
-    # sentence; pin that they exist, so a lane cannot "fix" a future
-    # mismatch by deleting the explanation.
-    assert "WDM5" in refusals[14] and "WDM7" in refusals[26]
+    # WDM5 and WDM7 now have native ports and pass this same door.
+    assert 14 not in refusals and 26 not in refusals
     assert all("mp_physics must be" in refusals[mp]
                for mp in (2, 5, 55) if mp in refusals)
 
@@ -222,8 +231,8 @@ def test_thompsonaero_mp28_resolves_to_the_thompson_cloud_optics_coupling():
     # selector either has a cloud-optics row or is refused against
     # RTE+RRTMGP by name -- see test_every_accepted_selector_is_judged.
     assert (tuple(sorted(_MP_CLOUD_OPTICS_SCHEME))
-            == tuple(mp for mp in _ACCEPTED_MP_PHYSICS
-                     if mp not in _NO_RTE_RRTMGP_CLOUD_OPTICS))
+            == tuple(sorted(mp for mp in _ACCEPTED_MP_PHYSICS + _HELD_COUPLED_MP_PHYSICS
+                            if mp not in _NO_RTE_RRTMGP_CLOUD_OPTICS)))
 
 
 def test_wdm6_mp16_resolves_to_the_wsm6_cloud_optics_coupling():
@@ -263,8 +272,8 @@ def test_wdm6_mp16_resolves_to_the_wsm6_cloud_optics_coupling():
     # selector either has a cloud-optics row or is refused against
     # RTE+RRTMGP by name -- see test_every_accepted_selector_is_judged.
     assert (tuple(sorted(_MP_CLOUD_OPTICS_SCHEME))
-            == tuple(mp for mp in _ACCEPTED_MP_PHYSICS
-                     if mp not in _NO_RTE_RRTMGP_CLOUD_OPTICS))
+            == tuple(sorted(mp for mp in _ACCEPTED_MP_PHYSICS + _HELD_COUPLED_MP_PHYSICS
+                            if mp not in _NO_RTE_RRTMGP_CLOUD_OPTICS)))
     # ... and the legacy engine agrees, which is the pairing that used to
     # make ice clouds appear or vanish with the radiation selector.
     from gpuwm.core.rrtmg_legacy import _MP_DECLARES_RADII, legacy_ice_active
@@ -283,7 +292,7 @@ def test_cloud_optics_scheme_fails_closed_on_an_unmapped_selector():
     """
     from gpuwm.core.rrtmgp import cloud_optics_scheme
 
-    for unmapped in (2, 5, 51, 95):
+    for unmapped in (2, 37, 95):
         with pytest.raises(NotImplementedError, match="cloud-optics"):
             cloud_optics_scheme(unmapped)
 
@@ -320,3 +329,11 @@ def test_both_radiation_engines_agree_on_which_schemes_carry_ice():
                 "radiation but resolves to the constant-radius branch")
 
 
+
+
+def test_ferrier_coupling_uses_total_ice_without_a_snow_species():
+    from gpuwm.core.rrtmgp import (cloud_optics_scheme, scheme_is_ice_active,
+                                  scheme_has_snow_species)
+    assert cloud_optics_scheme(5) == 'ferrier'
+    assert scheme_is_ice_active('ferrier')
+    assert not scheme_has_snow_species('ferrier')

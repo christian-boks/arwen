@@ -136,7 +136,11 @@ def test_component_options():
         assert row["implemented"] is True
         if value:
             assert row["maturity"] == "implemented-unverified"
-            assert row["parameters"] == {"use_wudapt_lcz": 0, "num_urban_hi": 15}
+            expected = {"use_wudapt_lcz": 0, "num_urban_hi": 15}
+            if value == 1:
+                expected.update(urban_ucm_generation="wrf_471", urban_treeoption=-1,
+                                urban_ttscheme=-1, urban_fvg=-1.0)
+            assert row["parameters"] == expected
             assert row["consumers"]["restart_algorithm_identity"].startswith(
                 "urban-") and row["consumers"]["vertical_level_bounds"] is None
         else:
@@ -180,9 +184,9 @@ def test_land_surface_constraints(option):
 def test_pbl_constraints(option):
     row = physics_registry()["components"]["urban"]["options"][option]
     allowed = row["constraints"]["requires_components"]["pbl"]
-    assert set(allowed) == {"ysu", "myj"}
+    assert set(allowed) == {"ysu", "myj", "keps", "boulac"}
     assert not set(allowed) & {"mynn", "shinhong", "sase", "off"}
-    for pbl in ("ysu", "myj", "mynn", "shinhong", "sase", "off"):
+    for pbl in ("ysu", "myj", "keps", "boulac", "mynn", "shinhong", "sase", "off"):
         assert bool(_urban_dependency(option, pbl=pbl)) is (pbl not in allowed)
 
 

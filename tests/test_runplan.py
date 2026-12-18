@@ -18,6 +18,7 @@ and reusing it means a schema change breaks one fixture instead of two.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,13 @@ from gpuwm.runplan import (EVENT_SCHEMA, EVENT_TAGS, EVENTS_FILENAME,
                            probe_environment, read_events, resolve_plan,
                            run_plan_main)
 from test_case_data import make_case_toml
+
+
+#: A fetched-source receipt in the real fetch's shape.  Since abf04433ed8
+#: (parallel cache reuse) the chain snapshots it (launch_supplements.
+#: hrrr_source_manifest) right after the fetch, so a placeholder byte is a
+#: malformed manifest that stops the chain before the preparation stage.
+_FETCHED_SUMS = "0" * 64 + "  hrrr.t12z.wrfprsf00.grib2\n"
 
 
 def _plan_document(config_path: Path, run_dir: Path, **overrides):
@@ -76,6 +84,8 @@ def test_a_plan_round_trips_through_the_loader_with_paths_made_absolute(
     assert set(plan.run_options) == {
         "device", "dry_run", "restart", "health_debug", "grib2", "verify_visuals",
         "geog_root", "render_products", "render_section", "keep_checkpoints", "input_cycle",
+        # Where the hourly products are published (gpuwm.product_publish).
+        "publish_root", "publish_cmd",
         # The ensemble option every route carries; absent means one forecast.
         "ensemble"}
     assert plan.run_options["ensemble"] is None
@@ -247,8 +257,7 @@ def test_the_envelope_resolves_through_the_real_config_loader(tmp_path):
     assert resolution["configuration"]["experiment"]["name"] == exp.name
     assert resolution["configuration"]["case_data"]["output_title"] == (
         data.output_title)
-    assert resolution["plan"]["config_sha256"] == (
-        resolution["plan"]["config_sha256"])
+    assert resolution["plan"]["config_sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
     # It is JSON, all the way down -- no consumer needs a Python type.
     json.dumps(resolution)
 
@@ -1368,6 +1377,16 @@ def test_the_staged_chain_starts_the_forecast_at_the_prepared_head(
         while not (Path(bound["root"]) / "proof.json").exists():
             assert time.monotonic() < deadline, "the preparation never sealed"
             time.sleep(0.01)
+        # Run on past the seal's own event, so a loaded host that reports the
+        # seal late cannot close the gap measured below; a seal reported only
+        # when the forecast ends is never seen here.
+        deadline = time.monotonic() + 10
+        while not any(record["event"] == "prepare_sealed"
+                      for record in read_events(observer.events.path,
+                                                allow_partial_tail=True)):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         time.sleep(0.5)
 
     monkeypatch.setattr(stage_cli, "resolve_head_bundle", head_bundle)
@@ -1467,11 +1486,12 @@ def test_the_staged_chain_says_the_seal_before_the_stage_bookkeeping_ends(
 
 
 @requires_cupy
-def test_a_failed_staged_forecast_says_it_waits_for_the_preparation(
+def test_a_failed_staged_forecast_stops_its_preparation_at_once(
         tmp_path, monkeypatch):
-    """The failure is reported after the preparation ends, and until then
-    the run's heartbeat says ``waiting:preparation`` rather than keeping the
-    failed forecast's last phase."""
+    """The failure is said at once and the preparation is asked to stop
+    (``stop.json``); the run never sits in ``waiting:preparation`` while the
+    producer builds every later forcing time (test host run 2a, test host r1b/r1d,
+    2026-10-21: a failed forecast hid behind 19-24 min of that)."""
 
     import threading
     import time
@@ -1480,11 +1500,11 @@ def test_a_failed_staged_forecast_says_it_waits_for_the_preparation(
     monkeypatch.setenv("GPUWM_CHAINED_PREP", "1")
 
     import gpuwm.stage_cli as stage_cli
-    from gpuwm.ingest.boundary_stream import HEAD_SCHEMA, head_sha256
+    from gpuwm.ingest.boundary_stream import HEAD_SCHEMA, STOP_NAME, head_sha256
     from gpuwm.supervisor import HEARTBEAT_NAME, read_heartbeat
 
     started = threading.Event()
-    seen = {}
+    seen = {"statuses": set()}
 
     def chained_prep(arguments):
         prep_root = Path(arguments[arguments.index("--output-root") + 1])
@@ -1501,15 +1521,17 @@ def test_a_failed_staged_forecast_says_it_waits_for_the_preparation(
         assert started.wait(10), "the forecast did not start at the head"
         progress = prep_root.parent.parent / HEARTBEAT_NAME
         deadline = time.monotonic() + 10
-        while "during" not in seen and time.monotonic() < deadline:
+        # A producer reads stop.json between forcing times; this one polls it.
+        while not (stream / STOP_NAME).is_file() and time.monotonic() < deadline:
             try:
                 beat = read_heartbeat(progress)
             except (OSError, ValueError):
                 beat = None
-            if beat is not None and beat.status.startswith("waiting:"):
-                seen["during"] = beat
+            if beat is not None:
+                seen["statuses"].add(beat.status)
             time.sleep(0.01)
-        (prep_root / "proof.json").write_text("{}", encoding="utf-8")
+        seen["stop"] = json.loads((stream / STOP_NAME).read_text(encoding="utf-8"))
+        raise RuntimeError("stopped by its forecast")
 
     def head_bundle(prepared_root, head):
         return {"document": Path(prepared_root) / "proof.json",
@@ -1527,9 +1549,8 @@ def test_a_failed_staged_forecast_says_it_waits_for_the_preparation(
         tmp_path, monkeypatch, prep=chained_prep, forecast=forecast,
         sim=lambda bundle, **kw: ["python", "-m", "runner",
                                   "--outdir", str(kw["outdir"])])
-    during = seen["during"]
-    assert during.status == "waiting:preparation"
-    assert during.wait["on"] == "preparation" and during.wait["lead"] is None
+    assert seen["stop"]["reason"].startswith("the forecast failed: RuntimeError")
+    assert "waiting:preparation" not in seen["statuses"]
     failed = next(record for record in events if record["event"] == "failed")
     assert "unstable" in failed["message"]
     assert read_heartbeat(plan.run_dir / HEARTBEAT_NAME).status == "failed"
@@ -1579,7 +1600,7 @@ def _staged_hrrr_chain(tmp_path, monkeypatch, **plan_overrides):
     def fake_fetch(arguments, run_dir, **_kwargs):
         out = Path(arguments[arguments.index("--out") + 1])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "SHA256SUMS").write_text("x", encoding="utf-8")
+        (out / "SHA256SUMS").write_text(_FETCHED_SUMS, encoding="utf-8")
         staged.append(("fetch", list(arguments)))
         return {}
 
@@ -1941,7 +1962,8 @@ def test_a_new_registry_row_appears_with_no_code_change(capsys, monkeypatch):
     from gpuwm import source_adapters as registry
 
     grafted = dataclasses.replace(
-        registry.source_adapters()[0], source_id="probe-arbitrary-model",
+        next(row for row in registry.source_adapters() if row.runnable),
+        source_id="probe-arbitrary-model",
         aliases=("probe-arbitrary-alias",), display_name=None)
     monkeypatch.setattr(
         registry, "_ADAPTERS", (*registry.source_adapters(), grafted))
@@ -1971,18 +1993,33 @@ def test_a_new_registry_row_appears_with_no_code_change(capsys, monkeypatch):
 
 def test_every_sources_row_declares_its_fetch_kind_from_the_route_tables(
         capsys):
-    """The census is the three tables', computed here, never a literal."""
+    """The census is the registry's owners and the three tables', never a literal.
+
+    A row whose registry entry names an acquisition owner (a model-table
+    family that runs the model to make its bytes) is fetched by that
+    owner, ahead of the three transport tables.
+    """
 
     from gpuwm import fetch_routes
+    from gpuwm.source_adapters import source_adapters
 
     document, _raw = _sources_document(capsys)
+    owners = {adapter.source_id: adapter.acquisition_owner
+              for adapter in source_adapters() if adapter.acquisition_owner}
     table = set(fetch_routes.route_ids())
     legacy = set(fetch_routes.LEGACY_ROUTE_SOURCES)
     refused = set(fetch_routes.refusal_ids())
 
-    census = {"table_route": 0, "legacy_transport": 0, "refused": 0, "none": 0}
+    census = {"acquisition_owner": 0, "table_route": 0, "legacy_transport": 0,
+              "refused": 0, "none": 0}
     for row in document["sources"]:
         source_id = row["source_id"]
+        if source_id in owners:
+            assert row["fetch"]["kind"] == "acquisition_owner", source_id
+            assert row["fetch"]["acquisition_owner"] == owners[source_id]
+            assert row["fetch"]["route_id"] is None
+            census["acquisition_owner"] += 1
+            continue
         if source_id in table:
             expected = "table_route"
         elif source_id in legacy:
@@ -2007,7 +2044,7 @@ def test_every_sources_row_declares_its_fetch_kind_from_the_route_tables(
             assert row["fetch"]["refusal"]
             assert "[[explain]]" not in row["fetch"]["refusal"]
     assert sum(census.values()) == document["source_count"]
-    assert census["table_route"] == len(table & set(
+    assert census["table_route"] == len((table - set(owners)) & set(
         row["source_id"] for row in document["sources"]))
 
 
@@ -2091,7 +2128,8 @@ def test_a_new_registry_row_reaches_the_reply_with_its_name_and_credential(
                   "download is rejected by the provider"),
         obtain_url="https://example.invalid/keys")
     grafted = dataclasses.replace(
-        registry.source_adapters()[0], source_id="probe-arbitrary-model",
+        next(row for row in registry.source_adapters() if row.runnable),
+        source_id="probe-arbitrary-model",
         display_name="Probe Arbitrary Model 9000", aliases=(),
         credentials=(credential,))
     monkeypatch.setattr(
@@ -2329,8 +2367,9 @@ def test_an_undrivable_intent_source_refusal_names_the_missing_fact(
     """Never "unknown source": the refusal is the registry's own fact."""
 
     cases = {
-        # A row with no runnable implementation route.
-        "nam": ("no runnable implementation route", "status"),
+        # A row with no runnable implementation route (``nam`` has one
+        # since the retired NAM's forecasts became a driving source).
+        "sref": ("no runnable implementation route", "status"),
         # The generic mapped adapter declares no per-source cadence.
         "mapped": ("forcing_interval_seconds", "gpuwm domain"),
     }
@@ -2826,6 +2865,13 @@ def _stub_run_experiment(fail_at=None, frames=2):
 
 @pytest.fixture()
 def stubbed_runtime(monkeypatch):
+    # The stub's frames are placeholder bytes, not WRF files. With a real
+    # sounding renderer on the host (GPUWM_SOUNDINGS) the any-point column
+    # store would try to read them and, failing twice, fail the run; these
+    # tests are about the event stream, so they ask for no store, as a user
+    # does. The store's own outcomes are tests/test_live_columns.py's.
+    monkeypatch.setenv("GPUWM_COLUMNS", "off")
+
     def install(**kwargs):
         from gpuwm import runtime
         monkeypatch.setattr(runtime, "run_experiment",
@@ -3982,3 +4028,25 @@ def test_a_source_that_falls_behind_exits_75_naming_the_lead(
     assert failed["message"].startswith(
         "gefs f030 of the 2026-09-30T12 cycle has not posted by 16:53Z")
     assert "The forecast stopped at 27:00" in failed["message"]
+
+
+def test_a_staged_chain_render_plan_carries_the_config_data_source(tmp_path):
+    """THE BREAKAGE: `gpuwm go` renders an HRRR run through the staged chain,
+    whose render plan named no data source, so finalize could not draw the
+    run beside HRRR (measured on a real 1 h HRRR run on a 4090, 2026-10-05)."""
+    from gpuwm.runplan import _chain_render_plan
+
+    def plan_for(config_text):
+        return build_plan(
+            {"schema": PLAN_SCHEMA, "name": "x", "route": "experiment",
+             "config": {"inline": config_text}},
+            source="probe.json", base_dir=tmp_path, sha256="0" * 64)
+
+    forecast = tmp_path / "chain" / "run"
+    sourced = _chain_render_plan(plan_for('[fetch]\nsource = "hrrr"\n'),
+                                 forecast_dir=forecast, run_dir=tmp_path)
+    assert sourced["source"] == "hrrr"
+    assert sourced["render"] == forecast.parent / "png"
+    unsourced = _chain_render_plan(plan_for("x = 1\n"),
+                                   forecast_dir=forecast, run_dir=tmp_path)
+    assert "source" not in unsourced

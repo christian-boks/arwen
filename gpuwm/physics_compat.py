@@ -15,6 +15,7 @@ acceptance gates live in ``docs/wrf_thompson_mynn_ruc_port.md`` and
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import os
 from types import MappingProxyType
@@ -37,6 +38,7 @@ from gpuwm.wrf461_compatibility import (
     SURFACE_LAYER_OPTIONS,
     WRFVerdict,
     pbl_surface_layer_verdict,
+    PBL_RUNTIME_BREAKAGE,
 )
 
 
@@ -132,7 +134,6 @@ _RRTMG_LEGACY_ASSETS = (
     "data/wrf_radiation/rrtmg_lw_statics.npz",
     "core/kernels/rrtmg_lw.cu",
     "core/kernels/rrtmg_lw_chain.cu",
-    "core/kernels/rrtmg_lw_chain_coalesced.cu",
     "core/kernels/rrtmg_lw_zbatched.cu",
     "core/kernels/rrtmg_lw_taugb02_10_11_12.cu",
     "core/kernels/rrtmg_lw_taugb03_05.cu",
@@ -169,8 +170,12 @@ def require_rrtmg_legacy_ready() -> None:
         except Exception as exc:  # noqa: BLE001 - receipt, then raise
             missing.append(f"module {name}: {exc}")
     package_dir = Path(__file__).resolve().parent
+    from gpuwm.tables import _manifest, table_path
+    pins = {"data/" + row["relative"]: row["family"] for row in _manifest()}
     for relative in _RRTMG_LEGACY_ASSETS:
-        if not (package_dir / relative).is_file():
+        if relative in pins:
+            table_path(pins[relative], package_dir / relative)
+        elif not (package_dir / relative).is_file():
             missing.append(f"asset gpuwm/{relative}: file not found")
     if missing:
         raise NotImplementedError(
@@ -186,7 +191,7 @@ def require_rrtmg_legacy_ready() -> None:
 #: lanes were still landing.  It now performs the readiness check.
 require_rrtmg_legacy_executable = require_rrtmg_legacy_ready
 
-# Thompson 8 completed the audited Node-3 CUDA/WRF-oracle forecast lane and
+# Thompson 8 completed the audited test host C CUDA/WRF-oracle forecast lane and
 # the matched four-domain verification rerun of 2026-07-28
 # (docs/thompson-rematch-20260728.md), and the canonical WRF v4.6.1 classic
 # tables now ship as package data (gpuwm_data/data/thompson/tables, in the
@@ -285,7 +290,7 @@ def _table_root_is_complete(root: "Path") -> bool:
         return False
 
 
-def thompson_table_root() -> str:
+def thompson_table_root(*, env=None) -> str:
     """Resolved mp8 table root: env override, then staged, then packaged.
 
     The override exists for byte-identical mirrors (fast local disks,
@@ -315,7 +320,8 @@ def thompson_table_root() -> str:
     one pip line.
     """
 
-    override = os.environ.get(THOMPSON_TABLE_ROOT_ENV)
+    environ = os.environ if env is None else env
+    override = environ.get(THOMPSON_TABLE_ROOT_ENV)
     if override:
         return override
     packaged: "Path | None"
@@ -361,6 +367,13 @@ def thompson_fork_table_root() -> str:
     if override:
         return override
     return str(user_thompson_table_root().parent / "thompson-wrf39-noaa")
+
+
+def thompson_hail_table_root() -> str:
+    """The density-binned mp38 table cache, independent of mp8 and mp28."""
+    import os
+    override = os.environ.get("GPUWM_THOMPSON_HAIL_TABLE_ROOT", "").strip()
+    return override or str(user_thompson_table_root().parent / "thompson-wrf461-hail")
 
 
 def thompson_guard_exports() -> tuple[str, str]:
@@ -640,12 +653,19 @@ THOMPSON_MYNN_RUC_DUDHIA_PROFILE_ID = (
 #
 # None of them reads anything source-specific, which is why the route
 # declarations offer them on every source that declares any suite at all.
+#: Thompson with the stock WRF Grell-Devenyi closure.
+GRELL_DEVENYI_PROFILE_ID = (
+    "thompson-mp8-ysu-mm5-noah-grell-devenyi-rte-rrtmgp-v1"
+)
 #: Milbrandt-Yau two-moment (mp_physics=9) with New Tiedtke cumulus, on
 #: legacy RRTMG: the composition the mp9 radiation constraint admits.
 MILBRANDT2MOM_NTIEDTKE_PROFILE_ID = (
     "milbrandt2mom-mp9-ysu-mm5-noah-ntiedtke-rrtmg-legacy-v1"
 )
 #: WDM6 (mp_physics=16) with Grell-Freitas cumulus on RTE+RRTMGP.
+WDM5_GRELL_FREITAS_PROFILE_ID = (
+    "wdm5-mp14-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1"
+)
 WDM6_GRELL_FREITAS_PROFILE_ID = (
     "wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1"
 )
@@ -680,7 +700,23 @@ CONSTANT_K_PROFILE_ID = (
 #: six when its cold-start arm landed (audit R-044): the prepared
 #: single-domain runner builds its initialization like any other suite's,
 #: with nwfa/nifa from the WIF monthly climatology.
+OSAS_PROFILE_ID = "wsm6-ysu-mm5-noah-osas-rrtmg-legacy-v1"
+NSAS_PROFILE_ID = "wsm6-ysu-mm5-noah-nsas-rrtmg-legacy-v1"
+CCPP_TKE_EDMF_PROFILE_ID = "ccpp-tke-edmf-thompson-mm5-noah-gf-rte-v1"
+
 COMPOSITION_SUITE_PROFILE_IDS = (
+    'ferrier-aligo-advect-mp15-ysu-mm5-noah-rrtmg-legacy-v1',
+    'goddard4ice-mp7-ysu-mm5-noah-rrtmg-legacy-v1',
+    'morrison-aero-mp40-ysu-mm5-noah-rrtmg-legacy-v1',
+    'thompson-mp8-ysu-mm5-noah-cam3-v1',
+    "thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1",
+    OSAS_PROFILE_ID,
+    NSAS_PROFILE_ID,
+    CCPP_TKE_EDMF_PROFILE_ID,
+    "wsm6-eeps-mm5-noah-dudhia-sw-v1",
+    GRELL_DEVENYI_PROFILE_ID,
+    WDM5_GRELL_FREITAS_PROFILE_ID,
+    "wdm7-mp26-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1",
     MILBRANDT2MOM_NTIEDTKE_PROFILE_ID,
     WDM6_GRELL_FREITAS_PROFILE_ID,
     THOMPSON_AEROSOL_MYJ_PROFILE_ID,
@@ -688,6 +724,7 @@ COMPOSITION_SUITE_PROFILE_IDS = (
     TKE_1_5_ORDER_PROFILE_ID,
     SMAGORINSKY_3D_PROFILE_ID,
     CONSTANT_K_PROFILE_ID,
+    "wsm6-ysu-mm5-ssib-rrtm-dudhia-v1",
 )
 #: Option-identity knobs that are NOT part of a shipped profile's runtime
 #: product (audit R-067, deriving what used to be nineteen hand-typed
@@ -714,8 +751,8 @@ _SWITCHES_OUTSIDE_THE_SINGLE_DOMAIN_PRODUCT = frozenset({
     "dveg", "noahmp_acc_dt", "noahmp_output", "soiltstep",
     "opt_alb", "opt_btr", "opt_crop", "opt_crs", "opt_frz", "opt_gla",
     "opt_inf", "opt_infdv", "opt_irr", "opt_irrm", "opt_pedo", "opt_rad",
-    "opt_rsf", "opt_run", "opt_sfc", "opt_snf", "opt_soil", "opt_stc",
-    "opt_tbot", "opt_tdrn",
+    "opt_rsf", "opt_run", "opt_runsrf", "opt_runsub", "opt_sfc", "opt_snf", "opt_soil", "opt_stc",
+    "opt_tbot", "opt_tdrn", "opt_tksno",
     "nest_microphysics_transition",
 })
 
@@ -1178,7 +1215,7 @@ CONSTANT_DOWNWARD_LONGWAVE_ACK = "constant-downward-longwave-v1"
 #: the contract directly because ``gpuwm.config`` imports this module and
 #: the contract imports ``gpuwm.config``; the registry sits between them.
 _GLW_CONSUMING_SURFACE_SCHEMES = MappingProxyType({
-    2: "Noah LSM", 3: "RUC LSM", 4: "Noah-MP",
+    1: "the slab scheme", 2: "Noah LSM", 3: "RUC LSM", 4: "Noah-MP", 7: "Pleim-Xiu LSM", 8: "SSiB",
 })
 
 
@@ -1837,7 +1874,8 @@ def _one_dead_cumulus_cadence(settings: Mapping[str, object] | object):
     THE DEFECT THIS CLOSES.  ``cudt_minutes`` is the interval between
     cumulus calls, and at ``cu_physics = 0`` there are none:
     gpuwm/core/clock.py builds a cumulus calendar only for cu_physics in
-    (1, 3, 16), and gpuwm/core/physics.py takes no cumulus step without
+    (1, 3, 16) and the column schemes (95), and gpuwm/core/physics.py
+    takes no cumulus step without
     one, so the value is dead namelist state that reaches no kernel and
     changes no number.  Its two producers spell the dead value
     differently -- the WRF namelist importer omits the key for a
@@ -1909,12 +1947,14 @@ def _resolve_physics_component_options(
         settings: Mapping[str, object] | object,
 ) -> tuple[dict[str, str], dict[str, Mapping[str, object]]]:
     """Resolve implemented component options from selectors only."""
-    from gpuwm.physics_registry import physics_registry
+    from gpuwm.physics_registry import _physics_registry_for_reading
 
     # ONE spelling of the radiation choice before anything is matched
     # against a selector tuple; see :func:`_one_radiation_spelling`.
     settings = _one_radiation_spelling(settings)
-    registry = physics_registry()
+    # Read and never mutated; each option handed back below is a copy, so
+    # a caller still gets rows of its own, without a 1 MB parse per call.
+    registry = _physics_registry_for_reading()
     resolved: dict[str, str] = {}
     options_by_component: dict[str, Mapping[str, object]] = {}
     for component_id, raw_component in registry["components"].items():
@@ -2024,7 +2064,7 @@ def _resolve_physics_component_options(
                 f"selectors {selected}: "
                 f"{blocker or 'component is declared unimplemented'}")
         resolved[component_id] = option_id
-        options_by_component[component_id] = option
+        options_by_component[component_id] = deepcopy(option)
     return resolved, options_by_component
 
 
@@ -2276,7 +2316,7 @@ def validate_resolved_physics_vertical_levels(
     from gpuwm.physics_vertical_contract import (
         MAX_LEGACY_LONGWAVE_LAYERS,
         MAX_LEGACY_SHORTWAVE_LAYERS,
-        MAX_RRTMGP_LAYERS,
+        RRTMGP_DEFAULT_CHUNK_INDEX_BOUND_LAYERS,
         legacy_radiation_layer_counts,
         rrtmgp_above_model_layer_counts,
     )
@@ -2307,6 +2347,8 @@ def validate_resolved_physics_vertical_levels(
     from gpuwm.config import radiation_scheme_ids
     radiation_settings = (SimpleNamespace(**settings) if isinstance(settings, Mapping) else settings)
     pair = radiation_scheme_ids(radiation_settings)
+    if pair[0] == 7:
+        bounded("WRF Fu-Liou-Gu radiation", (4, 100))
     if 4 in pair:
         top_pressure = 0.0 if p_top is None else float(p_top)
         if rrtmg_variant(settings) == RRTMG_VARIANT_LEGACY:
@@ -2323,17 +2365,26 @@ def validate_resolved_physics_vertical_levels(
                     violations.append(f"legacy RRTMG {kind} requires model plus cap layers "
                         f"<= {maximum}, got {nz}+{total - nz}={total}")
         else:
+            # A receipt row only, no refusal.  The default RTE+RRTMGP route
+            # has no fixed layer ceiling (3.0.8); its bound is the kernels'
+            # 32-bit indices per chunk, 2,683 layers at the default chunk,
+            # above every column the acoustic core admits (256 levels plus
+            # at most 250 cap layers under any top below 1000 hPa).  The
+            # chunk lives on the experiment, not in these settings, and the
+            # 128-layer stand-alone-Planck routes (staged_solvers, a strict
+            # GPUWM_WRF_EXACT process) are an adapter argument and a process
+            # environment, so neither is visible here: the solver refuses
+            # both by name before any device allocation
+            # (gpuwm.core.rrtmgp.RRTMGPRadiation.__call__).
             lw_upper, sw_upper = rrtmgp_above_model_layer_counts(top_pressure)
             for index, kind, upper in ((0, "longwave", lw_upper), (1, "shortwave", sw_upper)):
                 if pair[index] != 4:
                     continue
-                total = nz + upper
                 checks.append({"component": f"RTE+RRTMGP {kind}",
                     "model_levels": nz, "above_model_layers": upper,
-                    "total_layers": total, "maximum": MAX_RRTMGP_LAYERS})
-                if total > MAX_RRTMGP_LAYERS:
-                    violations.append(f"RTE+RRTMGP {kind} requires model plus cap layers "
-                        f"<= {MAX_RRTMGP_LAYERS}, got {nz}+{upper}={total}")
+                    "total_layers": nz + upper, "maximum": None,
+                    "index_bound_layers_at_default_chunk":
+                        RRTMGP_DEFAULT_CHUNK_INDEX_BOUND_LAYERS})
 
     if violations:
         raise PhysicsVerticalPreflightError(
@@ -2435,11 +2486,13 @@ def validate_single_domain_physics_profile(
                     "checks. Profile evidence and throughput advisories "
                     "do not change which physics can execute.")
 
-    selectors = {
-        key: _selection_value(selected_settings, key)
-        for component in registry["components"].values()
-        for key in component.get("selector_keys", ())
-    }
+    # The selectors as the engine reads them (the one spelling): a run
+    # that chose its radiation through ra_physics = 4 reported its two
+    # streams as -1/-1 here, beside a resolved profile saying 4/4 legacy
+    # RRTMG (rolling tests, HRRR recipe preparation report).
+    selector_names = [key for component in registry["components"].values()
+                      for key in component.get("selector_keys", ())]
+    selectors = selection_values_one_spelling(selected_settings, selector_names)
     used, provenance = _acknowledgement_receipt(
         acknowledged, set(required_acknowledgements),
         acknowledgement_provenance)
@@ -2511,6 +2564,8 @@ def _experimental_reason(option) -> str | None:
     """
     counterpart = option.get(_NO_WRF_COUNTERPART)
     if isinstance(counterpart, Mapping) and counterpart.get("exists") is False:
+        if counterpart.get("implementation_origin") == "upstream-port":
+            return "experimental, upstream port with no WRF counterpart"
         return "experimental, ArWen-original with no WRF counterpart"
     if option.get("maturity") == _EXPERIMENTAL_MATURITY:
         return "experimental, not WRF-verified"
@@ -2875,10 +2930,10 @@ def multi_domain_physics_selection(
             "components": components,
             "registry_blocker": blocker,
             "governance": governance,
-            "selectors": {
-                key: _selection_value(settings, key)
-                for key in selector_keys
-            },
+            # Read as the engine reads them (the one spelling), so a
+            # ra_physics = 4 run reports its streams as 4/4, not -1/-1.
+            "selectors": selection_values_one_spelling(
+                settings, sorted(selector_keys)),
         }
     if profile is not None:
         # The root carries the named profile exactly as the single-domain
@@ -2942,6 +2997,12 @@ def _receipt_value_text(value: object) -> str:
 #: the setting's or component's off value (A153).
 SELECTION_RECEIPT_SETTING_MAPS = frozenset({"selectors", "resolved"})
 SELECTION_RECEIPT_COMPONENT_MAPS = frozenset({"components"})
+
+
+#: Knobs a ``[[domain]]`` table may state in this build and could not before,
+#: with nothing else about them changed.  Named one by one: a scope change
+#: that came with other physics (icloud_bl in 3.0.0) is not one of these.
+KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM = frozenset({"time_step_sound"})
 
 
 def physics_selection_differences(
@@ -3104,6 +3165,24 @@ def physics_selection_differences(
                 return True
         return False
 
+    def knob_gained_a_per_domain_form(name: str) -> bool:
+        # A [[domain]] table may now state the knob. A preparation holds one
+        # value of it, which computes what it did; the complete old
+        # declaration must still hash exactly.  Breakage: time_step_sound
+        # became per domain in 3.0.16, and every preparation made by an
+        # earlier release was refused ("registry physics of
+        # parameters.time_step_sound (changed). Prepare again").
+        kind, _, knob = name.partition(".")
+        spec = ((registry.get("parameters") or {}).get(knob)
+                if kind == "parameters" else None)
+        if (knob not in KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM
+                or not isinstance(spec, Mapping) or spec.get("per_domain") is not True):
+            return False
+        if expected_parts.get(name) != canonical_sha256(strip_registry_documentation(spec)):
+            return False
+        return recorded_parts.get(name) == canonical_sha256(
+            strip_registry_documentation({**spec, "per_domain": False}))
+
     def forbidden_values_were_extended(name: str) -> bool:
         # New forbidden values for new controls do not change an admitted
         # older selection. The complete old option must still hash exactly.
@@ -3157,6 +3236,8 @@ def physics_selection_differences(
             # reads, just as an added unread knob cannot change it.
             continue
         if parameter_enum_was_extended(name):
+            continue
+        if knob_gained_a_per_domain_form(name):
             continue
         if forbidden_values_were_extended(name):
             continue
@@ -3522,14 +3603,26 @@ def pending_wrf_physics_components(
     silent widening of a numeric range check.
     """
     blockers: list[PhysicsPortBlocker] = []
+    from gpuwm.config import selector_coupling_refusal
+    refusal = selector_coupling_refusal({
+        "bl_pbl_physics": bl_pbl_physics,
+        "sf_sfclay_physics": sf_sfclay_physics})
+    if refusal:
+        blockers.append(PhysicsPortBlocker(
+            component="coupled PBL and surface layer",
+            selectors=(("bl_pbl_physics", bl_pbl_physics),
+                       ("sf_sfclay_physics", sf_sfclay_physics)),
+            missing=(refusal,)))
+
     # mp_physics == 8 no longer appends a blocker: Thompson was promoted to
     # a first-class selection when the canonical classic tables became
     # package data (see the EXPERIMENTAL_THOMPSON_ENV comment block above).
     # Byte validation of the resolved table root still fails closed at
     # setup, which is the guard that was ever essential at run time.
     # Namelist preview invokes this readiness layer before its documented
-    # WRF-to-ArWen selector mappings (for example ISHMAEL 55 -> Morrison
-    # 10).  Shin-Hong 11 is no longer such a mapping: it imports natively
+    # WRF-to-ArWen selector mappings (ISHMAEL 55 -> Morrison 10 was one
+    # until it became a named refusal, gpuwm.config._MP_UNPORTED_SCHEMES).
+    # Shin-Hong 11 is no longer such a mapping either: it imports natively
     # since the Shin-Hong port, so bl_pbl_physics=11 is inside PBL_OPTIONS
     # and its four (11, sfclay) cells get their verdict from the WRF matrix
     # below exactly like 0/1/5.  The matrix governs the ported selector set
@@ -3553,7 +3646,7 @@ def pending_wrf_physics_components(
     #     thompson_init's synthetic CCN/IN profile.  Same physics, an
     #     initialization WRF's initializer refuses to produce.  That is
     #     published as gpuwm.config.MP28_AEROSOL_SOURCE_DEFAULT (the
-    #     WIF climatology, default since lane/wif-default) with
+    #     WIF climatology, default since development branch) with
     #     MP28_AEROSOL_SYNTHETIC_FALLBACK as its named fallback, and is
     #     carried in the namelist importer's printed receipt;
     #   * the registry decides REACHABILITY.  Audit R-067 gave mp=28 its
@@ -3585,9 +3678,7 @@ def pending_wrf_physics_components(
     # restart, a reflectivity route on its own rain number, a wrfout
     # inventory and a registry option.  What is NOT admitted is refused by
     # NAME somewhere a user can see it, never by a silent numeric gate here:
-    #   * WDM5 (14) and WDM7 (26) fail closed in gpuwm.config with the
-    #     scheme spelled out -- different hydrometeor sets, and WDM6 may not
-    #     stand in for either;
+    #   * WDM5, WDM6 and WDM7 retain their native selector rows;
     #   * a MIXED nest edge touching 16 RESOLVES (audit R-004): the entry
     #     closure seeds nc=0, nr=0 and nn at the domain's own ccn_conc,
     #     which is what this tree's cold start writes and what WRF's
@@ -3627,8 +3718,7 @@ def pending_wrf_physics_components(
                 missing=(
                     "WRF v4.6.1 refuses this pairing, and so does gpuwm: "
                     "select the revised MM5 (1) or classic MM5 (91) "
-                    "surface layer, which publish the full similarity "
-                    "functions every ported PBL scheme reads, or pair "
+                    "surface layer, or pair "
                     "each PBL scheme with the surface layer its own "
                     "registry option declares",
                     f"{pair_citation.anchor}: {pair_citation.law}",
@@ -3646,13 +3736,24 @@ def pending_wrf_physics_components(
                     # surface-layer output is allocated as zeros for all
                     # schemes, so the pairing does not raise: it
                     # integrates on fm=fh=0 for the whole forecast.
+                    PBL_RUNTIME_BREAKAGE.get(
+                        bl_pbl_physics,
+                    ("ACM2 requires the surface initialization contract "
+                     "isfc=1 or 7 (module_physics_init.F:3728-3730) and "
+                     "stops the model before any integration; "
+                     "the selected layer does not provide it"
+                     if bl_pbl_physics == 7 else
                     "in gpuwm the mechanism is the fm/fh pair: only the "
                     "MM5 surface layers publish the full similarity "
                     "denominators ln(z/z0)-psi, and YSU and Shin-Hong "
                     "bind them directly and divide by them, so a pairing "
                     "that leaves them unwritten runs on the allocated "
                     "zeros -- finite, plausible and wrong -- rather than "
-                    "failing",
+                    "failing; MRF reads the MM5 layers' raw PSIM/PSIH and "
+                    "GZ1OZ0 and divides by GZ1OZ0-PSIM "
+                    "(module_bl_mrf.F:767-774), which is a division by "
+                    "zero when no surface layer writes them"
+                    )),
                 )))
     if sf_surface_physics == 3:
         # Deferred exactly as gpuwm.config defers it: ruc_contract is
@@ -3800,6 +3901,7 @@ __all__ = [
     "NOAHMP_MEASURED_COLUMN_CEILING",
     "NOAHMP_MEASURED_SLAB_CALL_SECONDS",
     "COMPOSITION_SUITE_PROFILE_IDS",
+    "GRELL_DEVENYI_PROFILE_ID",
     "SINGLE_DOMAIN_PHYSICS_PROFILES",
     "route_physics_profiles",
     "MORRISON_PROFILE_ID",
@@ -3905,6 +4007,13 @@ def _templates_outside_the_single_domain_menu() -> dict[str, str]:
         DEFAULT_TEMPLATE_ID: (
             "audit R-068: the registry's DEFAULT_TEMPLATE_ID, registered for "
             "plan review, never given a _SINGLE_DOMAIN_RUNTIME_SWITCHES row"),
+        **{
+            f"thompson-mp8-ysu-mm5-noah-kf-trigger{trigger}-rte-rrtmgp-v1": (
+                "Global KF trigger variant of the plan-only default template; "
+                "select it in a domain-tree plan or import a WRF case through "
+                "gpuwm go. It has no sealed single-domain product receipt.")
+            for trigger in (2, 3)
+        },
     }
 
 

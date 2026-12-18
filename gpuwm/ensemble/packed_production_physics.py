@@ -1,7 +1,7 @@
 """Original member physics drivers with coordinated native column leaves.
 
 Each driver retains its real mass and staggered grids, cadence, carriers,
-surface wrapper and tendency composition. Only the four column leaves join
+surface wrapper and tendency composition. Only the supported column leaves join
 members. This component does not admit or qualify a complete forecast graph.
 """
 
@@ -19,17 +19,38 @@ from gpuwm.ensemble.batch_rrtmgp import _config_identity, _scalar
 
 
 _MYNN_SELECTOR_DEFAULTS = {"bl_mynn_version": "wrf_461",
-    "bl_mynn_gsd41_unsquared_qtke": False, "bl_mynn_cloud_tendency_form": "wrf_461"}
+    "bl_mynn_gsd41_unsquared_qtke": False, "bl_mynn_cloud_tendency_form": "wrf_461",
+    "mynn_fixes_v61": False, "mynn_boulac_down_sign": False, "mynn_column_mass": False}
 
 
 def _mynn_pbl_selectors(cfg):
     """Validate actual generation metadata before any packed member write."""
     from gpuwm.ensemble.batch_mynn import _pbl_options
-    values = {name: getattr(cfg, name) for name in _MYNN_SELECTOR_DEFAULTS}
+    from gpuwm.core.mynn_pbl_v61 import pbl_fixes_active
+    values = {name: getattr(cfg, name) for name in _MYNN_SELECTOR_DEFAULTS
+              if name not in ("mynn_fixes_v61", "mynn_boulac_down_sign", "mynn_column_mass")}
+    # The ordinary wrapper passes the v6.1 fixes only where they run
+    # (a configuration without the key ran without them).
+    values["mynn_fixes_v61"] = pbl_fixes_active(cfg)
+    # A RunConfig always carries the key; a configuration view made before it
+    # existed reads as off (the arithmetic it was made with).
+    # Correct-mode ML1 is handed to the wrapper only on the generations whose
+    # length kernels read it (gpuwm/core/physics.py), so it is a selector of
+    # those forms only.
+    values["mynn_boulac_down_sign"] = bool(
+        getattr(cfg, "mynn_boulac_down_sign", False)
+        and values["bl_mynn_version"] in ("wrf_461", "gsd_41"))
+    # Correct-mode MY2 by the same rule, on the generations that read it.
+    values["mynn_column_mass"] = bool(
+        getattr(cfg, "mynn_column_mass", False)
+        and values["bl_mynn_version"] in ("gsd_41", "wrf_471", "wrf_480"))
     _pbl_options(values)
     if values["bl_mynn_version"] == "wrf_461":
-        # The ordinary wrapper omits all generation kwargs in this form.
-        values = dict(_MYNN_SELECTOR_DEFAULTS)
+        # The ordinary wrapper omits all generation kwargs in this form;
+        # MY1 and ML1 are passed when on.
+        values = {**_MYNN_SELECTOR_DEFAULTS,
+                  "mynn_fixes_v61": values["mynn_fixes_v61"],
+                  "mynn_boulac_down_sign": values["mynn_boulac_down_sign"]}
     return values
 
 
@@ -56,8 +77,30 @@ def validate_production_physics_group(drivers, configs):
             raise ValueError(f"packed physics member {member} has a different due schedule; a leaf rendezvous would change its ordinary cadence")
         if (int(cfg.sf_sfclay_physics), int(cfg.sf_surface_physics), int(cfg.bl_pbl_physics)) != (5, 3, 5):
             raise ValueError("packed production leaves bind MYNN surface, RUC and MYNN PBL; another selector needs its own ordinary member driver")
-        if int(getattr(cfg, "cu_physics", 0)) or getattr(driver, "cam_ozone", None) is not None:
-            raise ValueError("packed production leaves do not bind cumulus or external CAM ozone; their update ordering remains an ordinary-member path")
+        if int(getattr(cfg, "cu_physics", 0)) not in (0, 99):
+            raise ValueError("packed production cumulus binds cu_physics=99; another scheme needs its own column producer")
+        if getattr(driver, "cam_ozone", None) is not None:
+            raise ValueError("packed production leaves do not bind external CAM ozone")
+        if int(getattr(cfg, "cu_physics", 0)) == 99:
+            from gpuwm.core.kf import KainFritsch
+            adapter = driver.cumulus_callable
+            if type(adapter) is not KainFritsch or adapter.scheme != 99:
+                raise ValueError("packed CU99 needs each original KainFritsch owner")
+            if "_call_kfcps" in vars(adapter):
+                raise ValueError("packed CU99 cannot replace a customized member column method")
+            if any(adapter is other.cumulus_callable for other in drivers[:member]):
+                raise ValueError("packed CU99 members share a mutable cumulus owner")
+            # Driver initialization owns these arrays; sharing a view would
+            # let another member's kernel overwrite the held trigger state.
+            for name, array in (("cu_nca", driver.cu_nca), ("w0avg", adapter.w0avg)):
+                if array is None:
+                    raise ValueError(f"packed CU99 needs initialized private {name}")
+                lo, hi = int(array.data.ptr), int(array.data.ptr) + int(array.nbytes)
+                for other in drivers[:member]:
+                    previous = other.cu_nca if name == "cu_nca" else other.cumulus_callable.w0avg
+                    start = int(previous.data.ptr)
+                    if lo < start + int(previous.nbytes) and start < hi:
+                        raise ValueError(f"packed CU99 members share mutable {name} storage")
         if int(getattr(cfg, "spp_pbl", 0)) or int(getattr(cfg, "spp_lsm", 0)):
             raise ValueError("packed production leaves have no member-indexed SPP pattern arguments; ordinary members retain their seeded patterns")
         if int(getattr(cfg, "mosaic_lu", 0)) or int(getattr(cfg, "mosaic_soil", 0)):
@@ -94,13 +137,17 @@ def validate_production_physics_group(drivers, configs):
 
 
 def _rebind_function(function, replacements):
-    """Retain the exact ordinary code object without changing module globals."""
-    globals_ = dict(function.__globals__)
-    globals_.update(replacements)
-    result = FunctionType(function.__code__, globals_, function.__name__,
-                          function.__defaults__, function.__closure__)
-    result.__kwdefaults__ = function.__kwdefaults__
-    return result
+    """Retain the exact ordinary code object without changing module globals.
+
+    The stock body behind an engine seam marker is the one rebound (a
+    rebinding of the marker alone would leave the ordinary launch in place),
+    and each replaced name must be a global that body reads.
+    """
+    from gpuwm.ensemble.batch_physics import rebind_stock_globals
+    return rebind_stock_globals(
+        function, replacements,
+        audit=f"ordinary method {function.__name__} no longer reads {sorted(replacements)}; "
+              "its member rendezvous needs a new binding audit")
 
 
 class _MemberDriver:
@@ -239,12 +286,31 @@ class PackedProductionPhysics:
             raise ValueError("packed production member compute received another member's state")
         if _config_identity(cfg) != _config_identity(self.configs[member]):
             raise ValueError("packed production member configuration changed after its current-clock rendezvous")
+        adapter, previous = None, None
+        had_override = False
+        if int(getattr(cfg, "cu_physics", 0)) == 99:
+            # Rebind the exact original adapter method on its private owner.
+            # Its result provenance, diagnostics and fatal handling remain
+            # the ordinary driver's; only the CUDA column call rendezvous
+            # changes. Module globals and other members are never patched.
+            adapter = self.drivers[member].cumulus_callable
+            had_override = "_call_kfcps" in vars(adapter)
+            previous = vars(adapter).get("_call_kfcps")
+            function = _rebind_function(type(adapter)._call_kfcps,
+                {"launch_kf_old": lambda *args, **kwargs:
+                    self.proxies[member]._leaf("cumulus", args, kwargs)})
+            adapter._call_kfcps = MethodType(function, adapter)
         try:
             return self.proxies[member].compute(state, cfg)
         except BaseException as error:
             self.abort(error)
             raise
         finally:
+            if adapter is not None:
+                if had_override:
+                    adapter._call_kfcps = previous
+                else:
+                    del adapter._call_kfcps
             with self._condition:
                 self._finished.add(member)
                 self._condition.notify_all()
@@ -439,6 +505,9 @@ class PackedProductionPhysics:
             names=("dz", "pressure", "temperature", "qv", "qc", "rho"))
         if knobs["flag_sm_adj"] or knobs["spp_lsm"]:
             raise ValueError("packed RUC lacks these runtime adjustment/pattern bindings; use each ordinary member")
+        if any(kwargs.get("ruc_snow_closure") for _, kwargs, _ in requests):
+            raise ValueError("packed RUC has no snow energy closure (ruc_snow_closure = true): its SWE remainder "
+                             "has no packed binding; use each ordinary member")
         first_params = requests[0][1]["params"]
         def parameters_identity(params):
             return _scalar({"declared": params.restart_identity(), "iswater": params.iswater,
@@ -521,6 +590,38 @@ class PackedProductionPhysics:
         return tuple({name: array[member] for name, array in returned.items()}
                      for member in range(self.members))
 
+    def _cumulus(self, ordinal, requests):
+        from dataclasses import asdict
+        from gpuwm.core.kf import launch_kf_old
+        from gpuwm.ensemble.batch_kf import KF_OLD_INPUTS, kf_old_call_reservation
+        namespace = f"cumulus:{ordinal}"
+        knobs = self._common_kwargs(requests,
+            ("dx", "dt", "cudt_minutes", "adaptive", "stepcu", "kf_edrates"))
+        species = requests[0][1]["species"]
+        if any(asdict(kwargs["species"]) != asdict(species) for _, kwargs, _ in requests):
+            raise ValueError("packed CU99 members have different native moist-package flags")
+        inputs = {name: self._gather(namespace + ":inputs", name,
+                      [args[index] for args, _, _ in requests])
+                  for index, name in enumerate(KF_OLD_INPUTS)}
+        if ordinal not in self._components:
+            cfg = self.configs[0]
+            amount = kf_old_call_reservation(cfg.nz, cfg.ny, cfg.nx,
+                members=self.members, edrates=knobs["kf_edrates"],
+                multiprocessors=self.xp.cuda.Device(self.device).attributes["MultiProcessorCount"])
+            self._reserve(namespace + ":workspace_and_outputs", amount)
+            self._components[ordinal] = {"required_call_bytes": amount}
+        result = launch_kf_old(*(inputs[name] for name in KF_OLD_INPUTS),
+                               species=species, **knobs)
+        # KFCPS advances W0AVG even for held columns. Copy that in-place
+        # mutation back before the original adapter resumes on its stream.
+        self._scatter({"w0avg": inputs["w0avg"]},
+            [{"w0avg": args[9]} for args, _, _ in requests])
+        returned = {name: self._gather(namespace + ":returned", name,
+                    [self._member_view(array, member) for member in range(self.members)], joined=False)
+                    for name, array in result.items()}
+        return tuple({name: array[member] for name, array in returned.items()}
+                     for member in range(self.members))
+
     def _radiation(self, ordinal, requests):
         from gpuwm.ensemble.batch_rrtmgp import prepare_rrtmgp_column_batch
         from gpuwm.core.physics import RadiationResult
@@ -530,7 +631,7 @@ class PackedProductionPhysics:
             names=("pressure", "p_interface", "temperature", "exner", "qv", "qc", "qi"))
         field_maps = [kwargs["fields"] for _, kwargs, _ in requests]
         fields = self._gather_maps(namespace + ":fields", field_maps,
-            names=tuple(name for name in ("tsk", "albedo", "emiss", "glw", "xland", "qc_bl", "qi_bl", "cldfra_bl") if name in field_maps[0]))
+            names=tuple(name for name in ("tsk", "albedo", "emiss", "glw", "xland", "swddir", "qc_bl", "qi_bl", "cldfra_bl") if name in field_maps[0]))
         state = SimpleNamespace(elapsed_seconds=float(states[0].elapsed_seconds), p_top=float(states[0].p_top),
             physics=SimpleNamespace(microphysics_updates=int(states[0].physics.microphysics_updates)))
         for name in ("qc", "qr", "qi", "qs", "effc", "effr", "effi", "effs", "nc", "nr", "ni", "ns", "qnc", "qnr", "qni", "qns"):
@@ -551,12 +652,25 @@ class PackedProductionPhysics:
         component.state.elapsed_seconds, component.state.p_top = state.elapsed_seconds, state.p_top
         component.state.physics.microphysics_updates = state.physics.microphysics_updates
         result = component()
+
+        def split(name, value):
+            return self._gather(namespace + ":returned", name,
+                [self._member_view(value, member) for member in range(self.members)], joined=False)
+
+        # boundary_fluxes is a name -> (ny, nx) map; each plane splits by member.
         returned = {field.name: None if getattr(result, field.name) is None else
-            self._gather(namespace + ":returned", field.name,
-                [self._member_view(getattr(result, field.name), member) for member in range(self.members)], joined=False)
+            ({key: split(f"{field.name}/{key}", value) for key, value in getattr(result, field.name).items()}
+             if isinstance(getattr(result, field.name), dict) else split(field.name, getattr(result, field.name)))
             for field in dataclass_fields(result)}
-        return tuple(RadiationResult(**{name: None if array is None else array[member]
-                      for name, array in returned.items()}) for member in range(self.members))
+
+        def member_value(value, member):
+            if value is None:
+                return None
+            if isinstance(value, dict):
+                return {key: array[member] for key, array in value.items()}
+            return value[member]
+        return tuple(RadiationResult(**{name: member_value(value, member)
+                      for name, value in returned.items()}) for member in range(self.members))
 
     def close(self):
         if self._active:

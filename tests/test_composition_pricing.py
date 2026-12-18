@@ -113,6 +113,12 @@ def decode(key: str) -> dict[str, object]:
         if part == "noradack":
             combination["_radiation_ack_withheld"] = True
             continue
+        if "=" in part:
+            # key_of spells the radiation-variant settings as name=value
+            # (ra_rrtmg_variant, wrf_rrtmg_compatibility).
+            name, value = part.split("=", 1)
+            combination[name] = value
+            continue
         matched = _PART.fullmatch(part)
         if matched is None:
             raise AssertionError(
@@ -179,15 +185,13 @@ def accepted_keys() -> tuple[str, ...]:
     return keys
 
 
-@pytest.fixture(scope="module")
-def priced(accepted_keys) -> dict[str, object]:
-    """Build and price every accepted composition, once, for the file,
-    on :data:`PRICING_PROFILE` -- no device is read."""
+def _price_batch(keys) -> tuple[list, list, list]:
+    """``(ok, refused, rebuild_refused)`` for ``keys``, in their order."""
 
     ok: list[str] = []
     refused: list[tuple[str, dict[str, object], str]] = []
     rebuild_refused: list[tuple[str, str]] = []
-    for key in accepted_keys:
+    for key in keys:
         combination = decode(key)
         assert walk.key_of(combination) == key, (
             f"decoding {key!r} did not round-trip through key_of; the "
@@ -204,8 +208,74 @@ def priced(accepted_keys) -> dict[str, object]:
             refused.append((key, combination, str(error)))
         else:
             ok.append(key)
-    return {"ok": tuple(ok), "refused": tuple(refused),
-            "rebuild_refused": tuple(rebuild_refused)}
+    return ok, refused, rebuild_refused
+
+
+def _composition_workers(available: int | None = None) -> int:
+    """Bounded worker count for the pricing walk.
+
+    Honors ``GPUWM_TEST_SERIAL=1`` (forces 1) and explicit
+    ``GPUWM_COMPOSITION_WORKERS``. When running inside a parallel Stage 1 slot
+    (``PYTEST_XDIST_WORKER`` or ``STAGE1_SLOT``), caps inner workers cleanly so
+    parallel slots do not oversubscribe the host.
+    """
+    import os
+
+    if available is None:
+        available = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 1)
+        )
+    available = max(1, int(available))
+    if os.environ.get("GPUWM_TEST_SERIAL", "").strip().lower() in ("1", "true", "yes"):
+        return 1
+    raw = os.environ.get("GPUWM_COMPOSITION_WORKERS", "").strip()
+    if raw:
+        requested = int(raw)
+        if requested < 1:
+            raise ValueError("GPUWM_COMPOSITION_WORKERS must be >= 1")
+        return max(1, min(requested, available))
+    if os.environ.get("PYTEST_XDIST_WORKER") or os.environ.get("STAGE1_SLOT"):
+        slots_raw = (
+            os.environ.get("STAGE1_SLOTS")
+            or os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+            or ""
+        ).strip()
+        if slots_raw.isdigit() and int(slots_raw) > 0:
+            return max(1, min(4, available // int(slots_raw)))
+        return min(2, available)
+    return min(16, max(1, available // 2)) if available >= 4 else available
+
+
+@pytest.fixture(scope="module")
+def priced(accepted_keys) -> dict[str, object]:
+    """Build and price every accepted composition, once, for the file,
+    on :data:`PRICING_PROFILE` -- no device is read.
+
+    The 71,068 compositions are priced in bounded batches across
+    :func:`_composition_workers`, and joined in receipt order, so the verdict
+    is the one a single process gives.  Breakage (seal3 stage1, 2026-11-03):
+    priced on one core this fixture took 1,671 s, the tail every other stage1
+    worker sat idle behind; a single test past the 1,500 s pytest-timeout
+    there ends its xdist worker, and the replacement re-collects all 962 files
+    before anything runs again.
+    """
+
+    import itertools
+    keys = list(accepted_keys)
+    jobs = _composition_workers()
+    batch_size = max(64, min(256, max(1, (len(keys) + jobs * 4 - 1) // (jobs * 4))))
+    batches = [keys[start:start + batch_size] for start in range(0, len(keys), batch_size)]
+    if jobs == 1:
+        parts = [_price_batch(batch) for batch in batches]
+    else:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            parts = list(pool.map(_price_batch, batches))
+    ok, refused, rebuild_refused = (tuple(itertools.chain.from_iterable(part[index] for part in parts))
+                                    for index in range(3))
+    return {"ok": ok, "refused": refused, "rebuild_refused": rebuild_refused}
 
 
 def test_every_accepted_composition_rebuilds(priced):

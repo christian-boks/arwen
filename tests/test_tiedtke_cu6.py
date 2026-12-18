@@ -15,8 +15,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ORACLE = ROOT / "tools/tiedtke_wrf461_oracle"
 sys.path.insert(0, str(ORACLE))
+# Seventeen oracle folders hold a check.py: take this one, and leave none behind for the next file on the worker.
+for _name in ("transcribe", "check"):
+    sys.modules.pop(_name, None)
 import transcribe as tr
 import check as oracle
+for _name in ("transcribe", "check"):
+    sys.modules.pop(_name, None)
 from gpuwm.core import tiedtke
 
 
@@ -60,7 +65,8 @@ def test_launch_signature_matches_the_cuda_boundary():
     assert names[:len(tiedtke.INPUTS)] == list(tiedtke.INPUTS)
     assert names[len(tiedtke.INPUTS):26] == list(oracle.FIELDS)
     assert names[26:] == ["workspace_f","workspace_i","workspace_b","dt","itimestep",
-                           "stepcu","nz","ncol","f_qc","f_qi","force_continue"]
+                           "stepcu","nz","ncol","f_qc","f_qi","force_continue",
+                           "vector_row", "referee_old_tan"]
     tree = ast.parse((ROOT / "gpuwm/core/tiedtke.py").read_text())
     assert not any(isinstance(n,ast.ImportFrom) and n.module == "gpuwm.core.ntiedtke" for n in ast.walk(tree))
 

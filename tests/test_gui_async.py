@@ -36,6 +36,7 @@ from gpuwm.gui import runs
 from gpuwm.gui.server import build_server, serve_in_thread
 from gpuwm.source_availability import (ProbeSession, availability, opening_start, page_latest,
                                        page_start_check, publication_refusal)
+from gui_test_browser import browser_api, launch_chromium
 from test_gui_server import FakeRunner, request
 
 LIVE = datetime(2026, 9, 26, 6, 4)
@@ -45,19 +46,21 @@ LIVE = datetime(2026, 9, 26, 6, 4)
 
 def test_a_session_asks_each_object_once_and_stops_at_its_deadline():
     asked = []
+    now = [0.0]
 
     def slow(url):
         asked.append(url)
-        time.sleep(0.3)
+        time.sleep(1.0)
         return True
 
-    session = ProbeSession(deadline_s=0.5, head=slow)
+    # The deadline reads the session's own clock, so a slow host cannot run it out while the eight are asked.
+    session = ProbeSession(deadline_s=0.5, head=slow, clock=lambda: now[0])
     started = time.monotonic()
     session.prefetch([f"https://example.invalid/{i}" for i in range(8)])
-    # Eight objects asked at once take one object's time, not eight.
-    assert time.monotonic() - started < 1.5
+    # Eight objects asked at once take one object's time, not eight (asked in turn they take 8 s).
+    assert time.monotonic() - started < 4.0
     assert session("https://example.invalid/0") is True and len(asked) == 8
-    time.sleep(0.4)
+    now[0] = 0.9
     # Past the deadline nothing more is sent, and the silence is counted as silence.
     assert session.answer("https://example.invalid/late") is None
     assert session.misses == 1 and len(asked) == 8
@@ -144,14 +147,26 @@ def test_a_start_the_fetchs_own_resolver_refuses_is_that_rows_no_in_its_words(mo
     assert row["why"] == "The download refuses this start and length: --source gfs: the 00Z cycle does not publish f006"
 
 
+def _ncei_answers(head):
+    """``head``, with NCEI's dated GFS archive answering as it does.
+
+    The ncei-1p0 row (32dea003f4) declares no publication delay, so a page asks it about the newest starts too.
+    Its objects are named ``gfs_3_YYYYMMDD_HH00_FFF.grb2``, which no ``.tHHz.`` piece matches, and NCEI answers a
+    start it does not hold with a 404 at once (measured 2026-11-28: no 1-degree object HEADed from Nov 2026 back to
+    2005 was there).  A stand-in that answered those URLs present said a 4-minute-old start was archived.
+    """
+
+    return lambda url: False if "ncei.noaa.gov" in url else head(url)
+
+
 def test_a_newest_start_found_past_an_unheard_host_is_not_called_checked():
     # The 06Z objects go unheard; 00Z is answered present.  00Z certainly downloads, but 06Z may too, so it is not
     # said to be missing.
     document = availability("gfs", 6, now=LIVE)
-    unheard_06z = ProbeSession(head=lambda url: None if ".t06z." in url else True)
+    unheard_06z = ProbeSession(head=_ncei_answers(lambda url: None if ".t06z." in url else True))
     assert page_latest(document, now=LIVE, session=unheard_06z) == {
         "latest": "2026-09-26T00", "basis": "unchecked", "downloads": True, "missing": []}
-    every_answer = ProbeSession(head=lambda url: ".t06z." not in url)
+    every_answer = ProbeSession(head=_ncei_answers(lambda url: ".t06z." not in url))
     assert page_latest(document, now=LIVE, session=every_answer) == {
         "latest": "2026-09-26T00", "basis": "checked", "downloads": True, "missing": ["2026-09-26T06"]}
 
@@ -167,7 +182,7 @@ def test_a_late_nomads_turn_does_not_pull_the_newest_start_back():
             if "nomads" in url:
                 return None if ".t06z." in url else True
             return archive_06z if ".t06z." in url else True
-        return ProbeSession(head=head)
+        return ProbeSession(head=_ncei_answers(head))
 
     assert page_latest(document, now=LIVE, session=late_turn(True)) == {
         "latest": "2026-09-26T06", "basis": "checked", "downloads": True, "missing": []}
@@ -233,7 +248,8 @@ def _unheard_server(tmp_path, monkeypatch, clock, runner=None):
     """A page server on a node whose NOMADS turns a running forecast holds, with the archive mirror silent.
 
     Every NOMADS HEAD goes through the real governor under an hour-long cooldown, so each is refused its turn
-    within the page's budget and nothing is sent; every other host times out.  A test makes the mirror answer by
+    within the page's budget and nothing is sent; NCEI's dated archive answers 404 as it measurably does
+    (:func:`_ncei_answers`); every other host times out.  A test makes the mirror answer by
     putting a piece of a URL in ``answers`` (True present, False a 404), and lets one NOMADS HEAD have its turn
     with a piece that starts ``nomads:``.
     """
@@ -257,6 +273,8 @@ def _unheard_server(tmp_path, monkeypatch, clock, runner=None):
             if found is None:
                 return real(request, timeout=timeout, max_wait_s=max_wait_s,
                             opener=lambda *a, **k: pytest.fail(f"NOMADS was sent {url} past its turn"))
+        elif "ncei.noaa.gov" in url:
+            found = False        # NCEI's dated archive answers a start it does not hold (_ncei_answers)
         else:
             found = next((value for piece, value in answers.items()
                           if not piece.startswith(NOMADS_TURN) and piece in url), None)
@@ -693,7 +711,7 @@ def test_a_404_is_an_answer_and_a_timeout_is_not():
 
 @pytest.mark.parametrize("sent_answer", [None, True])
 def test_a_check_that_waited_on_a_head_is_handed_only_a_fresh_answer(monkeypatch, sent_answer):
-    # Seen on node-4 with GEM: the host did not answer the newest start's HEAD, and the newest-start check, which
+    # Seen on test host 4 with GEM: the host did not answer the newest start's HEAD, and the newest-start check, which
     # had waited on the start check's HEAD of the same object, was handed the "missing" kept from 200 s before.
     # The row then named a start 12 h older as the checked newest, and kept it for 10 minutes.
     from gpuwm.gui.availability import FRESH_NO_S, Heard
@@ -769,10 +787,15 @@ class Gated(FakeRunner):
 
 @pytest.fixture()
 def slow_hosts(tmp_path, monkeypatch):
-    """A page server whose data hosts each take two seconds per HEAD."""
+    """A page server whose data hosts answer no HEAD for 20 seconds, or until the test opens them.
+
+    A request that waited on one HEAD takes 20 s; one that did not is answered in well under 10 s on a loaded host.
+    """
+
+    opened = threading.Event()
 
     def slow(url):
-        time.sleep(2.0)
+        opened.wait(20.0)
         return True
 
     monkeypatch.setattr("gpuwm.source_availability.quick_head", slow)
@@ -782,7 +805,8 @@ def slow_hosts(tmp_path, monkeypatch):
     runner = Gated()
     server = build_server(tmp_path / "runs", port=0, runner=runner, token="t" * 43)
     serve_in_thread(server)
-    yield server, runner
+    yield server, runner, opened
+    opened.set()
     server.shutdown()
     server.server_close()
 
@@ -794,41 +818,42 @@ def timed(server, method, path, body=None):
 
 
 def test_the_source_rows_answer_at_once_and_fill_in_as_the_hosts_answer(slow_hosts):
-    server, _ = slow_hosts
+    server, _, hosts = slow_hosts
     took, response, body = timed(server, "GET", "/api/sources/availability?time=2026-09-26T00&hours=6")
-    assert response.status == 200 and took < 1.5
+    assert response.status == 200 and took < 10.0
     row = {r["id"]: r for r in body["sources"]}["gfs"]
     assert row["checking"] and row["state"] == "yes" and body["pending"] >= 1
+    hosts.set()
     assert server.api.board.wait(20)
     took, _, body = timed(server, "GET", "/api/sources/availability?time=2026-09-26T00&hours=6")
     row = {r["id"]: r for r in body["sources"]}["gfs"]
-    assert took < 1.5 and not row["checking"] and row["basis"] == "checked" and body["pending"] == 0
+    assert took < 10.0 and not row["checking"] and row["basis"] == "checked" and body["pending"] == 0
     assert row["checked_age_s"] is not None
 
 
 def test_the_source_list_and_a_fit_never_wait_for_a_probe(slow_hosts):
-    server, _ = slow_hosts
+    server, _, _ = slow_hosts
     took, response, body = timed(server, "GET", "/api/sources")
-    assert response.status == 200 and took < 1.5 and body["default_checking"]
+    assert response.status == 200 and took < 10.0 and body["default_checking"]
     draft = {"source": "gfs", "cycle": "2026-09-26T00", "lat": 35.5, "lon": -97.0, "width_km": 600,
              "height_km": 600, "hours": 6, "card": "8gb", "dx_km": 12}
     took, response, body = timed(server, "POST", "/api/create/fit", draft)
     assert response.status == 200, body
-    assert took < 1.5
+    assert took < 10.0
 
 
 def test_an_engine_answer_past_its_time_is_served_while_the_next_is_fetched(slow_hosts):
-    server, runner = slow_hosts
+    server, runner, _ = slow_hosts
     request(server, "GET", "/api/system")
     request(server, "GET", "/api/sources")
     with server.api._cache_lock:
         for key, (stamp, document) in list(server.api._cache.items()):
             server.api._cache[key] = (stamp - 10_000, document)
-    runner.gate.clear()      # the engine is slow to start now
+    runner.gate.clear()      # the engine is slow to start now: 30 s
     try:
         for path in ("/api/system", "/api/sources"):
             took, response, _ = timed(server, "GET", path)
-            assert response.status == 200 and took < 1.5, path
+            assert response.status == 200 and took < 10.0, path
     finally:
         runner.gate.set()
 
@@ -837,23 +862,27 @@ def test_a_restarted_page_server_answers_the_source_list_from_the_engines_last_a
     """The first page request after a page server started waited 2.7 to 4.4 s on a loaded machine for the engine's
     first source list, although the same engine had answered it before the restart."""
 
-    server, runner = slow_hosts
+    server, runner, hosts = slow_hosts
     _, before = request(server, "GET", "/api/sources")
     again = build_server(server.root, port=0, runner=Gated(), token="u" * 43)
     serve_in_thread(again)
     try:
-        again.api.runner.gate.clear()        # the engine is slow to start after the restart
+        again.api.runner.gate.clear()        # the engine is slow to start after the restart: 30 s
         took, response, body = timed(again, "GET", "/api/sources")
-        assert response.status == 200 and took < 1.5, body
+        assert response.status == 200 and took < 10.0, body
         assert [row["id"] for row in body["sources"]] == [row["id"] for row in before["sources"]]
-        # It is asked again behind the answer, and its new answer is the one kept.
+        # It is asked again behind the answer, and its new answer is the one kept.  Waited for until that answer
+        # is saved: on a loaded host a save still in flight landed after the kept answer below was rewritten,
+        # put this command's answer back, and the check below found it served.
         again.api.runner.gate.set()
-        deadline = time.monotonic() + 10
-        while not any("--sources" in argv for argv in again.api.runner.queries) and time.monotonic() < deadline:
+        deadline = time.monotonic() + 60
+        while "sources" in again.api._refreshing and time.monotonic() < deadline:
             time.sleep(0.05)
+        assert "sources" not in again.api._refreshing
         assert any("--sources" in argv for argv in again.api.runner.queries)
     finally:
         again.api.runner.gate.set()
+        hosts.set()
         again.shutdown()
         again.server_close()
     # An answer another engine gave is not served: a changed command asks this engine and waits for it.
@@ -882,28 +911,24 @@ def test_the_machines_list_never_waits_on_ssh(tmp_path):
             return [{"name": "box", "host": "me@box"}]
 
         def probe(self, name, *, fresh=False):
-            time.sleep(2.0)
+            answer.wait(60)          # SSH answers only once the listing is back
             return {"name": name, "state": "idle"}
 
+    answer = threading.Event()
     registry = Slow(tmp_path / "machines.toml")
     started = time.monotonic()
-    first = registry.listing()
-    assert time.monotonic() - started < 0.5 and first[0]["state"] == "checking"
-    time.sleep(2.5)
+    try:
+        first = registry.listing()
+        assert time.monotonic() - started < 30 and first[0]["state"] == "checking"
+    finally:
+        answer.set()
+    deadline = time.monotonic() + 60
+    while registry.listing()[0]["state"] != "idle" and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert registry.listing()[0]["state"] == "idle"
 
 
 # ---------------------------------------------------------------- no page waits on a host, and no host is asked for nothing
-
-class _Present:
-    status = 200
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
 
 class Hosts:
     """Every HEAD a probe sends, each taking one second, counted where the fetch's probe and a page's meet."""
@@ -1004,14 +1029,15 @@ def test_a_1996_start_is_answered_at_once_and_no_host_is_asked(counted_hosts):
     server = serve("gfs", "hrrr", "gem-gdps", "icon-eu", "era5")
     path = "/api/sources/availability?time=1996-05-28T00&hours=6"
     took, response, body = answered_in(server, hosts, "GET", path)
-    assert response.status == 200 and took < 2.0, took
+    # Any HEAD at all is caught by the count below; the time catches the many asked in series.
+    assert response.status == 200 and took < 10.0, took
     settle(server)
     assert hosts.heads() == []
     rows = {row["id"]: row for row in body["sources"]}
     assert rows["era5"]["state"] == "yes"
     assert all(rows[source]["state"] == "no" for source in ("gfs", "hrrr", "gem-gdps", "icon-eu"))
     took, _, again = answered_in(server, hosts, "GET", path)
-    assert took < 2.0 and again.get("pending", 0) == 0
+    assert took < 10.0 and again.get("pending", 0) == 0
     settle(server)
     assert hosts.heads() == []
 
@@ -1040,7 +1066,8 @@ def test_a_recent_start_is_answered_before_any_host_and_each_object_is_asked_onc
         # check the list already started (Board.settle): it sends nothing of its own, as the count below shows.
         from gpuwm.gui.availability import SETTLE_S
 
-        for step, bound in (("/api/create/fit", 1.0), ("/api/create/start", SETTLE_S + 2.0)):
+        # The fit's bound is far under the request timeout a fit held by the gated hosts would reach.
+        for step, bound in (("/api/create/fit", 10.0), ("/api/create/start", SETTLE_S + 2.0)):
             if step == "/api/create/start":
                 hosts.reply_gate.set()
             took, response, answer = answered_in(server, hosts, "POST", step,
@@ -1055,7 +1082,7 @@ def test_a_recent_start_is_answered_before_any_host_and_each_object_is_asked_onc
     assert asked, "the start was never put to the probe"
     assert len(asked) == len(set(asked)), "an object was asked twice"
     took, response, again = answered_in(server, hosts, "GET", path)
-    assert response.status == 200 and took < 1.0
+    assert response.status == 200 and took < 10.0
     settle(server)
     assert hosts.heads() == asked, "the same request asked the hosts again"
 
@@ -1119,7 +1146,7 @@ def test_the_fetchs_own_publication_check_asks_one_hosts_objects_side_by_side():
             asked.append(url)
             flying[0] += 1
             peak[0] = max(peak[0], flying[0])
-        time.sleep(0.02)
+        time.sleep(0.1)
         with lock:
             flying[0] -= 1
         return True
@@ -1129,7 +1156,7 @@ def test_the_fetchs_own_publication_check_asks_one_hosts_objects_side_by_side():
     took = time.monotonic() - started
     assert sorted(asked) == sorted(set(urls))
     assert peak[0] == fetch_pool.DEFAULT_FILE_WORKERS
-    assert took < 0.02 * len(urls) / 2, took
+    assert took < 0.1 * len(urls) / 2, took
 
 
 def test_the_fetchs_check_stops_at_a_missing_object_and_keeps_a_hosts_cap():
@@ -1142,7 +1169,7 @@ def test_the_fetchs_check_stops_at_a_missing_object_and_keeps_a_hosts_cap():
         asked.append(url)
         if url == urls[0]:
             return False
-        time.sleep(0.05)
+        time.sleep(1.0)          # the missing answer is in long before any present one
         return True
 
     assert fetch.objects_published(urls, first_missing) is False
@@ -1156,7 +1183,7 @@ def test_the_fetchs_check_stops_at_a_missing_object_and_keeps_a_hosts_cap():
         with lock:
             flying[0] += 1
             peak[0] = max(peak[0], flying[0])
-        time.sleep(0.05)
+        time.sleep(0.5)          # long enough that the cap's HEADs overlap on a loaded host
         with lock:
             flying[0] -= 1
         return True
@@ -1365,17 +1392,17 @@ def test_a_forecast_too_big_for_the_card_is_held_at_once_even_behind_others(queu
 
 def test_another_owners_line_holds_the_card_and_ours_is_taken_and_handed_over(queued, tmp_path):
     server, runner, card, _ = queued
-    owner = tmp_path / "gpu-mutex" / "OWNER"
+    owner = tmp_path / "card-queue" / "OWNER"
     owner.parent.mkdir()
     (owner.parent / "OWNER.lock").write_text("", encoding="utf-8")
-    owner.write_text(f"drew-gui 2026-09-26T00:00:00Z pid {os.getpid()} bounded 60 min\n", encoding="utf-8")
+    owner.write_text(f"desk-gui 2026-09-26T00:00:00Z pid {os.getpid()} bounded 60 min\n", encoding="utf-8")
     server.api.queue.owner_file = str(owner)
     server.api.queue.owner_tag = "queue-test"
     runner.holder = None
     queue_one(server, "waits")
     assert server.api.queue.tick() == []
     marker = json.loads((server.root / "waits" / runs.QUEUED).read_text(encoding="utf-8"))
-    assert marker["waiting"] == "The card is held by drew-gui."
+    assert marker["waiting"] == "The card is held by desk-gui."
     _, body = request(server, "GET", "/api/queue?need_gib=5.3")
     assert body["expect"]["busy"] and body["expect"]["ahead"] == 1
 
@@ -1407,7 +1434,7 @@ def _wrapper_runner(jobs_root):
 
 
 def _owner_queue(tmp_path, runner):
-    owner = tmp_path / "gpu-mutex" / "OWNER"
+    owner = tmp_path / "card-queue" / "OWNER"
     owner.parent.mkdir()
     owner.write_text("", encoding="utf-8")
     server = build_server(tmp_path / "runs", port=0, runner=runner, token="t" * 43)
@@ -1508,13 +1535,14 @@ def test_a_page_is_answered_at_once_while_the_queue_starts_a_forecast(queued):
     worker.start()
     try:
         assert launching.wait(10)
+        # The launch is held for 30 s: a request that waited on it would take that long.
         elapsed, response, body = timed(server, "GET", "/api/queue?need_gib=5.3")
-        assert response.status == 200 and elapsed < 1.0, elapsed
+        assert response.status == 200 and elapsed < 10.0, elapsed
         # The one starting has left the line a page sees; one queued meanwhile goes in behind it.
         assert body["items"] == []
         elapsed, response, _ = timed(server, "POST", "/api/create/start",
                                      body={**DRAFT, "name": "second", "queue": True, "need_gib": 5.3})
-        assert response.status == 200 and elapsed < 1.0, elapsed
+        assert response.status == 200 and elapsed < 10.0, elapsed
         # A Remove of the one starting is refused rather than deleting a folder a run is starting in.
         response, _ = request(server, "POST", "/api/queue/first/remove")
         assert response.status == 404 and (server.root / "first").is_dir()
@@ -1564,14 +1592,19 @@ def test_a_page_read_of_the_card_never_waits_on_nvidia_smi(queued):
     server.api.queue.local_card(fresh=True)
     server.api.queue.tick_s = 0.01            # every reading is already old
 
+    answer = threading.Event()
+
     def slow():
-        time.sleep(2.0)
+        answer.wait(30)          # nvidia-smi answers only once the page has its answer
         return card
 
     server.api.queue._cards = slow
     time.sleep(0.05)
-    elapsed, response, body = timed(server, "GET", "/api/queue?need_gib=5.3")
-    assert response.status == 200 and elapsed < 1.0, elapsed
+    try:
+        elapsed, response, body = timed(server, "GET", "/api/queue?need_gib=5.3")
+    finally:
+        answer.set()
+    assert response.status == 200 and elapsed < 10.0, elapsed
     assert body["expect"]["card_name"] == "Test card"
 
 
@@ -1626,7 +1659,10 @@ def test_a_start_a_crash_cut_short_goes_back_in_its_place(queued):
 def test_start_waits_for_the_check_of_a_recent_start_it_writes_and_a_fit_does_not(tmp_path, monkeypatch):
     """A start picked while its source's check was still out passed Start and was refused only at its download."""
 
+    fitted = threading.Event()
+
     def unpublished(url):
+        fitted.wait(30)          # no HEAD is answered before the fit is: a fit that waited takes 30 s
         time.sleep(1.0)
         return False
 
@@ -1638,8 +1674,11 @@ def test_start_waits_for_the_check_of_a_recent_start_it_writes_and_a_fit_does_no
     serve_in_thread(server)
     try:
         draft = {**DRAFT, "cycle": _frontier(), "hours": 6}
-        took, response, _ = timed(server, "POST", "/api/create/fit", draft)
-        assert response.status == 200 and took < 1.0
+        try:
+            took, response, _ = timed(server, "POST", "/api/create/fit", draft)
+        finally:
+            fitted.set()
+        assert response.status == 200 and took < 10.0
         # Show command answers what Start would, so it waits for the same check and refuses the same start.
         took, response, body = timed(server, "POST", "/api/create/start", {**draft, "name": "fresh", "dry_run": True})
         assert response.status == 422, body
@@ -1709,15 +1748,30 @@ def test_an_events_button_waits_for_the_check_of_a_recent_start_and_sends_a_queu
 def _browser():
     """Headless Chrome through Playwright, or a skip where this machine has neither."""
 
-    sync_api = pytest.importorskip("playwright.sync_api")
+    sync_api = browser_api()
     playwright = sync_api.sync_playwright().start()
-    for options in ({}, {"channel": "chrome"}, {"channel": "msedge"}):
-        try:
-            return playwright, playwright.chromium.launch(headless=True, **options)
-        except Exception:  # noqa: BLE001 - try the next browser this machine may have
-            continue
-    playwright.stop()
-    pytest.skip("no headless Chromium, Chrome or Edge on this machine")
+    browser = None
+    try:
+        browser = launch_chromium(playwright, (None, "chrome", "msedge"))
+        return playwright, browser
+    finally:
+        if browser is None:
+            playwright.stop()
+
+
+def test_browser_launch_failure_is_not_a_missing_executable(monkeypatch):
+    """A broken installed browser must fail every check that depends on it."""
+    sync_api = browser_api()
+
+    def broken_launch(self, **options):
+        raise sync_api.Error("browser exited during startup")
+
+    monkeypatch.setattr(sync_api.BrowserType, "launch", broken_launch)
+    try:
+        with pytest.raises(sync_api.Error, match="browser exited during startup"):
+            _browser()
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"browser crash reported as a missing dependency: {exc}")
 
 
 @pytest.fixture()

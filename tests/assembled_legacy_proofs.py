@@ -3,7 +3,14 @@ import hashlib
 import json
 from pathlib import Path
 
+SOURCE_EXTENSION_SHA = '6fc8011ac53cd29ab9e1853918ce6eec0acdab5f07032b7a5d8e54b44358bb35'
+DIFFUSION_CACHE_EXTENSION_SHA = "fccde31a74c2dcc0c9e2a045000f94712eb41556796cc1a53d93dfef3f259952"
+
 PROOF_SHAS = {
+    # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
+    # assembled source: tools/wrf_diffopt1_oracle/capture.py --mode km2 --revert-deformation-donor,
+    # then tools/coordinate_donor_negative_control.py; all 216 control fields equal the sealed proof.
+    "coordinate-negative-theta-m-source.json": "bb855c5e16f7c02feafe1afaaffbed9336d485b567fc50f4b725a3a676b66821",
     "acoustic-published.json": "a87236d1940de34920102e86cbfc57ddafb0cabb103c4d891923385cf9c2e1e9",
     "coordinate-native.json": "e444d6d4eed8a6c875a1970d0ac8d97f255357df6874ef5c915b1c0cfcefc070",
     "coordinate-negative.json": "b27d2342e986363910c29a38baff9a7adf1b7d8d4652f60d5404670ef13a49ba",
@@ -31,16 +38,268 @@ def _identity(proof, modules):
     assert capture["strict"] is False
     assert capture["default_diffusion"] is True
     for module in modules:
-        assert capture["module_source_sha256"][module] == hashlib.sha256(module_source(module).encode()).hexdigest()
+        current = hashlib.sha256(module_source(module).encode()).hexdigest()
+        if capture["module_source_sha256"][module] != current:
+            _module_source_extension(module, capture["module_source_sha256"][module], current)
         assert capture["module_options"][module] == list(module_options(module))
+
+
+def _sealed_extension(root):
+    extension = Path(root) / "tests/data/assembled_legacy_proofs/source-extension.json"
+    assert _sha(extension) == SOURCE_EXTENSION_SHA, "source extension seal"
+    return json.loads(extension.read_text())
+
+
+def _module_source_extension(module, before, after):
+    # A kernel source that moved only on a path the receipts do not take (e.g. a GPUWM_WRF_EXACT-only branch)
+    # is admitted by the same fresh base-versus-tip reproduction of every receipt with zero differing words,
+    # recorded by tools/battery/loader_source_receipt.py --moved-kernel.
+    measured = _sealed_extension(Path(__file__).resolve().parents[1])
+    transition = measured.get("module_sources", {}).get(module)
+    assert transition is not None, f"module {module} source moved without a measured replay"
+    # A module that moved twice carries its intermediate digests in "via": a receipt recorded between the two
+    # moves (the diffusion cache receipt holds smag2d at its 3.0.11 bytes) is on the same measured chain.
+    assert transition["after"] == after, module
+    assert before in (transition["before"], *transition.get("via", ())), module
+    for family, arrays, words in (("coordinate", 272, 178128),
+                                  ("drivers", 2618, 31686592),
+                                  ("acoustic", 132, 305632)):
+        row = measured["measurements"][family]
+        assert (row["arrays"], row["words"], row["changed_arrays"], row["different_words"]) == (arrays, words, 0, 0)
+
+
+def sealed_source_sha256(root, name, recorded):
+    """The digest a proof's recorded source input must have now: the recorded one, or the measured after-pin."""
+    transition = _sealed_extension(root)["sources"].get(name)
+    if transition is not None and transition["before"] == recorded and transition["after"] != recorded:
+        return transition["after"]["sha256"]
+    return recorded["sha256"]
+
+
+def _diffusion_cache_extension(root, before, after):
+    from gpuwm.core.kernels import module_options, module_source
+
+    folder = Path(root) / "tests/data/assembled_legacy_proofs"
+    path = folder / "diffusion-cache-source-extension.json"
+    assert _sha(path) == DIFFUSION_CACHE_EXTENSION_SHA, "diffusion cache extension seal"
+    measured = json.loads(path.read_text())
+    assert measured["schema"] == "diffusion-cache-source-extension-v1"
+    assert measured["source"] == "gpuwm/nvrtc_ptx_cache.py"
+    assert measured["before"] == before and measured["after"] == after
+    assert measured["generator_sha256"] == _sha(Path(root) / "tools/battery/diffusion_cache_source_receipt.py")
+    assert measured["numerics"] == "strict"
+    for module in ("smag2d", "diff_opt1"):
+        assert measured["module_options"][module] == list(module_options(module))
+        current = hashlib.sha256(module_source(module).encode()).hexdigest()
+        if measured["module_source_sha256"][module] != current:
+            # Compose the immutable cache receipt with the measured kernel
+            # transition, exactly as the original capture identity does.
+            _module_source_extension(module, measured["module_source_sha256"][module], current)
+    driver = _load(root, "driver-source.json")
+    expected = {}
+    for family in ("horizontal-driver", "vertical-driver", "km-mutations"):
+        artifact = family + ".json"
+        assert _sha(folder / artifact) == driver["artifacts"][artifact]
+        pin = json.loads((folder / artifact).read_text())
+        expected[family] = {key: {"words": row["words"], "gpu_sha256": row["gpu_sha256"]}
+                            for key, row in _word_rows(pin["cases"]).items()}
+    coordinate = _load(root, "coordinate-native.json")
+    expected["coordinate"] = {key: {"words": row["current_to_native"]["words"],
+                                     "gpu_sha256": row["current_sha256"]}
+                              for key, row in coordinate["fields"].items()}
+    assert measured["fields"] == expected, "diffusion cache extension changed frozen words"
+
+
+def _source_extension(root, name, before, after, schema=None):
+    if name == "gpuwm/nvrtc_ptx_cache.py" and schema in (
+            "assembled-driver-native-word-proof-v1", "assembled-coordinate-native-word-proof-v1"):
+        # Only these two families were reproduced with the changed cache.
+        # The original WRF receipts and the unrelated acoustic seal stay intact.
+        _diffusion_cache_extension(root, before, after)
+        return
+    # The 2.8.9 captures stay immutable.  A sealed orchestration source that a
+    # microphysics port had to extend (new mass packages in calc_cq and
+    # slow_buoyancy, new loader rows) is admitted only by a fresh base-versus-tip
+    # reproduction of every affected numerical receipt with zero differing words.
+    extension = Path(root) / "tests/data/assembled_legacy_proofs/source-extension.json"
+    assert _sha(extension) == SOURCE_EXTENSION_SHA, "source extension seal"
+    measured = json.loads(extension.read_text())
+    assert measured["schema"] == "measured-legacy-source-extension-v1"
+    assert measured["baseline"] == "cd336e62d6e6b6312c9636e0fdfff84801909b6a"
+    for family, arrays, words in (("coordinate", 272, 178128),
+                                  ("drivers", 2618, 31686592),
+                                  ("acoustic", 132, 305632)):
+        row = measured["measurements"][family]
+        assert (row["arrays"], row["words"], row["changed_arrays"], row["different_words"]) == (arrays, words, 0, 0)
+    transition = measured["sources"].get(name)
+    assert transition is not None, name
+    assert transition["before"] == before, name
+    assert transition["after"] == after, name
+    if name == "gpuwm/core/dycore.py" and "moving_frame_source_replay" in measured:
+        seal = measured["moving_frame_source_replay"]
+        assert seal["receipt"] == "moving-frame-source-replay.json"
+        path = extension.parent / seal["receipt"]
+        assert _sha(path) == seal["sha256"], "moving frame replay seal"
+        replay = json.loads(path.read_text())
+        assert replay["schema"] == "measured-moving-frame-source-replay-v1"
+        assert replay["base"] == "afe2905d568d41880ee04a1a26d3efeb80791034"
+        assert replay["sources"][name]["after"] == after
+        assert replay["measurements"] == measured["measurements"]
+        assert replay["numerics"] == "strict"
+        assert replay["generator"] == "tools/assembled_legacy_replay.py"
+        assert replay["recorder"] == "tools/battery/moving_frame_source_receipt.py"
+        assert replay["measurement_tool"] == "tools/battery/fusion_source_receipt.py"
+        for role in ("generator", "recorder", "measurement_tool"):
+            assert replay[role + "_sha256"] == _sha(Path(root) / replay[role])
+        assert set(replay["dependencies"]) == {"gpuwm/moving_frame.py", "gpuwm/config.py"}
+        for dependency, pin in replay["dependencies"].items():
+            source = Path(root) / dependency
+            assert pin == {"bytes": source.stat().st_size, "sha256": _sha(source)}
+    if name == "gpuwm/core/dycore.py" and "forecast_entry_replay" in measured:
+        seal = measured["forecast_entry_replay"]
+        assert seal["receipt"] == "forecast-entry-source-replay.json"
+        path = extension.parent / seal["receipt"]
+        assert _sha(path) == seal["sha256"], "forecast entry source replay seal"
+        replay = json.loads(path.read_text())
+        assert replay["purpose"] == "forecast entry admission"
+        assert replay["base"] == "afe2905d568d41880ee04a1a26d3efeb80791034"
+        assert replay["measurements"] == measured["measurements"]
+        assert replay["numerics"] == "strict" and not replay["pin_changes"]
+        assert replay["before"] == replay["after"] == measured["sources"]["gpuwm/core/kernels/__init__.py"]["after"]
+        assert replay["moved_sources"] == {name: {"sealed": seal["before"], "after": after}}
+        assert replay["generator"] == "tools/assembled_legacy_replay.py"
+        assert replay["recorder"] == "tools/battery/loader_source_receipt.py"
+        assert replay["admission_recorder"] == "tools/battery/forecast_entry_source_receipt.py"
+        for role in ("generator", "recorder", "admission_recorder"):
+            assert replay[role + "_sha256"] == _sha(Path(root) / replay[role])
+    if name == "gpuwm/core/kernels/__init__.py" and "loader_slimming_replay" in measured:
+        seal = measured["loader_slimming_replay"]
+        assert seal["receipt"] == "slimming-loader-source-replay.json"
+        path = extension.parent / seal["receipt"]
+        assert _sha(path) == seal["sha256"], "slimming loader replay seal"
+        replay = json.loads(path.read_text())
+        assert replay["schema"] == "measured-slimming-loader-source-replay-v1"
+        assert replay["source"] == name and replay["after"] == after
+        # Re-measured for 2.9.7 (the S5 loader rows and the S2/S5 dycore
+        # hooks): base 2.9.6 (e5b0c7ff52), zero differing words in all three
+        # families, dycore.py re-earned as a moved source.  Previously
+        # 89107bdeb2 (the 2.9.4 slimming).
+        # Re-measured for 2.9.10 fix batch 9 (c49be92105, the WRF-file nest door, moved dycore.py: strict
+        # per-domain p_perturbation): base 2.9.10 pass 5 (30c12f7ae6), zero differing words in all three
+        # families on an RTX 5070 Ti. Previously e5b0c7ff52 (2.9.6).
+        # Re-measured for 2.9.11 (the folds moved dycore.py, acoustic.py, wrf_exact.py and the loader, and
+        # acoustic.cu on its GPUWM_WRF_EXACT-only branches): base 2.9.10 (b8165c59fe) against fold/2.9.11-eb3
+        # f5e393fb8c, zero differing words in all three families on an RTX 5070 Ti; acoustic.cu admitted as a
+        # moved kernel (--moved-kernel). Previously 30c12f7ae6 (2.9.10 pass 5).
+        # Re-measured for 2.9.11 fix 6 (fix/hailcast: the loader names the hail module's third header,
+        # hailcast_wrf39.cuh): base fold/2.9.11 fix 4 (a1d20edc51) against fold/2.9.11-fix6 5428796cb0, zero
+        # differing words in all three families on an RTX 5090 (Blackwell, sm_120). Previously b8165c59fe.
+        # Re-measured for moist theta against rel/2.9.11: zero differing words
+        # in all three families; smag2d admitted as a moved kernel.
+        # Re-measured for the 3.0.0 fix batch (the nest-settings merge moved the loader, dycore.py and
+        # acoustic.py after 248b9f57e9 recorded them): base 248b9f57e9 against f71ab9cba2, zero differing
+        # words in all three families on an RTX PRO 6000 Blackwell (sm_120), NVRTC 13.2.51. Previously
+        # f61de8cc71 -> 51bb93111e (248b9f57e9 recorded it without moving this base line); before that 34951539d9.
+        # Re-measured again after the fix batch moved the loader and dycore.py (merge of rel/3.0.0
+        # 21599b1d5a): base 82ab97b146 against 2b67244243, zero differing words in all three
+        # families, same card and NVRTC. Previously 248b9f57e9 -> f71ab9cba2.
+        # Re-measured at a later fix-batch tip (the loader moved again): base 0f5df7085d
+        # against 93a5e7e316, zero differing words in all three families, same card and NVRTC.
+        # Previously 82ab97b146.
+        # Re-measured for the 3.0.0 sealing pass strict reds (the MYNN and TC folds moved the loader;
+        # the dyn-options folds moved dycore.py and acoustic.py): base 93a5e7e316 against eeede1b3b3,
+        # zero differing words in all three families, same card and NVRTC. Previously 0f5df7085d.
+        # Re-measured for the 3.0.0 fold (the WRF 4.8.0 lanes and the MYNN v6.1
+        # option moved the loader): base dc3753350b (public 2.9.13) against
+        # 5f81efef03, zero differing words in all three families on an RTX 5090
+        # (sm_120), NVRTC 13.4.92. Previously 93a5e7e316.
+        # Re-measured for the 3.0.5 fold (the frame update over the ring, jacobbieker/woof PR 522, moved
+        # acoustic.py and acoustic.cu; the folds moved the loader): base 6137973e1f (public 3.0.4) against
+        # bf2a9fd6b6, zero differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0,
+        # NVRTC 13.4.92; acoustic.cu admitted as a moved kernel. Previously dc3753350b.
+        # Re-measured for 3.0.7 (gpuwm.ad: the loaders pass each handle through the empty launch-observer
+        # slot): base f599e9f388 (public 3.0.6) against 8e8dc19034, zero differing words in all three
+        # families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4.92. Previously 6137973e1f.
+        # Re-measured for 3.0.8 (the recorder holds YSU to its tests/test_mp8_frozen.py pin, so its own bytes moved):
+        # base f599e9f388 (public 3.0.6) against d749ee37cf, zero differing words in all three families on an
+        # RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4; no pin changes. Base unchanged.
+        # Re-measured for the GFS v17 fold (1 Dec 2026; the loader gained new-module entries only):
+        # base f599e9f388 against 69d7120511, zero differing words in all three families on an RTX 5090
+        # (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes. Base unchanged.
+        # Re-measured for 3.0.11 (4 Dec 2026; the folds moved the loader and dycore.py): base 3.0.9
+        # (7e598eb6da) against 8d60782023, zero differing words in all three families on an RTX 5070 Ti
+        # (sm_120), NVRTC 13.4, GPUWM_NUMERICS=strict (a5caa6216b). Previously f599e9f388.
+        # Re-measured for 3.0.12 (5 Dec 2026; the dycore speed fold moved the diff_opt1 and acoustic
+        # sources, dycore.py and acoustic.py): base f55240432e against b3422e3269, zero differing words in
+        # all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict.
+        # Previously 7e598eb6da.
+        # Re-measured for 3.0.12 after the speed fold's merges (5 Dec 2026; dycore.py gained the opt-in
+        # deformation route and the stage-boundary hook): base b3422e3269 (the previous measured tip) against
+        # 750c3e08c1, zero differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC
+        # 13.4, GPUWM_NUMERICS=strict; the base replay reproduced every artifact recorded at b3422e3269 byte for
+        # byte; no pin changes. Previously f55240432e.
+        # Re-measured for 3.0.13 (6 Dec 2026; the three folds moved dycore.py: the lateral relaxation in one
+        # pass, the GPUWM_DYCORE_FAST_SLOW route): base 8eddce5dfd (the frozen 3.0.12 commit, whose dycore.py is
+        # the previous seal's after-pin) against 2e89766984, zero differing words in all three families on an
+        # RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; the driver artifacts are the
+        # previous seal's bytes; no pin changes. Previously b3422e3269.
+        # Re-measured after rebuilding opt-in GPUWM_RK3_GRAPH in dycore.py: base 37efef6d67 (whose dycore.py
+        # is the previous seal's after-pin) against 1c35277f4a, zero differing words in all three families on
+        # an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
+        # Re-measured for 3.0.13 after the multi-card CFL reads and the RK3 graph merged into dycore.py
+        # (7 Dec 2026): base 2c146f5f3d (whose dycore.py is the previous seal's after-pin) against d99bcb728c,
+        # zero differing words in all three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; no pin changes. Previously 37efef6d67.
+        # Re-measured for 3.0.13 after the storm-scale long-step switches merged into dycore.py (7 Dec 2026): base
+        # 26dc69ddbd (whose dycore.py is the previous seal's after-pin) against 143cc666e0, zero differing words in all
+        # three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
+        # Previously 2c146f5f3d.
+        # Re-measured for 3.0.13 after the strict classic Thompson FMA powf header joined the loader's extra-header
+        # table (b64262be94; thompson_classic only, so the smag2d, diff_opt1 and acoustic sources are unchanged)
+        # (8 Dec 2026): base 143cc666e0 (whose loader is the previous seal's after-pin) against ea8cd257a6, zero
+        # differing words in all three families on an RTX 5070 Ti (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; the tip's coordinate capture equals native WRF 4.7.1 in all 178,128 words; no pin
+        # changes. Previously 26dc69ddbd.
+        # Re-measured for 3.0.14 after the eager deformation launcher moved dycore.py (9 Dec 2026): base 86fb42f05d
+        # (whose dycore.py is the previous seal's after-pin) against 32c0ee8df0, zero differing words in all three
+        # families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4, GPUWM_NUMERICS=strict; no pin changes.
+        # Previously 143cc666e0.
+        # Re-measured for 3.0.15 E3 (12 Dec 2026) after cb694668ea (KF-CuP strict) and 9e9ce3ed86 (one stable function
+        # per symbol) moved the loader: base 32c0ee8df0 (whose loader is the previous seal's after-pin) against
+        # 885bd9d549, zero differing words in all three families on an RTX 5090 (sm_120), CuPy 14.2.0, NVRTC 13.4,
+        # GPUWM_NUMERICS=strict; no pin changes. Previously 86fb42f05d.
+        # Re-measured for 3.0.16 after the wave-30 physics (the closed and w30 kernel forms) moved the loader: base
+        # 5f7936cd94 (whose loader is the previous seal's after-pin) against 130b7a65cc, RTX 5090, NVRTC 13.4,
+        # zero differing words in all three families; no pin changes. Previously 32c0ee8df0.
+        # Re-measured for 3.0.16 after two orchestration sources moved with no kernel change: dycore.py (1a9c40ab88,
+        # seam buffers wait for the kernels that write them; aff9d79b4a and 7abbe19913, one capture scratch array per
+        # stream and shape) and nvrtc_ptx_cache.py (the kernel cache lock): base 130b7a65cc (the tip of the previous
+        # seal) against fd8f9115a4 and again against b9d73504b5, RTX 5090, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
+        # differing words in all three families both times; no pin changes. Previously 5f7936cd94.
+        # Measured again at 745ad008de after the opt-in folds moved dycore.py and acoustic.py (ArWen+ 2d12207820 and
+        # 7b70ee401a, the sixth-order filter bypass fe13acecf0; each off by default): the same base, zero differing
+        # words in all three families; no pin changes.
+        # Re-measured for 3.0.17 after the backward advection tier (f439a880f2: the loader builds the advection
+        # unit's dt < 0 tier in memory; dycore.py runs a negative step inside it, with a8e9a60526) moved the loader
+        # and dycore.py: base 745ad008de (the tip of the previous seal) against af085969d8 (3.0.17 candidate
+        # 39128a515a plus the registry history), RTX 5090, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words
+        # in all three families; dycore.py re-earned as a moved source; no pin changes. Previously 130b7a65cc.
+        assert replay["base"] == "745ad008de500eddf524d02dc17c7802686bf557"
+        assert replay["measurements"] == measured["measurements"]
+        assert replay["numerics"] == "strict"
+        assert replay["generator"] == "tools/assembled_legacy_replay.py"
+        assert replay["recorder"] == "tools/battery/loader_source_receipt.py"
+        for role in ("generator", "recorder"):
+            assert replay[role + "_sha256"] == _sha(Path(root) / replay[role])
 
 
 def _sources(root, proof):
     assert proof["source_inputs"]
     for name, row in proof["source_inputs"].items():
         path = Path(root) / name
-        assert path.stat().st_size == row["bytes"], name
-        assert _sha(path) == row["sha256"], name
+        actual = {"bytes": path.stat().st_size, "sha256": _sha(path)}
+        if actual != row:
+            _source_extension(root, name, row, actual, proof.get("schema"))
 
 
 def validate_published_acoustic(root):
@@ -119,12 +378,12 @@ def validate_drivers(root):
     proof = _load(root, "driver-source.json")
     assert proof["schema"] == "assembled-driver-native-word-proof-v1"
     _identity(proof, ("smag2d",))
-    _sources(root, proof)
     folder = root / "tests/data/assembled_legacy_proofs"
     artifacts = {}
     for name, digest in proof["artifacts"].items():
         assert _sha(folder / name) == digest, name
         artifacts[name] = json.loads((folder / name).read_text())
+    _sources(root, proof)
     native = artifacts["vertical-native-control.json"]
     assert native["schema"] == "vertical-declared-xkmv-native-control-v1"
     assert (native["case_count"], native["arrays"], native["words"],
@@ -194,7 +453,18 @@ def validate_coordinate_negative(root):
                  and any(isinstance(target, ast.Name) and target.id == "donor" for target in node.targets))
     production = module_source("smag2d")
     assert production.count(donor) == 1
-    assert proof["controlled_module_source_sha256"]["smag2d"] == hashlib.sha256(production.replace(donor, "").encode()).hexdigest()
+    controlled = hashlib.sha256(production.replace(donor, "").encode()).hexdigest()
+    if proof["controlled_module_source_sha256"]["smag2d"] != controlled:
+        # A fresh capture through the maintained donor-removal tool preserves
+        # every control word, independently of the positive-source replay.
+        replay = _load(root, "coordinate-negative-theta-m-source.json")
+        for key in ("schema", "positive_proof_sha256", "native_archive_sha256",
+                    "measurement_tool_sha256", "capture_tool_sha256", "capture_identity",
+                    "case_count", "field_count", "words", "changed_native_words",
+                    "changed_fields", "fields", "intervention", "source_inputs"):
+            assert replay[key] == proof[key], key
+        assert replay["controlled_module_source_sha256"]["smag2d"] == controlled
+        assert replay["controlled_module_source_sha256"]["diff_opt1"] == proof["controlled_module_source_sha256"]["diff_opt1"]
     assert proof["controlled_module_source_sha256"]["diff_opt1"] == positive["capture_identity"]["module_source_sha256"]["diff_opt1"]
     expected = {name for name, row in positive["fields"].items() if row["family"] in ("km2", "deform")}
     assert set(proof["fields"]) == expected

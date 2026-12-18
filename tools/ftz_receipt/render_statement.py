@@ -203,7 +203,12 @@ def package_tuples(inventory: dict) -> list[tuple[tuple, list[dict]]]:
         if not record["file"].startswith("gpuwm/"):
             continue
         options = record.get("options")
-        key = tuple(options) if options else ()
+        if options:
+            key = tuple(options)
+        elif record.get("options_argument_present"):
+            key = None      # an options expression, not a literal tuple
+        else:
+            key = ()
         groups.setdefault(key, []).append(record)
     return sorted(groups.items(),
                   key=lambda item: (-len(item[1]), str(item[0])))
@@ -212,7 +217,9 @@ def package_tuples(inventory: dict) -> list[tuple[tuple, list[dict]]]:
 def render_tuples(inventory: dict, *, indent: str = "  ") -> str:
     lines = []
     for options, records in package_tuples(inventory):
-        if options:
+        if options is None:
+            shown = "options computed at run time, not a literal tuple"
+        elif options:
             shown = " ".join(
                 f"`{item}`" if item is not None
                 else "a target flag built from the device architecture "
@@ -224,7 +231,7 @@ def render_tuples(inventory: dict, *, indent: str = "  ") -> str:
         more = (f", and {len(records) - 1} other site(s)"
                 if len(records) > 1 else "")
         lines.append(_wrap(
-            f"- {shown} -- `{first['file']}:{first['line']}` "
+            f"- {shown} -- `{first['site']}` "
             f"({first['constructor']}){more}",
             indent=indent, hanging=indent + "  "))
     return "\n".join(lines)
@@ -233,8 +240,11 @@ def render_tuples(inventory: dict, *, indent: str = "  ") -> str:
 def tuple_lead_in(inventory: dict) -> str:
     groups = package_tuples(inventory)
     sites = sum(len(records) for _key, records in groups)
-    return (f"The inventory records {len(groups)} distinct caller-supplied "
-            f"option tuples across the {sites} compile sites in the shipped "
+    literal = sum(1 for key, _records in groups if key is not None)
+    computed = sum(len(records) for key, records in groups if key is None)
+    return (f"The inventory records {literal} distinct caller-supplied "
+            f"option tuples, and {computed} sites whose options are computed "
+            f"at run time, across the {sites} compile sites in the shipped "
             f"package, each listed here with a site that supplies it:")
 
 
@@ -422,13 +432,10 @@ def mirror_only_problems(text: str, receipt: dict) -> list[str]:
     return problems
 
 
-def release_exclusions(root: Path) -> list[str]:
-    path = root / "RELEASE-EXCLUDE.txt"
-    if not path.exists():
-        return []
-    return [line.strip() for line in path.read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip() and not line.lstrip().startswith("#")]
+if __package__:
+    from .claim_census import release_exclusions
+else:
+    from claim_census import release_exclusions
 
 
 def _excluded(relpath: str, globs: list[str]) -> bool:

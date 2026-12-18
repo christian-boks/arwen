@@ -35,8 +35,7 @@ from gpuwm.mapped_engine_bridge import (
     MAPPED_ROUTE_SUBCOMMAND as _MAPPED_ROUTE_SUBCOMMAND,
     resolve_engine as _resolve_mapped_engine,
 )
-from gpuwm.mapped_source import (_load_json_document, _mapped_engine_choice,
-                                 read_input_list)
+from gpuwm.mapped_source import _mapped_engine_choice, read_input_list
 from gpuwm.hrrr_forecast import hrrr_source_window
 
 
@@ -71,6 +70,24 @@ def reads_as_a_sentence(detail: str) -> bool:
     return " " in head
 _SUPPORT_MATRIX = Path(__file__).with_name("native_wrf_support_v1.json")
 _HRRR_DOMAIN_VALIDATION_SCHEMA = "gpuwm-hrrr-domain-validation-v1"
+
+
+#: The console scripts that enter at :func:`main` (pyproject.toml).
+_CONSOLE_SCRIPTS = frozenset({"rw-wps", "gpuwm-wrf-init"})
+
+
+def _wrf_stamp(text: str) -> str:
+    """Accept ``YYYY-MM-DDTHH`` (every other door's cycle form) beside the
+    WRF ``YYYY-MM-DD_HH:MM:SS`` stamp, and hand on the WRF stamp.
+
+    Anything else passes through unchanged so the run checks below name
+    the flag and the accepted forms.
+    """
+
+    try:
+        return f"{datetime.strptime(text, '%Y-%m-%dT%H'):%Y-%m-%d_%H:%M:%S}"
+    except ValueError:
+        return text
 
 
 def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
@@ -178,10 +195,24 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
         ),
     )
     parser.add_argument("--source", metavar="MODEL", help="native source adapter id")
+    from gpuwm.storm_merge import add_arguments
+    add_arguments(parser)
+    from gpuwm.earth2_licensing import add_licence_argument
+    add_licence_argument(parser)
+    parser.add_argument("--vortex-init", choices=("off", "relocate", "vitals-da"), default="off",
+                        help="TC initial-state route; the private data-assimilation cycle owns vitals-da")
+    parser.add_argument("--vortex-inputs", type=Path,
+                        help="sealed canonical TC transform declaration for native GFS initialization")
+    from gpuwm.tc.mapped_vortex import add_arguments as add_vortex_arguments
+    add_vortex_arguments(parser, with_mode=False)
     parser.add_argument(
         "--initial-inputs", type=Path, metavar="JSON",
         help="separate packaged analysis inventory for the initial state; "
              "--source continues to supply every lateral boundary frame")
+    parser.add_argument(
+        "--member-anomaly", type=Path, metavar="JSON",
+        help="EXPERIMENTAL: a roster member's gpuwm.member-anomaly.v1 declaration, "
+             "added to the mapped state at the times it names before real initialization")
     mapped = parser.add_argument_group("declarative mapped-source adapter")
     mapped.add_argument(
         "--source-format",
@@ -396,7 +427,9 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
     )
     parser.add_argument(
         "--valid-time",
-        help="initial UTC time in WRF form YYYY-MM-DD_HH:MM:SS.  On "
+        type=_wrf_stamp,
+        help="initial UTC time, YYYY-MM-DDTHH or WRF form "
+             "YYYY-MM-DD_HH:MM:SS.  On "
              "--source hrrr this is the CYCLE; model time zero is cycle + "
              "--forecast-start-hour and is derived for every stage",
     )
@@ -488,13 +521,16 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
         ),
     )
     era5.add_argument("--experiment-config", type=Path)
+    era5.add_argument("--experiment-config-suite", action="store_true",
+                      help="bind the explicitly configured physics suite in the native export")
     gfs = parser.add_argument_group("GFS pgrb2.0p25 adapter")
     gfs.add_argument(
         "--gfs-series",
         type=Path,
         help="tab-separated HOUR and GFS GRIB2 path inventory",
     )
-    gfs.add_argument("--cycle", help="GFS cycle in YYYY-MM-DD_HH:MM:SS form")
+    gfs.add_argument("--cycle", type=_wrf_stamp,
+                     help="GFS cycle, YYYY-MM-DDTHH or YYYY-MM-DD_HH:MM:SS")
     gfs.add_argument(
         "--as-posted",
         type=Path,
@@ -507,11 +543,11 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
              "source names where with --author-input-manifest, beside the "
              "fetched files)",
     )
-    # store_true with a falsy default, not store_false/default=True:
-    # `_active_action_arguments` reads every non-None, non-False namespace
-    # entry as a supplied argument, so a flag whose DEFAULT is True makes
-    # `--validate-hrrr-domain` and its siblings believe the caller combined
-    # them with something.  Same shape as --author-only for the same reason.
+    # store_true with a falsy default, not store_false/default=True: a
+    # namespace entry is read by more than `_active_action_arguments` (which
+    # now skips any value still at its parser default), and a truthy default
+    # reads as "supplied" to a door that is not handed the parser.  Same
+    # shape as --author-only for the same reason.
     exports = parser.add_mutually_exclusive_group()
     exports.add_argument(
         "--no-stock-wrf-export",
@@ -569,14 +605,24 @@ def _active_action_arguments(
     args: argparse.Namespace,
     *,
     allowed: frozenset[str],
+    parser: argparse.ArgumentParser | None = None,
 ) -> list[str]:
-    """Return non-empty CLI destinations outside one inventory action."""
+    """Return non-empty CLI destinations outside one inventory action.
+
+    A destination still at its parser default was not supplied.  Without
+    that comparison every option registered with a real default (the
+    storm-merge widths, ``--vortex-init off``) read as an argument the
+    caller combined with the inventory action, and ``--validate-hrrr-domain``
+    refused every invocation.
+    """
 
     active = []
     for name, value in vars(args).items():
         if name in allowed or value is None or value is False:
             continue
         if isinstance(value, (list, tuple)) and not value:
+            continue
+        if parser is not None and value == parser.get_default(name):
             continue
         active.append("--" + name.replace("_", "-"))
     return sorted(active)
@@ -841,7 +887,7 @@ def _required_hrrr_args(args: argparse.Namespace) -> list[str]:
             try:
                 parsed = datetime.strptime(args.valid_time, "%Y-%m-%d_%H:%M:%S")
             except ValueError:
-                errors.append("--valid-time must use YYYY-MM-DD_HH:MM:SS")
+                errors.append("--valid-time must use YYYY-MM-DDTHH or YYYY-MM-DD_HH:MM:SS")
             else:
                 if parsed.minute != 0 or parsed.second != 0:
                     errors.append("--valid-time must be an exact hourly HRRR cycle")
@@ -914,7 +960,12 @@ def _required_hrrr_args(args: argparse.Namespace) -> list[str]:
         "--grib2-dump": args.grib2_dump,
         "--hierarchy-workers": args.hierarchy_workers,
         "--mapped-engine": args.mapped_engine,
-        "--no-stock-wrf-export": args.no_stock_wrf_export or None,
+        # NOT here any more: --no-stock-wrf-export (U-E6).  Both HRRR
+        # preparers take it (tools/prepare_hrrr_wrf.py spells it
+        # --skip-stock-wrf-export; the hierarchy stage spells it as
+        # here), and _hrrr_command relays it.  Refusing it left the
+        # single-domain route, whose requested export is fail-closed, no
+        # way through `gpuwm prep` to a forecast-only preparation.
         "--statics-corridor": args.statics_corridor,
     }
     try:
@@ -931,7 +982,7 @@ def _required_hrrr_args(args: argparse.Namespace) -> list[str]:
         try:
             parsed = datetime.strptime(args.valid_time, "%Y-%m-%d_%H:%M:%S")
         except ValueError:
-            errors.append("--valid-time must use YYYY-MM-DD_HH:MM:SS")
+            errors.append("--valid-time must use YYYY-MM-DDTHH or YYYY-MM-DD_HH:MM:SS")
         else:
             if parsed.minute != 0 or parsed.second != 0:
                 errors.append("--valid-time must be an exact hourly HRRR cycle")
@@ -1248,7 +1299,7 @@ def _required_gfs_args(args: argparse.Namespace) -> list[str]:
         try:
             parsed = datetime.strptime(args.cycle, "%Y-%m-%d_%H:%M:%S")
         except ValueError:
-            errors.append("--cycle must use YYYY-MM-DD_HH:MM:SS")
+            errors.append("--cycle must use YYYY-MM-DDTHH or YYYY-MM-DD_HH:MM:SS")
         else:
             if (
                 parsed.minute != 0
@@ -1405,6 +1456,46 @@ def _required_twentycr_args(args: argparse.Namespace) -> list[str]:
     return errors
 
 
+#: How long an as-posted preparation waits for its first planned input before
+#: it picks the source's layout variant (gpuwm.source_authorities
+#: PROFILE_VARIANTS).  The decode waits for that same lead anyway; this only
+#: moves the wait ahead of the choice.  Past it, the profile itself is used.
+LAYOUT_VARIANT_WAIT_SECONDS = 900.0
+
+
+def _layout_variant(args: argparse.Namespace, profile_id: str) -> str:
+    """The member of the packaged profile's family the inputs are laid out for.
+
+    A source that writes more than one layout under one id (a gpuwm-hex
+    export carries Noah's four soil layers or RUC's nine nodes, by the run's
+    land surface) ships one profile per layout; the files decide, never the
+    caller.  An as-posted preparation names files that do not exist yet, so
+    it waits for the first one (or the posting's failed.json).
+    """
+
+    from gpuwm.source_authorities import (packaged_profile_family,
+                                          packaged_variant_for_inputs)
+
+    if len(packaged_profile_family(profile_id)) == 1:
+        return profile_id
+    files = [Path(f) for f in getattr(args, "mapped_inputs", None) or ()]
+    if not files and getattr(args, "input_list", None) is not None:
+        try:
+            files = [Path(line.strip()) for line in
+                     Path(args.input_list).read_text(encoding="utf-8").splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
+        except OSError:
+            files = []
+    posting = getattr(args, "as_posted", None)
+    if posting is not None and files:
+        import time
+        deadline = time.monotonic() + LAYOUT_VARIANT_WAIT_SECONDS
+        while (not files[0].is_file() and time.monotonic() < deadline
+               and not (Path(posting) / "failed.json").is_file()):
+            time.sleep(0.5)
+    return packaged_variant_for_inputs(profile_id, files)
+
+
 def _apply_packaged_profile(
     args: argparse.Namespace, adapter, program: str,
 ) -> list[str]:
@@ -1432,12 +1523,21 @@ def _apply_packaged_profile(
                                           packaged_provenance_files)
 
     try:
-        profile = packaged_profile(str(adapter.packaged_profile))
-        authorities = packaged_authorities(str(adapter.packaged_profile))
+        profile_id = adapter.packaged_profile
+        owner = getattr(adapter, "acquisition_owner", None)
+        if owner:
+            from importlib import import_module
+            selector = getattr(import_module(owner), "preparation_profile", None)
+            if selector:
+                profile_id = selector(args, adapter)
+        else:
+            profile_id = _layout_variant(args, str(profile_id))
+        profile = packaged_profile(str(profile_id))
+        authorities = packaged_authorities(str(profile_id))
         contributing = packaged_contributing_mappings(
-            str(adapter.packaged_profile))
-        provenance_files = packaged_provenance_files(str(adapter.packaged_profile))
-    except (KeyError, FileNotFoundError, RuntimeError) as error:
+            str(profile_id))
+        provenance_files = packaged_provenance_files(str(profile_id))
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError) as error:
         return [f"packaged source profile: {error}"]
 
     overridden = [
@@ -1502,6 +1602,22 @@ def _apply_packaged_profile(
         else:
             bound.append(f"{role}={text}")
     args.supplement = bound
+    # A composition that declares a companion (a run of the same grid and
+    # cycle that completes a subset the primary alone cannot initialize
+    # from) is refused here, in the row's own words, when none of the
+    # companion's files were supplied: the decode would otherwise refuse
+    # later as a bare role-inventory mismatch, which names no breakage.
+    supplied_roles = {text.split("=", 1)[0] for text in bound}
+    for binding_name, binding in sorted(field_sources.items()):
+        if "companion" in binding and binding["data_role"] not in supplied_roles:
+            return [
+                f"--supplement {binding['data_role']}=PATH: the packaged "
+                f"{adapter.source_id} composition declares "
+                f"{binding_name!r} as its companion and none of its files "
+                "were supplied. "
+                + (adapter.composition_requirement
+                   or "Without them the start would be incomplete.")
+            ]
     return []
 
 
@@ -1879,19 +1995,9 @@ def _hrrr_command(args: argparse.Namespace) -> list[str]:
             command.extend(("--ack", str(acknowledgement)))
         if args.cpu_preprocess_bridge is not None:
             command.extend(("--cpu-preprocess-bridge", str(args.cpu_preprocess_bridge)))
-        if args.statics_corridor is not None:
-            # Forwarded, not dropped.  The hierarchy takes this flag
-            # (``--statics-corridor [GRID_IDS]``) and it is what seals
-            # child-resolution statics for a moving nest; the front door
-            # accepted it, composed a command without it, and exited 0,
-            # so a corridor-declaring tree prepared through `gpuwm prep`
-            # reached the tree runner with no corridor set and was
-            # refused there -- one stage after the flag that would have
-            # prevented it was typed.
-            if args.statics_corridor == "all":
-                command.append("--statics-corridor")
-            else:
-                command.extend(("--statics-corridor", args.statics_corridor))
+        _append_statics_corridor_option(command, args)
+        if args.no_stock_wrf_export:
+            command.append("--no-stock-wrf-export")
         return command
 
     tools = Path(__file__).resolve().parent.parent / "tools"
@@ -1937,13 +2043,7 @@ def _hrrr_command(args: argparse.Namespace) -> list[str]:
         command.extend(("--wps-namelist", str(args.wps_namelist)))
     if args.prepare_workers is not None:
         command.extend(("--prepare-workers", str(args.prepare_workers)))
-    if args.preprocess_backend is not None:
-        command.extend(("--preprocess-backend", args.preprocess_backend))
-    if args.preprocess_workers is not None:
-        command.extend(("--preprocess-workers", str(args.preprocess_workers)))
-    if args.cpu_preprocess_bridge is not None:
-        command.extend((
-            "--cpu-preprocess-bridge", str(args.cpu_preprocess_bridge)))
+    _append_preprocess_options(command, args)
     if args.sealed_prepared_cache:
         command.append("--sealed-prepared-cache")
     if args.extend_root_preparation is not None:
@@ -1957,6 +2057,8 @@ def _hrrr_command(args: argparse.Namespace) -> list[str]:
     for flag, path in physical_options:
         if path is not None:
             command.extend((flag, str(path)))
+    if args.no_stock_wrf_export:
+        command.append("--skip-stock-wrf-export")
     return command
 
 
@@ -1982,6 +2084,8 @@ def _era5_command(args: argparse.Namespace) -> list[str]:
         "--output-root",
         str(args.output_root),
     ]
+    if getattr(args, "experiment_config_suite", False):
+        command.append("--experiment-config-suite")
     if args.source_orography is not None:
         command.extend(("--source-orography", str(args.source_orography)))
         command.extend((
@@ -1998,15 +2102,7 @@ def _era5_command(args: argparse.Namespace) -> list[str]:
         command.extend(("--domain-source-orography", binding))
     if args.hierarchy_workers is not None:
         command.extend(("--hierarchy-workers", str(args.hierarchy_workers)))
-    if args.statics_corridor is not None:
-        # Forwarded in the caller's own spelling, for the reason the GFS
-        # and mapped builders carry: re-expanding a bare flag here would
-        # let this door and `run-plan --estimate` resolve one argv to two
-        # different corridor sets.
-        if args.statics_corridor == "all":
-            command.append("--statics-corridor")
-        else:
-            command.extend(("--statics-corridor", args.statics_corridor))
+    _append_statics_corridor_option(command, args)
     return command
 
 
@@ -2039,6 +2135,10 @@ def _gfs_command(args: argparse.Namespace) -> list[str]:
         "--output-root",
         str(args.output_root),
     ]
+    if getattr(args, "vortex_init", "off") != "off":
+        command.extend(("--vortex-init", args.vortex_init))
+    if getattr(args, "vortex_inputs", None) is not None:
+        command.extend(("--vortex-inputs", str(args.vortex_inputs)))
     if args.bridge is not None:
         command.extend(("--bridge", str(args.bridge)))
     if args.physics_profile is not None:
@@ -2050,11 +2150,7 @@ def _gfs_command(args: argparse.Namespace) -> list[str]:
         command.extend(("--physics-profile", args.physics_profile))
     if args.no_stock_wrf_export:
         command.append("--no-stock-wrf-export")
-    if args.statics_corridor is not None:
-        if args.statics_corridor == "all":
-            command.append("--statics-corridor")
-        else:
-            command.extend(("--statics-corridor", args.statics_corridor))
+    _append_statics_corridor_option(command, args)
     if args.static_input is not None:
         command.extend(("--static-input", str(args.static_input)))
         command.extend(("--static-receipt", str(args.static_receipt)))
@@ -2115,10 +2211,7 @@ def _twentycr_command(args: argparse.Namespace) -> list[str]:
         command.extend(("--grib2-dump", str(args.grib2_dump)))
     if args.mapped_engine is not None:
         command.extend(("--mapped-engine", args.mapped_engine))
-    if args.statics_corridor is not None:
-        command.append("--statics-corridor")
-        if args.statics_corridor != "all":
-            command.append(args.statics_corridor)
+    _append_statics_corridor_option(command, args)
     _append_preprocess_options(command, args)
     if args.hierarchy_workers is not None:
         command.extend(("--hierarchy-workers", str(args.hierarchy_workers)))
@@ -2152,10 +2245,16 @@ def _mapped_command(args: argparse.Namespace) -> list[str]:
         "--output-root",
         str(args.output_root),
     ]
+    from gpuwm.storm_merge import command_arguments as merge_arguments
+    command.extend(merge_arguments(args))
+    from gpuwm.tc.mapped_vortex import command_arguments as vortex_arguments
+    command.extend(vortex_arguments(args))
     export_mode = ("off" if args.no_stock_wrf_export
                    else getattr(args, "stock_wrf_export", None))
     if getattr(args, "initial_inputs", None) is not None:
         command.extend(("--initial-inputs", str(args.initial_inputs)))
+    if getattr(args, "member_anomaly", None) is not None:
+        command.extend(("--member-anomaly", str(args.member_anomaly)))
     if export_mode is not None:
         command.extend(("--stock-wrf-export", export_mode))
     if args.input_list is not None:
@@ -2211,16 +2310,7 @@ def _mapped_command(args: argparse.Namespace) -> list[str]:
                 str(args.hierarchy_workers),
             )
         )
-    if args.statics_corridor is not None:
-        # Forwarded in the caller's own spelling -- bare for every child,
-        # the id list otherwise -- because the corridor SET is what the
-        # forecast runner checks the mover against, and re-expanding a
-        # bare flag here would let this door and `run-plan --estimate`
-        # resolve the same argv to two different sets.
-        if args.statics_corridor == "all":
-            command.append("--statics-corridor")
-        else:
-            command.extend(("--statics-corridor", args.statics_corridor))
+    _append_statics_corridor_option(command, args)
     # The one thing the generic runner cannot know: which registered
     # source id this preparation is FOR.  It is what the prepared
     # forecast binds to, so without it the mapped route could finish and
@@ -2229,7 +2319,26 @@ def _mapped_command(args: argparse.Namespace) -> list[str]:
     # hand lands on proof.json's `proof_content_sha256`, which is the
     # one value --proof-sha256 never accepts.
     command.extend(("--prepared-forecast-source", str(args.source)))
+    # The source row's inland-water air-temperature window (table data).
+    from gpuwm.source_adapters import get_source_adapter
+    try:
+        hours = get_source_adapter(args.source).inland_air_mean_hours
+    except (KeyError, ValueError):
+        hours = None
+    if hours is not None:
+        command.extend(("--inland-air-mean-hours", repr(float(hours))))
     return command
+
+
+def _append_statics_corridor_option(command: list[str], args: argparse.Namespace):
+    # Forward the caller's spelling: bare means every child, otherwise keep
+    # the id list. Dropping this flag left moving nests without sealed child
+    # statics; expanding a bare flag here could disagree with run-plan.
+    if args.statics_corridor is not None:
+        if args.statics_corridor == "all":
+            command.append("--statics-corridor")
+        else:
+            command.extend(("--statics-corridor", args.statics_corridor))
 
 
 def _append_preprocess_options(command: list[str], args: argparse.Namespace):
@@ -2445,6 +2554,89 @@ def _apply_configuration_preprocess_default(args: argparse.Namespace) -> None:
               f"{reason}.", file=sys.stderr)
 
 
+def _apply_configuration_statics_default(args: argparse.Namespace) -> None:
+    """Seal the statics that moving and dormant nests require."""
+    if getattr(args, "statics_corridor", None) is not None:
+        return
+    path = getattr(args, "experiment_config", None)
+    if path is None:
+        return
+    from gpuwm.experiment import load_experiment
+    from gpuwm.static.corridor import configured_statics_corridor
+    try:
+        experiment = load_experiment(path)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        # Preserve the preparation route's own configuration diagnostics.
+        return
+    args.statics_corridor = configured_statics_corridor(experiment)
+    if args.statics_corridor is not None:
+        print(f"prep: sealing nest statics corridors for "
+              f"--statics-corridor {args.statics_corridor}.", file=sys.stderr)
+
+
+def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
+    """Stage the mp=28 WIF aerosol climatology a configured domain needs.
+
+    THE BREAKAGE THIS PREVENTS (box L, 2026-10-24): a convection-permitting
+    hex-global child runs aerosol-aware Thompson (the HRRR-shape suite), and
+    prep refused it -- "mp_physics=28 on a domain with external lateral
+    boundaries (specified) needs WRF's monthly WIF aerosol climatology" --
+    on a box where nobody had run `gpuwm fetch-tables --wif`.  The dataset is
+    a pinned table asset, not forecast input: it is staged into the table
+    cache by the same SHA-256-verified routine `gpuwm fetch-tables --wif`
+    runs, and a staged, valid copy costs one hash.  A named file or root, a
+    synthetic or analyzed aerosol source, and `[fetch] wif = false` are left
+    as they are (``gpuwm.preparation_assets.wif_fetch_domains``).  A failed
+    acquisition is returned as the refusal, said before any input is read
+    (it was left to the preparation's own refusal, after decoding);
+    ``gpuwm.preparation_assets.wif_staging_refusal`` names the breakage, the
+    command and the offline ways in.
+
+    A dry run stages nothing and refuses nothing, as `gpuwm go`'s dry run
+    (``_stage_wif_before_the_run``): it says in a note that the run stages
+    the dataset.  It used to download it (215 MB) and, where it could not,
+    stop with exit 78, so every `gpuwm prep ... --dry-run` line `gpuwm
+    domain --source hrrr` prints failed on a machine without the dataset.
+    """
+    path = getattr(args, "experiment_config", None)
+    source = getattr(args, "source", None)
+    if path is None or source is None:
+        return None
+    import tomllib
+    from gpuwm.config_authority import read_config_authority
+    from gpuwm.experiment import load_experiment
+    from gpuwm.preparation_assets import wif_fetch_domains, wif_pending_note
+
+    try:
+        experiment = load_experiment(path)
+        tables = tomllib.loads(
+            read_config_authority(path).payload.decode("utf-8-sig"))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    hints = {**(tables.get("fetch") or {}), "source": source}
+    domains = wif_fetch_domains(experiment, hints)
+    if not domains:
+        return None
+    from gpuwm.ingest import wif_climatology
+    from gpuwm.ingest.wif_dataset import resolve_wif_data_root
+    from gpuwm.preparation_assets import wif_staging_refusal
+
+    if getattr(args, "dry_run", False):
+        note = wif_pending_note(domains)
+        if note is not None:
+            print(f"prep: note: {note}", file=sys.stderr)
+        return None
+    labels = ", ".join(f"d{int(d):02d}" for d in domains)
+    print(f"prep: staging the WIF aerosol climatology mp_physics=28 needs "
+          f"on {labels}", file=sys.stderr)
+    root = resolve_wif_data_root()
+    # `gpuwm fetch-tables --wif`'s own staging (verified in place when it
+    # is already there), through the one seam every run door downloads by.
+    if wif_climatology._download_wif_dataset(root) != 0:
+        return wif_staging_refusal(domains, root)
+    return None
+
+
 def _experiment_coverage_refusal(args: argparse.Namespace,
                                  adapter) -> str | None:
     """Why ``--source`` cannot force the ``--experiment-config`` root.
@@ -2480,8 +2672,28 @@ def main(argv: list[str] | None = None) -> int:
     # (UX finding N10).  `gpuwm prep` comes through `gpuwm.cli.main`,
     # which has already set it; calling it twice costs nothing.
     line_buffer_stdout()
-    parser = _parser()
-    return dispatch(parser.parse_args(argv), parser=parser)
+    from gpuwm.earth2_licensing import check_argv, licence_scope, _values
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    import tomllib
+    try:
+        check_argv(["prep", *tokens])
+    except tomllib.TOMLDecodeError as error:
+        configs = ", ".join(_values(tokens, "--experiment-config"))
+        print(f"--experiment-config {configs} is not valid TOML: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return EXIT_CONFIG
+    # The console script the reader typed names itself in usage and
+    # errors: `rw-wps` and `gpuwm-wrf-init` share this entry point, and a
+    # hardcoded prog made `rw-wps --help` print "usage: gpuwm-wrf-init".
+    invoked = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else ""
+    parser = (_parser(prog=invoked) if invoked in _CONSOLE_SCRIPTS
+              else _parser())
+    from gpuwm.fetch_folder import prep_folders, reading
+
+    with licence_scope(_values(tokens, "--accept-licence")), reading(prep_folders(tokens)):
+        return dispatch(parser.parse_args(tokens), parser=parser)
 
 
 @dataclass(frozen=True)
@@ -2623,10 +2835,13 @@ def as_posted_refusal(source: str) -> str | None:
         row = posting(adapter.source_id)
     except (KeyError, ValueError):
         row = None
-    if row is None:
+    produced_here = row is None and bool(getattr(adapter, "local_posting", None))
+    if row is None and not produced_here:
         return (f"--source {source} declares no posting row, so nothing "
                 "says when a lead of it posts")
-    if not row.streams:
+    # A source produced on this machine (its row's local_posting) posts lead
+    # by lead through gpuwm.local_posting, which writes the posting folder.
+    if not produced_here and not row.streams and not _prepares_as_leads_land(adapter, row):
         return (f"--source {source} does not post lead by lead (its "
                 f"posting shape is {row.shape}), so there is no lead to "
                 "prepare as it posts")
@@ -2643,6 +2858,49 @@ def as_posted_refusal(source: str) -> str | None:
                     f"window ({normalizer}) before its decode, so a lead not "
                     "posted yet has nothing to normalize")
     return None
+
+
+#: Whole-cycle profiles whose preparation was shown, at working size, to give
+#: the same prepared arrays as leads land as from the whole window (gfs-pressure:
+#: a storm-scale ensemble's 518 x 380 x 49 area at 3 km, 48 h, 11 Dec 2026).  A profile joins
+#: with its own such run; gdas and aifs have none yet.
+LANDED_PROFILES = frozenset({"gfs-pressure-grib2-v1"})
+
+
+def _prepares_as_leads_land(adapter, row) -> bool:
+    """Whether a whole-cycle source still prepares lead by lead, as its leads land.
+
+    A whole cycle posts every lead at once, but its leads still land one at
+    a time over the download, and the as-posted fetch marks each one as it
+    lands (``posting/fNNN.json``), start needs first.  The preparation can
+    start on those.  The breakage it prevents (a storm-scale ensemble,
+    10 Dec 2026): every GFS-edged ArWen member decoded only once all 17 GFS
+    leads were down, 43-374 s after its command, although its start lead
+    was down in the first seconds.
+
+    Kept whole: a source whose mapping derives a field from the window's
+    first valid time (``when_absent``: ECMWF open data derives terrain where
+    a lead carries no orography, and a later batch would derive its own) or
+    that composes contributing mappings (a step-0 donor), which the
+    as-posted decode does not batch; and, until a run at working size shows
+    its prepared arrays equal whole and as landed, any other whole-cycle
+    profile (:data:`LANDED_PROFILES`).
+    """
+
+    if (row.shape != "whole_cycle" or adapter.packaged_profile is None
+            or adapter.packaged_profile not in LANDED_PROFILES):
+        return False
+    from gpuwm.source_authorities import packaged_profile
+
+    try:
+        profile = packaged_profile(adapter.packaged_profile)
+        if profile.get("contributing_mappings"):
+            return False
+        mapping = (Path(__file__).resolve().parent / "authorities"
+                   / str(profile["files"]["mapping"]))
+        return '"when_absent"' not in mapping.read_text(encoding="utf-8")
+    except (KeyError, OSError, ValueError):
+        return False
 
 
 def prepares_as_posted(source: str) -> bool:
@@ -2850,6 +3108,24 @@ def preparation_statics(chain: str, *, source: str | None = None) -> dict[str, s
 def dispatch(args: argparse.Namespace, *,
              parser: argparse.ArgumentParser,
              program: str = "rw-wps") -> int:
+    """Run the preprocessing stage inside its input-digest scope.
+
+    Inside it a file the fetch or this preparation already hashed is not
+    read again on the critical path, and the full re-reads of the inputs run
+    beside the work across the cores; the prepared cache waits for them
+    before it seals, and so does the end of this call
+    (:mod:`gpuwm.authority_digests`).
+    """
+
+    from gpuwm import authority_digests
+
+    with authority_digests.deferred_checks():
+        return _dispatch(args, parser=parser, program=program)
+
+
+def _dispatch(args: argparse.Namespace, *,
+              parser: argparse.ArgumentParser,
+              program: str = "rw-wps") -> int:
     """Run the preprocessing stage from an already-parsed namespace.
 
     Split out of :func:`main` so the stage has ONE body behind TWO front
@@ -2866,6 +3142,11 @@ def dispatch(args: argparse.Namespace, *,
     the usage line of the command they typed.
     """
 
+    from gpuwm.earth2_licensing import check_namespace
+    try:
+        check_namespace(args)
+    except ValueError as error:
+        parser.error(str(error))
     # Which tree is executing, before any source bytes are read; and a
     # refusal when this install's version claims contradict each other.
     from gpuwm.provenance_gate import announce_for_main
@@ -2954,6 +3235,7 @@ def dispatch(args: argparse.Namespace, *,
         unrelated = _active_action_arguments(
             args,
             allowed=frozenset({"validate_hrrr_domain"}),
+            parser=parser,
         )
         if unrelated:
             parser.error(
@@ -3052,6 +3334,9 @@ def dispatch(args: argparse.Namespace, *,
     if not args.source:
         parser.error("--source is required unless an inventory option is used")
     try:
+        if getattr(args, "storm_merge", None):
+            from gpuwm.storm_merge import preparation_source
+            args.source = preparation_source(args.source)
         adapter = get_source_adapter(args.source)
     except ValueError as exc:
         parser.error(str(exc))
@@ -3077,6 +3362,29 @@ def dispatch(args: argparse.Namespace, *,
         )
         return EXIT_USAGE
 
+    if getattr(args, "storm_merge", None) and adapter.runner != "mapped_composition_v1":
+        parser.error("storm merge requires a canonical mapped preparation source")
+
+    vortex_requested = (getattr(args, "vortex_init", "off") != "off"
+                        or getattr(args, "vortex_inputs", None) is not None
+                        or getattr(args, "vortex_vitals", None) is not None)
+    if vortex_requested and adapter.source_id != "gfs":
+        # TC-VI1 (gpuwm/tc/mapped_vortex.py): every mapped source (GEFS members included) relocates and corrects
+        # its own vortex from TC vitals. Breakage this replaces: the GFS-only refusal left the the storm GEFS
+        # ensemble without vortex initialization before its first analysis (box M, 2026-10-27).
+        if adapter.runner != "mapped_composition_v1":
+            print("TC vortex initialization needs the native GFS route or a mapped preparation source",
+                  file=sys.stderr)
+            return EXIT_USAGE
+        if (getattr(args, "vortex_init", "off") != "relocate" or getattr(args, "vortex_vitals", None) is None
+                or getattr(args, "vortex_inputs", None) is not None):
+            print("a mapped source takes --vortex-init relocate --vortex-vitals VITALS.json "
+                  "(--vortex-inputs is the native GFS sealed request)", file=sys.stderr)
+            return EXIT_USAGE
+    if adapter.source_id == "gfs" and getattr(args, "vortex_vitals", None) is not None:
+        print("the native GFS route takes --vortex-inputs (a sealed transform request), not --vortex-vitals",
+              file=sys.stderr)
+        return EXIT_USAGE
     if (getattr(args, "initial_inputs", None) is not None
             and adapter.packaged_profile is None and adapter.source_id != "mapped"):
         print("--initial-inputs requires the mapped preparation route so both "
@@ -3411,9 +3719,14 @@ def dispatch(args: argparse.Namespace, *,
 
     try:
         _apply_configuration_preprocess_default(args)
+        _apply_configuration_statics_default(args)
+        aerosol_refusal = _stage_configuration_wif(args)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Cannot resolve preprocessing from --experiment-config: {error}",
               file=sys.stderr)
+        return EXIT_CONFIG
+    if aerosol_refusal is not None:
+        print(f"prep: {aerosol_refusal}", file=sys.stderr)
         return EXIT_CONFIG
 
     uncovered = _experiment_coverage_refusal(args, adapter)
@@ -3597,12 +3910,49 @@ _ADAPTER_OUTPUT = command_output.ADAPTER_OUTPUT
 redirect_adapter_output = command_output.redirect_adapter_output
 
 
+from contextvars import ContextVar as _ContextVar
+from contextlib import contextmanager as _contextmanager
+
+_IN_PROCESS_ADAPTERS = _ContextVar("source_adapters_in_process", default=False)
+
+
+@_contextmanager
+def in_process_adapters():
+    """Retain a hosting standby's resident preparation objects and context.
+
+    The ordinary CLI keeps its subprocess isolation. A resident host instead
+    executes the same composed module/argv on its preparation thread.
+    """
+    token = _IN_PROCESS_ADAPTERS.set(True)
+    try:
+        yield
+    finally:
+        _IN_PROCESS_ADAPTERS.reset(token)
+
+
 def _run_adapter_command(command):
+    if _IN_PROCESS_ADAPTERS.get():
+        import importlib
+        from types import SimpleNamespace
+        if len(command) < 3 or command[1] != "-m" or not command[2].startswith("gpuwm."):
+            raise ValueError("resident preparation requires a packaged Python adapter; "
+                             "a child process would discard its resident boundary handle")
+        module = importlib.import_module(command[2])
+        return SimpleNamespace(returncode=module.main(command[3:]))
+    # An ensemble door's shared decode and horizontal banks reach the
+    # relaunched preparation through its environment (its argv is its
+    # stage binding and stays as it was); none bound, nothing is added.
+    from gpuwm.ensemble.shared_horizontal import child_environment
+    shared = child_environment()
     if "--preprocess-workers" in command:
         from gpuwm.ingest.preparation_workers import worker_environment
         requested = int(command[command.index("--preprocess-workers") + 1])
+        environment = worker_environment(requested)
         return command_output.run_adapter_command(
-            command, env=worker_environment(requested))
+            command, env=environment if not shared else {
+                **(os.environ if environment is None else environment), **shared})
+    if shared:
+        return command_output.run_adapter_command(command, env={**os.environ, **shared})
     return command_output.run_adapter_command(command)
 
 

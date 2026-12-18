@@ -66,6 +66,173 @@ def test_at_most_one_checkpoint_is_in_flight():
     assert order == ["first", "second"]
 
 
+@pytest.mark.parametrize("failure_phase", ["capture", "history", "submit"])
+def test_single_checkpoint_releases_borrowed_store_before_publication_failure(
+        monkeypatch, tmp_path, failure_phase):
+    """History/submit failures must release a snapshot that never publishes.
+
+    Bind the production nested hook without initializing a forecast; use the
+    actual pending checkpoint and publisher, with faults at the I/O boundary.
+    A retained store guard otherwise blocks the next ranked frame download.
+    """
+    import ast
+    import contextlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gpuwm import prepared_single_domain_forecast as single
+    from gpuwm.ingest.lateral_bc import hydrometeor_ring_checkpoint
+    from gpuwm.io import restart
+
+    guards = []
+    model = SimpleNamespace(
+        _last_checkpoint=None, schedule=SimpleNamespace(
+            clock=SimpleNamespace(tick_den=1)))
+    pending = restart.PendingTreeCheckpoint(
+        directory=tmp_path, model=model, root_id=1,
+        members=[(1, lambda: pytest.fail("failed history must not publish"))],
+        lenders=[SimpleNamespace(add_store_guard=guards.append)])
+    monkeypatch.setattr(restart, "write_tree_restart", lambda *a, **k: pending)
+
+    def fails():
+        raise OSError("injected " + failure_phase + " failure")
+
+    publisher = single._CheckpointPublisher()
+    if failure_phase == "submit":
+        monkeypatch.setattr(publisher, "submit", lambda job, **_: fails())
+    writers = SimpleNamespace(
+        durability_barrier=(fails if failure_phase == "capture" else lambda: fails),
+        drain=fails)
+    source_path = Path(single.__file__)
+    source = ast.parse(source_path.read_text())
+    hook = next(
+        node for node in ast.walk(source)
+        if isinstance(node, ast.FunctionDef) and node.name == "restart_handler"
+        and any(isinstance(child, ast.Name) and child.id == "checkpoint_publisher"
+                for child in ast.walk(node)))
+    env = dict(
+        checkpoint_publisher=publisher, writers=writers,
+        exp=SimpleNamespace(start_time=datetime(2026, 10, 18),
+                            root=SimpleNamespace(grid_id=1), auto_epssm=()),
+        timedelta=timedelta, time=time, observer=None, outdir=tmp_path,
+        runtime=SimpleNamespace(
+            _writing_progress=lambda *a, **k: contextlib.nullcontext(),
+            _checkpoint_work_bytes=lambda tree: 1),
+        checkpoints=[], checkpoint_ticks={}, step_log=None, Path=Path,
+        hydrometeor_ring_checkpoint=hydrometeor_ring_checkpoint)
+    exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source_path), "exec"), env)
+    try:
+        with pytest.raises((OSError, RuntimeError), match="injected .* failure"):
+            env["restart_handler"](model, 900)
+            publisher.wait()
+        assert guards[0].__self__.is_set(), "borrowed store guard remains locked"
+        assert pending._members == [], "failed checkpoint retains borrowed views"
+        assert model._last_checkpoint is None
+    finally:
+        pending.abandon()
+        publisher.wait()
+
+
+def test_the_writer_never_retires_the_set_the_heartbeat_is_reading(
+        monkeypatch, tmp_path):
+    """Hourly checkpoints with ``--keep-checkpoints 1`` rotate cleanly.
+
+    Breakage (ml-probs T1, 2026-10-27, gpuwm 2.9.8): every 60 h GFS 12 km
+    parent with ``restart_interval_s = 3600`` died 3-7 h in with
+    FileNotFoundError on its own checkpoint (run dir held the 08Z set, the
+    run asked for the 07Z one).  The 08Z restart handler joins the 07Z
+    write, which hands ``model._last_checkpoint`` = 07Z to the period
+    commit; the supervisor heartbeat reads that set back in full on the
+    stepping thread while the writer thread publishes 08Z -- and the writer
+    retired 07Z under it.  Driven here through the door's own restart
+    handler, the real tree writer, the real publisher and the real
+    heartbeat, with the 08Z write held until the commit has named 07Z.
+    """
+    import ast
+    import contextlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gpuwm import prepared_single_domain_forecast as single
+    from gpuwm.ingest.lateral_bc import hydrometeor_ring_checkpoint
+    from gpuwm.resume import KEEP_CHECKPOINTS_ENV, discover_checkpoint_sets
+    from gpuwm.supervisor import RuntimeHeartbeat
+
+    monkeypatch.setenv(KEEP_CHECKPOINTS_ENV, "1")
+    source, start = _sealed_tree_fixture(
+        monkeypatch, forcing_count=2, run_seconds=3 * 3600.0, payload_seed=31,
+        run_overrides=_PINNED_UNDER_MEASURED_CLOCK)
+    gates = {}
+
+    def barrier():
+        gate = gates.setdefault(len(gates) + 1, threading.Event())
+        return gate.wait
+
+    publisher = single._CheckpointPublisher()
+    source_path = Path(single.__file__)
+    tree = ast.parse(source_path.read_text())
+    hook = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "restart_handler"
+        and any(isinstance(child, ast.Name) and child.id == "checkpoint_publisher"
+                for child in ast.walk(node)))
+    env = dict(
+        checkpoint_publisher=publisher,
+        writers=SimpleNamespace(durability_barrier=barrier, drain=lambda: None),
+        exp=SimpleNamespace(start_time=start, root=SimpleNamespace(grid_id=1),
+                            auto_epssm=()),
+        timedelta=timedelta, time=time, observer=None, outdir=tmp_path,
+        runtime=SimpleNamespace(
+            _writing_progress=lambda *a, **k: contextlib.nullcontext(),
+            _checkpoint_work_bytes=lambda tree: 1),
+        checkpoints=[], checkpoint_ticks={},
+        step_log=SimpleNamespace(restart_written=lambda **_: None), Path=Path,
+        hydrometeor_ring_checkpoint=hydrometeor_ring_checkpoint)
+    exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source_path),
+                 "exec"), env)
+    handler = env["restart_handler"]
+    heartbeat = RuntimeHeartbeat(
+        tmp_path / "heartbeat.json", run_id="rotation", config_sha256="0" * 64,
+        started_at_utc="2026-10-27T00:00:00Z")
+
+    def hours_on_disk():
+        return sorted(int(item.valid_time.hour)
+                      for item in discover_checkpoint_sets(tmp_path))
+
+    def join_writer():
+        thread = publisher._thread
+        if thread is not None:
+            thread.join(timeout=60)
+            assert not thread.is_alive()
+
+    try:
+        handler(source, 3600)
+        gates[1].set()
+        # The hour-2 handler joins the hour-1 write and submits hour 2,
+        # whose write waits on its history barrier.
+        handler(source, 7200)
+        named = source._last_checkpoint
+        assert named is not None and "_01_00_00__" in Path(named).name
+        # The hour-2 write lands while the period commit still names hour 1.
+        gates[2].set()
+        join_writer()
+        heartbeat(model_elapsed_seconds=7200.0, outer_step=2,
+                  last_durable_wrfout=None, last_checkpoint=named)
+        assert heartbeat.last_checkpoint == str(Path(named).resolve())
+        assert hours_on_disk() == [1, 2]
+        # Retention still holds: the next handler retires hour 1 on this
+        # thread, and the end-of-run wait leaves only the newest set.
+        handler(source, 10800)
+        assert hours_on_disk() == [2]
+        gates[3].set()
+        publisher.wait()
+        assert hours_on_disk() == [3]
+    finally:
+        for gate in gates.values():
+            gate.set()
+        join_writer()
+
+
 # -- the snapshot -------------------------------------------------------------
 
 def test_a_deferred_checkpoint_is_the_synchronous_one_byte_for_byte(
@@ -258,7 +425,10 @@ def test_a_frame_is_timed_from_its_own_hand_off(tmp_path):
     frame1 = tmp_path / "wrfout_d01_1"
     frame0.write_bytes(b"x")
     frame1.write_bytes(b"x")
-    time.sleep(0.5)                       # preflight, cache restore, ...
+    # Preflight, cache restore, ...: 2 s, so frame 0 timed from the log's
+    # creation reads at least 2 s while its own hand-off reads about none,
+    # with a second of room either side for a loaded host.
+    time.sleep(2.0)
     log.frame_submitted(domain=1, valid_time=valid0)
     log.output_committed(domain=1, valid_time=valid0, path=frame0)
     log.domain_step(grid_id=1, step_count=1, model_seconds=3600.0,
@@ -274,5 +444,5 @@ def test_a_frame_is_timed_from_its_own_hand_off(tmp_path):
             (tmp_path / "p.jsonl").read_text().splitlines()]
     latencies = [r["durable_after_seconds"] for r in rows
                  if r["event"] == "output_written"]
-    assert latencies[0] < 0.4, "frame 0 was timed from the log's creation"
+    assert latencies[0] < 1.0, "frame 0 was timed from the log's creation"
     assert latencies[1] >= 0.3, "frame 1 was timed from a later step"

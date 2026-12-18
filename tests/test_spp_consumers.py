@@ -23,7 +23,16 @@ DATA = Path(__file__).resolve().parents[1] / "gpuwm" / "data" / "spp"
 # The native captures ship in the gpuwm-data companion since 2.8.7
 # (gpuwm.data_assets.COMPANION_TREES); the ULP receipts stay in DATA.
 NATIVE_ZIP = "spp/native-wrf461.zip"
-NATIVE_ZIP_SHA256 = "9bc14a88c46b54547a6a19000830a3f4028fbce4b755f5bfb2648e853e4d0f4b"
+# Rebuilt by development branch on the program's oracle platform
+# (gfortran 13.3.0, glibc 2.39, the toolchain of every other WRF column
+# oracle) with tools/spp_wrf461_oracle/build.py and package.py.  The previous
+# archive (9bc14a88...) was built with gfortran 15.2.0 on glibc 2.43; its
+# MYNN PBL and GF captures differ from this platform's in the float32 libm
+# words, which the per-element budgets below used to absorb.  2.9.1: the GF
+# captures were re-run (receipt.json gf_rebuild, same platform) on the GF
+# harness after d612ddee205 corrected its GFS constants; built before it,
+# their stock capture differed from GFDRV on 14 of 216 columns by 1-4 ULP.
+NATIVE_ZIP_SHA256 = "201025994da48275c72fb06d37e38074c924780139a1aed8ed4409682b3a688e"
 
 
 @pytest.fixture(scope="session")
@@ -77,10 +86,20 @@ def _measure(actual, expected):
 def _gate(label, actual, expected):
     metrics = _measure(actual, expected)
     print("SPP_NATIVE " + json.dumps({"name": label, "ulp": {k:v for k,v in metrics.items() if v}, "fields": len(metrics)}, sort_keys=True))
-    # The whole-column ports already carry named arithmetic residuals.
-    # Store one measured bound per element: an exactly matching element has
-    # no slack, and an inherited error in one cloud cannot hide a change in
-    # another column. The new DMP and diffusivity operators are exact.
+    for name in expected:
+        assert np.isfinite(actual[name]).all(), (label, name)
+    # Every MYNN PBL label is 0 ULP against the capture rebuilt on the oracle
+    # platform, CPU and GPU, default and strict arithmetic (measured on W1,
+    # RTX PRO 6000, by development branch).  The budgets this gate
+    # used to read for them measured the old capture's foreign libm words,
+    # so a regression of up to 18 ULP in the SPP cloud diagnosis could pass.
+    if not label.split(".", 1)[1].startswith("surface"):
+        assert {name: value for name, value in metrics.items() if value} == {}, label
+        return
+    # The MYNN surface layer keeps one measured bound per element: on this
+    # base its kernel is not yet WRF-exact.  development branch
+    # makes it 0 ULP with spp_pbl=1 on the same platform; this budget
+    # retires when that fix lands (gpuwm/data/spp/*-ulp.json "why").
     with np.load(DATA / (label.split(".",1)[0] + "-ulp.npz"), allow_pickle=False) as budget:
         for name,value in expected.items():
             distance = fp32_ulp_distance(actual[name],value)
@@ -145,6 +164,14 @@ def test_mynn_driver_spp_native(oracle, backend, step):
 
 
 def test_mynn_surface_spp_native(oracle, backend):
+    # The gpu.surface budget was re-measured by development branch
+    # (gpu-ulp.json "gpu.surface_remeasured"; no other label moved).  This
+    # capture was built with gfortran 15.2.0 on glibc 2.43; on the program's
+    # oracle platform (gfortran 13.3.0, glibc 2.39) the CUDA kernel is 0 ULP
+    # on every output with spp_pbl=1 as well as 0
+    # (tests/test_mynn_sfclay_wrf461_column_oracle_gpu.py).  So the budget
+    # here measures the two platforms' float32 libm words, chiefly psim (up
+    # to 51 ULP), not a kernel residual.
     with (oracle / "surface-spp.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     actual, expected = {}, {}
@@ -173,14 +200,33 @@ def test_mynn_surface_spp_native(oracle, backend):
 def test_spp_specializations_leave_default_compiler_sources_frozen():
     from gpuwm.core.kernels import module_source
     from gpuwm.core.spp_kernel_sources import specialized_source
-    pins = {"gf": "53785cdbe6d07c950bb4d8017ecf84a83d0f3bc84b81875e96bcda14ee8d9191",
+    pins = {
+            # RE-PINNED for 2.9.0 (development branch 0e7c7f03d, exact chain
+            # 7cdf42951): CUP_gf keeps descending after a valid
+            # downdraft-origin adjustment, as WRF does; the same change
+            # re-pinned gf in tests/test_kernel_source_freeze_per_module.py.
+            # Previously 53785cdb.
+            # RE-PINNED for 2.9.1 (the WRF exact chain): float32-widened GFS
+            # constants, the PBL closure bound, the lower-face W and the FMA exp
+            # form are default-on GF corrections. Previously ada52295.
+            # RE-PINNED for 3.0.0, default compiled program unchanged:
+            # 6d79b6e9c5d dropped gf.cu's GPUWM_WRF_EXACT-only normalizer
+            # branch and reworded its header comment (the default #else arm
+            # is the retained code), and 51bb93111ee reworded two comments in
+            # glibc_flt32.cuh. Previously b5b0d38c.
+            # RE-PINNED for 3.0.13, default compiled program unchanged:
+            # 9d4064b193 restores gf.cu's GPUWM_WRF_EXACT-only normalizer arm
+            # (glibc tgammaf, as gfortran runs WRF 4.6.1) and rewords the header
+            # comment; the default #else arm is the retained code (default A071
+            # history byte-identical before and after). Previously 70411140.
+            "gf": "c3ef8af833e67ae643be5ac9673ef92b0f90395beb46eb44973ca8735929ec65",
             # Accepted staging adds source-selected GSD41 entry points.
             # This pins the actual default compiler string and checks that
             # constructing an SPP specialization leaves that string intact.
             # It does not claim unchanged default PTX from the older source.
-            # P23 (lane/ec-mynn-p23) adds MYNN_GSD41 arms only; the default
+            # P23 (development branch) adds MYNN_GSD41 arms only; the default
             # PTX is byte-identical (test_mp8_frozen's mynn_pbl row).
-            # RE-PINNED by lane/mynn-exact (the YSU recipe on MYNN), MOVES ANSWERS
+            # RE-PINNED by development branch (the YSU recipe on MYNN), MOVES ANSWERS
             # for bl_pbl_physics = 5: --fmad=false, glibc 2.39 expf/log10f and the
             # FMA-ifunc logf/powf/expf in the unit, fdlibm tanhf at every site;
             # under MYNN_GSD41 the fork's a2den algebra and 0.608 thetav.  Reading
@@ -193,12 +239,35 @@ def test_spp_specializations_leave_default_compiler_sources_frozen():
             # Source-only synchronization to the selected R1 capture in
             # test_mp8_frozen.FROZEN_MODULE_DIGESTS. This does not establish new PTX or
             # numerical replay identity for the assembled MYNN source.
-            "mynn_pbl": "01614cc90a77c120aa7a2ae92679ca85a24979e4b19f23629c5da83463109983",
+            # Slimming recorder follows the reviewed R1 export-arm fold.
+            # RE-PINNED for 3.0.0, synchronized with test_mp8_frozen:
+            # 6d79b6e9c5d adds MYNN_GSD41-only DMP cloud-base outputs and
+            # GRIMS diagnostics, off in the default string. Previously
+            # 1f5e6f64.
+            # RE-PINNED for 3.0.3, synchronized with test_mp8_frozen:
+            # correct-mode ML1 adds the BouLac downward-length sign under
+            # MYNN_BOULAC_DOWN_SIGN only, off in the default string (the
+            # default PTX is byte-identical to 3.0.2: tools/kernel_ptx_identity/
+            # receipts/mynn-boulac-down-sign-ml1-default.json). Previously
+            # cf667898.
+            # RE-PINNED for 3.0.16: correct-mode MY2 is under MYNN_COLUMN_MASS only, off in the
+            # default string (the PTX receipt is named in test_mp8_frozen).  Was 1c66fd27.
+            "mynn_pbl": 'fcd2342fb3534231ee14ccda734a4817a69039f9de5b7bb3c7c31429759e76d9',
             # Match test_mp8_frozen's accepted staging source: selectable
             # GSL WRF 3.9 stability solver plus explicitly rounded ordinary
             # mynn_table interpolation. The SPP construction remains inert
             # for the default compiler string; the table source has changed.
-            "mynn_surface": "2c93b3baab586c642dbb988c866be65215a0e07f1d9d0f9087f3669cffa22e6e"}
+            # development branch (8cd59d74c15) adds the OCEAN_WAVE_ROUGHNESS
+            # block, off in the default string; synchronized with
+            # test_mp8_frozen.FROZEN_MODULE_DIGESTS.
+            # RE-PINNED for 3.0.0: 51bb93111ee reworded one comment.
+            # Previously 5b294157.
+            # RE-PINNED for 3.0.16: gsl_wrf39's give-up value is spelled through
+            # MYNN_ZOLRI_GIVEUP, the same value unless MYNN_ZOLRI_SOLVE is
+            # defined (a fast ArWen door); synchronized with
+            # test_mp8_frozen.FROZEN_MODULE_DIGESTS.  Previously a9abd502.
+            # With pbl3d_opt's anisotropic branch, compiled in only under MYNN_SFCLAY_ANISO.
+            "mynn_surface": "4675ce1b40e497753318f966af9780b944ef2047f281e4a7471f30c5b73bf38e"}
     for name, pin in pins.items():
         baseline = module_source(name)
         assert hashlib.sha256(baseline.encode()).hexdigest() == pin

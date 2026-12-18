@@ -1,0 +1,133 @@
+{
+  "schema": "measured-slimming-loader-source-replay-v1",
+  "base": "745ad008de500eddf524d02dc17c7802686bf557",
+  "tip": "af085969d8ede2574060c921b5e2d1a38fae33ba",
+  "source": "gpuwm/core/kernels/__init__.py",
+  "before": {
+    "bytes": 110085,
+    "sha256": "1331c304b00b38532f13cf52356f5ba037139bce4569b4a694383511e92ee54b"
+  },
+  "after": {
+    "bytes": 113089,
+    "sha256": "ce577c7b51fb2459f3dff2ca713f30a3a807e343951d9fc75a29dc148013656e"
+  },
+  "generator": "tools/assembled_legacy_replay.py",
+  "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
+  "recorder": "tools/battery/loader_source_receipt.py",
+  "recorder_sha256": "16367fb59c97b28aa5d4fe7b1a18c1e56a1f784c7ff119d648a0e4cca2b9c05e",
+  "numerics": "strict",
+  "measurements": {
+    "coordinate": {
+      "arrays": 272,
+      "words": 178128,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    },
+    "drivers": {
+      "arrays": 2618,
+      "words": 31686592,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    },
+    "acoustic": {
+      "arrays": 132,
+      "words": 305632,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    }
+  },
+  "artifacts": {
+    "base-coordinate/source-audit.json": "9f399342401f7f9bc3dac0d663c695fbccb5b967476cb9ec1a13705ab7bee057",
+    "base-coordinate/direct-native-proof.json": "8f5a4323f905a2290864b2dcfb5de61af3dc54fd1a74be3462f651cdb0f72cc5",
+    "tip-coordinate/source-audit.json": "c2b08784148f682a5f8041fea07da9b089abe84329c39b96bc875ce67cac1d10",
+    "tip-coordinate/direct-native-proof.json": "d487f4d71afc703148922ca56fb342f5cd126fe4fdf3e0fab91ab9efc53d62f1",
+    "base-drivers/source-audit.json": "8ac53410aea211b4a68bf49d55a596955cae88489915778e2213ff03036f89b4",
+    "base-drivers/horizontal-driver.json": "288b85f5f4358a06076c7d4914974c3460ca05f076a7c899d188ba55ed4bca35",
+    "base-drivers/vertical-driver.json": "319920fe2bd369712434eff1cb677fa5305cb4a7a71d46bef6853d052cb31348",
+    "base-drivers/km-mutations.json": "0ad75f053859694b81d88c13f8be3c0c59237ddf0783448d51e279e5c9684ffd",
+    "tip-drivers/source-audit.json": "b9f2f16a005a25b934e7581e65103c5352089da028836d6d14052d9959c13bda",
+    "tip-drivers/horizontal-driver.json": "288b85f5f4358a06076c7d4914974c3460ca05f076a7c899d188ba55ed4bca35",
+    "tip-drivers/vertical-driver.json": "319920fe2bd369712434eff1cb677fa5305cb4a7a71d46bef6853d052cb31348",
+    "tip-drivers/km-mutations.json": "0ad75f053859694b81d88c13f8be3c0c59237ddf0783448d51e279e5c9684ffd",
+    "base-acoustic/source-audit.json": "0585c79ac068ec5a4e678fcbd8d88f441a355561333582d1a03ae4c77e603539",
+    "base-acoustic/acoustic-published-default-proof.json": "32dea6e9f5d75189166d7c1d222e232674ddb26f6494ff44851db1e126c2ee0f",
+    "tip-acoustic/source-audit.json": "08e5cc7569a97aa8ce230be12266d4e639d9a7ed720d8ca1b54ec5b01e3a3ed8",
+    "tip-acoustic/acoustic-published-default-proof.json": "42369a5b4b54a07f1d31374f4172895559017eed304a2b4b99f0c7293c55451e"
+  },
+  "ysu_comment_transition": {
+    "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
+    "after": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
+    "raw_after": "a707e08230d605193406ed43ad43c8c534d3e5b5aa449871f32aeb5688c3a730",
+    "held_by": "tests/test_mp8_frozen.py",
+    "identical_without_comments": true
+  },
+  "capture_identity": {
+    "device": "b'NVIDIA GeForce RTX 5090'",
+    "compute_capability": [
+      12,
+      0
+    ],
+    "nvrtc_version": [
+      13,
+      4
+    ],
+    "cupy_version": "14.2.0",
+    "module_source_sha256": {
+      "smag2d": "7dec200c373ce4a01684df3dca4d3797b511bba4c50c0c71465f979a2fb380a2",
+      "diff_opt1": "64d789c7a9be25abd81a0b1cdc0df84c11be5a61df2bfef92c50ea2d68162699",
+      "acoustic": "d4c1442ae180397e26e7573c3e2405a9191b2f36f335f2c4bf3b0cd3714dbe85"
+    },
+    "module_options": {
+      "smag2d": [
+        "-std=c++17",
+        "--fmad=false",
+        "--ftz=false",
+        "--prec-div=true",
+        "--prec-sqrt=true",
+        "-DGPUWM_WRF_EXACT_C_DIFFUSION=1"
+      ],
+      "diff_opt1": [
+        "-std=c++17",
+        "--fmad=false",
+        "--ftz=false",
+        "--prec-div=true",
+        "--prec-sqrt=true",
+        "-DGPUWM_WRF_EXACT_C_DIFFUSION=1"
+      ],
+      "acoustic": [
+        "-std=c++17"
+      ]
+    },
+    "strict": false,
+    "default_diffusion": true,
+    "acoustic_function_options": {
+      "calc_coefs": [
+        "-std=c++17"
+      ],
+      "advance_w_phi": [
+        "-std=c++17"
+      ],
+      "advance_w_phi_msf": [
+        "-std=c++17"
+      ]
+    },
+    "default_acoustic_diffusion_route": false
+  },
+  "ysu_compiled_source_sha256": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
+  "moved_sources": {
+    "gpuwm/core/dycore.py": {
+      "sealed": {
+        "bytes": 312538,
+        "sha256": "6184bd72c8b9024fecb0703a2d0d5ecfc1affacf0f5e89934baacb9b0640bda6"
+      },
+      "after": {
+        "bytes": 313461,
+        "sha256": "77e946efbe94e17720e377c73ffabd692b0cb9865bcc289f09919d9b8cb5b204"
+      }
+    }
+  },
+  "pin_changes": []
+}

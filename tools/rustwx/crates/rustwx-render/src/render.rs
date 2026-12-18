@@ -1,13 +1,13 @@
 use crate::color::Rgba;
 use crate::chrome_plan::{PlanHeaderText, draw_plan_colorbar, draw_plan_header};
 use crate::colorbar;
-use crate::layout_plan::{CanvasPlan, canvas_plan_for};
+use crate::layout_plan::{BarSide, CanvasPlan, canvas_plan_for};
 use crate::colormap::LeveledColormap;
 use crate::draw;
 use crate::overlay::{
-    BarbOverlay, ContourOverlay, InverseProjectedGrid, MapExtent, ProjectedGrid,
-    ProjectedPlaceLabelOverlay, ProjectedPointOverlay, ProjectedPolygon, ProjectedPolyline,
-    StreamlineOverlay,
+    BarbOverlay, ContourFillOverlay, ContourOverlay, InverseProjectedGrid, MapExtent,
+    ProjectedGrid, ProjectedPlaceLabelOverlay, ProjectedPointOverlay, ProjectedPolygon,
+    ProjectedPolyline, StreamlineOverlay,
 };
 use crate::presentation::{
     ColorbarOrientation, ProductVisualMode, RenderPresentation, TitleAnchor,
@@ -69,10 +69,29 @@ pub struct RenderOpts {
     pub projected_place_labels: Vec<ProjectedPlaceLabelOverlay>,
     pub projected_points: Vec<ProjectedPointOverlay>,
     pub projected_lines: Vec<ProjectedPolyline>,
+    /// Translucent banded fills drawn over the data raster and under the
+    /// linework and contour lines; empty draws nothing.
+    pub contour_fills: Vec<ContourFillOverlay>,
     pub contours: Vec<ContourOverlay>,
     pub barbs: Vec<BarbOverlay>,
     pub streamlines: Vec<StreamlineOverlay>,
     pub presentation: RenderPresentation,
+    /// The product's own note for a map with nothing to draw; `None` uses
+    /// [`EMPTY_MAP_NOTE`]. See [`empty_map_note`].
+    pub empty_note: Option<String>,
+    /// The map's line key (label, text colour): drawn in the colour bar's slot when the map has no colour bar,
+    /// which then keeps the slot a colour-bar map has (`crate::line_key`). Empty draws nothing.
+    pub line_key: Vec<(String, Rgba)>,
+    /// The layout of this map as one cell of a sheet (`MapRenderRequest::member_plan`).
+    pub member_plan: Option<CanvasPlan>,
+}
+
+impl RenderOpts {
+    /// Whether the layout keeps the colour bar's slot: for the bar, or for a line key drawn in its place. A map
+    /// with neither lays out exactly as before.
+    fn legend_slot(&self) -> bool {
+        self.colorbar || !self.line_key.is_empty()
+    }
 }
 
 /// The mesh layer as the renderer holds it: the cells and the resolved
@@ -238,6 +257,7 @@ impl Default for RenderOpts {
                 over_color: None,
                 mask_below: None,
                 categories: false,
+                equal_bands: false, band_names: Vec::new(),
             },
             background: Rgba::WHITE,
             colorbar: true,
@@ -263,13 +283,24 @@ impl Default for RenderOpts {
             projected_place_labels: vec![],
             projected_points: vec![],
             projected_lines: vec![],
+            contour_fills: vec![],
             contours: vec![],
             barbs: vec![],
             streamlines: vec![],
             presentation: RenderPresentation::for_mode_from_env(
                 ProductVisualMode::FilledMeteorology,
             ),
+            empty_note: None,
+            line_key: vec![],
+            member_plan: None,
         }
+    }
+}
+
+impl RenderOpts {
+    /// The plan this map is laid out by: its own as a sheet's cell, else the one registered for its canvas.
+    pub(crate) fn canvas_plan(&self) -> Option<CanvasPlan> {
+        self.member_plan.or_else(|| canvas_plan_for(self.width, self.height))
     }
 }
 
@@ -558,6 +589,7 @@ fn compute_effective_layout(
     presentation: RenderPresentation,
     chrome_scale: ChromeScale,
     has_domain_frame: bool,
+    plan: Option<CanvasPlan>,
 ) -> Layout {
     let mut layout = compute_layout(
         total_w,
@@ -573,7 +605,7 @@ fn compute_effective_layout(
         has_domain_frame,
         presentation.colorbar.orientation,
     );
-    if let Some(plan) = canvas_plan_for(total_w, total_h) {
+    if let Some(plan) = plan {
         apply_canvas_plan(&mut layout, plan, has_cbar);
     }
     layout
@@ -788,25 +820,6 @@ pub fn map_frame_aspect_ratio_for_mode_with_chrome_scale(
     layout.map_w as f64 / (layout.map_h.max(1) as f64)
 }
 
-pub fn map_frame_aspect_ratio_for_mode_with_domain_frame(
-    mode: ProductVisualMode,
-    total_w: u32,
-    total_h: u32,
-    has_cbar: bool,
-    has_title: bool,
-    has_domain_frame: bool,
-) -> f64 {
-    map_frame_aspect_ratio_for_mode_with_domain_frame_and_chrome_scale(
-        mode,
-        total_w,
-        total_h,
-        has_cbar,
-        has_title,
-        has_domain_frame,
-        ChromeScale::default(),
-    )
-}
-
 pub fn map_frame_aspect_ratio_for_mode_with_domain_frame_and_chrome_scale(
     mode: ProductVisualMode,
     total_w: u32,
@@ -824,6 +837,7 @@ pub fn map_frame_aspect_ratio_for_mode_with_domain_frame_and_chrome_scale(
         RenderPresentation::for_mode_from_env(mode),
         chrome_scale,
         has_domain_frame,
+        canvas_plan_for(total_w, total_h),
     );
     layout.map_w as f64 / (layout.map_h.max(1) as f64)
 }
@@ -874,8 +888,25 @@ pub(crate) fn pick_ticks(levels: &[f64], step: Option<f64>) -> Vec<f64> {
 /// The values the colorbar labels: the category codes at band centres for a
 /// category colormap, otherwise [`pick_ticks`] over the legend levels.
 pub(crate) fn legend_ticks(cmap: &LeveledColormap, step: Option<f64>) -> Vec<f64> {
+    if cmap.equal_bands {
+        // A threshold bar labels its boundaries: a stepped tick between two
+        // boundaries would sit inside a band at a place that means nothing.
+        return cmap.legend_levels_for_display().to_vec();
+    }
     cmap.category_codes()
         .unwrap_or_else(|| pick_ticks(cmap.legend_levels_for_display(), step))
+}
+
+/// A tick's place on the colour bar (0..1): linear in value, as the bar has
+/// always placed ticks, except on an equal-band threshold bar, where it is
+/// the boundary's own place ([`LeveledColormap::legend_fraction`]).
+pub(crate) fn legend_tick_position(cmap: &LeveledColormap, tick: f64, lo: f64, range: f64) -> f64 {
+    if cmap.equal_bands {
+        if let Some(frac) = cmap.legend_fraction(tick) {
+            return frac;
+        }
+    }
+    (tick - lo) / range
 }
 
 pub(crate) fn colorbar_levels_for_ticks(cmap: &LeveledColormap) -> &[f64] {
@@ -963,32 +994,7 @@ fn subtitle_left_width(
 }
 
 fn ellipsize_text_to_width(text: &str, max_width: u32, scale: u32, bold: bool) -> String {
-    if measure_text_width(text, scale, bold) <= max_width {
-        return text.to_string();
-    }
-
-    let ellipsis = "...";
-    let ellipsis_w = measure_text_width(ellipsis, scale, bold);
-    if ellipsis_w >= max_width {
-        return ellipsis.to_string();
-    }
-
-    let mut kept = String::new();
-    for ch in text.chars() {
-        let mut candidate = kept.clone();
-        candidate.push(ch);
-        candidate.push_str(ellipsis);
-        if measure_text_width(&candidate, scale, bold) > max_width {
-            break;
-        }
-        kept.push(ch);
-    }
-
-    if kept.is_empty() {
-        ellipsis.to_string()
-    } else {
-        format!("{kept}{ellipsis}")
-    }
+    ellipsize_text_to_width_with_factor(text, max_width, scale, 1.0, bold)
 }
 
 fn fit_chrome_title_metadata(
@@ -1040,10 +1046,30 @@ fn ellipsize_text_to_width_with_factor(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn filter_tick_labels_to_fit(
     ticks: &[f64],
     lo: f64,
     range: f64,
+    cbar_x: u32,
+    cbar_w: u32,
+    label_left_bound: u32,
+    label_right_bound: u32,
+    img_w: u32,
+    text_scale: u32,
+) -> Vec<(f64, i32, String)> {
+    let fracs: Vec<f64> = ticks.iter().map(|tick| (tick - lo) / range).collect();
+    filter_tick_labels_at(
+        ticks, &fracs, cbar_x, cbar_w, label_left_bound, label_right_bound, img_w, text_scale,
+    )
+}
+
+/// [`filter_tick_labels_to_fit`] with each tick's place on the bar given
+/// (`fracs`, 0..1), so an equal-band threshold bar places its labels where
+/// its boundaries are drawn.
+fn filter_tick_labels_at(
+    ticks: &[f64],
+    fracs: &[f64],
     cbar_x: u32,
     cbar_w: u32,
     label_left_bound: u32,
@@ -1060,8 +1086,7 @@ fn filter_tick_labels_to_fit(
     let mut labels = Vec::with_capacity(ticks.len());
     let mut last_right = i32::MIN / 4;
 
-    for (tick_val, label) in ticks.iter().zip(text::format_tick_labels(ticks)) {
-        let frac = (tick_val - lo) / range;
+    for ((tick_val, label), frac) in ticks.iter().zip(text::format_tick_labels(ticks)).zip(fracs) {
         let px = cbar_x as f64 + frac * cbar_w as f64;
         let lw = text::text_width(&label, text_scale) as i32;
         if lw >= max_x.saturating_sub(min_x) {
@@ -1080,10 +1105,29 @@ fn filter_tick_labels_to_fit(
     labels
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn filter_vertical_tick_labels_to_fit(
     ticks: &[f64],
     lo: f64,
     range: f64,
+    cbar_y: u32,
+    cbar_h: u32,
+    label_top_bound: u32,
+    label_bottom_bound: u32,
+    img_h: u32,
+    text_scale: u32,
+) -> Vec<(f64, i32, String)> {
+    let fracs: Vec<f64> = ticks.iter().map(|tick| (tick - lo) / range).collect();
+    filter_vertical_tick_labels_at(
+        ticks, &fracs, cbar_y, cbar_h, label_top_bound, label_bottom_bound, img_h, text_scale,
+    )
+}
+
+/// [`filter_vertical_tick_labels_to_fit`] with each tick's place on the bar
+/// given (`fracs`, 0 at the bottom, 1 at the top).
+fn filter_vertical_tick_labels_at(
+    ticks: &[f64],
+    fracs: &[f64],
     cbar_y: u32,
     cbar_h: u32,
     label_top_bound: u32,
@@ -1100,8 +1144,7 @@ fn filter_vertical_tick_labels_to_fit(
     }
 
     let mut candidates = Vec::with_capacity(ticks.len());
-    for (tick_val, label) in ticks.iter().zip(text::format_tick_labels(ticks)) {
-        let frac = (tick_val - lo) / range;
+    for ((tick_val, label), &frac) in ticks.iter().zip(text::format_tick_labels(ticks)).zip(fracs) {
         if !frac.is_finite() {
             continue;
         }
@@ -1403,6 +1446,9 @@ fn draw_projected_points(
         let width = point.width_px.max(1);
         match point.shape {
             ProjectedMarkerShape::Circle => {
+                if let Some(fill) = point.fill {
+                    draw::draw_circle_fill_aa(img, x, y, radius, fill);
+                }
                 draw::draw_circle_stroke_aa(img, x, y, radius, point.color, width);
             }
             ProjectedMarkerShape::Plus => {
@@ -1410,6 +1456,10 @@ fn draw_projected_points(
             }
             ProjectedMarkerShape::Cross => {
                 draw::draw_cross_marker_aa(img, x, y, radius, point.color, width);
+            }
+            shape => {
+                let corners = draw::marker_corners(shape, x, y, radius);
+                draw::draw_polygon_marker_aa(img, &corners, point.color, width, point.fill);
             }
         }
     }
@@ -1665,21 +1715,28 @@ fn draw_projected_place_labels(
         };
 
         let bold = place_label.style.label_bold;
+        // A user's label size multiplies the priority's own size factor
+        // (1000 permille leaves it untouched).
+        let text_size_factor = if place_label.style.label_size_permille == 1000 {
+            adjustments.text_size_factor
+        } else {
+            adjustments.text_size_factor * f32::from(place_label.style.label_size_permille) / 1000.0
+        };
         let scale = place_label.style.label_scale.max(1);
         let fitted_label = ellipsize_text_to_width_with_factor(
             label,
             available_width.max(1),
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
         let label_width = measure_text_width_with_factor(
             &fitted_label,
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
-        let label_height = label_line_height_with_factor(scale, adjustments.text_size_factor, bold);
+        let label_height = label_line_height_with_factor(scale, text_size_factor, bold);
         if label_width == 0 || label_height == 0 || label_height > available_height {
             continue;
         }
@@ -1718,7 +1775,7 @@ fn draw_projected_place_labels(
                 adjustments.halo_width_factor,
             ),
             scale,
-            adjustments.text_size_factor,
+            text_size_factor,
             bold,
         );
     }
@@ -1746,26 +1803,22 @@ fn projected_grid_to_pixels_cached(
     extent: &MapExtent,
     layout: &Layout,
 ) -> Arc<[Option<(f32, f32)>]> {
-    PROJECTED_PIXEL_CACHE.with(|cache_cell| {
-        let mut cache = cache_cell.borrow_mut();
-        if let Some(cached) = cache.as_ref() {
-            if cached.matches(grid, extent, layout) {
-                return Arc::clone(&cached.pixels);
-            }
-        }
-
-        let pixels: Arc<[Option<(f32, f32)>]> =
-            projected_grid_to_pixels(grid, extent, layout).into();
-        *cache = Some(CachedProjectedPixels::new(
-            grid,
-            extent,
-            layout,
-            Arc::clone(&pixels),
-        ));
-        #[cfg(test)]
-        PROJECTED_PIXEL_CACHE_MISSES.with(|count| count.set(count.get() + 1));
-        pixels
-    })
+    if let Some(pixels) = PROJECTED_PIXEL_CACHE.with(|slot| {
+        slot.borrow().as_ref().filter(|cached| cached.matches(grid, extent, layout))
+            .map(|cached| Arc::clone(&cached.pixels))
+    }) {
+        return pixels;
+    }
+    let pixels: Arc<[Option<(f32, f32)>]> =
+        projected_grid_to_pixels(grid, extent, layout).into();
+    PROJECTED_PIXEL_CACHE.with(|slot| {
+        slot.replace(Some(CachedProjectedPixels::new(
+            grid, extent, layout, Arc::clone(&pixels),
+        )));
+    });
+    #[cfg(test)]
+    PROJECTED_PIXEL_CACHE_MISSES.with(|count| count.set(count.get() + 1));
+    pixels
 }
 
 fn hash_rgba(hasher: &mut impl Hasher, color: Rgba) {
@@ -1906,30 +1959,24 @@ fn cached_static_base_image(
         map_background,
         draw_static_polygons,
     );
-    STATIC_BASE_CACHE.with(|cache_cell| {
-        let mut cache = cache_cell.borrow_mut();
-        if let Some(cached) = cache.as_ref() {
-            if cached.key == static_base_key {
-                return (cached.image.clone(), 0, 0);
-            }
-        }
-
-        let (image, background_ms, polygon_fill_ms) = build_static_base_image(
-            opts,
-            layout,
-            extent,
-            domain_frame_rect,
-            canvas_background,
-            map_background,
-            polygon_clip_rect,
-            draw_static_polygons,
-        );
-        *cache = Some(CachedStaticBase {
+    if let Some(image) = STATIC_BASE_CACHE.with(|slot| {
+        slot.borrow().as_ref().filter(|cached| cached.key == static_base_key)
+            .map(|cached| cached.image.clone())
+    }) {
+        return (image, 0, 0);
+    }
+    // Keep TLS borrows out of drawing, which may yield to another product.
+    let (image, background_ms, polygon_fill_ms) = build_static_base_image(
+        opts, layout, extent, domain_frame_rect, canvas_background,
+        map_background, polygon_clip_rect, draw_static_polygons,
+    );
+    STATIC_BASE_CACHE.with(|slot| {
+        slot.replace(Some(CachedStaticBase {
             key: static_base_key,
             image: image.clone(),
-        });
-        (image, background_ms, polygon_fill_ms)
-    })
+        }));
+    });
+    (image, background_ms, polygon_fill_ms)
 }
 
 fn field_and_colormap_are_opaque(data: &[f64], opts: &RenderOpts) -> bool {
@@ -2274,6 +2321,13 @@ fn covering_rect_from_coverage(mask: &RgbaImage, inset: u32) -> Option<LocalRect
 /// bounding box of the coverage instead, which is identical to the
 /// inscribed rectangle whenever the footprint IS a rectangle, so no
 /// native-projection render moves a pixel.
+///
+/// The same holds for any other grid whose footprint is turned or curved on
+/// the map it is drawn on (a Lambert grid's own latitudes and longitudes
+/// drawn in degrees, as `--cf` draws them): the inscribed rectangle stands
+/// only while it holds nine tenths of the covered pixels.  A 480 x 480 grid
+/// of 2.5 km lost its southern half at `--size 1200x900`, and one east of
+/// its cone's centre all but a strip.
 fn compute_projected_domain_frame_rect(
     frame: DomainFrame,
     grid: &ProjectedGrid,
@@ -2285,11 +2339,22 @@ fn compute_projected_domain_frame_rect(
 ) -> Option<LocalRect> {
     let mask =
         rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, pixel_points, map_w, map_h);
-    if inscribe_in_coverage {
-        inner_rect_from_coverage(&mask, frame.inset_px)
-    } else {
-        covering_rect_from_coverage(&mask, frame.inset_px)
+    let inscribed = if inscribe_in_coverage { inner_rect_from_coverage(&mask, frame.inset_px) } else { None };
+    inscribed
+        .filter(|rect| holds_the_coverage(&mask, rect))
+        .or_else(|| covering_rect_from_coverage(&mask, frame.inset_px))
+}
+
+/// Whether `rect` holds at least nine tenths of the covered pixels.
+fn holds_the_coverage(mask: &RgbaImage, rect: &LocalRect) -> bool {
+    let (mut inside, mut all) = (0u64, 0u64);
+    for (x, y, pixel) in mask.enumerate_pixels() {
+        if pixel.0[3] > 0 {
+            all += 1;
+            inside += u64::from((rect.min_x..=rect.max_x).contains(&x) && (rect.min_y..=rect.max_y).contains(&y));
+        }
     }
+    inside * 10 >= all * 9
 }
 
 fn overlay_frame_padding_px(opts: &RenderOpts, layout: &Layout) -> u32 {
@@ -2333,7 +2398,7 @@ fn overlay_frame_padding_px(opts: &RenderOpts, layout: &Layout) -> u32 {
                 measure_text_width_with_factor(
                     text,
                     style.label_scale.max(1),
-                    1.0,
+                    f32::from(style.label_size_permille) / 1000.0,
                     style.label_bold,
                 )
             })
@@ -2377,6 +2442,7 @@ fn scale_render_opts_for_supersample(opts: &RenderOpts, factor: u32) -> RenderOp
         frame.outline_width = frame.outline_width.max(1).saturating_mul(factor);
     }
     scaled.chrome_scale = ChromeScale::Fixed(resolved_chrome_scale * factor as f32);
+    scaled.member_plan = opts.member_plan.map(|plan| plan.scaled(factor));
     for line in &mut scaled.projected_lines {
         line.width = line.width.max(1).saturating_mul(factor);
     }
@@ -2485,12 +2551,22 @@ fn draw_local_mask_outline(
     mask: &RgbaImage,
     color: Rgba,
     width: u32,
+    stroked_rect: Option<(LocalRect, u32)>,
 ) {
     let radius = width.saturating_sub(1).min(3) as i32;
     for local_y in 0..mask.height() {
         for local_x in 0..mask.width() {
             if mask.get_pixel(local_x, local_y).0[3] == 0 {
                 continue;
+            }
+            if let Some((rect, band)) = stroked_rect {
+                let near_edge = local_x.abs_diff(rect.min_x) <= band
+                    || local_x.abs_diff(rect.max_x) <= band
+                    || local_y.abs_diff(rect.min_y) <= band
+                    || local_y.abs_diff(rect.max_y) <= band;
+                if near_edge {
+                    continue;
+                }
             }
             let x = local_x as i32;
             let y = local_y as i32;
@@ -2679,6 +2755,381 @@ fn subtitle_right_width(available: u32, has_left: bool, right: &str, scale: u32)
     }
 }
 
+/// The source-label wrap's marker in a built renderer: a host that composes long source labels for the fixed canvases
+/// reads it to know this renderer keeps them whole (a site worker checks it before it sends long labels).
+static SOURCE_LABEL_WRAP_MARKER: [u8; 27] = *b"rustwx.source-label-wrap.v1";
+
+/// A source label too long for its share of the subtitle row (`subtitle_right_width`), split at its " · "
+/// separators into `(head, tail)`: the tail, the longest run of its last segments that fits that share, stays on the
+/// subtitle row whole; the head moves to the free right of the title row (`title_free` pixels), shortened with "..."
+/// when it must be, and dropped (said once) when not even that fits. `None` -- the label is drawn exactly as before --
+/// when it fits, has no separator, or its last segment alone does not fit.
+///
+/// THE BREAKAGE THIS PREVENTS (WOOF, 10 Dec 2026): a map from Environment and Climate Change Canada's GEM data must
+/// carry its 50-character licence line ("Data Source: Environment and Climate Change Canada"); on the fixed canvases
+/// (hub-height and ensemble maps at 1200 x 900, the hex maps at 1400 x 1000) the source slot is half the subtitle row,
+/// so the start data's name ("Init HRDPS 2026-12-10 00Z") could stand beside the credit only by cutting the credit.
+fn wrap_source_label(
+    right: &str,
+    available: u32,
+    has_left: bool,
+    title_free: u32,
+    scale: u32,
+) -> Option<(String, String)> {
+    let (head, fitted, tail) = split_source_label(right, available, has_left, title_free, scale)?;
+    if fitted != head {
+        warn_subtitle_truncated("right", &head, &fitted);
+    }
+    Some((fitted, tail))
+}
+
+/// `wrap_source_label`'s split, `(head, head as drawn, tail)`, measured and not said: the head as drawn differs from
+/// the head when it was shortened or dropped.
+///
+/// THE BREAKAGE THIS PREVENTS (3.0.16 fold, 15 Dec 2026): operational_header_cuts measured with wrap_source_label,
+/// which says when it shortens the head. A source line whose head the title row would cut is laid out whole by
+/// fit_header, yet the render still printed "warning: the right subtitle does not fit the plot width and was drawn
+/// as ..." and asked for a wider image. Only a drawing says what it cut.
+fn split_source_label(
+    right: &str,
+    available: u32,
+    has_left: bool,
+    title_free: u32,
+    scale: u32,
+) -> Option<(String, String, String)> {
+    std::hint::black_box(SOURCE_LABEL_WRAP_MARKER.as_ptr());
+    let right = right.trim();
+    let fits = |text: &str| {
+        measure_text_width(text, scale, false)
+            <= subtitle_right_width(available, has_left, text, scale).max(1)
+    };
+    if right.is_empty() || fits(right) {
+        return None;
+    }
+    let parts: Vec<&str> = right.split(" · ").collect();
+    let split = (1..parts.len()).find(|&k| fits(&parts[k..].join(" · ")))?;
+    let head = parts[..split].join(" · ");
+    let tail = parts[split..].join(" · ");
+    let ellipsis_fits = measure_text_width("...", scale, false) < title_free;
+    let fitted = if ellipsis_fits {
+        ellipsize_text_to_width(&head, title_free.max(1), scale, false)
+    } else {
+        String::new()
+    };
+    Some((head, fitted, tail))
+}
+
+/// A header laid out again with every word whole (`fit_header`), every word at its usual size:
+/// the title on `title_lines` (one line when it fits the row), `title_piece` on the free right of the last title
+/// line, then `rows`, each a left part (the metadata, whole, at its " | " separators when it needs more than one row)
+/// and a right-aligned part (the source line, or a run of its " · " segments), across the canvas's whole header row.
+/// The header reads down from where the canvas put it and ends above the map, its frame and the colour bar's units;
+/// the canvas grows by what that needs (draw_fitted_header, render_to_image_profile), and the map keeps its size.
+#[derive(Debug, Clone, PartialEq)]
+struct FittedHeader {
+    title_lines: Vec<String>,
+    title_piece: Option<String>,
+    rows: Vec<(String, String)>,
+}
+
+/// `tokens` packed in order onto lines at most `width` pixels wide at `scale`, joined by `sep`; a token wider than a
+/// line is split at its spaces, and a word wider than a line is shortened with "..." (said once).
+fn pack_header_tokens(tokens: &[&str], sep: &str, width: u32, scale: u32, bold: bool) -> Vec<String> {
+    let fits = |text: &str| measure_text_width(text, scale, bold) <= width;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for token in tokens.iter().map(|token| token.trim()).filter(|token| !token.is_empty()) {
+        let trial = if line.is_empty() { token.to_string() } else { format!("{line}{sep}{token}") };
+        if fits(&trial) {
+            line = trial;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if fits(token) {
+            line = token.to_string();
+            continue;
+        }
+        for word in token.split(' ').filter(|word| !word.is_empty()) {
+            let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if fits(&trial) {
+                line = trial;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if fits(word) {
+                line = word.to_string();
+            } else {
+                let fitted = ellipsize_text_to_width(word, width.max(1), scale, bold);
+                warn_subtitle_truncated("header", word, &fitted);
+                lines.push(fitted);
+            }
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether the operational header as drawn so far cuts any of its text: the title shortened to its row, the source
+/// line's head shortened beside the title (`wrap_source_label`), or the metadata, the centre text or the source line
+/// shortened on the subtitle row. The same measures the drawing takes, so a header with nothing cut is drawn exactly
+/// as before. `title_free` is the room beside the title as the header draws it.
+#[allow(clippy::too_many_arguments)]
+fn operational_header_cuts(
+    title: Option<&str>,
+    left: Option<&str>,
+    center: Option<&str>,
+    right: Option<&str>,
+    row_width: u32,
+    available: u32,
+    title_free: u32,
+    scale: u32,
+) -> bool {
+    fn trimmed(text: Option<&str>) -> Option<&str> {
+        text.map(str::trim).filter(|text| !text.is_empty())
+    }
+    if let Some(title) = trimmed(title) {
+        if ellipsize_text_to_width(title, row_width, scale, true) != title {
+            return true;
+        }
+    }
+    // Measured, not said: a header this finds cut is laid out whole (fit_header), so nothing here was cut.
+    let wrapped = right.and_then(|label| split_source_label(label, available, left.is_some(), title_free, scale));
+    if let Some((head, drawn, _)) = wrapped.as_ref() {
+        if drawn.is_empty() || drawn != head {
+            return true;
+        }
+    }
+    let right = match &wrapped {
+        Some((_, _, tail)) => Some(tail.as_str()),
+        None => right,
+    };
+    if let Some(text) = trimmed(left) {
+        let width = subtitle_left_width(available, right, scale, 6u32.saturating_mul(scale));
+        if fit_text_to_width(text, width.max(1), scale, false).1 {
+            return true;
+        }
+    }
+    if let Some(text) = trimmed(center) {
+        if fit_text_to_width(text, available, scale, false).1 {
+            return true;
+        }
+    }
+    if let Some(text) = trimmed(right) {
+        let width = subtitle_right_width(available, left.is_some(), text, scale);
+        if fit_text_to_width(text, width.max(1), scale, false).1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A header the drawing so far would cut (operational_header_cuts) laid out with every word whole, at the usual
+/// sizes, across `wide`, the canvas's whole header row. The title keeps its row (or wraps at its spaces when it is
+/// wider than the row) and the metadata keeps all of its words (at its " | " separators when it needs more than one
+/// row). The source line, when there is one, takes the first room that holds it: each " · " split with its head
+/// beside the title and its tail beside the metadata (the longest tail first, as `wrap_source_label` chooses); the
+/// whole line beside the metadata; each split the other way round; the whole line beside the title; else rows of its
+/// own under the metadata, at its " · " separators.
+///
+/// THE BREAKAGE THIS PREVENTS (12 Dec 2026): a map's source line carries the start and its licence credit ("Init ICON
+/// 2026-12-12 06Z · Deutscher Wetterdienst, modified"); on a tall map the header ends at the frame's right edge,
+/// so a long product title left no room for the start ("Init ICON 202..."), a credit wider than half the row was cut
+/// ("Data Source: Environment and Climate ..."), and a source line kept whole cut the metadata beside it ("| hex |
+/// rend...", losing the model name and the grid spacing a site's label reader looks for), or the title ("F...").
+fn fit_header(right: Option<&str>, left: Option<&str>, title: Option<&str>, wide: u32, scale: u32) -> FittedHeader {
+    let right = right.map(str::trim).unwrap_or("");
+    let parts: Vec<&str> = if right.is_empty() { Vec::new() } else { right.split(" · ").collect() };
+    let row_width = wide.max(1);
+    // The fitted header stands above the map, its frame and the colour bar (draw_fitted_header grows the canvas for
+    // it), so the room beside a narrow frame is free.
+    let available = row_width.saturating_sub(18u32.saturating_mul(scale));
+    let width = |text: &str| measure_text_width(text, scale, false);
+    let gap = 6u32.saturating_mul(scale);
+    let title = title.map(str::trim).filter(|text| !text.is_empty());
+    let title_lines: Vec<String> = match title {
+        Some(text) if measure_text_width(text, scale, true) <= row_width => vec![text.to_string()],
+        Some(text) => {
+            let words: Vec<&str> = text.split(' ').collect();
+            pack_header_tokens(&words, " ", row_width.max(1), scale, true)
+        }
+        None => Vec::new(),
+    };
+    let beside_title = match title_lines.last() {
+        Some(line) => {
+            row_width.saturating_sub(measure_text_width(line, scale, true).saturating_add(12u32.saturating_mul(scale)))
+        }
+        None => row_width,
+    };
+    let left_lines: Vec<String> = match left.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) if width(text) <= available => vec![text.to_string()],
+        Some(text) => {
+            let tokens: Vec<&str> = text.split(" | ").collect();
+            pack_header_tokens(&tokens, " | ", available.max(1), scale, false)
+        }
+        None => Vec::new(),
+    };
+    let beside_left = available.saturating_sub(left_lines.last().map_or(0, |line| width(line).saturating_add(gap)));
+    let rows_with = |piece: Option<String>| -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = left_lines.iter().map(|line| (line.clone(), String::new())).collect();
+        if rows.is_empty() {
+            rows.push((String::new(), String::new()));
+        }
+        if let (Some(piece), Some(last)) = (piece, rows.last_mut()) {
+            last.1 = piece;
+        }
+        rows
+    };
+    let fitted = |title_piece: Option<String>, piece: Option<String>| FittedHeader {
+        title_lines: title_lines.clone(),
+        title_piece,
+        rows: rows_with(piece),
+    };
+    if parts.is_empty() {
+        return fitted(None, None);
+    }
+    for k in 1..parts.len() {
+        let (head, tail) = (parts[..k].join(" · "), parts[k..].join(" · "));
+        if width(&head) <= beside_title && width(&tail) <= beside_left {
+            return fitted(Some(head), Some(tail));
+        }
+    }
+    if width(right) <= beside_left {
+        return fitted(None, Some(right.to_string()));
+    }
+    for k in 1..parts.len() {
+        let (head, tail) = (parts[..k].join(" · "), parts[k..].join(" · "));
+        if width(&tail) <= beside_title && width(&head) <= beside_left {
+            return fitted(Some(tail), Some(head));
+        }
+    }
+    if width(right) <= beside_title {
+        return fitted(Some(right.to_string()), None);
+    }
+    // Rows of its own under the metadata, at its " · " separators.
+    let mut fit = fitted(None, None);
+    let lines = pack_header_tokens(&parts, " · ", available.max(1), scale, false);
+    for line in lines {
+        fit.rows.push((String::new(), line));
+    }
+    if fit.rows.first().is_some_and(|(left, right)| left.is_empty() && right.is_empty()) {
+        fit.rows.remove(0);
+    }
+    fit
+}
+
+thread_local! {
+    /// The pixels the header has been given above the map for the rows of a fitted source line (render_to_image_profile).
+    static HEADER_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The pixels a fitted source line's rows asked for in the drawing just done.
+    static HEADER_NEED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Draw a fitted header (fit_header) from the title row at `title_y` down, right-aligned to `chrome_right` (the
+/// canvas's whole header row, or as far as a colour bar standing beside it). A drawing whose rows reach `rows_limit`
+/// (the subtitle row at `subtitle_y`, or a colour bar's unit label under the header) says how much taller the canvas
+/// must be (HEADER_NEED, counting the growth it was drawn with, HEADER_SHIFT), and render_to_image_profile draws the
+/// picture again on it.
+#[allow(clippy::too_many_arguments)]
+fn draw_fitted_header(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    opts: &RenderOpts,
+    fit: &FittedHeader,
+    chrome_left: u32,
+    chrome_right: u32,
+    chrome_center: u32,
+    title_y: u32,
+    subtitle_y: u32,
+    rows_limit: u32,
+) {
+    let scale = layout.text_scale;
+    let title_color = opts.presentation.chrome.title_color;
+    let subtitle_color = opts.presentation.chrome.subtitle_color;
+    // A header held against the top of the canvas has its rows pressed together (chrome_anchor_rows); its title
+    // row keeps its own height here.
+    let title_step = subtitle_y
+        .saturating_sub(title_y)
+        .max(text::bold_line_height(scale).saturating_add(2u32.saturating_mul(scale)));
+    let row_step = text::regular_line_height(scale).saturating_add(2u32.saturating_mul(scale));
+    let title_lines = fit.title_lines.len().max(1) as u32;
+    // The header starts where the canvas drew it (no higher than its top margin) and reads down; it ends a gap above
+    // the subtitle row as the canvas draws it, where the colour bar's units stand beside a narrow frame. The canvas
+    // grows by what it lacks (HEADER_NEED), and everything under the header moves down by that.
+    let shift = HEADER_SHIFT.with(std::cell::Cell::get);
+    let top = title_y.saturating_sub(shift).max(layout.title_y.saturating_sub(shift));
+    let bottom = top
+        + title_lines * title_step
+        + (fit.rows.len().max(1) as u32 - 1) * row_step
+        + text::regular_line_height(scale)
+        + 2u32.saturating_mul(scale);
+    if bottom > rows_limit {
+        HEADER_NEED.with(|need| need.set(need.get().max(shift.saturating_add(bottom - rows_limit))));
+    }
+    for (index, line) in fit.title_lines.iter().enumerate() {
+        text::draw_text_bold_with_factor(
+            img,
+            line,
+            chrome_left as i32,
+            (top + index as u32 * title_step) as i32,
+            title_color,
+            scale,
+            layout.title_factor,
+        );
+    }
+    if let Some(piece) = fit.title_piece.as_deref() {
+        let below = text::bold_line_height(scale).saturating_sub(text::regular_line_height(scale));
+        text::draw_text_right_with_factor(
+            img,
+            piece,
+            chrome_right as i32,
+            (top + (title_lines - 1) * title_step + below) as i32,
+            subtitle_color,
+            scale,
+            layout.label_factor,
+        );
+    }
+    let rows_top = top + title_lines * title_step;
+    for (index, (left, right)) in fit.rows.iter().enumerate() {
+        let y = (rows_top + index as u32 * row_step) as i32;
+        if !left.is_empty() {
+            text::draw_text_with_factor(img, left, chrome_left as i32, y, subtitle_color, scale, layout.label_factor);
+        }
+        if !right.is_empty() {
+            text::draw_text_right_with_factor(
+                img,
+                right,
+                chrome_right as i32,
+                y,
+                subtitle_color,
+                scale,
+                layout.label_factor,
+            );
+        }
+    }
+    if let Some(center) = opts.subtitle_center.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        let available = chrome_right.saturating_sub(chrome_left).saturating_sub(18u32.saturating_mul(scale));
+        let (fitted, truncated) = fit_text_to_width(center, available.max(1), scale, false);
+        if truncated {
+            warn_subtitle_truncated("center", center, &fitted);
+        }
+        text::draw_text_with_factor(
+            img,
+            &fitted,
+            centered_text_left(&fitted, chrome_center, scale, false),
+            rows_top as i32,
+            subtitle_color,
+            scale,
+            layout.label_factor,
+        );
+    }
+}
+
 fn joined_subtitle_metadata(opts: &RenderOpts) -> Option<String> {
     let mut parts = Vec::with_capacity(3);
     if let Some(text) = opts
@@ -2780,20 +3231,28 @@ fn hash_projected_grid(grid: &ProjectedGrid) -> u64 {
     hasher.finish()
 }
 
+/// Where `level` crosses the edge from `a` to `b`, if it does.
+///
+/// Each corner is classified once, at-or-above the level or below it, and
+/// an edge is crossed only when its two corners fall on different sides.
+/// A corner lying exactly ON the level used to count as a crossing on BOTH
+/// of its edges: the cell then had three intersection points (or two copies
+/// of the same corner), the walk drew only the first pair, and the real
+/// segment from that corner to the opposite edge was never drawn.  A small
+/// closed isobar in a nearly flat field showed a one-cell gap with nothing
+/// in it (2.9.9 R10 look, U-E9: the R11 d01 MSLP/10 m winds map, north-east
+/// corner).  With the classification a cell always has 0, 2 or 4 crossings;
+/// values off the level take exactly the arithmetic they always did.
 fn interp_point(a: (f64, f64, f64), b: (f64, f64, f64), level: f64) -> Option<(f64, f64)> {
     let (x0, y0, v0) = a;
     let (x1, y1, v1) = b;
     if !v0.is_finite() || !v1.is_finite() {
         return None;
     }
-    let d0 = v0 - level;
-    let d1 = v1 - level;
-    if (d0 > 0.0 && d1 > 0.0) || (d0 < 0.0 && d1 < 0.0) {
+    if (v0 >= level) == (v1 >= level) {
         return None;
     }
-    if (v1 - v0).abs() < 1e-12 {
-        return Some(((x0 + x1) * 0.5, (y0 + y1) * 0.5));
-    }
+    // Opposite sides, so v1 != v0 and t lies in [0, 1].
     let t = (level - v0) / (v1 - v0);
     Some((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
 }
@@ -2950,9 +3409,13 @@ fn contour_cell_intersections(
     base: usize,
     cell_step: usize,
     level: f64,
-) -> Option<([(f64, f64); 4], usize)> {
+) -> Option<([(f64, f64); 4], usize, f64)> {
     let cell_step = cell_step.max(1);
     let (c0, c1, c2, c3) = contour_cell_corners(layout, overlay, pixel_points, base, cell_step)?;
+    let extent = point_distance(c0, c1)
+        .max(point_distance(c1, c2))
+        .max(point_distance(c2, c3))
+        .max(point_distance(c3, c0));
     let p0 = (c0.0, c0.1, overlay.data[base]);
     let p1 = (c1.0, c1.1, overlay.data[base + cell_step]);
     let p2 = (
@@ -2969,7 +3432,7 @@ fn contour_cell_intersections(
     emit_interp_point(&mut pts, &mut count, p2, p3, level);
     emit_interp_point(&mut pts, &mut count, p3, p0, level);
 
-    if count >= 2 { Some((pts, count)) } else { None }
+    if count >= 2 { Some((pts, count, extent)) } else { None }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3006,7 +3469,7 @@ struct ContourLabelPlacer {
 
 impl ContourLabelPlacer {
     fn can_place(&mut self, rect: LabelRect) -> bool {
-        let padded = rect.padded(4);
+        let padded = rect.padded(mark_rules().label_pad_px);
         if self
             .occupied
             .iter()
@@ -3059,18 +3522,23 @@ struct ContourLevelLabelState {
     max_labels: usize,
     min_spacing_sq: f64,
     centers: Vec<(f64, f64)>,
+    /// Longest projected side, in pixels, of the grid cell whose segments
+    /// are being offered.  Set by the contour walk before each cell.
+    cell_extent_px: f64,
 }
 
 impl ContourLevelLabelState {
     fn new(enabled: bool, layout: &Layout) -> Self {
         let map_area = layout.map_w as u64 * layout.map_h as u64;
-        let max_labels = ((map_area / 430_000) as usize).clamp(1, 3);
-        let min_spacing = (layout.map_w.max(layout.map_h) as f64 / 6.5).clamp(120.0, 240.0);
+        let r = mark_rules();
+        let max_labels = ((map_area / r.label_area_per as u64) as usize).clamp(r.label_max_min, r.label_max_max);
+        let min_spacing = (layout.map_w.max(layout.map_h) as f64 / r.label_spacing_div).clamp(r.label_spacing_min, r.label_spacing_max);
         Self {
             enabled,
             max_labels,
             min_spacing_sq: min_spacing * min_spacing,
             centers: Vec::with_capacity(max_labels),
+            cell_extent_px: f64::INFINITY,
         }
     }
 
@@ -3100,12 +3568,13 @@ fn maybe_place_contour_label(
     y1: f64,
     label_state: &mut ContourLevelLabelState,
     label_placer: &mut ContourLabelPlacer,
+    clip_mask: Option<&RgbaImage>,
 ) {
     if !contour_level_gets_label(overlay, level_index) {
         return;
     }
     let segment_len = (x1 - x0).hypot(y1 - y0);
-    if segment_len <= 2.0 {
+    if segment_len <= contour_label_min_segment_px(label_state.cell_extent_px) {
         return;
     }
     let center = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
@@ -3140,6 +3609,7 @@ fn maybe_place_contour_label(
         || rect.max_x > map_rect.max_x
         || rect.min_y < map_rect.min_y
         || rect.max_y > map_rect.max_y
+        || !label_rect_inside_clip_mask(layout, rect, contour_label_halo_width(layout), clip_mask)
         || !label_placer.can_place(rect)
     {
         return;
@@ -3161,6 +3631,49 @@ fn maybe_place_contour_label(
         bold: true,
     });
     label_state.record(center);
+}
+
+/// The shortest segment a contour label may sit on.  Two pixels keeps a
+/// label off a cell corner the line merely clips, which is what the floor
+/// was for on grids whose cells span several pixels.  On a grid whose
+/// cells are a pixel or less (a 3 km CONUS grid on a 1200 px panel) EVERY
+/// segment is two pixels or shorter, so a fixed floor rejected every
+/// segment and no contour label was ever drawn, though one was requested
+/// (the WOOF-vs-HRRR 500 hPa height sheets).  The floor is therefore half
+/// the cell's longest projected side, capped at the old two pixels:
+/// identical on coarse grids, and a dense grid's segments qualify.
+fn contour_label_min_segment_px(cell_extent_px: f64) -> f64 {
+    if cell_extent_px.is_finite() && cell_extent_px > 0.0 {
+        (0.5 * cell_extent_px).min(2.0)
+    } else {
+        2.0
+    }
+}
+
+/// A label is drawn only where its whole box, halo included, survives the
+/// clear outside the drawn domain.  Before, a label placed inside the map
+/// rectangle but across the domain frame was cut in half by that clear
+/// (a "564" reading "64" at the frame edge).
+fn label_rect_inside_clip_mask(
+    layout: &Layout,
+    rect: LabelRect,
+    halo_px: u32,
+    clip_mask: Option<&RgbaImage>,
+) -> bool {
+    let Some(mask) = clip_mask else {
+        return true;
+    };
+    let halo = halo_px as i32;
+    let x0 = rect.min_x - halo - layout.map_x as i32;
+    let x1 = rect.max_x + halo - layout.map_x as i32;
+    let y0 = rect.min_y - halo - layout.map_y as i32;
+    let y1 = rect.max_y + halo - layout.map_y as i32;
+    let xs = [x0, (x0 + x1) / 2, x1];
+    let ys = [y0, (y0 + y1) / 2, y1];
+    xs.iter().all(|&x| {
+        ys.iter()
+            .all(|&y| mask_contains_local_pixel(mask, x as f64, y as f64))
+    })
 }
 
 fn contour_level_gets_label(overlay: &ContourOverlay, level_index: usize) -> bool {
@@ -3256,7 +3769,7 @@ fn draw_contour_stroke(
     }
 }
 
-fn draw_contour_segments_unmasked(
+fn draw_contour_segments(
     img: &mut RgbaImage,
     layout: &Layout,
     overlay: &ContourOverlay,
@@ -3264,6 +3777,7 @@ fn draw_contour_segments_unmasked(
     level: f64,
     pts: &[(f64, f64); 4],
     count: usize,
+    clip_mask: Option<&RgbaImage>,
     label_state: &mut ContourLevelLabelState,
     label_placer: &mut ContourLabelPlacer,
 ) {
@@ -3276,53 +3790,7 @@ fn draw_contour_segments_unmasked(
     for &(a, b) in segments {
         let (x0, y0) = pts[a];
         let (x1, y1) = pts[b];
-        draw_contour_stroke(
-            img,
-            layout.map_x as f64 + x0,
-            layout.map_y as f64 + y0,
-            layout.map_x as f64 + x1,
-            layout.map_y as f64 + y1,
-            overlay.color,
-            contour_level_width(overlay, level_index),
-            overlay.pattern,
-        );
-        maybe_place_contour_label(
-            layout,
-            overlay,
-            level_index,
-            level,
-            x0,
-            y0,
-            x1,
-            y1,
-            label_state,
-            label_placer,
-        );
-    }
-}
-
-fn draw_contour_segments_masked(
-    img: &mut RgbaImage,
-    layout: &Layout,
-    overlay: &ContourOverlay,
-    level_index: usize,
-    level: f64,
-    pts: &[(f64, f64); 4],
-    count: usize,
-    mask: &RgbaImage,
-    label_state: &mut ContourLevelLabelState,
-    label_placer: &mut ContourLabelPlacer,
-) {
-    let segments: &[(usize, usize)] = if count == 4 {
-        &[(0, 1), (2, 3)]
-    } else {
-        &[(0, 1)]
-    };
-
-    for &(a, b) in segments {
-        let (x0, y0) = pts[a];
-        let (x1, y1) = pts[b];
-        if !segment_intersects_mask(mask, x0, y0, x1, y1) {
+        if clip_mask.is_some_and(|mask| !segment_intersects_mask(mask, x0, y0, x1, y1)) {
             continue;
         }
         draw_contour_stroke(
@@ -3346,6 +3814,7 @@ fn draw_contour_segments_masked(
             y1,
             label_state,
             label_placer,
+            clip_mask,
         );
     }
 }
@@ -3355,53 +3824,89 @@ fn build_contour_buckets(
     pixel_points: Option<&[Option<(f32, f32)>]>,
     cell_step: usize,
 ) -> Vec<Vec<u32>> {
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); overlay.levels.len()];
-    if overlay.levels.is_empty() {
+    let n_levels = overlay.levels.len();
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
+    if n_levels == 0 {
         return buckets;
     }
     let cell_step = cell_step.max(1);
+    let rows: Vec<usize> = (0..overlay.ny.saturating_sub(cell_step))
+        .step_by(cell_step)
+        .collect();
+    if rows.is_empty() {
+        return buckets;
+    }
+    let nx_end = overlay.nx.saturating_sub(cell_step);
+    let band_rows = (rows.len() / (rayon::current_num_threads() * 2).max(1)).clamp(8, 64);
+    let scan_band = |row_slice: &[usize]| -> Vec<Vec<u32>> {
+        let mut local: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
+        for &j in row_slice {
+            let row_base = j * overlay.nx;
+            for i in (0..nx_end).step_by(cell_step) {
+                let base = row_base + i;
+                if let Some(points) = pixel_points {
+                    if !matches!(
+                        (
+                            points[base],
+                            points[base + cell_step],
+                            points[base + cell_step * overlay.nx + cell_step],
+                            points[base + cell_step * overlay.nx]
+                        ),
+                        (Some(_), Some(_), Some(_), Some(_))
+                    ) {
+                        continue;
+                    }
+                }
 
-    for j in (0..overlay.ny.saturating_sub(cell_step)).step_by(cell_step) {
-        let row_base = j * overlay.nx;
-        for i in (0..overlay.nx.saturating_sub(cell_step)).step_by(cell_step) {
-            let base = row_base + i;
-            if let Some(points) = pixel_points {
-                if !matches!(
-                    (
-                        points[base],
-                        points[base + cell_step],
-                        points[base + cell_step * overlay.nx + cell_step],
-                        points[base + cell_step * overlay.nx]
-                    ),
-                    (Some(_), Some(_), Some(_), Some(_))
-                ) {
+                let Some((min_v, max_v)) = finite_minmax_4(
+                    overlay.data[base],
+                    overlay.data[base + cell_step],
+                    overlay.data[base + cell_step * overlay.nx + cell_step],
+                    overlay.data[base + cell_step * overlay.nx],
+                ) else {
+                    continue;
+                };
+
+                let lo = lower_bound(&overlay.levels, min_v);
+                let hi = upper_bound(&overlay.levels, max_v);
+                if lo >= hi {
                     continue;
                 }
-            }
 
-            let Some((min_v, max_v)) = finite_minmax_4(
-                overlay.data[base],
-                overlay.data[base + cell_step],
-                overlay.data[base + cell_step * overlay.nx + cell_step],
-                overlay.data[base + cell_step * overlay.nx],
-            ) else {
-                continue;
-            };
-
-            let lo = lower_bound(&overlay.levels, min_v);
-            let hi = upper_bound(&overlay.levels, max_v);
-            if lo >= hi {
-                continue;
-            }
-
-            let cell_id = base as u32;
-            for bucket in &mut buckets[lo..hi] {
-                bucket.push(cell_id);
+                let cell_id = base as u32;
+                for bucket in &mut local[lo..hi] {
+                    bucket.push(cell_id);
+                }
             }
         }
+        local
+    };
+    if rayon::current_num_threads() <= 1 || rows.len() <= band_rows || nx_end < 64 {
+        return scan_band(&rows);
     }
-
-    buckets
+    use rayon::prelude::*;
+    let mut partials: Vec<Vec<Vec<u32>>> = rows.par_chunks(band_rows).map(scan_band).collect();
+    if partials.is_empty() {
+        return buckets;
+    }
+    // Reuse band 0's Vecs directly and merge one level at a time, freeing each
+    // band's level buffer immediately so peak live capacity never holds two
+    // complete copies of every level simultaneously.
+    let mut partials_iter = partials.into_iter();
+    let mut merged = partials_iter.next().unwrap();
+    let mut rest: Vec<Vec<Vec<u32>>> = partials_iter.collect();
+    for level in 0..n_levels {
+        let extra: usize = rest.iter().map(|p| p[level].len()).sum();
+        if extra == 0 {
+            continue;
+        }
+        merged[level].reserve_exact(extra);
+        for p in &mut rest {
+            let chunk = std::mem::take(&mut p[level]);
+            merged[level].extend_from_slice(&chunk);
+        }
+    }
+    merged
 }
 
 fn draw_contours_bucketed(
@@ -3418,68 +3923,36 @@ fn draw_contours_bucketed(
     let buckets = build_contour_buckets(overlay, pixel_points, cell_step);
     timing.bucket_ms = bucket_start.elapsed().as_millis();
 
-    if let Some(mask) = clip_mask {
-        for (level_index, &level) in overlay.levels.iter().enumerate() {
-            let mut label_state = ContourLevelLabelState::new(overlay.labels, layout);
-            for &base in &buckets[level_index] {
-                let Some((pts, count)) = contour_cell_intersections(
-                    layout,
-                    overlay,
-                    pixel_points,
-                    base as usize,
-                    cell_step,
-                    level,
-                ) else {
-                    continue;
-                };
-                timing.segment_count =
-                    timing
-                        .segment_count
-                        .saturating_add(if count == 4 { 2 } else { 1 });
-                draw_contour_segments_masked(
-                    img,
-                    layout,
-                    overlay,
-                    level_index,
-                    level,
-                    &pts,
-                    count,
-                    mask,
-                    &mut label_state,
-                    label_placer,
-                );
-            }
-        }
-    } else {
-        for (level_index, &level) in overlay.levels.iter().enumerate() {
-            let mut label_state = ContourLevelLabelState::new(overlay.labels, layout);
-            for &base in &buckets[level_index] {
-                let Some((pts, count)) = contour_cell_intersections(
-                    layout,
-                    overlay,
-                    pixel_points,
-                    base as usize,
-                    cell_step,
-                    level,
-                ) else {
-                    continue;
-                };
-                timing.segment_count =
-                    timing
-                        .segment_count
-                        .saturating_add(if count == 4 { 2 } else { 1 });
-                draw_contour_segments_unmasked(
-                    img,
-                    layout,
-                    overlay,
-                    level_index,
-                    level,
-                    &pts,
-                    count,
-                    &mut label_state,
-                    label_placer,
-                );
-            }
+    for (level_index, &level) in overlay.levels.iter().enumerate() {
+        let mut label_state = ContourLevelLabelState::new(overlay.labels, layout);
+        for &base in &buckets[level_index] {
+            let Some((pts, count, cell_extent)) = contour_cell_intersections(
+                layout,
+                overlay,
+                pixel_points,
+                base as usize,
+                cell_step,
+                level,
+            ) else {
+                continue;
+            };
+            label_state.cell_extent_px = cell_extent;
+            timing.segment_count =
+                timing
+                    .segment_count
+                    .saturating_add(if count == 4 { 2 } else { 1 });
+            draw_contour_segments(
+                img,
+                layout,
+                overlay,
+                level_index,
+                level,
+                &pts,
+                count,
+                clip_mask,
+                &mut label_state,
+                label_placer,
+            );
         }
     }
     timing
@@ -3502,7 +3975,7 @@ fn draw_contours_legacy(
             let row_base = j * overlay.nx;
             for i in (0..overlay.nx.saturating_sub(cell_step)).step_by(cell_step) {
                 let base = row_base + i;
-                let Some((pts, count)) = contour_cell_intersections(
+                let Some((pts, count, cell_extent)) = contour_cell_intersections(
                     layout,
                     overlay,
                     pixel_points,
@@ -3512,37 +3985,24 @@ fn draw_contours_legacy(
                 ) else {
                     continue;
                 };
+                label_state.cell_extent_px = cell_extent;
                 timing.segment_count =
                     timing
                         .segment_count
                         .saturating_add(if count == 4 { 2 } else { 1 });
 
-                if let Some(mask) = clip_mask {
-                    draw_contour_segments_masked(
-                        img,
-                        layout,
-                        overlay,
-                        level_index,
-                        level,
-                        &pts,
-                        count,
-                        mask,
-                        &mut label_state,
-                        label_placer,
-                    );
-                } else {
-                    draw_contour_segments_unmasked(
-                        img,
-                        layout,
-                        overlay,
-                        level_index,
-                        level,
-                        &pts,
-                        count,
-                        &mut label_state,
-                        label_placer,
-                    );
-                }
+                draw_contour_segments(
+                    img,
+                    layout,
+                    overlay,
+                    level_index,
+                    level,
+                    &pts,
+                    count,
+                    clip_mask,
+                    &mut label_state,
+                    label_placer,
+                );
             }
         }
     }
@@ -3825,6 +4285,7 @@ fn draw_extrema_labels(
     img: &mut RgbaImage,
     layout: &Layout,
     overlay: &ContourOverlay,
+    contour_index: usize,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
 ) {
@@ -3832,51 +4293,9 @@ fn draw_extrema_labels(
     let source_nx = overlay.nx;
     let source_data = &overlay.data;
     let analysis_stride = extrema_analysis_stride(source_nx, source_ny);
-    let (analysis_data, nx, ny) =
-        extrema_analysis_grid(source_data, source_nx, source_ny, analysis_stride);
-    if nx < 3 || ny < 3 {
-        return;
-    }
-    let data = &analysis_data;
-
-    // Box-blur smoothing (3 passes ≈ Gaussian sigma~3)
-    let mut smoothed = data.clone();
-    let r = 5usize.min(ny / 4).min(nx / 4).max(1);
-    for _ in 0..3 {
-        smoothed = finite_box_blur(&smoothed, nx, ny, r);
-    }
-
-    // Find local extrema
-    let source_window = (source_ny / 10).max(10).min(30);
-    let window = source_window.div_ceil(analysis_stride).max(2).min(30);
-    let edge = ((source_ny / 15).max(8)).div_ceil(analysis_stride).max(1);
-    if nx <= edge.saturating_mul(2) || ny <= edge.saturating_mul(2) {
-        return;
-    }
-    let local_max = sliding_window_extrema(&smoothed, nx, ny, window, true);
-    let local_min = sliding_window_extrema(&smoothed, nx, ny, window, false);
-    let Some((p20, p90)) = percentile_pair(data, 20, 90) else {
+    let Some((highs, lows)) = extrema_candidates_strided(source_data, source_nx, source_ny, analysis_stride) else {
         return;
     };
-    let mut highs: Vec<(usize, usize, f64, f64)> = Vec::new();
-    let mut lows: Vec<(usize, usize, f64, f64)> = Vec::new();
-
-    for j in edge..(ny - edge) {
-        for i in edge..(nx - edge) {
-            let idx = j * nx + i;
-            let val = smoothed[j * nx + i];
-            if !val.is_finite() {
-                continue;
-            }
-            let raw_value = data[idx];
-            if raw_value > p90 && val == local_max[idx] {
-                highs.push((j, i, raw_value, val));
-            }
-            if raw_value < p20 && val == local_min[idx] {
-                lows.push((j, i, raw_value, val));
-            }
-        }
-    }
 
     // Convert grid (j,i) to pixel coordinates
     let to_px = |j: usize, i: usize| -> Option<(i32, i32)> {
@@ -3926,6 +4345,8 @@ fn draw_extrema_labels(
                     score,
                     px,
                     py,
+                    j,
+                    i,
                 })
             })
             .collect(),
@@ -3941,17 +4362,29 @@ fn draw_extrema_labels(
                     score,
                     px,
                     py,
+                    j,
+                    i,
                 })
             })
             .collect(),
         false,
         layout,
     );
+    // The marks this picture shows, in grid space (a second output gives a globe the renderer's own choice for
+    // this grid: `sink::note_extrema`). With the analysis stride above 1 the place is the analysis cell's.
+    let grid_of = |c: &ExtremaCandidate| {
+        (
+            (c.j * analysis_stride + analysis_stride / 2).min(source_ny.saturating_sub(1)),
+            (c.i * analysis_stride + analysis_stride / 2).min(source_nx.saturating_sub(1)),
+            c.value,
+            c.score,
+        )
+    };
+    crate::sink::note_extrema(contour_index, highs.iter().map(grid_of).collect(), lows.iter().map(grid_of).collect());
 
     // Deep royal blue for H, brick red for L — saturated enough to read as
     // labels but muted so they don't feel neon over colored data.
-    let h_color = Rgba::new(24, 84, 168);
-    let l_color = Rgba::new(176, 46, 42);
+    let (h_color, l_color) = extrema_colors();
     let halo = Rgba { a: 230, ..layout.halo };
 
     for point in &highs {
@@ -3981,12 +4414,130 @@ fn draw_extrema_labels(
     }
 }
 
+/// How the PNG lane spaces its contour labels and its H/L marks on a map of a given size, and the marks'
+/// colours: named once here, used by the drawing below, and handed to other outputs (the data tiles write
+/// them beside each contour plane, so a globe spaces the renderer's marks by the renderer's own rules on its
+/// own screen).
+#[derive(Debug, Clone, Copy)]
+pub struct MarkRules {
+    /// A level's labels: at least `max(w, h) / label_spacing_div` apart, clamped to the min and max.
+    pub label_spacing_div: f64,
+    pub label_spacing_min: f64,
+    pub label_spacing_max: f64,
+    /// A level's labels: one per `label_area_per` square pixels of map, clamped to the min and max.
+    pub label_area_per: f64,
+    pub label_max_min: usize,
+    pub label_max_max: usize,
+    /// Labels keep this many pixels between their boxes.
+    pub label_pad_px: i32,
+    /// H and L: at least `min(w, h) * extrema_spacing_frac` apart, clamped; one per `extrema_area_per`, clamped.
+    pub extrema_spacing_frac: f64,
+    pub extrema_spacing_min: f64,
+    pub extrema_spacing_max: f64,
+    pub extrema_area_per: f64,
+    pub extrema_max_min: usize,
+    pub extrema_max_max: usize,
+    pub high: Rgba,
+    pub low: Rgba,
+}
+
+pub fn mark_rules() -> MarkRules {
+    MarkRules {
+        label_spacing_div: 6.5,
+        label_spacing_min: 120.0,
+        label_spacing_max: 240.0,
+        label_area_per: 430_000.0,
+        label_max_min: 1,
+        label_max_max: 3,
+        label_pad_px: 4,
+        extrema_spacing_frac: 0.24,
+        extrema_spacing_min: 170.0,
+        extrema_spacing_max: 280.0,
+        extrema_area_per: 450_000.0,
+        extrema_max_min: 2,
+        extrema_max_max: 3,
+        // Deep royal blue for H, brick red for L: saturated enough to read as labels but muted so they don't
+        // feel neon over coloured data.
+        high: Rgba::new(24, 84, 168),
+        low: Rgba::new(176, 46, 42),
+    }
+}
+
+fn extrema_colors() -> (Rgba, Rgba) {
+    let r = mark_rules();
+    (r.high, r.low)
+}
+
+/// The H and L candidates the PNG lane's extrema pass finds on a grid, in grid space and before its spacing on
+/// a picture: `(row, column, value, smoothed score)`, highs then lows. `None` where the grid is too small.
+pub fn contour_extrema_candidates(data: &[f64], nx: usize, ny: usize) -> Option<(Vec<(usize, usize, f64, f64)>, Vec<(usize, usize, f64, f64)>)> {
+    extrema_candidates_strided(data, nx, ny, 1)
+}
+
+#[allow(clippy::type_complexity)]
+fn extrema_candidates_strided(
+    source_data: &[f64],
+    source_nx: usize,
+    source_ny: usize,
+    analysis_stride: usize,
+) -> Option<(Vec<(usize, usize, f64, f64)>, Vec<(usize, usize, f64, f64)>)> {
+    let (analysis_data, nx, ny) =
+        extrema_analysis_grid(source_data, source_nx, source_ny, analysis_stride);
+    if nx < 3 || ny < 3 {
+        return None;
+    }
+    let data = &analysis_data;
+
+    // Box-blur smoothing (3 passes ≈ Gaussian sigma~3)
+    let mut smoothed = data.clone();
+    let r = 5usize.min(ny / 4).min(nx / 4).max(1);
+    for _ in 0..3 {
+        smoothed = finite_box_blur(&smoothed, nx, ny, r);
+    }
+
+    // Find local extrema
+    let source_window = (source_ny / 10).max(10).min(30);
+    let window = source_window.div_ceil(analysis_stride).max(2).min(30);
+    let edge = ((source_ny / 15).max(8)).div_ceil(analysis_stride).max(1);
+    if nx <= edge.saturating_mul(2) || ny <= edge.saturating_mul(2) {
+        return None;
+    }
+    let local_max = sliding_window_extrema(&smoothed, nx, ny, window, true);
+    let local_min = sliding_window_extrema(&smoothed, nx, ny, window, false);
+    let Some((p20, p90)) = percentile_pair(data, 20, 90) else {
+        return None;
+    };
+    let mut highs: Vec<(usize, usize, f64, f64)> = Vec::new();
+    let mut lows: Vec<(usize, usize, f64, f64)> = Vec::new();
+
+    for j in edge..(ny - edge) {
+        for i in edge..(nx - edge) {
+            let idx = j * nx + i;
+            let val = smoothed[j * nx + i];
+            if !val.is_finite() {
+                continue;
+            }
+            let raw_value = data[idx];
+            if raw_value > p90 && val == local_max[idx] {
+                highs.push((j, i, raw_value, val));
+            }
+            if raw_value < p20 && val == local_min[idx] {
+                lows.push((j, i, raw_value, val));
+            }
+        }
+    }
+    Some((highs, lows))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExtremaCandidate {
     value: f64,
     score: f64,
     px: i32,
     py: i32,
+    /// The candidate's analysis cell (row, column).
+    j: usize,
+    i: usize,
 }
 
 fn select_extrema_labels(
@@ -4020,12 +4571,14 @@ fn select_extrema_labels(
 }
 
 fn extrema_label_min_spacing_px(layout: &Layout) -> f64 {
-    (layout.map_w.min(layout.map_h) as f64 * 0.24).clamp(170.0, 280.0)
+    let r = mark_rules();
+    (layout.map_w.min(layout.map_h) as f64 * r.extrema_spacing_frac).clamp(r.extrema_spacing_min, r.extrema_spacing_max)
 }
 
 fn extrema_label_max_per_kind(layout: &Layout) -> usize {
     let area = layout.map_w as f64 * layout.map_h as f64;
-    ((area / 450_000.0).round() as usize).clamp(2, 3)
+    let r = mark_rules();
+    ((area / r.extrema_area_per).round() as usize).clamp(r.extrema_max_min, r.extrema_max_max)
 }
 
 fn draw_extrema_marker(
@@ -4312,12 +4865,63 @@ fn point_inside_map(layout: &Layout, point: (f64, f64)) -> bool {
         && point.1 < layout.map_h as f64
 }
 
+/// The footprint of one barb layer's own data, in map-local pixels, or `None` when every point
+/// holds a finite u and v (then the projected coverage, if any, is the footprint as before).
+///
+/// THE BREAKAGE THIS PREVENTS (hex 0.7.6 walk, 8 Dec 2026): on a limited-area MPAS render the
+/// points off the mesh are NaN, so the shaded field stops at the domain's rim, but the glyph test
+/// only knew the projected grid's rectangle.  Barbs anchored just inside the rim drew their shafts
+/// and feathers over the unshaded ground past it (Montana 2 m T SW and W rim, Seattle 10 m wind
+/// west rim near 125 W).
+fn barb_data_mask(
+    layout: &Layout,
+    overlay: &BarbOverlay,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+) -> Option<RgbaImage> {
+    let points = overlay.nx.checked_mul(overlay.ny)?;
+    if points == 0 || overlay.u.len() != points || overlay.v.len() != points {
+        return None;
+    }
+    let valid: Vec<bool> = overlay
+        .u
+        .iter()
+        .zip(overlay.v.iter())
+        .map(|(u, v)| u.is_finite() && v.is_finite())
+        .collect();
+    if valid.iter().all(|&ok| ok) {
+        return None;
+    }
+    let grid_points;
+    let pixel_points = match pixel_points {
+        Some(projected) if projected.len() == points => projected,
+        _ => {
+            grid_points = (0..overlay.ny)
+                .flat_map(|j| (0..overlay.nx).map(move |i| (i, j)))
+                .map(|(i, j)| {
+                    let (x, y) = grid_to_pixel(i as f64, j as f64, overlay.nx, overlay.ny, layout);
+                    Some(((x - layout.map_x as f64) as f32, (y - layout.map_y as f64) as f32))
+                })
+                .collect::<Vec<_>>();
+            &grid_points[..]
+        }
+    };
+    Some(rasterize::rasterize_projected_valid_mask(
+        overlay.ny,
+        overlay.nx,
+        pixel_points,
+        Some(&valid),
+        layout.map_w,
+        layout.map_h,
+    ))
+}
+
 fn draw_barbs(
     img: &mut RgbaImage,
     layout: &Layout,
     overlay: &BarbOverlay,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
+    footprint_mask: Option<&RgbaImage>,
 ) {
     if overlay.nx == 0 || overlay.ny == 0 {
         return;
@@ -4382,19 +4986,25 @@ fn draw_barbs(
             // A planned frame draws no glyph for a calm point: the calm
             // circle, repeated on a barb lattice over a light-wind area,
             // read as a grid of dots over the whole map.
-            if layout.plan.is_some()
+            if !overlay.direction_arrows && layout.plan.is_some()
                 && (overlay.u[idx] as f64).hypot(overlay.v[idx] as f64) < CALM_KT
             {
                 continue;
             }
-            draw_wind_barb_with_halo(
-                img,
-                overlay,
-                x,
-                y,
-                overlay.u[idx] as f64,
-                overlay.v[idx] as f64,
-            );
+            let (u, v) = if overlay.direction_arrows {
+                match projected_transport_direction(overlay.direction_projection.as_deref(), idx,
+                    overlay.u[idx] as f64, overlay.v[idx] as f64, layout.map_w, layout.map_h) {
+                    Some(vector) => vector, None => continue,
+                }
+            } else { (overlay.u[idx] as f64, overlay.v[idx] as f64) };
+            // The whole glyph, not only its anchor, inside the drawn domain: the anchor test above
+            // let a shaft and its feathers cross the edge of the masked or projected domain.
+            if [clip_mask, footprint_mask].into_iter().flatten().any(|mask| {
+                !barb_glyph_inside_mask(mask, local_x, local_y, u, v, overlay.length_px, overlay.direction_arrows)
+            }) {
+                continue;
+            }
+            draw_wind_barb_with_halo(img, overlay, x, y, u, v);
         }
     }
 }
@@ -4429,6 +5039,33 @@ fn accept_pixel_spaced_barb(
     true
 }
 
+// Project a short physical east/north displacement, then apply the map's
+// actual pixel aspect. Pick the shorter one-sided derivative at a map seam.
+fn projected_transport_direction(
+    projection: Option<&crate::overlay::DirectionProjection>, idx: usize,
+    u: f64, v: f64, width: u32, height: u32,
+) -> Option<(f64, f64)> {
+    let Some(projection) = projection else { return Some((u, v)); };
+    let &(lat, lon) = projection.lat_lon.get(idx)?;
+    let (lat, lon) = (lat as f64, lon as f64);
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 89.999 { return None; }
+    let origin = projection.projection.project(lat, lon);
+    let h = 1e-4;
+    let tangent = |dlat: f64, dlon: f64| {
+        let a = projection.projection.project(lat + dlat, lon + dlon);
+        let b = projection.projection.project(lat - dlat, lon - dlon);
+        let forward = (a.0-origin.0, a.1-origin.1);
+        let backward = (origin.0-b.0, origin.1-b.1);
+        if forward.0.hypot(forward.1) < backward.0.hypot(backward.1) { forward } else { backward }
+    };
+    let east = tangent(0.0, h / lat.to_radians().cos());
+    let north = tangent(h, 0.0);
+    let e = &projection.extent;
+    let x = (u*east.0+v*north.0) * width as f64 / (e.x_max-e.x_min);
+    let y = (u*east.1+v*north.1) * height as f64 / (e.y_max-e.y_min);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 fn draw_wind_barb_with_halo(
     img: &mut RgbaImage,
     overlay: &BarbOverlay,
@@ -4437,6 +5074,28 @@ fn draw_wind_barb_with_halo(
     u: f64,
     v: f64,
 ) {
+    if overlay.direction_arrows {
+        let speed = u.hypot(v);
+        if !speed.is_finite() || speed <= 0.0 { return; }
+        let (dx, dy) = (u / speed, -v / speed);
+        let length = overlay.length_px;
+        let tip = (x + dx * length * 0.5, y + dy * length * 0.5);
+        let tail = (x - dx * length * 0.5, y - dy * length * 0.5);
+        let head = length * 0.28;
+        let draw_arrow = |img: &mut RgbaImage, color, width| {
+            draw::draw_line_aa_width(img, tail.0, tail.1, tip.0, tip.1, color, width);
+            for sign in [-1.0, 1.0] {
+                draw::draw_line_aa_width(img, tip.0, tip.1,
+                    tip.0 - head * dx + sign * head * 0.5 * dy,
+                    tip.1 - head * dy - sign * head * 0.5 * dx, color, width);
+            }
+        };
+        if overlay.halo_color.a > 0 && overlay.halo_width > 0 {
+            draw_arrow(img, overlay.halo_color, overlay.width + 2 * overlay.halo_width);
+        }
+        draw_arrow(img, overlay.color, overlay.width);
+        return;
+    }
     if overlay.halo_color.a > 0 && overlay.halo_width > 0 {
         draw::draw_wind_barb(
             img,
@@ -4461,6 +5120,65 @@ fn draw_wind_barb_with_halo(
         overlay.length_px,
         overlay.width,
     );
+}
+
+/// Whether a barb (or direction arrow) anchored at map-local (x, y) lies wholly inside `mask`.
+/// Samples the outline of the region `draw::draw_wind_barb` can paint: the shaft from the anchor to
+/// the tail, the feathers and pennants on the counterclockwise side out to 0.40 of the shaft and up
+/// to a quarter shaft past the tail.  A calm point is its 2 px dot; an arrow is its centred shaft.
+fn barb_glyph_inside_mask(
+    mask: &RgbaImage,
+    x: f64,
+    y: f64,
+    u: f64,
+    v: f64,
+    length_px: f64,
+    direction_arrows: bool,
+) -> bool {
+    let speed = u.hypot(v);
+    if !speed.is_finite() {
+        return false;
+    }
+    if !mask_contains_local_pixel(mask, x, y) {
+        return false;
+    }
+    let length = length_px.max(0.0);
+    if direction_arrows {
+        if speed <= 0.0 {
+            return true;
+        }
+        let (dx, dy) = (u / speed, -v / speed);
+        let half = length * 0.5;
+        let head = length * 0.28;
+        return [
+            (x + dx * half, y + dy * half),
+            (x - dx * half, y - dy * half),
+            (x + dx * half - head * dx + head * 0.5 * dy, y + dy * half - head * dy - head * 0.5 * dx),
+            (x + dx * half - head * dx - head * 0.5 * dy, y + dy * half - head * dy + head * 0.5 * dx),
+        ]
+        .iter()
+        .all(|&(px, py)| mask_contains_local_pixel(mask, px, py));
+    }
+    if speed < 2.5 {
+        return [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
+            .iter()
+            .all(|&(ox, oy)| mask_contains_local_pixel(mask, x + ox, y + oy));
+    }
+    // draw::draw_wind_barb's frame: tail direction t and the feathered side p
+    let (tx, ty) = (-u / speed, v / speed);
+    let (px_, py_) = (-ty, tx);
+    let reach = length * 1.25;
+    let height = length * 0.40;
+    let mut corners = Vec::with_capacity(12);
+    for &(along, side) in &[(0.0, 0.0), (reach, 0.0), (reach, height), (0.0, height)] {
+        corners.push((x + tx * along + px_ * side, y + ty * along + py_ * side));
+    }
+    // the outline's edge midpoints too, so a curved limb between two corners is not missed
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        corners.push(((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5));
+    }
+    corners.iter().all(|&(cx, cy)| mask_contains_local_pixel(mask, cx, cy))
 }
 
 fn barb_glyph_fits_map_rect(
@@ -4502,6 +5220,86 @@ fn effective_domain_frame_rect(
                 })
         }
         _ => projected_domain_frame_rect,
+    }
+}
+
+/// Blend one translucent contour fill onto the map, rasterised through the
+/// same projection branch and sample mode as the data raster beneath it (so
+/// its band edges sit where the contour lines drawn after it do), inside the
+/// same clip.  Drawn before linework, points, barbs and contour lines.
+fn draw_contour_fill(
+    img: &mut RgbaImage,
+    fill: &ContourFillOverlay,
+    opts: &RenderOpts,
+    layout: &Layout,
+    projected_pixels: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+) {
+    if fill.nx < 2 || fill.ny < 2 || fill.data.len() != fill.nx * fill.ny {
+        return;
+    }
+    let raster = match (
+        projected_pixels,
+        opts.inverse_projected_grid.as_ref(),
+        opts.map_extent.as_ref(),
+    ) {
+        (_, Some(inverse), Some(extent)) => rasterize::rasterize_inverse_projected_grid(
+            &fill.data,
+            fill.ny,
+            fill.nx,
+            &inverse.lat_deg,
+            &inverse.lon_deg,
+            inverse.projector,
+            inverse.clip_bounds,
+            extent,
+            &fill.cmap,
+            opts.raster_sample_mode,
+            layout.map_w,
+            layout.map_h,
+        ),
+        (Some(pixel_points), _, _) => rasterize::rasterize_projected_grid(
+            &fill.data,
+            fill.ny,
+            fill.nx,
+            pixel_points,
+            &fill.cmap,
+            opts.raster_sample_mode,
+            layout.map_w,
+            layout.map_h,
+        ),
+        (None, _, _) => rasterize::rasterize_grid(
+            &fill.data,
+            fill.ny,
+            fill.nx,
+            &fill.cmap,
+            opts.raster_sample_mode,
+            layout.map_w,
+            layout.map_h,
+        ),
+    };
+    for py in 0..layout.map_h.min(raster.height()) {
+        for px in 0..layout.map_w.min(raster.width()) {
+            let src = raster.get_pixel(px, py);
+            if src.0[3] == 0 {
+                continue;
+            }
+            if let Some(mask) = clip_mask {
+                if mask.get_pixel(px, py).0[3] == 0 {
+                    continue;
+                }
+            }
+            draw::blend_pixel(
+                img,
+                (layout.map_x + px) as i32,
+                (layout.map_y + py) as i32,
+                Rgba {
+                    r: src.0[0],
+                    g: src.0[1],
+                    b: src.0[2],
+                    a: src.0[3],
+                },
+            );
+        }
     }
 }
 
@@ -4552,7 +5350,7 @@ fn draw_variable_layers(
     }
 
     let rasterize_start = Instant::now();
-    let map_img = match (
+    let mut map_img = match (
         opts.rgba_grid.as_deref(),
         projected_pixels,
         opts.inverse_projected_grid.as_ref(),
@@ -4603,9 +5401,17 @@ fn draw_variable_layers(
             layout.map_h,
         ),
     };
+    // A value raster (not a colour grid, not the inverse-projected path, which has no point positions) keeps a
+    // pixel for a lone point that takes a colour on a grid denser than the map. See keep_lone_subpixel_values.
+    if opts.rgba_grid.is_none() && !(opts.inverse_projected_grid.is_some() && opts.map_extent.is_some()) {
+        rasterize::keep_lone_subpixel_values(&mut map_img, data, ny, nx, projected_pixels, &opts.cmap);
+    }
     let rasterize_ms = rasterize_start.elapsed().as_millis();
     let projection_clip_mask =
-        if opts.inverse_projected_grid.is_some() && opts.cmap.mask_below.is_none() {
+        if opts.inverse_projected_grid.is_some() && opts.cmap.mask_below.is_none()
+            // An explicit geographic viewport includes context outside a sparse
+            // weather footprint (for example a moving storm's wind swath).
+            && !matches!(opts.domain_frame, Some(frame) if matches!(frame.source, DomainFrameSource::MapViewport)) {
             build_alpha_clip_mask(&map_img)
         } else {
             None
@@ -4703,6 +5509,9 @@ fn draw_variable_layers(
             }
         }
     }
+    for fill in &opts.contour_fills {
+        draw_contour_fill(img, fill, opts, layout, projected_pixels, draw_clip_mask);
+    }
     let raster_blit_ms = raster_blit_start.elapsed().as_millis();
 
     let linework_start = Instant::now();
@@ -4743,27 +5552,54 @@ fn draw_variable_layers(
             &mut contour_label_placer,
         ));
     }
+    let contour_line_ms = contour_start.elapsed().as_millis();
+
+    let barb_start = Instant::now();
+    // The projected grid's own footprint: every barb glyph lies wholly inside it.  A frame with no
+    // domain frame (a whole-globe Robinson view) has no other edge, and an anchor on the outermost
+    // row (the poles' flat edges, the limbs) drew its shaft and feathers past the globe's edge.
+    let barb_footprint_mask = if opts.barbs.is_empty() {
+        None
+    } else {
+        match (opts.projected_grid.as_ref(), projected_pixels) {
+            (Some(grid), Some(pixel_points)) => Some(rasterize::rasterize_projected_coverage_mask(
+                grid.ny,
+                grid.nx,
+                pixel_points,
+                layout.map_w,
+                layout.map_h,
+            )),
+            _ => None,
+        }
+    };
+    for barb in &opts.barbs {
+        // A layer with points that hold no wind (off a limited-area mesh) keeps its glyphs inside
+        // its own data; a layer valid everywhere draws exactly as before.
+        let data_mask = barb_data_mask(layout, barb, projected_pixels);
+        let footprint = data_mask.as_ref().or(barb_footprint_mask.as_ref());
+        draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask, footprint);
+    }
+    let barb_ms = streamline_ms.saturating_add(barb_start.elapsed().as_millis());
+
+    // Contour labels and H/L extrema go on top of the barbs: a barb drawn
+    // after them covered isobar values on MSLP / 10 m wind maps (2.9.6 R10
+    // look, U10).  Lines stay beneath the barbs.
+    let contour_label_start = Instant::now();
     let label_draw_start = Instant::now();
     contour_label_placer.draw(img);
     contour_profile.label_draw_ms = contour_profile
         .label_draw_ms
         .saturating_add(label_draw_start.elapsed().as_millis());
-    for contour in &opts.contours {
+    for (contour_index, contour) in opts.contours.iter().enumerate() {
         if contour.show_extrema && contour.nx >= 20 && contour.ny >= 20 {
             let extrema_start = Instant::now();
-            draw_extrema_labels(img, layout, contour, projected_pixels, draw_clip_mask);
+            draw_extrema_labels(img, layout, contour, contour_index, projected_pixels, draw_clip_mask);
             contour_profile.extrema_ms = contour_profile
                 .extrema_ms
                 .saturating_add(extrema_start.elapsed().as_millis());
         }
     }
-    let contour_ms = contour_start.elapsed().as_millis();
-
-    let barb_start = Instant::now();
-    for barb in &opts.barbs {
-        draw_barbs(img, layout, barb, projected_pixels, draw_clip_mask);
-    }
-    let barb_ms = streamline_ms.saturating_add(barb_start.elapsed().as_millis());
+    let contour_ms = contour_line_ms.saturating_add(contour_label_start.elapsed().as_millis());
 
     let label_start = Instant::now();
     if let Some(ref extent) = opts.map_extent {
@@ -4781,14 +5617,14 @@ fn draw_variable_layers(
     let outside_frame_clear_start = Instant::now();
     if let Some(mask) = combined_clip_mask.as_ref() {
         clear_map_outside_local_mask(img, layout, mask, canvas_background);
-        draw_domain_clip_mask_outline(img, layout, mask, opts);
+        draw_domain_clip_mask_outline(img, layout, mask, opts, effective_domain_frame_rect);
     } else if let (Some(frame), Some(rect)) = (opts.domain_frame, effective_domain_frame_rect) {
         if frame.clear_outside {
             clear_map_outside_local_rect(img, layout, rect, canvas_background);
         }
     } else if let Some(mask) = projection_clip_mask.as_ref() {
         clear_map_outside_local_mask(img, layout, mask, canvas_background);
-        draw_domain_clip_mask_outline(img, layout, mask, opts);
+        draw_domain_clip_mask_outline(img, layout, mask, opts, effective_domain_frame_rect);
     }
     let outside_frame_clear_ms = outside_frame_clear_start.elapsed().as_millis();
 
@@ -4808,21 +5644,37 @@ fn draw_variable_layers(
     }
 }
 
+/// Outline the clip mask in the domain frame's style.
+///
+/// `frame_rect` is the rectangle the chrome strokes afterwards
+/// (`draw_frame_outlines`) when a non-raster domain frame is drawn; mask
+/// edge pixels inside that stroke's band are left to it.
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): a native grid whose projected
+/// edge runs a pixel or two inside the frame rectangle got both strokes side
+/// by side, so the left frame edge read thicker from the top corner to about
+/// a third of the way down and then thinned where the two met (R10 look,
+/// 2.9.4). Where the data really stops short of the rectangle the mask
+/// outline still draws.
 fn draw_domain_clip_mask_outline(
     img: &mut RgbaImage,
     layout: &Layout,
     mask: &RgbaImage,
     opts: &RenderOpts,
+    frame_rect: Option<LocalRect>,
 ) {
     if let Some(frame) = opts.domain_frame {
         let frame_style = opts
             .presentation
             .domain_frame_style(frame.outline_color.into(), frame.outline_width);
         if frame_style.visible {
-            draw_local_mask_outline(img, layout, mask, frame_style.color, frame_style.width);
+            let stroked = frame_rect
+                .filter(|_| !matches!(frame.source, DomainFrameSource::RasterAlpha))
+                .map(|rect| (rect, frame_style.width.saturating_add(1)));
+            draw_local_mask_outline(img, layout, mask, frame_style.color, frame_style.width, stroked);
         }
     } else if let Some(frame) = opts.presentation.chrome.frame_color {
-        draw_local_mask_outline(img, layout, mask, frame, 1);
+        draw_local_mask_outline(img, layout, mask, frame, 1, None);
     }
 }
 
@@ -4855,98 +5707,190 @@ fn draw_chrome_and_colorbar(
     let subtitle_color = opts.presentation.chrome.subtitle_color;
     let row_width = chrome_right.saturating_sub(chrome_left).max(1);
     if opts.presentation.plot_style.uses_operational_presentation() {
-        if let Some(title) = opts
+        let subtitle_available = row_width.saturating_sub(18u32.saturating_mul(layout.text_scale));
+        let fitted_title = opts
             .title
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
-        {
-            let fitted = ellipsize_text_to_width(title, row_width, layout.text_scale, true);
-            text::draw_text_bold_with_factor(
-                img,
-                &fitted,
-                chrome_left as i32,
-                title_y as i32,
-                title_color,
-                layout.text_scale,
-                layout.title_factor,
+            .map(|title| ellipsize_text_to_width(title, row_width, layout.text_scale, true));
+        // A header the drawing below would cut anywhere (title, metadata, centre text or source line) is laid out
+        // again with every word whole (fit_header), across the canvas's whole header row above the map and the colour
+        // bar, on more rows when it needs them; a header with nothing cut is drawn exactly as before.
+        let mut wide_right = chrome_right.max(layout.map_x.saturating_add(layout.map_w));
+        // The rows end above the subtitle row as the canvas draws it, and above a vertical colour bar's unit label
+        // when the bar starts below the header; a bar whose unit stands beside the header's rows (a letterboxed frame
+        // under a full-height bar) bounds the row instead, as it bounds the header as drawn.
+        let mut rows_limit = subtitle_y;
+        if opts.colorbar && matches!(opts.presentation.colorbar.orientation, ColorbarOrientation::VerticalRight) {
+            let (bar_x, bar_y, _) = colorbar_anchor_rect(
+                layout,
+                ColorbarOrientation::VerticalRight,
+                opts.domain_frame,
+                domain_frame_rect,
             );
+            let unit_top = bar_y.saturating_sub(
+                text::regular_line_height(layout.text_scale).saturating_add(8u32.saturating_mul(layout.text_scale)),
+            );
+            if unit_top <= title_y {
+                wide_right = chrome_right.max(wide_right.min(bar_x.saturating_sub(6u32.saturating_mul(layout.text_scale))));
+            } else {
+                rows_limit = rows_limit.min(unit_top);
+            }
         }
-        let subtitle_available = row_width.saturating_sub(18u32.saturating_mul(layout.text_scale));
-        if let Some(left) = opts
-            .subtitle_left
+        let title_w = fitted_title
             .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let left_width = subtitle_left_width(
-                subtitle_available,
+            .map(|title| measure_text_width(title, layout.text_scale, true))
+            .unwrap_or(0);
+        let fitted_source = operational_header_cuts(
+            opts.title.as_deref(),
+            opts.subtitle_left.as_deref(),
+            opts.subtitle_center.as_deref(),
+            opts.subtitle_right.as_deref(),
+            row_width,
+            subtitle_available,
+            row_width.saturating_sub(title_w.saturating_add(12u32.saturating_mul(layout.text_scale))),
+            layout.text_scale,
+        )
+        .then(|| {
+            fit_header(
                 opts.subtitle_right.as_deref(),
+                opts.subtitle_left.as_deref(),
+                opts.title.as_deref(),
+                wide_right.saturating_sub(chrome_left),
                 layout.text_scale,
-                6u32.saturating_mul(layout.text_scale),
-            );
-            let (fitted, truncated) =
-                fit_text_to_width(left, left_width.max(1), layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("left", left, &fitted);
-            }
-            text::draw_text_with_factor(
+            )
+        });
+        if let Some(fit) = fitted_source.as_ref() {
+            draw_fitted_header(
                 img,
-                &fitted,
-                chrome_left as i32,
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
+                layout,
+                opts,
+                fit,
+                chrome_left,
+                wide_right,
+                chrome_center,
+                title_y,
+                subtitle_y,
+                rows_limit,
             );
-        }
-        if let Some(center) = opts
-            .subtitle_center
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let (fitted, truncated) =
-                fit_text_to_width(center, subtitle_available, layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("center", center, &fitted);
+        } else {
+            // A source label too long for its half of the subtitle row keeps its tail there and moves its head to the
+            // free right of the title row (wrap_source_label); a label that fits is drawn exactly as before.
+            let wrapped = opts.subtitle_right.as_deref().and_then(|right| {
+                let title_w = fitted_title
+                    .as_deref()
+                    .map(|title| measure_text_width(title, layout.text_scale, true))
+                    .unwrap_or(0);
+                wrap_source_label(
+                    right,
+                    subtitle_available,
+                    opts.subtitle_left.is_some(),
+                    row_width.saturating_sub(title_w.saturating_add(12u32.saturating_mul(layout.text_scale))),
+                    layout.text_scale,
+                )
+            });
+            let subtitle_right = match &wrapped {
+                Some((_, tail)) => Some(tail.as_str()),
+                None => opts.subtitle_right.as_deref(),
+            };
+            if let Some(fitted) = fitted_title.as_deref() {
+                text::draw_text_bold_with_factor(
+                    img,
+                    fitted,
+                    chrome_left as i32,
+                    title_y as i32,
+                    title_color,
+                    layout.text_scale,
+                    layout.title_factor,
+                );
             }
-            text::draw_text_with_factor(
-                img,
-                &fitted,
-                centered_text_left(&fitted, chrome_center, layout.text_scale, false),
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
-        }
-        if let Some(right) = opts
-            .subtitle_right
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let right_width = subtitle_right_width(
-                subtitle_available,
-                opts.subtitle_left.is_some(),
-                right,
-                layout.text_scale,
-            );
-            let (fitted, truncated) =
-                fit_text_to_width(right, right_width.max(1), layout.text_scale, false);
-            if truncated {
-                warn_subtitle_truncated("right", right, &fitted);
+            if let Some((head, _)) = wrapped.as_ref().filter(|(head, _)| !head.is_empty()) {
+                let below = text::bold_line_height(layout.text_scale)
+                    .saturating_sub(text::regular_line_height(layout.text_scale));
+                text::draw_text_right_with_factor(
+                    img,
+                    head,
+                    chrome_right as i32,
+                    title_y.saturating_add(below) as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
             }
-            text::draw_text_right_with_factor(
-                img,
-                &fitted,
-                chrome_right as i32,
-                subtitle_y as i32,
-                subtitle_color,
-                layout.text_scale,
-                layout.label_factor,
-            );
+            if let Some(left) = opts
+                .subtitle_left
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let left_width = subtitle_left_width(
+                    subtitle_available,
+                    subtitle_right,
+                    layout.text_scale,
+                    6u32.saturating_mul(layout.text_scale),
+                );
+                let (fitted, truncated) =
+                    fit_text_to_width(left, left_width.max(1), layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("left", left, &fitted);
+                }
+                text::draw_text_with_factor(
+                    img,
+                    &fitted,
+                    chrome_left as i32,
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
+            }
+            if let Some(center) = opts
+                .subtitle_center
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let (fitted, truncated) =
+                    fit_text_to_width(center, subtitle_available, layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("center", center, &fitted);
+                }
+                text::draw_text_with_factor(
+                    img,
+                    &fitted,
+                    centered_text_left(&fitted, chrome_center, layout.text_scale, false),
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
+            }
+            if let Some(right) = subtitle_right
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                let right_width = subtitle_right_width(
+                    subtitle_available,
+                    opts.subtitle_left.is_some(),
+                    right,
+                    layout.text_scale,
+                );
+                let (fitted, truncated) =
+                    fit_text_to_width(right, right_width.max(1), layout.text_scale, false);
+                if truncated {
+                    warn_subtitle_truncated("right", right, &fitted);
+                }
+                text::draw_text_right_with_factor(
+                    img,
+                    &fitted,
+                    chrome_right as i32,
+                    subtitle_y as i32,
+                    subtitle_color,
+                    layout.text_scale,
+                    layout.label_factor,
+                );
+            }
         }
     } else {
         let metadata = joined_subtitle_metadata(opts);
@@ -5026,8 +5970,10 @@ fn draw_chrome_and_colorbar(
                     let hi = levels[levels.len() - 1];
                     let range = hi - lo;
                     if range > 0.0 {
-                        let tick_positions: Vec<f64> =
-                            ticks.iter().map(|t| (t - lo) / range).collect();
+                        let tick_positions: Vec<f64> = ticks
+                            .iter()
+                            .map(|t| legend_tick_position(&opts.cmap, *t, lo, range))
+                            .collect();
                         colorbar::draw_colorbar_ticks(
                             img,
                             cbar_x,
@@ -5038,10 +5984,9 @@ fn draw_chrome_and_colorbar(
                         );
                         let tick_y = cbar_y.saturating_sub(layout.label_gap) as i32;
                         let label_color = opts.presentation.colorbar.label_color;
-                        for (_, lx, label) in filter_tick_labels_to_fit(
+                        for (_, lx, label) in filter_tick_labels_at(
                             &ticks,
-                            lo,
-                            range,
+                            &tick_positions,
                             cbar_x,
                             cbar_w,
                             cbar_x,
@@ -5078,8 +6023,10 @@ fn draw_chrome_and_colorbar(
                     let hi = levels[levels.len() - 1];
                     let range = hi - lo;
                     if range > 0.0 {
-                        let tick_positions: Vec<f64> =
-                            ticks.iter().map(|t| (t - lo) / range).collect();
+                        let tick_positions: Vec<f64> = ticks
+                            .iter()
+                            .map(|t| legend_tick_position(&opts.cmap, *t, lo, range))
+                            .collect();
                         colorbar::draw_vertical_colorbar_ticks(
                             img,
                             cbar_x,
@@ -5094,10 +6041,9 @@ fn draw_chrome_and_colorbar(
                             .saturating_add(cbar_w)
                             .saturating_add(6u32.saturating_mul(layout.text_scale.max(1)))
                             as i32;
-                        for (_, ly, label) in filter_vertical_tick_labels_to_fit(
+                        for (_, ly, label) in filter_vertical_tick_labels_at(
                             &ticks,
-                            lo,
-                            range,
+                            &tick_positions,
                             cbar_y,
                             layout.cbar_h,
                             cbar_y,
@@ -5172,10 +6118,62 @@ fn draw_chrome_and_colorbar(
                 );
             }
         }
+    } else if !opts.line_key.is_empty() {
+        // The key in the bar's slot (line_key), in the fixed chrome's own face and sizes: beside the frame from the
+        // bar's top to the canvas's right margin, or under it across the bar's width.
+        let orientation = opts.presentation.colorbar.orientation;
+        let (cbar_x, cbar_y, cbar_w) = colorbar_anchor_rect(layout, orientation, opts.domain_frame, domain_frame_rect);
+        let margin = 6u32.saturating_mul(layout.text_scale.max(1));
+        let slot = match orientation {
+            ColorbarOrientation::VerticalRight => crate::line_key::KeySlot {
+                x: cbar_x, y: cbar_y, w: img.width().saturating_sub(margin).saturating_sub(cbar_x), h: layout.cbar_h,
+                flow: crate::line_key::KeyFlow::Column,
+            },
+            _ => crate::line_key::KeySlot {
+                x: cbar_x, y: cbar_y, w: cbar_w, h: img.height().saturating_sub(margin).saturating_sub(cbar_y),
+                flow: crate::line_key::KeyFlow::Rows,
+            },
+        };
+        let scale = layout.text_scale;
+        let width = move |text: &str, factor: f32| text::text_width_bold_with_factor(text, scale, factor);
+        let line_h = move |factor: f32| text::bold_line_height_with_factor(scale, factor);
+        let face = crate::line_key::KeyFace { width: &width, line_h: &line_h };
+        draw_line_key_in(img, slot, &opts.line_key, layout.label_factor, &face, opts.presentation.chrome.subtitle_color,
+                         &move |img: &mut RgbaImage, value: &str, x: i32, y: i32, color: Rgba, factor: f32| {
+                             text::draw_text_bold_with_factor(img, value, x, y, color, scale, factor)
+                         });
     }
     let colorbar_ms = colorbar_start.elapsed().as_millis();
 
     (chrome_ms, colorbar_ms)
+}
+
+/// Lay out and draw a map's line key in `slot`, as large as the slot holds it, from `largest` down to seven tenths
+/// of it (line_key). A roster the slot cannot hold whole is drawn cut, and the render says so once.
+fn draw_line_key_in(
+    img: &mut RgbaImage,
+    slot: crate::line_key::KeySlot,
+    key: &[(String, Rgba)],
+    largest: f32,
+    face: &crate::line_key::KeyFace,
+    heading_color: Rgba,
+    draw: &dyn Fn(&mut RgbaImage, &str, i32, i32, Rgba, f32),
+) {
+    let labels: Vec<&str> = key.iter().map(|(label, _)| label.as_str()).collect();
+    let colors: Vec<Rgba> = key.iter().map(|(_, color)| *color).collect();
+    let layout = crate::line_key::layout_line_key(&labels, slot, largest, largest * 0.72, face);
+    if !layout.whole {
+        crate::advisory::advise_once(
+            format!("line-key-cut\u{1}{}\u{1}{}x{}", labels.len(), slot.w, slot.h),
+            format!(
+                "WARN: a map's key of {} labels does not fit whole in its {} x {} px legend slot; each label keeps its number and is cut to its room",
+                labels.len(),
+                slot.w,
+                slot.h
+            ),
+        );
+    }
+    crate::line_key::draw_line_key(img, &layout, &colors, heading_color, draw);
 }
 
 /// The map's rectangular frame, the domain frame outline and the domain
@@ -5275,6 +6273,43 @@ fn draw_frame_outlines(
     }
 }
 
+/// The planned header's text for `opts`, as draw_planned_chrome composes it.
+fn planned_header_text(opts: &RenderOpts) -> PlanHeaderText {
+    PlanHeaderText::compose(
+        opts.title.as_deref(),
+        opts.colorbar_units.as_deref().filter(|_| opts.colorbar),
+        opts.subtitle_left.as_deref(),
+        opts.subtitle_center.as_deref(),
+        opts.subtitle_right.as_deref(),
+    )
+}
+
+/// `opts` on a taller canvas when its planned header must wrap onto more rows than the plan for its canvas gave it
+/// (chrome_plan::wrapped_plan_header): the plan with the taller header is registered at the new canvas size, so the
+/// map and the bar sit below every row and nothing overlaps. None -- `opts` is drawn as it is -- with no plan, or a
+/// header its planned rows hold.
+fn planned_header_growth(opts: &RenderOpts) -> Option<RenderOpts> {
+    let plan = opts.canvas_plan()?;
+    if plan.header.h == 0 || plan.header_rows == 0 {
+        return None;
+    }
+    let header = planned_header_text(opts);
+    if !crate::chrome_plan::plan_header_cuts(&plan, &header) {
+        return None;
+    }
+    let wrapped = crate::chrome_plan::wrapped_plan_header(&plan, &header);
+    let height = crate::chrome_plan::wrapped_header_height(&plan, &wrapped);
+    if height <= plan.header.h {
+        return None;
+    }
+    let rows = (wrapped.title_lines.len().max(1) + wrapped.meta_lines.len()).min(u8::MAX as usize) as u8;
+    let grown = plan.with_header_height(height, rows);
+    crate::layout_plan::register_canvas_plan(grown);
+    let mut grown_opts = opts.clone();
+    grown_opts.height = grown.canvas_h;
+    Some(grown_opts)
+}
+
 /// The chrome of a planned canvas: the header across the content width,
 /// the frame outlines, and the colour bar at exactly the map's length.
 #[allow(clippy::too_many_arguments)]
@@ -5289,20 +6324,29 @@ fn draw_planned_chrome(
     projection_clip_mask_present: bool,
 ) -> (u128, u128) {
     let chrome_start = Instant::now();
-    let header = PlanHeaderText::compose(
-        opts.title.as_deref(),
-        opts.colorbar_units.as_deref().filter(|_| opts.colorbar),
-        opts.subtitle_left.as_deref(),
-        opts.subtitle_center.as_deref(),
-        opts.subtitle_right.as_deref(),
-    );
-    if draw_plan_header(
-        img,
-        plan,
-        &header,
-        opts.presentation.chrome.title_color,
-        opts.presentation.chrome.subtitle_color,
-    ) {
+    let header = planned_header_text(opts);
+    // A header its planned rows hold is drawn on them as always; one they would cut wraps onto more rows, which
+    // planned_header_growth gave the canvas before it was drawn.
+    let cut = if crate::chrome_plan::plan_header_cuts(plan, &header) {
+        let wrapped = crate::chrome_plan::wrapped_plan_header(plan, &header);
+        crate::chrome_plan::draw_wrapped_plan_header(
+            img,
+            plan,
+            &wrapped,
+            opts.presentation.chrome.title_color,
+            opts.presentation.chrome.subtitle_color,
+        );
+        wrapped.cut
+    } else {
+        draw_plan_header(
+            img,
+            plan,
+            &header,
+            opts.presentation.chrome.title_color,
+            opts.presentation.chrome.subtitle_color,
+        )
+    };
+    if cut {
         let full = [header.title.as_str(), header.when.as_deref().unwrap_or(""), header.meta.as_str()]
             .join(" / ");
         warn_subtitle_truncated("header", &full, "(cut to fit)");
@@ -5338,6 +6382,27 @@ fn draw_planned_chrome(
                 );
             }
         }
+    } else if let (false, Some(bar)) = (opts.line_key.is_empty(), plan.bar) {
+        // The key in the bar's slot (line_key): beside the map from its top to the content's right edge (the
+        // header's), or under it across the map to the canvas's bottom margin. The map box is the plan's either way.
+        let margin = plan.header.x;
+        let slot = match plan.bar_side {
+            BarSide::Right => crate::line_key::KeySlot {
+                x: bar.x, y: bar.y, w: plan.canvas_w.saturating_sub(margin).saturating_sub(bar.x), h: bar.h,
+                flow: crate::line_key::KeyFlow::Column,
+            },
+            BarSide::Bottom => crate::line_key::KeySlot {
+                x: bar.x, y: bar.y, w: bar.w, h: img.height().saturating_sub(margin).saturating_sub(bar.y),
+                flow: crate::line_key::KeyFlow::Rows,
+            },
+        };
+        let width = |value: &str, size: f32| text::text_width_px(value, size, true);
+        let line_h = |size: f32| text::line_height_px(size, true);
+        let face = crate::line_key::KeyFace { width: &width, line_h: &line_h };
+        draw_line_key_in(img, slot, &opts.line_key, plan.tick_px, &face, opts.presentation.chrome.subtitle_color,
+                         &|img: &mut RgbaImage, value: &str, x: i32, y: i32, color: Rgba, size: f32| {
+                             text::draw_text_px(img, value, x, y, color, size, true)
+                         });
     }
     (chrome_ms, colorbar_start.elapsed().as_millis())
 }
@@ -5354,23 +6419,34 @@ fn render_to_image_profile_inner(
         || opts.subtitle_left.is_some()
         || opts.subtitle_center.is_some()
         || opts.subtitle_right.is_some();
+    // A fitted source line's header rows (HEADER_SHIFT): the canvas was made that much taller, and everything under
+    // the header moves down by it, laid out as on the canvas it was asked for.
+    let header_shift = HEADER_SHIFT.with(std::cell::Cell::get).min(opts.height.saturating_sub(1));
+    // A line key takes the colour bar's slot, so a keyed map's box is a colour-bar map's (line_key).
     let mut layout = compute_effective_layout(
         opts.width,
-        opts.height,
-        opts.colorbar,
+        opts.height - header_shift,
+        opts.legend_slot(),
         has_title,
         opts.presentation,
         opts.chrome_scale,
         opts.domain_frame.is_some(),
+        opts.member_plan.or_else(|| canvas_plan_for(opts.width, opts.height - header_shift)),
     );
     fit_map_viewport_layout_to_extent(
         &mut layout,
         opts.width,
-        opts.colorbar,
+        opts.legend_slot(),
         opts.presentation.colorbar.orientation,
         opts.domain_frame,
         opts.map_extent.as_ref(),
     );
+    if header_shift > 0 {
+        layout.map_y += header_shift;
+        layout.cbar_y += header_shift;
+        layout.title_y += header_shift;
+        layout.subtitle_y += header_shift;
+    }
     let layout_ms = layout_start.elapsed().as_millis();
 
     let projected_pixel_start = Instant::now();
@@ -5537,7 +6613,194 @@ fn render_to_image_profile_inner(
     (img, timing)
 }
 
+/// The note a filled map carries when it has nothing to draw and the product
+/// gave no reason of its own.
+pub const EMPTY_MAP_NOTE: &str = "No values to plot";
+
+/// The note to draw on a filled map that has nothing to draw: no value of
+/// the field takes a visible colour on its scale, no mesh cell does either,
+/// and no contour, barb, streamline or RGBA layer draws anything over it.
+/// `None` when anything is drawn, and for a map without a colour bar
+/// (overlay-only pictures are blank fills by design).
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): a map with nothing to draw for a
+/// valid reason (no 0 C level in a cold column, the Haines layer below
+/// ground, an accumulation at F000) looked exactly like a failed render (R10
+/// look, 2.9.4).
+///
+/// The mesh layer counts as data. A `mesh:`/`meshdiff:` product carries its
+/// values on the cells and hands the raster a 2x2 NaN placeholder, so a
+/// check of `data` alone stamped "No values to plot" over every mesh panel
+/// whose cells were plainly coloured (autodiff U9 sheets, 2026-11-03).
+///
+/// An overlay counts only when it has a value to draw. A 500 mb chart of a
+/// les-batch plane whose model top is near 620 hPa holds no value in its
+/// fill, its height contours or its barbs, and with the overlays counted by
+/// presence alone it came out as a bare frame with no note (fx3012, every
+/// 200-500 mb chart of the plain render).
+pub fn empty_map_note(data: &[f64], opts: &RenderOpts) -> Option<String> {
+    let finite_pair = |u: f64, v: f64| u.is_finite() && v.is_finite();
+    let overlay_draws = opts
+        .contours
+        .iter()
+        .any(|layer| layer.data.iter().any(|value| value.is_finite()))
+        || opts.barbs.iter().any(|layer| {
+            layer.u.iter().zip(&layer.v).any(|(u, v)| finite_pair(f64::from(*u), f64::from(*v)))
+        })
+        || opts
+            .streamlines
+            .iter()
+            .any(|layer| layer.u.iter().zip(&layer.v).any(|(u, v)| finite_pair(*u, *v)));
+    if !opts.colorbar || opts.rgba_grid.is_some() || overlay_draws || data.is_empty() {
+        return None;
+    }
+    if data.iter().any(|value| opts.cmap.map(*value).a > 0) {
+        return None;
+    }
+    if let Some(mesh) = opts.mesh_cells.as_ref() {
+        if mesh
+            .cells
+            .iter()
+            .filter_map(|cell| cell.value)
+            .any(|value| opts.cmap.map(value).a > 0)
+        {
+            return None;
+        }
+    }
+    Some(
+        opts.empty_note
+            .clone()
+            .filter(|note| !note.trim().is_empty())
+            .unwrap_or_else(|| EMPTY_MAP_NOTE.to_string()),
+    )
+}
+
+/// Draw `note` centred on the map rectangle of a finished image, on a panel
+/// in the canvas colour with a hairline in the frame colour, so it reads as
+/// a statement about the map rather than as data.
+fn draw_empty_map_note(img: &mut RgbaImage, timing: &RenderImageTiming, note: &str, opts: &RenderOpts) {
+    let (map_x, map_y, map_w, map_h) = (timing.map_x, timing.map_y, timing.map_w, timing.map_h);
+    if map_w < 40 || map_h < 24 {
+        return;
+    }
+    // The face the rest of the chrome uses: Source Sans 3 on a fixed
+    // canvas, the planned chrome face otherwise (the run's layout is
+    // automatic, or this panel planned its own canvas).
+    let fixed = opts.member_plan.is_none()
+        && matches!(
+            crate::layout_plan::layout_mode(),
+            crate::layout_plan::LayoutMode::Fixed
+        )
+        && canvas_plan_for(opts.width, opts.height).is_none();
+    let width_at = |text: &str, size: f32| {
+        if fixed {
+            text::text_width_bold_with_factor(text, 1, size / 15.0)
+        } else {
+            text::text_width_px(text, size, true)
+        }
+    };
+    let mut size = (map_h as f32 / 28.0).clamp(10.0, 22.0);
+    let mut text_w = width_at(note, size);
+    while text_w + 2 * (size * 0.8) as u32 > map_w.saturating_sub(8) && size > 10.0 {
+        size -= 1.0;
+        text_w = width_at(note, size);
+    }
+    let mut pad = (size * 0.8).round() as u32;
+    // A note wider than the map even at the smallest size is wrapped at its spaces. THE BREAKAGE THIS PREVENTS (a
+    // four-panel sheet at 640x480, 15 Dec 2026): "Not diagnosed anywhere at this time" was drawn on one line past
+    // both sides of its map.
+    let mut lines = vec![note.to_string()];
+    if text_w + 4 > map_w.saturating_sub(4) {
+        pad = pad.min(4);
+        let room = map_w.saturating_sub(4 + 2 * pad);
+        lines.clear();
+        for word in note.split_whitespace() {
+            match lines.last_mut() {
+                Some(line) if width_at(&format!("{line} {word}"), size) <= room => {
+                    line.push(' ');
+                    line.push_str(word);
+                }
+                _ => lines.push(word.to_string()),
+            }
+        }
+        text_w = lines.iter().map(|line| width_at(line, size)).max().unwrap_or(0);
+    }
+    let line_h = if fixed {
+        text::bold_line_height_with_factor(1, size / 15.0)
+    } else {
+        text::line_height_px(size, true)
+    };
+    let box_w = (text_w + 2 * pad).min(map_w.saturating_sub(4));
+    let box_h = line_h * lines.len() as u32 + pad;
+    let box_x = map_x + (map_w.saturating_sub(box_w)) / 2;
+    let box_y = map_y + (map_h.saturating_sub(box_h)) / 2;
+    let fill = opts.presentation.canvas_background;
+    let edge = opts.presentation.colorbar.frame_color;
+    for y in box_y..(box_y + box_h).min(img.height()) {
+        for x in box_x..(box_x + box_w).min(img.width()) {
+            let on_edge = y == box_y || x == box_x || y + 1 == box_y + box_h || x + 1 == box_x + box_w;
+            let color = if on_edge { edge } else { fill };
+            img.put_pixel(x, y, image::Rgba([color.r, color.g, color.b, 255]));
+        }
+    }
+    let color = opts.presentation.chrome.title_color;
+    let text_h = line_h as f32 * lines.len() as f32;
+    for (index, line) in lines.iter().enumerate() {
+        let text_x = (box_x + (box_w.saturating_sub(width_at(line, size))) / 2) as i32;
+        let text_y =
+            (box_y as f32 + (box_h as f32 - text_h) / 2.0 + line_h as f32 * index as f32).round() as i32;
+        if fixed {
+            text::draw_text_bold_with_factor(img, line, text_x, text_y, color, 1, size / 15.0);
+        } else {
+            text::draw_text_px(img, line, text_x, text_y, color, size, true);
+        }
+    }
+}
+
 pub fn render_to_image_profile(
+    data: &[f64],
+    ny: usize,
+    nx: usize,
+    opts: &RenderOpts,
+) -> (RgbaImage, RenderImageTiming) {
+    // A planned header its rows would cut is given a taller canvas before anything is drawn (planned_header_growth).
+    let planned = planned_header_growth(opts);
+    let opts = planned.as_ref().unwrap_or(opts);
+    // A render worker waiting on its own parallel raster can pick up another map and draw it whole, here, inside the
+    // first. The header growth this thread holds (HEADER_SHIFT, HEADER_NEED) is the first map's: the second is drawn
+    // from none, and the first finds its own again.
+    let held = (HEADER_SHIFT.with(|shift| shift.replace(0)), HEADER_NEED.with(|need| need.get()));
+    // A source line laid out on header rows of its own (draw_fitted_header) asks for their height in its first
+    // drawing; the picture is then drawn again on a canvas that much taller, the map at its own size under the rows.
+    HEADER_NEED.with(|need| need.set(0));
+    let (mut image, mut timing) = render_to_image_profile_unnoted(data, ny, nx, opts);
+    let factor = opts.supersample_factor.max(1);
+    let mut grown: Option<RenderOpts> = None;
+    let mut shift = 0u32;
+    // A header held against the canvas top moves down less than the canvas grows, so a second growth can be asked.
+    for _ in 0..4 {
+        let need = HEADER_NEED.with(|need| need.replace(0));
+        if need <= shift {
+            break;
+        }
+        let rows = need.div_ceil(factor);
+        let mut taller = opts.clone();
+        taller.height = opts.height.saturating_add(rows);
+        shift = rows * factor;
+        HEADER_SHIFT.with(|cell| cell.set(shift));
+        (image, timing) = render_to_image_profile_unnoted(data, ny, nx, &taller);
+        grown = Some(taller);
+    }
+    HEADER_SHIFT.with(|cell| cell.set(held.0));
+    HEADER_NEED.with(|need| need.set(held.1));
+    let opts = grown.as_ref().unwrap_or(opts);
+    if let Some(note) = empty_map_note(data, opts) {
+        draw_empty_map_note(&mut image, &timing, &note, opts);
+    }
+    (image, timing)
+}
+
+fn render_to_image_profile_unnoted(
     data: &[f64],
     ny: usize,
     nx: usize,
@@ -5716,13 +6979,15 @@ pub(crate) fn center_horizontal_canvas_content(
     img: &RgbaImage,
     background: Rgba,
 ) -> (RgbaImage, i64) {
-    if img.width() <= 2 {
-        return (img.clone(), 0);
-    }
+    center_horizontal_canvas_content_on_rows(img, background, None)
+}
 
+/// The inked columns of `rows` (all rows when None), or None when nothing there is inked.
+fn inked_columns(img: &RgbaImage, background: Rgba, rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (top, bottom) = rows.unwrap_or((0, img.height()));
     let mut min_x = img.width();
     let mut max_x = 0;
-    for y in 0..img.height() {
+    for y in top.min(img.height())..bottom.min(img.height()) {
         for x in 0..img.width() {
             if !pixel_matches_background(*img.get_pixel(x, y), background) {
                 min_x = min_x.min(x);
@@ -5730,14 +6995,36 @@ pub(crate) fn center_horizontal_canvas_content(
             }
         }
     }
+    (min_x <= max_x).then_some((min_x, max_x))
+}
 
-    if min_x > max_x {
+/// gpuwm addition (VENDOR.md): centre on the inked columns of `rows` only -- the plot rows, map and colour bar, which
+/// are the same picture at every time of a product -- and move the whole canvas by that, as far as keeps every inked
+/// pixel inside it.  Centred on ALL the ink, the header text counted, a frame between hours (a longer header,
+/// "+001:15 | Valid 12/18 13:15Z" against "F001 | Valid 12/18 13Z") had its map moved 23 px further than the hourly
+/// frames' maps, and an animation of a 15-minute run jumped four times an hour (a recorded run,
+/// 2026-11-10).
+pub(crate) fn center_horizontal_canvas_content_on_rows(
+    img: &RgbaImage,
+    background: Rgba,
+    rows: Option<(u32, u32)>,
+) -> (RgbaImage, i64) {
+    if img.width() <= 2 {
         return (img.clone(), 0);
     }
 
+    let Some((all_min, all_max)) = inked_columns(img, background, None) else {
+        return (img.clone(), 0);
+    };
+    let (min_x, max_x) = rows
+        .and_then(|rows| inked_columns(img, background, Some(rows)))
+        .unwrap_or((all_min, all_max));
+
     let left_margin = min_x;
     let right_margin = img.width().saturating_sub(max_x).saturating_sub(1);
-    let shift = (right_margin as i64 - left_margin as i64) / 2;
+    let room_left = -(all_min as i64);
+    let room_right = img.width() as i64 - 1 - all_max as i64;
+    let shift = ((right_margin as i64 - left_margin as i64) / 2).clamp(room_left.min(0), room_right.max(0));
     if shift == 0 {
         return (img.clone(), 0);
     }
@@ -5837,3 +7124,208 @@ fn projected_pixel_cache_miss_count_for_tests() -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_label_wrap_tests {
+    use super::*;
+
+    const CREDIT: &str = "Data Source: Environment and Climate Change Canada";
+
+    /// A subtitle row whose right share is just wider than the credit.
+    fn row_for_credit() -> u32 {
+        2 * measure_text_width(CREDIT, 1, false) + 40
+    }
+
+    #[test]
+    fn a_label_that_fits_its_share_is_left_alone() {
+        assert_eq!(wrap_source_label(CREDIT, row_for_credit(), true, 400, 1), None);
+        assert_eq!(wrap_source_label("  ", row_for_credit(), true, 400, 1), None);
+    }
+
+    #[test]
+    fn the_credit_stays_whole_on_the_subtitle_row_and_the_start_moves_up() {
+        let label = format!("WOOF · Init HRDPS 2026-12-10 00Z · {CREDIT}");
+        let (head, tail) = wrap_source_label(&label, row_for_credit(), true, 2000, 1).expect("wrapped");
+        assert_eq!(head, "WOOF · Init HRDPS 2026-12-10 00Z");
+        assert_eq!(tail, CREDIT);
+        // A title row with little room shortens our words, never the credit; with none it drops them.
+        let (short, tail) = wrap_source_label(&label, row_for_credit(), true, 60, 1).expect("wrapped");
+        assert!(short.ends_with("...") && short.len() < head.len(), "{short}");
+        assert_eq!(tail, CREDIT);
+        let (none, tail) = wrap_source_label(&label, row_for_credit(), true, 0, 1).expect("wrapped");
+        assert_eq!((none.as_str(), tail.as_str()), ("", CREDIT));
+    }
+
+    #[test]
+    fn a_label_with_no_separator_or_a_last_segment_too_long_is_drawn_as_before() {
+        let one = CREDIT.repeat(2);
+        assert_eq!(wrap_source_label(&one, row_for_credit(), true, 2000, 1), None);
+        let long_tail = format!("Init HRDPS 00Z · {one}");
+        assert_eq!(wrap_source_label(&long_tail, row_for_credit(), true, 2000, 1), None);
+    }
+
+    #[test]
+    fn the_marker_is_the_one_hosts_read() {
+        assert_eq!(&SOURCE_LABEL_WRAP_MARKER, b"rustwx.source-label-wrap.v1");
+    }
+}
+
+#[cfg(test)]
+mod source_label_fit_tests {
+    use super::*;
+
+    const ICON: &str = "Init ICON 2026-12-12 06Z · Deutscher Wetterdienst, modified";
+    const IFS: &str = "Init IFS 2026-12-12 06Z · © 2026 ECMWF, CC BY 4.0, modified";
+    const ERA5: &str = "ERA5 06Z · Contains modified Copernicus C3S information 2025";
+    const GEM: &str = "HRDPS · Data Source: Environment and Climate Change Canada";
+    const GEM_INIT: &str = "Init HRDPS 2026-12-12 06Z · Data Source: Environment and Climate Change Canada";
+    const CREDIT: &str = "Data Source: Environment and Climate Change Canada";
+    const LABELS: [&str; 6] = [ICON, IFS, ERA5, GEM, GEM_INIT, CREDIT];
+    const LEFT: &str = "Init 12/12 06Z | F003 | Valid 12/12 09Z | hex | render grid 3.0 km";
+    const TITLE: &str = "Composite Reflectivity / UH (Region 3 km) incl. parameterised convection";
+
+    fn width(text: &str) -> u32 {
+        measure_text_width(text, 1, false)
+    }
+
+    /// Whether the header as drawn before the fit kept `label` whole: in its share of the subtitle row, or wrapped
+    /// with its head whole on the title row.
+    fn whole_before(label: &str, available: u32, title_free: u32) -> bool {
+        width(label) <= subtitle_right_width(available, true, label, 1).max(1)
+            || matches!(wrap_source_label(label, available, true, title_free, 1),
+                Some((head, tail)) if format!("{head} · {tail}") == label)
+    }
+
+    /// The fit for a header row `row` wide under `title`, as the chrome asks for it.
+    fn fit(label: &str, row: u32, title: &str) -> (Option<FittedHeader>, u32) {
+        let available = row - 18;
+        let fitted = ellipsize_text_to_width(title, row, 1, true);
+        let title_free = row.saturating_sub(measure_text_width(&fitted, 1, true) + 12);
+        let cuts = operational_header_cuts(Some(title), Some(LEFT), None, Some(label), row, available, title_free, 1);
+        (cuts.then(|| fit_header(Some(label), Some(LEFT), Some(title), row, 1)), title_free)
+    }
+
+    #[test]
+    fn a_header_with_a_cut_is_laid_out_again_and_one_drawn_whole_is_left_alone() {
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let (fitted, title_free) = fit(label, row, title);
+                    if !whole_before(label, row - 18, title_free) {
+                        assert!(fitted.is_some(), "{label:?} row={row}: a cut source line is laid out again");
+                    }
+                    if fitted.is_none() {
+                        assert!(whole_before(label, row - 18, title_free), "{label:?} row={row}");
+                        assert!(measure_text_width(title, 1, true) <= row, "{title:?} row={row}");
+                    }
+                }
+            }
+        }
+        // Nothing cut: drawn as before. Metadata cut with no source line: laid out again, the metadata whole.
+        assert!(!operational_header_cuts(Some("T"), Some("Init 12/12 06Z"), None, None, 500, 482, 400, 1));
+        let row = width(LEFT) / 2;
+        assert!(operational_header_cuts(Some("T"), Some(LEFT), None, None, row, row - 18, row / 2, 1));
+        let fitted = fit_header(None, Some(LEFT), Some("T"), row, 1);
+        let left: Vec<&str> = fitted.rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(left.join(" | "), LEFT);
+        assert!(fitted.rows.iter().all(|(l, r)| r.is_empty() && width(l) <= row - 18));
+    }
+
+    #[test]
+    fn measuring_a_header_says_nothing() {
+        // 3.0.16 fold: a source line whose head the title row would cut was laid out whole, and the render still
+        // said "the right subtitle does not fit the plot width and was drawn as ..." from the measure.
+        let mut heads_cut = 0;
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let ((_, title_free), said) = crate::advisory::hold(|| fit(label, row, title));
+                    let lines: Vec<&str> = said.iter().map(|advice| advice.line.as_str()).collect();
+                    assert!(lines.is_empty(), "{label:?} row={row}: measuring said {lines:?}");
+                    // A header the drawing would cut: drawing its source line says so.
+                    let (_, drawing_said) =
+                        crate::advisory::hold(|| wrap_source_label(label, row - 18, true, title_free, 1));
+                    if !drawing_said.is_empty() {
+                        heads_cut += 1;
+                    }
+                }
+            }
+        }
+        assert!(heads_cut > 0, "some header here has a head the title row would cut");
+        // Drawing a head shortened still says so, once per text.
+        let label = format!("WOOF · Init HRDPS 2026-12-10 00Z · {CREDIT}");
+        let row = 2 * width(CREDIT) + 40;
+        let (wrapped, said) = crate::advisory::hold(|| wrap_source_label(&label, row, true, 60, 1));
+        let (head, _) = wrapped.expect("wrapped");
+        assert!(head.ends_with("..."), "{head}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].line.starts_with("warning: the right subtitle does not fit"), "{}", said[0].line);
+    }
+
+    #[test]
+    fn a_fitted_header_keeps_every_word_whole_at_its_usual_size() {
+        for label in LABELS {
+            for row in (260..1600).step_by(13) {
+                for title in ["2m AGL Temperature", TITLE] {
+                    let (Some(fitted), title_free) = fit(label, row, title) else { continue };
+                    let available = row - 18;
+                    // The title, whole, on one line or wrapped at its spaces.
+                    assert_eq!(fitted.title_lines.join(" "), title, "row={row}");
+                    for line in &fitted.title_lines {
+                        assert!(measure_text_width(line, 1, true) <= row, "{line}");
+                    }
+                    // The metadata, whole.
+                    let left: Vec<&str> = fitted.rows.iter().map(|(l, _)| l.as_str()).filter(|l| !l.is_empty()).collect();
+                    assert_eq!(left.join(" | "), LEFT, "row={row}");
+                    // The source line, whole, in its own order across the title row and the rows.
+                    let mut pieces: Vec<&str> = fitted.title_piece.iter().map(String::as_str).collect();
+                    pieces.extend(fitted.rows.iter().map(|(_, r)| r.as_str()).filter(|r| !r.is_empty()));
+                    let joined = pieces.join(" · ");
+                    let swapped = pieces.iter().rev().copied().collect::<Vec<_>>().join(" · ");
+                    assert!(joined == label || swapped == label, "{label:?} row={row}: {fitted:?}");
+                    // Every row holds its words.
+                    for (l, r) in &fitted.rows {
+                        let both = if l.is_empty() || r.is_empty() { width(l) + width(r) } else { width(l) + 6 + width(r) };
+                        assert!(both <= available, "row={row}: {l:?} {r:?}");
+                    }
+                    if let Some(piece) = &fitted.title_piece {
+                        let last = fitted.title_lines.last().map_or(0, |line| measure_text_width(line, 1, true));
+                        let room = if fitted.title_lines.len() > 1 { row.saturating_sub(last + 12) } else { title_free };
+                        assert!(width(piece) <= room, "row={row}: {piece:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_room_beside_the_title_or_the_metadata_the_line_takes_a_row_of_its_own() {
+        let row = measure_text_width(TITLE, 1, true) + 20;
+        assert!(!whole_before(ICON, row - 18, 8));
+        let (fitted, _) = fit(ICON, row, TITLE);
+        let fitted = fitted.expect("fitted");
+        assert_eq!((fitted.title_lines.clone(), fitted.title_piece.clone()), (vec![TITLE.to_string()], None));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), String::new()), (String::new(), ICON.to_string())]);
+    }
+
+    #[test]
+    fn a_credit_alone_goes_beside_a_short_title() {
+        let row = width(LEFT) + 6 + width(CREDIT) / 2 + 18;
+        let (fitted, title_free) = fit(CREDIT, row, "2m AGL Temperature");
+        assert!(!whole_before(CREDIT, row - 18, title_free));
+        let fitted = fitted.expect("fitted");
+        assert_eq!(fitted.title_piece.as_deref(), Some(CREDIT));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), String::new())]);
+    }
+
+    #[test]
+    fn a_credit_too_wide_beside_the_metadata_goes_beside_the_title_and_the_start_beside_the_metadata() {
+        let credit = "Contains modified Copernicus C3S information 2025";
+        let row = width(LEFT) + 6 + width("ERA5 06Z") * 5 / 2 + 18;
+        let (fitted, title_free) = fit(ERA5, row, "2m AGL Temperature");
+        assert!(!whole_before(ERA5, row - 18, title_free));
+        let fitted = fitted.expect("fitted");
+        assert_eq!(fitted.title_piece.as_deref(), Some(credit));
+        assert_eq!(fitted.rows, vec![(LEFT.to_string(), "ERA5 06Z".to_string())]);
+    }
+}

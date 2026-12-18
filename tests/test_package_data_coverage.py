@@ -330,7 +330,13 @@ def test_every_data_file_under_gpuwm_is_declared(
     assert present, "found no data files under gpuwm/ -- the walk is broken"
 
     shipped = _files_setuptools_would_ship(monkeypatch)
-    undeclared = sorted(present - shipped)
+    # The verification oracles ship in gpuwm-kernels (3.0.0); their exclusion
+    # is pinned by test_wheel_exclusions_are_exactly_the_pinned_lists.
+    from gpuwm import data_assets
+    companion = {name for name in present
+                 if any(name.startswith(f"gpuwm/data/{tree}/")
+                        for tree in data_assets.VERIFY_ORACLE_TREES)}
+    undeclared = sorted(present - shipped - companion)
     assert not undeclared, (
         f"{len(undeclared)} data file(s) under gpuwm/ would be omitted from a "
         "wheel because [tool.setuptools.package-data] in pyproject.toml does "
@@ -467,12 +473,22 @@ def test_wheel_exclusions_are_exactly_the_pinned_lists(
     # the two directories that moved to the companion in 2.5.0, so an
     # exclusion appearing here again means either a file came back without
     # its reasoning or somebody stripped runtime data from the wheel.
-    gpuwm_excluded = sorted(_files_on_disk()
-                            - _files_setuptools_would_ship(monkeypatch))
-    assert not gpuwm_excluded, (
-        "the gpuwm wheel now excludes files, and both pinned exclusion "
-        "classes moved to gpuwm-data/pyproject.toml with the directories "
-        "they name:\n  " + "\n  ".join(gpuwm_excluded))
+    # Since 3.0.0 the one exception is the verification-oracle class
+    # (gpuwm.data_assets.VERIFY_ORACLE_TREES), which the gpuwm-kernels
+    # companion carries; anything else excluded is runtime data stripped.
+    from gpuwm import data_assets
+
+    gpuwm_excluded = _files_on_disk() - _files_setuptools_would_ship(monkeypatch)
+    oracle_files = {name for name in _files_on_disk()
+                    if any(name.startswith(f"gpuwm/data/{tree}/")
+                           for tree in data_assets.VERIFY_ORACLE_TREES)}
+    assert gpuwm_excluded == oracle_files, (
+        "the gpuwm wheel's exclusions are not exactly the verification "
+        "oracles gpuwm.data_assets.VERIFY_ORACLE_TREES moves to "
+        "gpuwm-kernels:\n  unexpectedly excluded: "
+        + "\n  ".join(sorted(gpuwm_excluded - oracle_files))
+        + "\n  oracle files still shipped: "
+        + "\n  ".join(sorted(oracle_files - gpuwm_excluded)))
 
     present = _files_on_disk(COMPANION_PACKAGE_ROOT, REPO_ROOT)
     shipped = _companion_shipped(monkeypatch)
@@ -525,39 +541,48 @@ def test_externalized_assets_match_the_fetch_contract() -> None:
     # What this test is actually about is the size- and license-driven
     # EXCLUDES: every one of them moved to gpuwm-data/MANIFEST.in with the
     # directory it named, and one left behind here would be a rule nobody
-    # is enforcing.  The `exclude` lines that remain name development tests
-    # RELEASE-EXCLUDE.txt already drops from the public tree: the n5s
-    # toolchain test (its campaign harness, tools/n5s/**, is not a package
-    # and never shipped) and the branch-dispositions gate (its ledger,
-    # docs/branch-dispositions.md, is branch bookkeeping of the development
-    # tree), and the three tests that import the 2.8.9 speed-lane bench
-    # harness (tools/bench/**, RELEASE-EXCLUDE'd with them; without the
-    # MANIFEST.in rows the sdist shipped them without the harness they
-    # import).
+    # is enforcing.  The one `exclude` line that remains is the announcement
+    # draft below.  The four development-test excludes that stood here (the
+    # n5s toolchain, branch dispositions and the two bench-harness tests)
+    # went with `prune tests`, which keeps the whole suite out of the sdist
+    # (tests/test_sdist_carries_no_tests.py).
+    # Private files are not named here: this file and MANIFEST.in are public,
+    # and setup.py drops every RELEASE-EXCLUDE'd file from any sdist or wheel
+    # (tests/test_build_drops_release_excluded.py measures it).
+    assert not [rule for rule in rules if "configs/" in rule], (
+        "MANIFEST.in is a public file and names a configs/ path; a private "
+        "file belongs only in RELEASE-EXCLUDE.txt, which setup.py applies")
     # tests/test_operational_package_excludes_probes.py measures that the
-    # sdist really lacks them.
-    root_excludes = [rule for rule in rules if rule.startswith("exclude ")]
-    assert root_excludes == [
-        "exclude tests/test_n5s_toolchain.py",
-        "exclude tests/test_branch_dispositions.py",
-        "exclude tests/test_obs_parallel_native.py",
-        "exclude tests/test_regional_packing_bench.py",
-        "exclude tests/test_timeline_qualification.py",
-    ], (
-        "the root MANIFEST.in's `exclude` lines drifted.  Size- and "
-        "license-driven excludes belong in gpuwm-data/MANIFEST.in with the "
-        "directory they name (moved there in 2.5.0); the only root excludes "
-        "are RELEASE-EXCLUDE'd development tests; found {}".format(rules))
-    release_exclude = {
-        line.strip() for line in
-        (REPO_ROOT / "RELEASE-EXCLUDE.txt").read_text(
-            encoding="utf-8").splitlines()}
-    for rule in root_excludes:
-        path = rule.split(None, 1)[1].strip()
-        assert path in release_exclude, (
-            f"root MANIFEST.in excludes {path} from the sdist but "
-            "RELEASE-EXCLUDE.txt keeps it in the public tree, so the two "
-            "release surfaces disagree about whether it ships")
+    # sdist really lacks the development probes.
+    if (REPO_ROOT / "RELEASE-EXCLUDE.txt").is_file():
+        root_excludes = [rule for rule in rules if rule.startswith("exclude ")]
+        assert root_excludes == [
+            # The announcement draft: swept in by `recursive-include docs/public
+            # *.md`, and it carries the project's own attribution text, which the
+            # packet's attribution gate refuses in a public asset (2.9.2 cut).
+            "exclude docs/public/ANNOUNCEMENT-DRAFT.md",
+        ], (
+            "the root MANIFEST.in's `exclude` lines drifted.  Size- and "
+            "license-driven excludes belong in gpuwm-data/MANIFEST.in with the "
+            "directory they name (moved there in 2.5.0); the only root excludes "
+            "are RELEASE-EXCLUDE'd development tests and private config receipts; "
+            "found {}".format(rules))
+        release_exclude = {
+            line.strip() for line in
+            (REPO_ROOT / "RELEASE-EXCLUDE.txt").read_text(
+                encoding="utf-8").splitlines()}
+        # The one page the public tree keeps and the source archive does not
+        # ship, with its reason: the repository is where a draft is worked on
+        # (the claim-backing gate and the resolved-scale receipt read it
+        # there); a PyPI asset is permanent, and the packet's attribution gate
+        # refuses the project's own attribution text in one (2.9.2 cut).
+        sdist_only = {"docs/public/ANNOUNCEMENT-DRAFT.md"}
+        for rule in root_excludes:
+            path = rule.split(None, 1)[1].strip()
+            assert path in release_exclude or path in sdist_only, (
+                f"root MANIFEST.in excludes {path} from the sdist but "
+                "RELEASE-EXCLUDE.txt keeps it in the public tree, so the two "
+                "release surfaces disagree about whether it ships")
     # The prunes keep other artifacts and development-only probes out of
     # the operational source distribution:
     #
@@ -577,11 +602,63 @@ def test_externalized_assets_match_the_fetch_contract() -> None:
     #
     # Pin the complete set so exclusions cannot drift silently.
     assert {rule for rule in rules if rule.startswith("prune ")} == {
-        "prune gpuwm-data", "prune gpuwm/libexec/bridges",
-        "prune tilestream/skeptic"}, (
+        "prune gpuwm-data", "prune gpuwm-kernels", "prune gpuwm-kernels-startup",
+        "prune gpuwm/libexec/bridges", "prune tilestream/skeptic",
+        # The suite and its data stay in the repository (3.0.0 SIZE-01 for
+        # the oracle fixtures; tests without their conftest, 3.0.8).
+        "prune tests"}, (
         "the root MANIFEST.in's prunes drifted: keep the companion source, "
         "staged platform binaries and development fault-injection probes "
         f"out of the operational source distribution; found {rules}")
+
+
+def test_the_sdist_ships_the_advertised_installers_and_public_pages(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """D1: an extracted source archive must supply its install and docs doors."""
+    import re
+    from setuptools._distutils.filelist import FileList
+    from tools.release_exclusions import matches, read_exclusions
+
+    monkeypatch.chdir(REPO_ROOT)
+    docs = {p.as_posix() for p in Path("docs").rglob("*") if p.is_file()}
+    expected = {"install.sh", "install.ps1"}
+    # Drafts are not documentation (the announcement draft carries the
+    # project's own attribution text, refused by the packet's attribution
+    # gate); the CHANGELOG's links are history, not advertised doors.
+    expected.update(p for p in docs if p.startswith("docs/public/")
+                    and p.endswith(".md") and not p.endswith("-DRAFT.md"))
+    for source in ("README.md",):
+        text = Path(source).read_text(encoding="utf-8")
+        # An absolute link can name a companion's docs. Only engine pages ship here.
+        text = re.sub(r"https?://(?!github\.com/recastsystems/arwen/)[^\s)]+", "", text)
+        for ref in re.findall(r"docs/[A-Za-z0-9_./-]+", text):
+            ref = ref.rstrip(".")
+            path = Path(ref)
+            assert path.exists(), f"{source} names a missing document: {ref}"
+            if path.is_dir():
+                expected.update(p.as_posix() for p in path.rglob("*.md"))
+            else:
+                expected.add(ref)
+
+    rules = (read_exclusions(REPO_ROOT)
+             if (REPO_ROOT / "RELEASE-EXCLUDE.txt").is_file() else [])
+    # The top-level pages RELEASE-EXCLUDE.txt keeps private, offered to the
+    # manifest so the privacy assertion below is a measurement.
+    private_pages = {rule for rule in rules
+                     if "/" not in rule and rule.endswith(".md")}
+    files = FileList()
+    files.allfiles = [os.fspath(Path(name)) for name in sorted(
+        docs | {"install.sh", "install.ps1"} | private_pages)]
+    for line in Path("MANIFEST.in").read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            files.process_template_line(line)
+    included = {name.replace(os.sep, "/") for name in files.files}
+    assert not expected - included, (
+        f"sdist omits advertised installers or pages: {sorted(expected - included)}")
+    assert not [name for name in included if matches(name, rules)], (
+        "the sdist documentation includes RELEASE-EXCLUDE'd private files")
+    drafts = sorted(name for name in included if name.endswith("-DRAFT.md"))
+    assert not drafts, f"the sdist ships a draft: {drafts}"
 
 
 def test_the_renderer_asset_tree_is_delivered_by_a_declared_mechanism(
@@ -829,8 +906,7 @@ def test_the_thompson_aerosol_table_reaches_the_wheel(
     missing asset for every user while the constant still claimed otherwise.
 
     The pin is bound to ``AEROSOL_ASSET_REDISTRIBUTED`` so the decision moves
-    in one place: flip that constant back and this test tells you the
-    packaging entry has to move with it.
+    in one place. Changing the constant requires the matching packaging entry to move.
     """
 
     _require_companion_tree()
@@ -887,10 +963,8 @@ def test_the_redistributed_table_is_not_excluded_in_the_pyproject_declaration(
 
     This asserts the DECLARATION rather than the measurement, out of
     ``tomllib`` in the standard library, so it runs everywhere.  The two are
-    complementary and neither replaces the other: this one cannot tell you
-    that the file actually reaches the wheel, and the setuptools one cannot
-    tell you anything at all when setuptools is absent.  Together they fail
-    closed in both environments.
+    complementary. This test checks the declaration in either environment.
+    The setuptools test also checks that the file reaches the wheel.
     """
 
     _require_companion_tree()
@@ -956,9 +1030,12 @@ def test_license_metadata_is_an_spdx_expression_not_the_pasted_text() -> None:
     # carrying only LICENSE + NOTICE performed none of them.  The glob is
     # asserted as a glob rather than expanded, because the set of texts
     # grows and the pin is on the DECLARATION, not on the inventory --
-    # tests/test_licence_notices_ship.py holds the inventory.
+    # tests/test_licence_notices_ship.py holds the inventory.  A glob per
+    # licence directory: licenses/* does not recurse, and the 2.9.3 candidate
+    # wheel shipped none of licenses/soundings/ (the public sounding renderer's
+    # three notices) while NOTICE named them.
     shipped = project.get("license-files", [])
-    assert shipped == ["LICENSE", "NOTICE", "licenses/*"], shipped
+    assert shipped == ["LICENSE", "NOTICE", "licenses/*", "licenses/soundings/*"], shipped
     for name in shipped:
         if name.endswith("/*"):
             directory = REPO_ROOT / name[:-2]
@@ -1275,3 +1352,104 @@ def test_the_companion_wheel_ships_the_renderers_map_layers(
     assert not absent, (
         "the gpuwm-data wheel would not carry these map layers, so a wheel "
         "install draws pictures with no geography:\n  " + "\n  ".join(absent))
+
+
+def test_verify_oracle_exclusions_are_the_resolvers_trees() -> None:
+    """pyproject's exclusion and the resolver name the same trees, in order.
+
+    The breakage on either side: a tree excluded but not resolved to the
+    companion is a verifier reading a path no install has; a tree resolved
+    to the companion but still shipped puts its bytes back in a wheel that
+    was over the 100,000,000-byte gate with them.
+    """
+
+    _require_source_tree()
+    from gpuwm import data_assets
+
+    declared = _exclude_package_data_declaration().get("gpuwm", [])
+    assert declared == [f"data/{tree}/*" for tree in data_assets.VERIFY_ORACLE_TREES]
+    for tree in data_assets.VERIFY_ORACLE_TREES:
+        assert (PACKAGE_ROOT / "data" / tree).is_dir(), tree
+
+
+def test_forecast_read_oracle_members_still_ship(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two oracle directories the forecast reads at run time stay here.
+
+    ``ruc/oracle/tbq.csv`` is the RUC saturation table every sf_surface_physics=3
+    run loads, and ``urban/oracle/ucm480/schema.json`` is the UCM argument
+    schema: moving either to a companion would make a forecast depend on it.
+    """
+
+    _require_source_tree()
+    shipped = _files_setuptools_would_ship(monkeypatch)
+    for member in ("gpuwm/data/ruc/oracle/tbq.csv",
+                   "gpuwm/data/urban/oracle/ucm480/schema.json"):
+        assert member in shipped, member
+
+
+def test_the_kernels_companion_build_carries_every_verify_oracle(tmp_path) -> None:
+    """gpuwm-kernels/setup.py stages exactly the excluded trees, byte for byte."""
+
+    _require_source_tree()
+    import hashlib
+    import importlib.util
+
+    from gpuwm import data_assets
+
+    spec = importlib.util.spec_from_file_location(
+        "gpuwm_kernels_setup_hook", REPO_ROOT / "gpuwm-kernels" / "setup.py")
+    source = (REPO_ROOT / "gpuwm-kernels" / "setup.py").read_text(encoding="utf-8")
+    # Load the hook without running setup(): everything above the call.
+    namespace: dict = {"__file__": str(REPO_ROOT / "gpuwm-kernels" / "setup.py"),
+                       "__name__": "gpuwm_kernels_setup_hook"}
+    exec(compile(source.rsplit("\nsetup(", 1)[0], str(spec.origin), "exec"), namespace)
+    manifest = namespace["stage"](tmp_path / "verify_oracles")
+    namespace["check"](tmp_path / "verify_oracles")
+    assert tuple(manifest["trees"]) == data_assets.VERIFY_ORACLE_TREES
+    expected = {name.removeprefix("gpuwm/data/") for name in _files_on_disk()
+                if any(name.startswith(f"gpuwm/data/{tree}/")
+                       for tree in data_assets.VERIFY_ORACLE_TREES)}
+    assert set(manifest["files"]) == expected
+    for relative in sorted(expected)[:50]:
+        data = (PACKAGE_ROOT / "data" / relative).read_bytes()
+        assert manifest["files"][relative]["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_verify_oracle_paths_resolve_to_the_checkout_here() -> None:
+    """A checkout reads its own copy; data_path routes the trees the same way."""
+
+    _require_source_tree()
+    from gpuwm import data_assets
+
+    for tree in data_assets.VERIFY_ORACLE_TREES:
+        assert data_assets.verify_oracle_path(tree) == PACKAGE_ROOT / "data" / tree
+        assert data_assets.data_path(tree) == PACKAGE_ROOT / "data" / tree
+
+
+def test_a_missing_verify_oracle_is_refused_plainly(tmp_path) -> None:
+    from gpuwm import data_assets
+
+    with pytest.raises(data_assets.CompanionDataMissing) as caught:
+        data_assets.require_verify_oracle(tmp_path / "absent")
+    text = str(caught.value)
+    assert "gpuwm-kernels" in text and "pip install --force-reinstall gpuwm-kernels" in text
+
+
+def test_the_sdist_keeps_the_verify_oracles() -> None:
+    """MANIFEST.in re-includes every verification-oracle tree in the source archive.
+
+    exclude-package-data would otherwise strip them from the sdist as well
+    (measured: 768 members gone, 75.5 MB -> 63.5 MB), leaving the in-tree
+    tests and the rw-mpas oracle-column tests without their fixtures when
+    run from the archive.
+    """
+
+    _require_source_tree()
+    from gpuwm import data_assets
+
+    lines = [line.strip() for line in (REPO_ROOT / "MANIFEST.in").read_text().splitlines()
+             if line.startswith("recursive-include gpuwm/data/")]
+    expected = {f"recursive-include gpuwm/data/{tree} *" for tree in data_assets.VERIFY_ORACLE_TREES}
+    assert expected <= set(lines), sorted(expected - set(lines))

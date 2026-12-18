@@ -143,6 +143,14 @@ class MemberBoundaryTables:
     @classmethod
     def from_prepared(cls, boundaries, cfg, *, array_module, available_bytes,
                       reserved_bytes=0, allocation_quantum=512):
+        if getattr(cfg, "relax_theta_inflow_only", False):
+            # Named breakage: the batched members relax through the sealed
+            # ordinary kernel, which relaxes theta on every cell; the run
+            # would say inflow-only and do WRF's zone.
+            raise ValueError(
+                "relax_theta_inflow_only = true (experimental) has no batched "
+                "ensemble binding: batched members relax theta on every cell. "
+                "Run the members one by one, or set it false.")
         boundaries, fields, width, times, topology, plan = cls.allocation_declarations(
             boundaries, cfg, reserved_bytes=reserved_bytes, allocation_quantum=allocation_quantum)
         first = boundaries[0]
@@ -160,6 +168,22 @@ class MemberBoundaryTables:
                                     wrf_real=bool(cfg.nested), timescale_s=original.relax_timescale_seconds(cfg))
         for name, value in zip(("weights:fcx", "weights:gcx"), weights):
             _copy_host(storage.arrays[name], value)
+        ring_ledgers = [{} for _ in boundaries]
+        if not cfg.nested and set(fields) & original._HYDROMETEOR_RING_FIELDS:
+            # Each member's ring serves its hydrometeors held as a single
+            # run's are (lateral_bc._held_host_sides), the same bytes; what
+            # each member's ring is fed is kept for the run record.
+            radius = original.ring_cell_radius(cfg)
+            for interval in range(len(times)):
+                for member, source in enumerate(boundaries):
+                    held_interval = source.intervals[interval]
+                    held, served = original._held_host_sides_served(held_interval, radius)
+                    if served is not None:
+                        ring_ledgers[member][(float(held_interval.start_seconds),
+                                              float(held_interval.end_seconds))] = served
+                    for (name, side, item), table in held.items():
+                        _copy_host(storage.arrays[_table_key(interval, name, side, item)][member], table)
+                    _finish_host_copies(storage, array_module)
         _finish_host_copies(storage, array_module)
         result = cls()
         result.storage, result.plan, result.members = storage, plan, len(boundaries)
@@ -167,11 +191,21 @@ class MemberBoundaryTables:
         result.topology, result.cfg = topology, deepcopy(cfg)
         result.width, result.dt, result.spec_exp = width, dt, spec_exp
         result.seam_sides = tuple(first.seam_sides)
+        result.ring_ledgers = tuple(ring_ledgers)
         result._evaluated_key = None
         result._views = {}
         result._view_owners = {}
         result._view_cache = {}
         return result
+
+    def hydrometeor_receipt(self, member_ids, *, through_seconds=None):
+        """The run record's ``lateral_boundary_hydrometeors`` block for the
+        members (:func:`gpuwm.ingest.lateral_bc.ensemble_hydrometeor_ring_receipt`),
+        ``member_ids`` in pack order."""
+        ledgers = getattr(self, "ring_ledgers", None) or ({},) * self.members
+        return original.ensemble_hydrometeor_ring_receipt(
+            self.cfg, self.fields, dict(zip(member_ids, ledgers)),
+            through_seconds=through_seconds)
 
     def select(self, clock):
         """Select at solve entry, retaining the clock's post-increment DTBC."""
@@ -450,10 +484,10 @@ def prepare_dry_boundary_values(state, cfg, tables, clock):
         return lambda: None
     _state_check(state, cfg, tables)
     selection, evaluated = tables.evaluate(tables.select(clock))
-    from gpuwm.boundary_fields import SCALAR_ARRAY_BOUNDARY_FIELDS
+    from gpuwm.boundary_fields import scalar_array_boundary_fields
     scalar_names = [name for name in tables.fields
                     if name in original.COUPLED_SCALAR_STATE_FIELDS
-                    and (cfg.nested or name not in SCALAR_ARRAY_BOUNDARY_FIELDS)]
+                    and (cfg.nested or name not in scalar_array_boundary_fields(cfg))]
     if state.members == 1:
         scalar = _BoundaryScalarState(state, tables)
         names = ["u", "v"] + (["w"] if cfg.nested or original.specified_relaxes_w(cfg) else []) + ["theta", "phi"] + scalar_names

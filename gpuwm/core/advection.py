@@ -22,16 +22,57 @@ arrays ``rdnw`` (and ``rdn`` for w): a host ``VerticalCoord`` from
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+
 import cupy as cp
 import numpy as np
 
 from gpuwm.config import RunConfig, VERTICAL_ADV_ORDERS
 from gpuwm.grid_requirements import FIFTH_ORDER_STENCIL_AXIS
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.state import (DTYPE, DomainState, mu_at_u_faces,
                               mu_at_v_faces)
 
 _TPB = 128  # threads per block along i (i fastest)
+
+#: The backward tier of the advection unit (gpuwm.core.kernels
+#: TIME_REVERSED_DEFINE): WRF's ``sign(1,time_step)`` on every upwind
+#: dissipation, for a step with dt < 0 (the digital filter's backward pass).
+TIME_REVERSED_TIER = (("GPUWM_ADV_TIME_REVERSED", 1),)
+
+_TIME_REVERSED = contextvars.ContextVar("gpuwm_advection_time_reversed",
+                                        default=False)
+
+
+def integrating_backward() -> bool:
+    """True inside :func:`time_direction` of a negative time step."""
+    return _TIME_REVERSED.get()
+
+
+@contextlib.contextmanager
+def time_direction(dt):
+    """Advect with the sign of ``dt``, as WRF's advect_* routines do.
+
+    WRF passes ``time_step`` into every advection routine and multiplies the
+    upwind dissipation by ``sign(1,time_step)``.  ``dycore.step`` enters this
+    for a negative step, so every launcher below selects
+    :data:`TIME_REVERSED_TIER` for the kernels it launches inside it.
+    Breakage this closes: the digital filter's backward pass (dfi_opt 2 and
+    3) ran the forward-signed dissipation, which amplifies grid-scale noise
+    when dt < 0; on real 3 km starts theta reached 323 K and then
+    not-a-number within 240 s of the start.
+    """
+    token = _TIME_REVERSED.set(float(dt) < 0)
+    try:
+        yield
+    finally:
+        _TIME_REVERSED.reset(token)
+
+
+def _with_time_sign(defines: tuple) -> tuple:
+    """``defines`` with the backward tier appended inside a backward step."""
+    return defines + TIME_REVERSED_TIER if _TIME_REVERSED.get() else defines
 
 
 def vertical_orders(cfg) -> tuple[int, int]:
@@ -45,12 +86,20 @@ def vertical_orders(cfg) -> tuple[int, int]:
             int(getattr(cfg, "v_mom_adv_order", 3) or 3))
 
 
+
+def scalar_horizontal_order(cfg) -> int:
+    """Native scalar/w order, retaining the omitted idealized legacy path."""
+    order = int(getattr(cfg, "h_sca_adv_order", 5))
+    return 5 if order == 2 and getattr(cfg, "_legacy_h_sca", False) else order
+
+
 def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
             dx: float, dy: float,
             nz: int, ny: int, nx: int, n_i: int, n_j: int, n_k: int,
             open_x: bool = False, open_y: bool = False,
             msf=None, has_msf=None, msf_shape=None,
-            spec: bool = False, vorder: int = 3) -> None:
+            spec: bool = False, vorder: int = 3, weno: bool = False,
+            horder: int = 5, theta_offset: bool = False) -> None:
     """Common launch path: 3D grid over the target points, i fastest.
 
     ``open_x``/``open_y`` select the kernels' WRF open-lateral-boundary
@@ -84,7 +133,26 @@ def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
         has_msf = msf is not None
     if msf is None:
         msf = cp.ones(msf_shape, dtype=DTYPE)
-    kern = get_kernel("advection", func)
+    if weno:
+        kern = get_kernel_int_defines("advection", func,
+                                     _with_time_sign((("GPUWM_WENO_MOM", 1),)),
+                                     (nz, ny, nx))
+        vorder = 5  # Native advect_weno_* fixes both stencil ladders to 5.
+    elif horder != 5:
+        if horder not in (0, 2, 3, 4, 6):
+            raise ValueError('horder must be 0, 2, 3, 4, 5 or 6')
+        defines = ((("GPUWM_NO_HADV", 1),) if horder == 0 else
+                   (("GPUWM_HORDER", horder),))
+        if theta_offset:
+            assert horder == 0 and func == "flux_div_scalar"
+            defines += (("GPUWM_THETA_OFFSET", 1),)
+        kern = get_kernel_int_defines("advection", func, _with_time_sign(defines),
+                                      (nz, ny, nx))
+    elif _TIME_REVERSED.get():
+        kern = get_kernel_int_defines("advection", func, TIME_REVERSED_TIER,
+                                      (nz, ny, nx))
+    else:
+        kern = get_kernel("advection", func, (nz, ny, nx))
     grid = ((n_i + _TPB - 1) // _TPB, n_j, n_k)
     kern(grid, (_TPB, 1, 1),
          (q, ru, rv, rw, tend, cp.asarray(rdnw, dtype=DTYPE),
@@ -98,38 +166,95 @@ def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
 def launch_flux_div_scalar(q, ru, rv, rw, tend, coord, dx, dy,
                            open_x=False, open_y=False,
                            msf=None, has_msf=None, spec=False,
-                           vorder=3) -> None:
+                           vorder=3, horder=5, theta_offset=False) -> None:
     """Add the flux divergence of scalar ``q`` (mass points) into ``tend``.
 
     ``msf`` (optional) is the mass-point map factor ``msft (ny, nx)``;
     ``vorder`` is ``cfg.v_sca_adv_order`` (3 or 5)."""
     nz, ny, nx = q.shape
+    if (open_x and open_y and spec and horder == 5 and not theta_offset
+            and msf is not None and vorder in VERTICAL_ADV_ORDERS
+            and nx >= FIFTH_ORDER_STENCIL_AXIS and ny >= FIFTH_ORDER_STENCIL_AXIS):
+        from gpuwm.core import dycore_fast
+        if dycore_fast.advection_enabled():
+            launch_flux_div_scalar_shfl(
+                q, ru, rv, rw, tend, coord, dx, dy, msf=msf,
+                has_msf=(msf is not None) if has_msf is None else has_msf,
+                vorder=vorder)
+            return
     _launch("flux_div_scalar", q, ru, rv, rw, tend, coord.rdnw,
             coord.fnm, coord.fnp, dx, dy,
             nz, ny, nx, nx, ny, nz, open_x, open_y,
-            msf, has_msf, (ny, nx), spec, vorder)
+            msf, has_msf, (ny, nx), spec, vorder, False, horder, theta_offset)
+
+
+#: GPUWM_DYCORE_FAST_ADVECTION's tier of the advection unit (kernels/advection.cu).
+_RECIPROCAL_TIER = (("GPUWM_ADVECTION_RECIPROCAL", 1),)
+
+
+def launch_flux_div_scalar_shfl(q, ru, rv, rw, out, coord, dx, dy, *, msf, has_msf,
+                                vorder, mode=0, q_base=None, phys=None, fix=None,
+                                mu0=None, mu=None, dt_eff=0.0) -> None:
+    """``flux_div_scalar_shfl`` (GPUWM_DYCORE_FAST_ADVECTION=1 only; dycore_fast).
+
+    Specified lateral boundaries on both axes, fifth-order horizontal.  mode 0
+    ADDS the tendency into ``out``; mode 1 WRITES the coupled stage update
+    ``(C(mu0) * q_base + dt_eff * (msf * tend + phys + fix)) / C(mu)`` into it.
+    """
+    nz, ny, nx = q.shape
+    dummy = q if q_base is None else q_base
+    kern = get_kernel_int_defines("advection", "flux_div_scalar_shfl",
+                                  _with_time_sign(_RECIPROCAL_TIER))
+    kern(((nx + 31) // 32, (ny + 7) // 8, nz), (32, 8, 1),
+         (q, ru, rv, rw, out, dummy,
+          dummy if phys is None else phys, dummy if fix is None else fix,
+          cp.asarray(coord.rdnw, dtype=DTYPE), cp.asarray(coord.fnm, dtype=DTYPE),
+          cp.asarray(coord.fnp, dtype=DTYPE), cp.asarray(coord.c1h, dtype=DTYPE),
+          cp.asarray(coord.c2h, dtype=DTYPE),
+          msf if mu0 is None else mu0, msf if mu is None else mu, msf,
+          DTYPE(1.0 / dx), DTYPE(1.0 / dy), DTYPE(dt_eff),
+          np.int32(nz), np.int32(ny), np.int32(nx),
+          np.int32(has_msf), np.int32(vorder), np.int32(mode),
+          np.int32(phys is not None), np.int32(fix is not None)))
 
 
 def launch_flux_div_u(u, ru, rv, rw, tend, coord, dx, dy,
                       open_x=False, open_y=False,
                       msf=None, has_msf=None, spec=False,
-                      vorder=3) -> None:
+                      vorder=3, weno=False, horder=5) -> None:
     """Add the flux divergence of ``u`` (u-points) into ``tend``.
 
     ``msf`` (optional) is the u-point map factor ``msfu (ny, nx+1)``;
     ``vorder`` is ``cfg.v_mom_adv_order`` (3 or 5)."""
     nz, ny, nxp1 = u.shape
     nx = nxp1 - 1
+    if (not weno and horder == 5 and msf is not None
+            and vorder in VERTICAL_ADV_ORDERS
+            and not (open_x and nx < FIFTH_ORDER_STENCIL_AXIS)
+            and not (open_y and ny < FIFTH_ORDER_STENCIL_AXIS)):
+        from gpuwm.core import dycore_fast
+        if dycore_fast.advection_enabled():
+            kern = get_kernel_int_defines("advection", "flux_div_u",
+                                          _with_time_sign(_RECIPROCAL_TIER))
+            kern(((nxp1 + 31) // 32, (ny + 7) // 8, nz), (32, 8, 1),
+                 (u, ru, rv, rw, tend, cp.asarray(coord.rdnw, dtype=DTYPE),
+                  cp.asarray(coord.fnm, dtype=DTYPE), cp.asarray(coord.fnp, dtype=DTYPE), msf,
+                  DTYPE(1.0 / dx), DTYPE(1.0 / dy),
+                  np.int32(nz), np.int32(ny), np.int32(nx),
+                  np.int32(open_x), np.int32(open_y),
+                  np.int32((msf is not None) if has_msf is None else has_msf),
+                  np.int32(spec), np.int32(vorder)))
+            return
     _launch("flux_div_u", u, ru, rv, rw, tend, coord.rdnw,
             coord.fnm, coord.fnp, dx, dy,
             nz, ny, nx, nx + 1, ny, nz, open_x, open_y,
-            msf, has_msf, (ny, nx + 1), spec, vorder)
+            msf, has_msf, (ny, nx + 1), spec, vorder, weno, horder)
 
 
 def launch_flux_div_v(v, ru, rv, rw, tend, coord, dx, dy,
                       open_x=False, open_y=False,
                       msf=None, has_msf=None, spec=False,
-                      vorder=3) -> None:
+                      vorder=3, weno=False, horder=5) -> None:
     """Add the flux divergence of ``v`` (v-points) into ``tend``.
 
     ``msf`` (optional) is the v-point map factor ``msfv (ny+1, nx)``;
@@ -139,13 +264,13 @@ def launch_flux_div_v(v, ru, rv, rw, tend, coord, dx, dy,
     _launch("flux_div_v", v, ru, rv, rw, tend, coord.rdnw,
             coord.fnm, coord.fnp, dx, dy,
             nz, ny, nx, nx, ny + 1, nz, open_x, open_y,
-            msf, has_msf, (ny + 1, nx), spec, vorder)
+            msf, has_msf, (ny + 1, nx), spec, vorder, weno, horder)
 
 
 def launch_flux_div_w(w, ru, rv, rw, tend, coord, dx, dy,
                       open_x=False, open_y=False,
                       msf=None, has_msf=None, spec=False,
-                      vorder=3) -> None:
+                      vorder=3, weno=False, horder=5) -> None:
     """Add the flux divergence of ``w`` (interior and top w-points)
     into ``tend``.  Uses ``coord.rdn`` (w-level spacing), not ``rdnw``.
 
@@ -157,10 +282,10 @@ def launch_flux_div_w(w, ru, rv, rw, tend, coord, dx, dy,
     _launch("flux_div_w", w, ru, rv, rw, tend, coord.rdn,
             coord.fnm, coord.fnp, dx, dy,
             nz, ny, nx, nx, ny, nz + 1, open_x, open_y,
-            msf, has_msf, (ny, nx), spec, vorder)
+            msf, has_msf, (ny, nx), spec, vorder, weno, horder)
 
 
-def add_advection_tendencies(state: DomainState, cfg: RunConfig) -> None:
+def add_advection_tendencies(state: DomainState, cfg: RunConfig, *, weno=False) -> None:
     """Accumulate advective tendencies into ``ru_t, rv_t, rw_t, rth_t``.
 
     Phase-1 advection-only path (``dycore.step(acoustic=False)``): builds
@@ -199,15 +324,21 @@ def add_advection_tendencies(state: DomainState, cfg: RunConfig) -> None:
     rw[...] = 0.0                                    # Omega == 0 when w == 0
 
     vsca, vmom = vertical_orders(cfg)
-    launch_flux_div_scalar(state.total_theta(), ru, rv, rw, state.rth_t,
+    theta = (state.prognostic_theta() if getattr(state, "use_theta_m", 0)
+             else state.total_theta())
+    launch_flux_div_scalar(theta, ru, rv, rw, state.rth_t,
                            state, cfg.dx, cfg.dy,
-                           msf=state.msft, has_msf=state.has_msf, vorder=vsca)
+                           msf=state.msft, has_msf=state.has_msf, vorder=vsca,
+                           horder=scalar_horizontal_order(cfg))
     launch_flux_div_u(state.u, ru, rv, rw, state.ru_t, state, cfg.dx, cfg.dy,
-                      msf=state.msfu, has_msf=state.has_msf, vorder=vmom)
+                      msf=state.msfu, has_msf=state.has_msf, vorder=vmom,
+                      weno=weno, horder=cfg.h_mom_adv_order)
     launch_flux_div_v(state.v, ru, rv, rw, state.rv_t, state, cfg.dx, cfg.dy,
-                      msf=state.msfv, has_msf=state.has_msf, vorder=vmom)
+                      msf=state.msfv, has_msf=state.has_msf, vorder=vmom,
+                      weno=weno, horder=cfg.h_mom_adv_order)
     launch_flux_div_w(state.w, ru, rv, rw, state.rw_t, state, cfg.dx, cfg.dy,
-                      msf=state.msft, has_msf=state.has_msf, vorder=vsca)
+                      msf=state.msft, has_msf=state.has_msf, vorder=vsca,
+                      weno=weno, horder=scalar_horizontal_order(cfg))
 
 
 def advect_scalar_rk3_periodic_test(q0, u0: float, dx: float,

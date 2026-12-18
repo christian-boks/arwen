@@ -33,6 +33,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import requires_gpu
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = Path(os.environ.get("GPUWM_TEST_WRF74_BUNDLE",
@@ -41,13 +42,6 @@ BUNDLE = Path(os.environ.get("GPUWM_TEST_WRF74_BUNDLE",
 requires_bundle = pytest.mark.skipif(
     not (BUNDLE / "era5_grib/era5_19740403.grb").is_file(),
     reason="read-only 1974 reference bundle is absent")
-
-cp = pytest.importorskip("cupy")
-try:
-    _HAS_GPU = cp.cuda.runtime.getDeviceCount() > 0
-except Exception:                                    # pragma: no cover
-    _HAS_GPU = False
-requires_gpu = pytest.mark.skipif(not _HAS_GPU, reason="no CUDA GPU")
 
 LEGACY_TOML = REPO_ROOT / "configs" / "real74_d01_rrtmg_legacy.toml"
 
@@ -192,6 +186,6 @@ def test_legacy_restart_continuation_is_bit_identical(tmp_path):
     blob = str(header)
     assert restart.RRTMG_LEGACY_LW_ALGORITHM_IDENTITY in blob
     assert restart.RRTMG_LEGACY_LW_ALGORITHM_IDENTITY.startswith(
-        "wrf-v4.6.1-rrtmg-legacy-lw-v2-")
-    assert "wrf-v4.6.1-rrtmg-legacy-sw-v1" in blob
+        "wrf-v4.6.1-rrtmg-legacy-lw-v3-")
+    assert "wrf-v4.6.1-rrtmg-legacy-sw-v2-micron-inputs" in blob
     assert "rte-rrtmgp-v1" not in blob

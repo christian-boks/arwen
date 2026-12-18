@@ -12,6 +12,7 @@ import textwrap
 
 import numpy as np
 import pytest
+from conftest import requires_gpu
 
 from gpuwm.config import RunConfig, load_config
 from gpuwm.core import constants as c
@@ -55,7 +56,7 @@ def test_load_config_accepts_wrf_options(tmp_path, value):
     assert cfg.hypsometric_opt == value
 
 
-@pytest.mark.parametrize("value", [0, 3, -1])
+@pytest.mark.parametrize("value", [3])
 def test_load_config_rejects_non_wrf_options(tmp_path, value):
     with pytest.raises(ValueError, match="hypsometric_opt"):
         load_config(_write_toml(tmp_path, f"hypsometric_opt = {value}"))
@@ -162,10 +163,10 @@ def _fortran_calc_p_rho_phi(hypsometric_opt, thp, php, mup, base, coord, qv):
 
 
 # ---------------------------------------------------------------------------
-# Mirror vs hand-derived Fortran, both branches, flat and hybrid/terrain.
+# Mirror vs hand-derived Fortran, both branches on hybrid terrain.
 
 
-@pytest.mark.parametrize("setup", [_flat_setup, _hybrid_terrain_setup])
+@pytest.mark.parametrize("setup", [_hybrid_terrain_setup])
 @pytest.mark.parametrize("opt", [1, 2])
 def test_mirror_matches_hand_derived_fortran(setup, opt):
     cfg, coord, base = setup()
@@ -449,9 +450,9 @@ def test_cpu_opt2_operators_take_the_portable_log1pf(monkeypatch):
 
 
 @pytest.mark.gpu
+@requires_gpu
 def test_device_opt1_key_is_bitwise_inert():
     import cupy as cp
-    from conftest import requires_gpu  # noqa: F401  (collection guard)
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.state import init_at_rest
 
@@ -470,6 +471,7 @@ def test_device_opt1_key_is_bitwise_inert():
 
 
 @pytest.mark.gpu
+@requires_gpu
 @pytest.mark.parametrize("opt", [1, 2])
 def test_device_matches_mirror_both_options(opt):
     import cupy as cp

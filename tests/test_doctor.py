@@ -238,6 +238,69 @@ def test_cpu_library_check_requires_a_loadable_abi(monkeypatch, tmp_path):
     assert "not loadable" in check.detail
 
 
+def _assert_the_unstaged_root_answer(packaged, invalid, absent):
+    """The packaged root lacks only the externalized tables (a fresh clone of the public repository).
+
+    With no root named, the first mp_physics=8 or 28 run stages them itself (3.0.12, 700727d421), so
+    the doctor says `info`; a `MISSING` line there is the false alarm that release removed.  When first
+    use would not stage them, the same gap is `missing`.  This test asserted `missing` only, and went red
+    on the public nightly publication_contracts job (run 48160984788), whose clean checkout has no
+    freezeH2O.dat or qr_acr_qg_V4.dat, while every developer tree had them and took the verified branch.
+    """
+
+    from gpuwm import table_assets
+
+    assert not invalid, (
+        f"the packaged root holds files with the wrong bytes: {invalid}")
+    assert absent
+    assert all(
+        asset.filename in table_assets.EXTERNALIZED_TABLE_FILENAMES
+        for asset in absent), [asset.filename for asset in absent]
+    expected = "info" if table_assets.auto_stage_applies() else "missing"
+    assert packaged.status == expected, (packaged.status, packaged.detail)
+    assert "gpuwm fetch-tables" in (packaged.remedy or "")
+    assert "reinstall" not in (packaged.remedy or "")
+    if expected == "info":
+        assert "first mp_physics=8 or 28 run" in packaged.detail
+    else:
+        assert packaged.action == "gpuwm fetch-tables"
+
+
+def _packaged_root_without_the_externalized_tables(monkeypatch, tmp_path):
+    from gpuwm import physics_compat, table_assets
+
+    real = Path(physics_compat.thompson_table_root())
+    clean = tmp_path / "clean-thompson"
+    clean.mkdir()
+    for item in real.iterdir():
+        if item.name not in table_assets.EXTERNALIZED_TABLE_FILENAMES:
+            (clean / item.name).symlink_to(item)
+    monkeypatch.setattr(physics_compat, "thompson_table_root", lambda: str(clean))
+    return clean
+
+
+def test_a_fresh_clone_without_the_externalized_tables_gets_the_first_use_answer(
+        monkeypatch, tmp_path):
+    """The public clean checkout's state, held on every machine rather than only where it occurs."""
+
+    from gpuwm import table_assets
+
+    monkeypatch.delenv("GPUWM_THOMPSON_TABLE_ROOT", raising=False)
+    clean = _packaged_root_without_the_externalized_tables(monkeypatch, tmp_path)
+    _valid, invalid, absent = table_assets.classify_assets(clean)
+    assert sorted(a.filename for a in absent) == sorted(
+        table_assets.EXTERNALIZED_TABLE_FILENAMES)
+    assert table_assets.auto_stage_applies()
+    staged_on_first_use = doctor._thompson_tables_check()
+    assert staged_on_first_use.status == "info"
+    _assert_the_unstaged_root_answer(staged_on_first_use, invalid, absent)
+
+    monkeypatch.setattr(table_assets, "auto_stage_applies", lambda *a, **k: False)
+    not_staged = doctor._thompson_tables_check()
+    assert not_staged.status == "missing"
+    _assert_the_unstaged_root_answer(not_staged, invalid, absent)
+
+
 def test_thompson_tables_check_uses_the_load_time_hash_validation(
         monkeypatch, tmp_path):
     """A relocated root with wrong bytes must fail exactly as a run
@@ -270,14 +333,7 @@ def test_thompson_tables_check_uses_the_load_time_hash_validation(
         assert packaged.status == "verified"
         assert "SHA-256" in packaged.detail
     else:
-        assert packaged.status == "missing"
-        assert not invalid, (
-            f"the packaged root holds files with the wrong bytes: {invalid}")
-        assert all(
-            asset.filename in table_assets.EXTERNALIZED_TABLE_FILENAMES
-            for asset in absent), [asset.filename for asset in absent]
-        assert "gpuwm fetch-tables" in (packaged.remedy or "")
-        assert "reinstall" not in (packaged.remedy or "")
+        _assert_the_unstaged_root_answer(packaged, invalid, absent)
 
     (tmp_path / "qr_acr_qg_V4.dat").write_bytes(b"tampered")
     monkeypatch.setenv("GPUWM_THOMPSON_TABLE_ROOT", str(tmp_path))
@@ -322,8 +378,9 @@ def _stage_wrf_geog(root):
     return root
 
 
+@pytest.mark.parametrize("bundled_builder", [False, True])
 def test_the_wrf_verdict_ignores_the_soil_archive_the_wrf_builder_never_opens(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, bundled_builder):
     """A WRF-only install stays green without the mesh-scoped archive.
 
     The row for it exists -- doctor may not call a tree complete that
@@ -335,31 +392,85 @@ def test_the_wrf_verdict_ignores_the_soil_archive_the_wrf_builder_never_opens(
     from gpuwm import rustwx_static
 
     geog = _stage_wrf_geog(tmp_path / "WPS_GEOG")
-    monkeypatch.setattr(rustwx_static, "find_static_bin", lambda: None)
+    monkeypatch.delenv("GPUWM_RW_MPAS_STATIC", raising=False)
+    monkeypatch.setattr(doctor, "find_spec", lambda name: None)
+    monkeypatch.setattr(rustwx_static, "find_static_bin",
+                        lambda: tmp_path / "rw_mpas_static" if bundled_builder
+                        else None)
     checks = doctor._geog_tree_checks(geog)
     by_name = {check.name: check for check in checks}
     assert by_name["WPS_GEOG"].status == "verified"
     # the WRF-scoped consumer, asked on its own, sees no gap at all
     assert doctor.geography_gaps(geog) == []
     mesh_row = by_name["WPS_GEOG (MPAS static)"]
+    assert mesh_row.status == "missing"
     assert not mesh_row.blocking
+    assert mesh_row.severity == doctor.SEVERITY_OPT_IN
     assert doctor.blocking_gaps(checks) == []
     assert "soilgrids" in mesh_row.remedy
+    assert mesh_row.action == "gpuwm fetch-geog"
+    monkeypatch.setattr(doctor, "collect_checks", lambda *a, **kw: checks)
+    assert cli.main(["doctor", "--json"]) == 0
 
 
-def test_the_mesh_verdict_blocks_when_that_door_is_installed(
+def test_the_mesh_remedy_quotes_the_size_of_what_is_absent(
         tmp_path, monkeypatch):
-    """With the mesh builder ON the box, its geography gap fails doctor.
+    """A WRF-only tree with gpuwm-hex installed: the remedy's size is true.
+
+    The reported state (2.9.4 + gpuwm-hex 0.4.2, `gpuwm fetch-geog
+    --datasets wrf`): doctor names the two land-use archives the native
+    MPAS static reads and the WRF set does not stage.  Its remedy quoted
+    "~13 GB unpacked" -- the soil archive the tree already carries --
+    for a ~0.05 GB fetch.
+    """
+
+    from gpuwm import geog_assets, rustwx_static
+
+    geog = _stage_geog_as_fetch_geog_does(tmp_path / "WPS_GEOG",
+                                          geog_assets.GEOG_CONSUMER_WRF)
+    monkeypatch.delenv("GPUWM_RW_MPAS_STATIC", raising=False)
+    monkeypatch.setattr(doctor, "find_spec",
+                        lambda name: object() if name == "hexcore" else None)
+    monkeypatch.setattr(rustwx_static, "find_static_bin",
+                        lambda: tmp_path / "rw_mpas_static")
+    row = {check.name: check for check in doctor._geog_tree_checks(geog)}[
+        "WPS_GEOG (MPAS static)"]
+    absent = rustwx_static.missing_geog_datasets(geog)
+    mesh_only = [archive.dataset for archive in geog_assets.GEOG_ARCHIVES
+                 if archive.required_by == (geog_assets.GEOG_CONSUMER_MESH,)]
+    assert absent == mesh_only
+    assert row.brief == f"{len(mesh_only)} dataset(s) short of an MPAS static"
+    assert row.blocking
+    carriers = tuple(rustwx_static.fetchable_for(absent))
+    assert geog_assets.size_phrase(carriers) in row.remedy
+    assert "13 GB" not in row.remedy
+    assert row.action == "gpuwm fetch-geog"
+
+
+@pytest.mark.parametrize("mpas_request", ["hexcore", "override"])
+def test_the_mesh_verdict_blocks_when_that_door_is_requested(
+        tmp_path, monkeypatch, mpas_request):
+    """An explicit MPAS install or builder override needs its geography.
+
+    Replaces test_the_mesh_verdict_blocks_when_that_door_is_installed
+    (2.9.2, b3fe11f572): a bundled rw_mpas_static is every install, so
+    "installed" no longer means the MPAS door was asked for.
 
     The concrete breakage: `gpuwm mesh` writes the grid and refuses the
     static half, and the mesh registry admits neither on its own -- so a
-    box that has the builder and not its geography cannot open a door it
-    advertises.  Reported `info`/non-blocking, that box read green.
+    box that requested MPAS and lacks its geography cannot open that door.
+    The bundled builder alone is not a request for MPAS support.
     """
 
     from gpuwm import rustwx_static
 
     geog = _stage_wrf_geog(tmp_path / "WPS_GEOG")
+    monkeypatch.delenv("GPUWM_RW_MPAS_STATIC", raising=False)
+    monkeypatch.setattr(doctor, "find_spec",
+                        lambda name: object() if name == mpas_request else None)
+    if mpas_request == "override":
+        monkeypatch.setenv("GPUWM_RW_MPAS_STATIC",
+                           str(tmp_path / "rw_mpas_static"))
     monkeypatch.setattr(rustwx_static, "find_static_bin",
                         lambda: tmp_path / "rw_mpas_static")
     checks = doctor._geog_tree_checks(geog)
@@ -371,6 +482,8 @@ def test_the_mesh_verdict_blocks_when_that_door_is_installed(
     assert doctor.blocking_gaps(checks) == [mesh_row]
     # and the WRF path is still not dragged into it
     assert doctor.geography_gaps(geog) == []
+    monkeypatch.setattr(doctor, "collect_checks", lambda *a, **kw: checks)
+    assert cli.main(["doctor", "--json"]) == 1
 
 
 def test_the_mesh_row_goes_quiet_once_the_soil_archive_is_staged(
@@ -418,6 +531,20 @@ def _stage_geog_as_fetch_geog_does(root, consumer):
     return root
 
 
+def test_doctor_asks_for_no_dataset_whose_licence_is_held_out(tmp_path):
+    """Breakage it prevents: doctor told every tree staged by `--datasets
+    wrf` to fetch the BNU soil pair, whose licence no one states."""
+
+    from gpuwm import geog_assets
+
+    geog = _stage_geog_as_fetch_geog_does(tmp_path / "WPS_GEOG",
+                                          geog_assets.GEOG_CONSUMER_WRF)
+    checks = doctor._geog_tree_checks(geog)
+    assert {check.name: check for check in checks}["WPS_GEOG"].status == "verified"
+    assert not any("bnu_soiltype" in str(text) for check in checks
+                   for text in (check.detail, check.action))
+
+
 def test_the_mesh_row_goes_quiet_on_the_tree_fetch_geog_actually_stages(
         tmp_path, monkeypatch):
     """Doctor's own remedy has to clear doctor's own row.
@@ -439,8 +566,12 @@ def test_the_mesh_row_goes_quiet_on_the_tree_fetch_geog_actually_stages(
     geog = tmp_path / "WPS_GEOG"
     for consumer in geog_assets.GEOG_CONSUMERS:
         _stage_geog_as_fetch_geog_does(geog, consumer)
-    # The soil group sits under its container and nowhere else.
-    containers = [a for a in geog_assets.GEOG_ARCHIVES if a.index_subdirs]
+    # The soil group sits under its container and nowhere else.  Only the
+    # containers a consumer requires are staged here: 2.9.0's optional GSL
+    # terrain-drag container (orogwd3_10m, required by no consumer) is not
+    # part of what this row checks.
+    containers = [a for a in geog_assets.GEOG_ARCHIVES if a.index_subdirs
+                  and set(a.required_by) & set(geog_assets.GEOG_CONSUMERS)]
     assert containers, "the pin table carries a container archive"
     for archive in containers:
         for child in archive.index_subdirs:
@@ -456,8 +587,9 @@ def test_the_mesh_row_goes_quiet_on_the_tree_fetch_geog_actually_stages(
     assert doctor.blocking_gaps(checks) == []
 
 
+@pytest.mark.parametrize("mpas_requested", [False, True])
 def test_one_child_missing_from_the_staged_container_is_named_alone(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, mpas_requested):
     """An interrupted extraction is still reported, by the child it lost."""
 
     from gpuwm import geog_assets, rustwx_static
@@ -468,11 +600,18 @@ def test_one_child_missing_from_the_staged_container_is_named_alone(
     lost = [name for name in rustwx_static.REQUIRED_GEOG_DATASETS
             if rustwx_static.geog_dataset_candidates(geog, name)[1:]][-1]
     (rustwx_static.geog_dataset_dir(geog, lost) / "index").unlink()
+    monkeypatch.delenv("GPUWM_RW_MPAS_STATIC", raising=False)
+    monkeypatch.setattr(doctor, "find_spec",
+                        lambda name: object() if mpas_requested
+                        and name == "hexcore" else None)
     monkeypatch.setattr(rustwx_static, "find_static_bin",
                         lambda: tmp_path / "rw_mpas_static")
     row = {check.name: check for check in doctor._geog_tree_checks(geog)}[
         "WPS_GEOG (MPAS static)"]
-    assert row.status == "missing" and row.blocking
+    assert row.status == "missing"
+    assert row.blocking is mpas_requested
+    assert row.severity == (doctor.SEVERITY_UNREACHABLE if mpas_requested
+                            else doctor.SEVERITY_OPT_IN)
     assert lost in row.detail
     assert row.brief == "1 dataset(s) short of an MPAS static"
 
@@ -595,6 +734,7 @@ def test_doctor_reports_absent_geography_even_with_the_root_unset(
     from gpuwm.geog_assets import default_geog_root
 
     monkeypatch.delenv("GPUWM_CASE_DATA_ROOT", raising=False)
+    monkeypatch.delenv("GPUWM_WPS_GEOG", raising=False)
     monkeypatch.setattr(doctor_module, "default_case_data_root",
                         lambda: tmp_path / "absent", raising=False)
     monkeypatch.setattr("gpuwm.case_data.default_case_data_root",
@@ -712,7 +852,7 @@ def test_a_bridge_that_predates_the_contract_is_missing_not_ok(
     launched and still printed its usage diagnostic, so doctor reported
     it `ok` -- and then every preparation died with `series line 1 must
     be HOUR<TAB>GRIB2`, blaming the series file gpuwm had just written
-    correctly.  A node-7 validation run found the cause by diffing two
+    correctly.  A test host 7 validation run found the cause by diffing two
     git tags, which is not a diagnostic path a product may rely on.
     """
 
@@ -783,26 +923,70 @@ def test_a_bridge_that_predates_the_contract_is_missing_not_ok(
     # The isobaric-height reader resolves through its own ladder
     # (gpuwm.isobaric_bridge, the obs-regrid one) for the MPAS binaries'
     # reason: it builds in `tools/rustwx`, not the grib1_bridge crate.
-    assert extra == {"region_global_dealias", "netcdf_writer",
+    # The DFI and CU99 libraries and the observation FDDA reader carry no
+    # byte marker: their contract is the loader ABI version and entry set,
+    # checked by test_physics_startup_doctor_checks_the_loader_contract.
+    assert extra == {"gpuwm_tslist", "rw_waves_data", "rw_waves_coupled_prepare",
+                     "region_global_dealias", "netcdf_writer",
                      "gpuwm_preprocess_cpu",
                      "gpuwm_mapped_engine", "static_fields", "obs_regrid", "obs_score",
                      "rw_isobaric", "rw_superob",
                      "rw_mpas_mesh", "rw_mpas_static", "rw_mpas_init", "rw_mpas_geometry", "rw_mpas_hostprep",
                      "rw_mpas_convert", "rw_mpas_lbc", "arwen-tui", "rw_zarr", "rw_netcdf",
-                     "rw_mlexport", "rw_simradar", "rw_grib2export",
+                     # 2.9.0: the MPAS point renderer (the MPAS binaries'
+                     # ladder and reason) and the TEMPO init library (its
+                     # own ladder, gpuwm.core.tempo_rust).
+                     "rw_hex_points", "rw_tempo", "rw_p3", "rw_cam_tables",
+                     # The RRFS init door's two binaries (the MPAS binaries'
+                     # ladder and reason).
+                     "rw_mpas_init_v831", "rw_mpas_gsl_oro",
+                     # 2.9.1: the projected MET library builds in
+                     # tools/rw_wps and gpuwm-hex resolves it through its
+                     # own ladder, the mapped engine's reason.
+                     "rw_projected_intermediate",
+                     "rw_icechunk", "rw_mlexport", "rw_simradar", "rw_grib2export",
+                     # Raw-history exporter has its own renderer-workspace ladder.
+                     "rw_history_grib2",
+                     # 2.9.3: the tropical-cyclone field reader (7b6ffde29b2) builds in
+                     # tools/rustwx and resolves through gpuwm.tc_tracks, the MPAS binaries reason.
+                     "rw_tc_fields",
                      "rw_compare", "rw_verify", "rw_nowcast_frames",
                      # The ensemble reducer builds in tools/rustwx and
                      # resolves through GPUWM_ENSEMBLE_RENDERER, so it is
                      # off BRIDGE_ENV for the MPAS binaries' reason.
                      "rw_ensbatch",
+                     # The NBM snow ratio step (3.0.14 site rows) builds in the same
+                     # crate and resolves through the ensemble products, likewise.
+                     "rw_nbm_slr",
                      # The global globe packer (2.8.9) builds in tools/rustwx
                      # and resolves through GPUWM_RW_GLOBE_PACK, likewise.
                      "rw_globe_pack",
+                     # The fixed-ladder probability renderer builds in
+                     # tools/rustwx and resolves through GPUWM_RW_PROBGRID,
+                     # likewise.
+                     "rw_probgrid",
                      # The observation scorecard and the forecast
                      # verification scorer build in tools/rustwx and resolve
                      # through GPUWM_RW_SCORECARD / GPUWM_RW_SCOREBOARD, so
                      # they are off BRIDGE_ENV for the same reason.
-                     "rw_scorecard", "rw_scoreboard"}
+                     "rw_scorecard", "rw_scoreboard",
+                     # The sounding window renderer (2.9.3) builds in
+                     # tools/rustwx and resolves through GPUWM_SOUNDINGS
+                     # (gpuwm.soundings.find_binary), likewise.
+                     "rw_soundings",
+                     # Hydro consumers resolve from their own workspaces.
+                     "nextgen_hydrofabric", "arwen_nextgen_forcing",
+                     "rw_nextgen_verify",
+                     # 2.9.4 capability lanes, each resolved through its own
+                     # door's ladder: rw_ice_verify (gpuwm.ensemble.ice_accretion,
+                     # cap-fzra), rw_fire_indices (gpuwm.fire_danger_state,
+                     # cap-fire-indices), rw_ocean (gpuwm.ocean.door, its own
+                     # tools/ocean_prepare workspace, cap-waves-couple) and
+                     # rw_ocean_verify (gpuwm.ocean.mixed_layer.verify,
+                     # cap-slab-ocean) and rw_bathy (gpuwm.ocean.surge.driver,
+                     # its own tools/rw-bathy workspace, cap-surge).
+                     "rw_ice_verify", "rw_fire_indices", "rw_ocean", "rw_ocean_verify",
+                     "rw_bathy"}
 
 
 def test_the_decoder_door_gates_the_contract_for_every_caller(
@@ -899,7 +1083,7 @@ def test_the_unpinned_pip_bootstrap_wires_what_it_builds(
         monkeypatch, tmp_path, windows):
     """Running every command must actually close the gap it was for.
 
-    A node-8 validation run pasted the whole report on a pip-only
+    A test host 8 validation run pasted the whole report on a pip-only
     machine, ran every line of it, and doctor still reported six MISSING
     bridges: the wiring step -- copy into the default directory, or set
     the environment variable -- was offered as two `#` alternatives,
@@ -1005,7 +1189,7 @@ _REMEDY_COMMANDS = frozenset({
     "bash", "sh", ".", "export", "$env:Path",
     # The wiring step, which the pip bootstrap now RUNS rather than
     # describing in a comment: a literal paste that builds six bridges
-    # and installs none of them left a node-8 validation run at six
+    # and installs none of them left a test host 8 validation run at six
     # MISSING while every line it pasted was, technically, accurate.
     "mkdir", "cp", "New-Item", "Copy-Item",
     # The CuPy remedy's first step when the box's CUDA major could not
@@ -1668,6 +1852,14 @@ def _force_every_gap(monkeypatch, tmp_path, *, windows, shape, mode,
     from gpuwm.core import noah as noah_core
     from gpuwm.core import thompson_contract
     from gpuwm.ingest import cpu_backend
+    # Modules that bind load_tables / validate_table_assets by name at import
+    # are imported BEFORE the patches below: imported first during this test
+    # (doctor imports them lazily), they kept the raising stand-ins for the
+    # rest of the worker, and test_wrfinput_surface_native failed on
+    # "qr_acr_qg_V4.dat is not where it should be" (2.9.4 pass 723a0719).
+    import gpuwm.core.landuse  # noqa: F401
+    import gpuwm.tempo_assets  # noqa: F401
+    import gpuwm.thompson_fork_build  # noqa: F401
 
     _set_staging(monkeypatch, tmp_path, available=staging)
 
@@ -1686,10 +1878,10 @@ def _force_every_gap(monkeypatch, tmp_path, *, windows, shape, mode,
         # was measured missing on 2026-08-18: every checkout arm of this
         # test was red, and the paste it rejected carried `git clone
         # https://.../arwen gpuwm` from the mapped-engine remedy alone.
-        for crate in ("grib1_bridge", "rustwx", "region_global_dealias",
-                      "rw_wps", "arwen-tui"):
-            (root / "tools" / crate).mkdir(parents=True, exist_ok=True)
-            (root / "tools" / crate / "Cargo.toml").write_text(
+        from gpuwm import bridge_assets
+        for crate in {artifact.crate for artifact in bridge_assets.BUNDLED_ARTIFACTS}:
+            (root / crate).mkdir(parents=True, exist_ok=True)
+            (root / crate / "Cargo.toml").write_text(
                 "[package]\n", encoding="utf-8")
 
     # The shell under test (_force_shell).
@@ -1881,9 +2073,13 @@ def test_the_whole_printed_report_pastes_as_one_sequence(
                 # the download would send a reader to a command that
                 # does not fix what they are missing.
                 continue
-            assert commands[0] == "gpuwm fetch-bridges", (
+            # An on-demand artifact's block names the same command scoped
+            # to itself (`gpuwm fetch-bridges --partial --artifact NAME`),
+            # one pinned member instead of the whole bundle.
+            fetch = re.compile(r"gpuwm fetch-bridges( --partial --artifact [\w-]+)?")
+            assert fetch.fullmatch(commands[0]), (
                 f"the prebuilt bundle must be offered first: {commands[:2]}")
-            assert all(command == "gpuwm fetch-bridges"
+            assert all(fetch.fullmatch(command)
                        for command in commands), (
                 "the source build must be commented out when the bundle "
                 f"is offered: {commands}")
@@ -2212,6 +2408,7 @@ def _wheel_shaped_install(monkeypatch, tmp_path):
     monkeypatch.setattr(bridges, "crate_dir", lambda: tmp_path / "no-crate")
     monkeypatch.setattr(bridges, "_package_parent", lambda: site_packages)
     monkeypatch.setattr(bridges, "default_bridge_dir", lambda: staged)
+    monkeypatch.setattr(bridges, "legacy_bridge_dir", lambda: tmp_path / "no-legacy-bridges")
     monkeypatch.setattr(bridges, "packaged_bridge_dir", lambda: packaged)
     # Redirect the rung frontdoor resolves too, now that the import
     # above has pinned the real function as the restore target.
@@ -2329,13 +2526,32 @@ def test_the_default_estate_carries_every_route(monkeypatch):
     assert "hrrr-prs route" in one
 
 
-def test_the_provenance_check_reports_the_path_a_run_will_take():
+def test_the_provenance_check_reports_the_path_a_run_will_take(monkeypatch):
     check = doctor._install_identity_check()
     assert check.status == "verified"
     assert any(source in check.detail
                for source in ("git", "installed-wheel-record",
                               "installed-source-content",
                               "gpuwm-native-distribution-manifest"))
+
+    # A busy checkout must retain its identity when git status times out,
+    # without claiming that an unchecked working tree is clean.
+    from gpuwm import provenance
+    root = Path(__file__).resolve().parents[1]
+    expected = provenance.git_dir_identity(root)
+    run = provenance.subprocess.run
+
+    def timeout_status(command, **kwargs):
+        if "status" in command:
+            raise provenance.subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(provenance.subprocess, "run", timeout_status)
+    identity = provenance.git_identity(root)
+    assert identity["commit_full"] == expected["commit_full"]
+    assert identity["branch"] == expected["branch"]
+    assert identity["dirty"] is None
+    assert "git status timed out" in identity["dirty_unknown_reason"]
 
 
 def test_the_provenance_check_is_a_blocking_gap_when_nothing_can_answer(
@@ -2445,6 +2661,45 @@ def test_the_probe_of_a_non_image_returns_in_bounded_time(tmp_path):
     assert elapsed < 5.0, f"the probe took {elapsed:.1f} s"
 
 
+def test_the_probe_does_not_wait_on_a_bridge_that_reads_stdin(tmp_path, monkeypatch):
+    """A bridge that reads its request from stdin (rw_globe_pack) exits at EOF.
+
+    Breakage (2.9.2 cut, 2026-10-17): the probe inherited an open stdin
+    (the Linux container build's pipe; a user's terminal under `gpuwm
+    doctor`), rw_globe_pack waited for its JSON request, and after 30 s
+    the probe called the binary broken.  The probe now hands every
+    launch a closed stdin; at EOF rw_globe_pack prints its diagnostic and
+    exits 1, an orderly launch.  Proven on the real binary with an open
+    pipe on stdin: 30 s and "did not exit" before, at once after.
+    """
+
+    import shutil
+    import subprocess
+    import time
+
+    cat = shutil.which("cat")
+    if os.name == "nt" or not cat:
+        pytest.skip("the stdin-reading stand-in is POSIX cat (a real ELF that reads stdin to EOF)")
+    fake = tmp_path / doctor.bridges.executable_name("rw_globe_pack")
+    shutil.copy2(cat, fake)
+    fake.chmod(0o755)
+    launches = []
+    real_run = subprocess.run
+
+    def recording_run(*args, **kwargs):
+        launches.append(kwargs)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", recording_run)
+    started = time.perf_counter()
+    ok, evidence = doctor._exec_probe(fake)
+    elapsed = time.perf_counter() - started
+    assert ok, evidence
+    # Half the probe's own timeout: a launch on a loaded host can take seconds, the wait on stdin takes them all.
+    assert elapsed < doctor._PROBE_TIMEOUT_S / 2, f"the probe took {elapsed:.1f} s"
+    assert launches and all(call.get("stdin") == subprocess.DEVNULL for call in launches), launches
+
+
 def test_the_release_probe_accepts_the_real_mapped_engine():
     """Run the ARTIFACT through the exact probe the release cut runs.
 
@@ -2532,9 +2787,13 @@ def test_quiet_loader_errors_restores_what_it_found():
 
     from gpuwm import bridges as bridges_module
 
-    if os.name != "nt":
+    # No platform may turn a failed probe into a successful one.
+    failure = OSError("probe failed")
+    with pytest.raises(OSError) as raised:
         with bridges_module.quiet_loader_errors():
-            pass
+            raise failure
+    assert raised.value is failure
+    if os.name != "nt":
         return
     import ctypes
 
@@ -2811,7 +3070,7 @@ def test_the_gpu_extras_pin_one_cupy_wheel_per_cuda_major():
 def test_the_gpu_extras_carry_the_cuda_toolkit_cupy_cannot_run_without():
     """F2's other half: the documented install line must WORK on a bare box.
 
-    MEASURED on weather-node-1 (driver-only Ubuntu, CUDA 13 driver, no
+    MEASURED on test host 1 (driver-only Ubuntu, CUDA 13 driver, no
     nvcc, no /usr/local/cuda, python3.14), 2026-08-17:
 
       * `pip install cupy-cuda13x`        -> 274 MiB venv; cuBLAS, a
@@ -2832,7 +3091,11 @@ def test_the_gpu_extras_carry_the_cuda_toolkit_cupy_cannot_run_without():
     extras = _extras()
     for major in (12, 13):
         resolved = _resolve_extra(extras, f"gpu-cu{major}")
-        wheel = [dep for dep in resolved if dep.startswith("cupy")]
+        # One CuPy entry carries the floor and [ctk]; 3.0.17 adds a bare upper cap beside it (CuPy 14.3.0 removed
+        # the cache-key function gpuwm calls; tests/test_cupy_extras_cap.py), which may only bound from above.
+        caps = [dep for dep in resolved if dep.startswith(f"cupy-cuda{major}x<")]
+        assert all(len(cap.split("<")) == 2 and "," not in cap for cap in caps), caps
+        wheel = [dep for dep in resolved if dep.startswith("cupy") and dep not in caps]
         assert len(wheel) == 1, resolved
         assert wheel[0].startswith(f"cupy-cuda{major}x[ctk]"), (
             f"[gpu-cu{major}] asks for {wheel[0]!r}; without the [ctk] "
@@ -3286,3 +3549,58 @@ def test_a_full_card_is_not_judged_and_never_sent_to_reinstall_cupy(
     assert "not judged" in check.detail
     assert "CUDA_VISIBLE_DEVICES=0" in check.detail
     assert "pip install" not in (check.remedy or "")
+
+
+@pytest.mark.parametrize("scheme", ["P3", "CAM", "CU99", "DFI", "station output"])
+@pytest.mark.parametrize("case", ["missing", "unloadable", "abi", "entry", "valid"])
+def test_physics_startup_doctor_checks_the_loader_contract(tmp_path, monkeypatch, scheme, case):
+    """A present file is insufficient: initialization needs its ABI and entries."""
+    import ctypes
+    from types import SimpleNamespace
+    from gpuwm.core import cam3_tables, p3_rust, cu99_launch, dfi_runtime
+    from gpuwm import tslist_bridge
+
+    definitions = {
+        "P3": (p3_rust, "gpuwm_p3_abi_version", (
+            "gpuwm_p3_init_2mom", "gpuwm_p3_init_3mom", "gpuwm_p3_init_table2",
+            "gpuwm_p3_last_error")),
+        "CAM": (cam3_tables, "gpuwm_cam_tables_abi_version", (
+            "cam_tables_open", "cam_tables_close", "cam_tables_state", "cam_tables_ozone",
+            "cam_tables_gases", "cam_tables_copy_state", "cam_tables_error")),
+    }
+    definitions.update({
+        "CU99": (cu99_launch, "gpuwm_cu99_launch_abi_version",
+                 ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step")),
+        "DFI": (dfi_runtime, "aw_dfi_runtime_abi",
+                ("aw_dfi_submit_compiled_pass", "aw_dfi_weights", "aw_dfi_lifecycle")),
+        "station output": (tslist_bridge, "gpuwm_tslist_abi_version",
+            tuple("gpuwm_tslist_" + name for name in ("open", "write", "close", "read",
+                  "place", "validate", "rewind_initial", "checkpoint", "last_error"))),
+    })
+    libraries = {}
+    for name, (module, abi, entries) in definitions.items():
+        path = tmp_path / module.library_name()
+        path.write_bytes(b"fixture")
+        if name == scheme and case == "missing":
+            def resolve_missing():
+                raise FileNotFoundError("fixture is absent")
+            monkeypatch.setattr(module, "resolve", resolve_missing)
+        else:
+            monkeypatch.setattr(module, "resolve", lambda path=path: path)
+        def version(name=name, module=module):
+            return module.ABI_VERSION + int(name == scheme and case == "abi")
+        exports = {entry: lambda: None for entry in entries}
+        exports[abi] = version
+        if name == scheme and case == "entry":
+            del exports[entries[-1]]
+        libraries[str(path)] = SimpleNamespace(**exports)
+
+    def load(path):
+        if Path(path).name == definitions[scheme][0].library_name() and case == "unloadable":
+            raise OSError("fixture cannot load")
+        return libraries[str(path)]
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    rows = {row.name: row for row in doctor._physics_startup_library_checks()}
+    selected = rows[f"{scheme} initialization library"]
+    assert selected.status == ("verified" if case == "valid" else "missing")
+    assert rows[f"{'CAM' if scheme == 'P3' else 'P3'} initialization library"].status == "verified"

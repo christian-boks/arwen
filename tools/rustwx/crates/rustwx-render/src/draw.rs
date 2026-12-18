@@ -52,11 +52,12 @@ pub fn draw_circle_fill_aa(img: &mut RgbaImage, cx: f64, cy: f64, radius: f64, c
 
     let radius = radius.max(0.0);
     let bounds = radius + 1.0;
-    let min_x = (cx - bounds).floor() as i32;
-    let max_x = (cx + bounds).ceil() as i32;
-    let min_y = (cy - bounds).floor() as i32;
-    let max_y = (cy + bounds).ceil() as i32;
+    let min_x = ((cx - bounds).floor() as i32).max(0);
+    let max_x = ((cx + bounds).ceil() as i32).min(img.width() as i32 - 1);
+    let min_y = ((cy - bounds).floor() as i32).max(0);
+    let max_y = ((cy + bounds).ceil() as i32).min(img.height() as i32 - 1);
 
+    // Raster work is bounded by visible pixels, even for off-canvas geometry.
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let dx = (x as f64 + 0.5) - cx;
@@ -88,11 +89,12 @@ pub fn draw_circle_stroke_aa(
 
     let half_width = width.max(1) as f64 * 0.5;
     let bounds = radius + half_width + 1.0;
-    let min_x = (cx - bounds).floor() as i32;
-    let max_x = (cx + bounds).ceil() as i32;
-    let min_y = (cy - bounds).floor() as i32;
-    let max_y = (cy + bounds).ceil() as i32;
+    let min_x = ((cx - bounds).floor() as i32).max(0);
+    let max_x = ((cx + bounds).ceil() as i32).min(img.width() as i32 - 1);
+    let min_y = ((cy - bounds).floor() as i32).max(0);
+    let max_y = ((cy + bounds).ceil() as i32).min(img.height() as i32 - 1);
 
+    // Raster work is bounded by visible pixels, even for off-canvas geometry.
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let dx = (x as f64 + 0.5) - cx;
@@ -146,6 +148,10 @@ fn draw_line_aa_kernel(
     let mut max_x = (x0.max(x1) + radius).ceil() as i32;
     let mut min_y = (y0.min(y1) - radius).floor() as i32;
     let mut max_y = (y0.max(y1) + radius).ceil() as i32;
+    min_x = min_x.max(0);
+    max_x = max_x.min(img.width() as i32 - 1);
+    min_y = min_y.max(0);
+    max_y = max_y.min(img.height() as i32 - 1);
     if let Some((cx0, cy0, cx1, cy1)) = clip {
         min_x = min_x.max(cx0);
         max_x = max_x.min(cx1);
@@ -153,6 +159,7 @@ fn draw_line_aa_kernel(
         max_y = max_y.min(cy1);
     }
 
+    // Raster work is bounded by visible pixels, even for off-canvas geometry.
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let px = x as f64 + 0.5;
@@ -204,6 +211,59 @@ pub fn draw_cross_marker_aa(
     let r = radius / 2.0_f64.sqrt();
     draw_line_aa_width(img, cx - r, cy - r, cx + r, cy + r, color, width);
     draw_line_aa_width(img, cx - r, cy + r, cx + r, cy - r, color, width);
+}
+
+/// The corners of a closed marker of `radius` about `(cx, cy)` (pixel
+/// coordinates, y down): a triangle points up, a diamond stands on a corner,
+/// a square sits flat, a star has five points.  Empty for a shape that is
+/// not a polygon (circle, plus, cross).
+pub fn marker_corners(
+    shape: crate::request::ProjectedMarkerShape,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+) -> Vec<(f64, f64)> {
+    use crate::request::ProjectedMarkerShape as Shape;
+    let ring = |count: usize, first_deg: f64, inner: Option<f64>| -> Vec<(f64, f64)> {
+        let steps = if inner.is_some() { count * 2 } else { count };
+        (0..steps)
+            .map(|index| {
+                let angle = (first_deg + 360.0 * index as f64 / steps as f64).to_radians();
+                let r = match inner {
+                    Some(inner) if index % 2 == 1 => radius * inner,
+                    _ => radius,
+                };
+                (cx + r * angle.cos(), cy + r * angle.sin())
+            })
+            .collect()
+    };
+    match shape {
+        Shape::Triangle => ring(3, -90.0, None),
+        Shape::TriangleDown => ring(3, 90.0, None),
+        Shape::Square => ring(4, 45.0, None),
+        Shape::Diamond => ring(4, -90.0, None),
+        Shape::Star => ring(5, -90.0, Some(0.45)),
+        Shape::Circle | Shape::Plus | Shape::Cross => Vec::new(),
+    }
+}
+
+/// A closed marker: filled first when `fill` is given, then outlined.
+pub fn draw_polygon_marker_aa(
+    img: &mut RgbaImage,
+    corners: &[(f64, f64)],
+    color: Rgba,
+    width: u32,
+    fill: Option<Rgba>,
+) {
+    if corners.len() < 3 || corners.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+        return;
+    }
+    if let Some(fill) = fill {
+        fill_polygon(img, &[corners.to_vec()], fill, None);
+    }
+    let mut closed = corners.to_vec();
+    closed.push(corners[0]);
+    draw_polyline_aa(img, &closed, color, width);
 }
 
 pub fn draw_polyline_aa(img: &mut RgbaImage, points: &[(f64, f64)], color: Rgba, width: u32) {
@@ -494,6 +554,19 @@ pub fn draw_wind_barb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn off_canvas_primitives_visit_only_visible_pixels() {
+        let mut img = RgbaImage::from_pixel(24, 24, image::Rgba([255, 255, 255, 255]));
+        draw_line_aa_width(&mut img, -1e30, 12.0, 1e30, 12.0, Rgba::BLACK, 1);
+        draw_line_aa_width(&mut img, -100.0, 12.0, 100.0, 12.0, Rgba::BLACK, 1);
+        assert_ne!(img.get_pixel(12, 12).0, [255, 255, 255, 255]);
+        let before = img.clone();
+        draw_circle_fill_aa(&mut img, -1e30, 1e30, 4.0, Rgba::BLACK);
+        draw_circle_stroke_aa(&mut img, -1e30, 1e30, 4.0, Rgba::BLACK, 1);
+        draw_line_aa_width(&mut img, f64::NAN, 0.0, 12.0, 12.0, Rgba::BLACK, 1);
+        assert_eq!(img, before);
+    }
 
     #[test]
     fn anti_aliased_line_blends_neighbor_pixels() {

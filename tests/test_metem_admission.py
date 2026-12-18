@@ -196,7 +196,7 @@ def test_wps_layer_depth_identity_uses_named_bounds_and_shared_midpoints():
         variable_units={'ST':'K','SM':'fraction','SOIL_LAYERS':''})
     contract,t,m=metgrid_soil_columns(case)
     remapped,_=_remap_declared_soil(t,m,contract,tsk=np.array([[280.]]),deep=np.array([[289.]]))
-    np.testing.assert_allclose(remapped[:,0,0],280+3*NOAH_LAYER_MIDPOINTS_M,rtol=0,atol=1e-12)
+    np.testing.assert_allclose(remapped[:,0,0],280+3*NOAH_LAYER_MIDPOINTS_M,rtol=2.5e-7,atol=0)  # REAL arithmetic, as real.exe
     soil['ST000007']=soil['ST000007']+1
     with pytest.raises(ValueError,match='differs from the soil stack'):
         metgrid_soil_columns(case)
@@ -245,12 +245,26 @@ def test_explicit_package_is_not_replaced_by_announced_substitution(tmp_path):
     from test_namelist_import import INPUT_TEXT,_pair
     from gpuwm.namelist_import import import_namelists
     from gpuwm.wrfinput_door import require_preserved_wrf_selectors
+    # mp_physics = 55 used to import as an announced Morrison substitution
+    # that this gate then refused; the importer now refuses it by name
+    # itself (gpuwm.config._MP_UNPORTED_SCHEMES), before any door.
+    # ISHMAEL (55) and the old Eta Ferrier scheme (95, 74abec86b8) are
+    # ported now; large-scale condensation (98) is a WRF package the
+    # importer still refuses by name.
+    unported=INPUT_TEXT.replace('mp_physics = 10, 10','mp_physics = 98, 98')
+    with pytest.raises(ValueError,match='mp_physics=98.*is not ported'):
+        import_namelists(*_pair(tmp_path,inp=unported),rrtmg_variant=None)
+    # The gate still refuses a package replacement however it arises.
+    from dataclasses import replace
+    from gpuwm.namelist_import import Substitution
     _,report=import_namelists(*_pair(tmp_path),rrtmg_variant=None)
-    with pytest.raises(ValueError,match='ISHMAEL.*no native implementation'):
-        require_preserved_wrf_selectors(report)
+    replaced=replace(report,substitutions=report.substitutions+(Substitution(
+        key='mp_physics',wrf_value=98,wrf_name='large-scale condensation',
+        gpuwm_key='mp_physics',gpuwm_value=10,gpuwm_name='Morrison 2-moment'),))
+    with pytest.raises(ValueError,
+                       match='large-scale condensation.*no native implementation'):
+        require_preserved_wrf_selectors(replaced)
     # A native selector remains admitted, including preserved legacy radiation.
-    text=INPUT_TEXT.replace('mp_physics = 55, 55','mp_physics = 10, 10')
-    _,report=import_namelists(*_pair(tmp_path,inp=text),rrtmg_variant=None)
     require_preserved_wrf_selectors(report)
 
 
@@ -259,21 +273,50 @@ def test_explicit_package_is_not_replaced_by_announced_substitution(tmp_path):
      "gpuwm_value": 8},
     {"key": "mp_physics"},
     {"gpuwm_key": "mp_physics"},
-    {"wrf_value": 2},
-    {"gpuwm_value": 2},
+    {"wrf_value": 3},
+    {"gpuwm_value": 3},
     {"reason": None},
     {"reason": ""},
 ])
-def test_a_reason_only_admits_the_declared_theta_m_change(changes):
+def test_a_reason_only_admits_a_declared_divergence(changes):
+    # use_theta_m 1 -> 0 left ADMITTED_DECLARED_DIVERGENCES when moist
+    # theta was implemented (bfc7f4d09db); the gate is exercised on a row
+    # that is still admitted, fine_input_stream 2 -> 0.
     from dataclasses import replace
     from gpuwm.namelist_import import Substitution
     from gpuwm.wrfinput_door import require_preserved_wrf_selectors
 
     declared = Substitution(
-        key="use_theta_m", wrf_value=1, wrf_name="moist theta",
-        gpuwm_key="use_theta_m", gpuwm_value=0, gpuwm_name="dry theta",
-        reason="The engine integrates dry theta.")
+        key="fine_input_stream", wrf_value=2, wrf_name="delayed nest start",
+        gpuwm_key="fine_input_stream", gpuwm_value=0,
+        gpuwm_name="own input", reason="The child starts from its own input.")
     require_preserved_wrf_selectors(SimpleNamespace(substitutions=(declared,)))
     with pytest.raises(ValueError, match="no native implementation"):
         require_preserved_wrf_selectors(SimpleNamespace(
             substitutions=(replace(declared, **changes),)))
+
+
+def test_moist_theta_is_no_longer_a_declared_divergence():
+    """use_theta_m=1 runs natively now, so replacing it is refused."""
+    from gpuwm.namelist_import import Substitution
+    from gpuwm.wrfinput_door import require_preserved_wrf_selectors
+
+    with pytest.raises(ValueError, match="no native implementation"):
+        require_preserved_wrf_selectors(SimpleNamespace(substitutions=(
+            Substitution(key="use_theta_m", wrf_value=1,
+                         wrf_name="moist theta", gpuwm_key="use_theta_m",
+                         gpuwm_value=0, gpuwm_name="dry theta",
+                         reason="The engine integrates dry theta."),)))
+
+
+def test_lai12m_is_read_only_by_noah_or_ruc_with_rdlai2d():
+    """Breakage it prevents: 3.0.2 refused WPS output without LAI12M (the WRF
+    tutorial's January 2000 met_em, metgrid V3.5.1, Noah, rdlai2d unset) that
+    native WRF 4.7.1 runs; real.exe writes LAI = 0 and Noah takes leaf area
+    from VEGPARM.TBL.  Only a land model that reads LAI12M may refuse."""
+    from types import SimpleNamespace
+    from gpuwm.metem_forecast import metgrid_run_reads_lai12m
+    for lsm in (1, 2, 3, 4, 7):
+        assert not metgrid_run_reads_lai12m(SimpleNamespace(sf_surface_physics=lsm, rdlai2d=False))
+    assert metgrid_run_reads_lai12m(SimpleNamespace(sf_surface_physics=2, rdlai2d=True))
+    assert metgrid_run_reads_lai12m(SimpleNamespace(sf_surface_physics=3, rdlai2d=True))

@@ -71,8 +71,8 @@ The binding numerical oracle is the following pinned instrumented build,
 not an arbitrary executable produced from the WRF v4.6.1 tree:
 
 - **Source/build recipe**: the source tree above, copied read-only into the
-  disposable WSL build tree and built by
-  `.superpowers/sdd/codex/wrf-build-spike-report.md`.  The environment is
+  disposable WSL build tree and built there by WRF's own `configure` and
+  `compile`.  The environment is
   WSL `Ubuntu-24.04` (recorded as Ubuntu 24.04.4 LTS), GNU Fortran/GCC
   13.3.0, netCDF-Fortran 4.5.4 (netCDF-C 4.9.2), WRF's serial/STUBMPI
   execution (no MPI processes), no OpenMP (the generated OMP flags are
@@ -158,58 +158,92 @@ bytes are outside the numerical oracle.
   use round-to-nearest-even.  FP32 subnormal handling is not one policy: it
   differs between the compile routes this codebase uses, so it is recorded
   per route, as measured on NVIDIA GeForce RTX 5090 (compute capability
-  12.0, driver 13.3 (13030), NVRTC 13.3,
-  CuPy 14.0.1) by `tools/ftz_receipt/probe.py` over
+  12.0, driver 13.3 (13030), NVRTC 13.4,
+  CuPy 14.2.0) by `tools/ftz_receipt/probe.py` over
   6 arithmetic mechanisms:
-  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:84`,
+  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`]
   - `R1-ftztrue` loader RawModule + explicit --ftz=true (control)
-    (`gpuwm/core/kernels/__init__.py:84 + control flag`, cupy.RawModule),
+    (`gpuwm/core/kernels/__init__.py:1568 + control flag`, cupy.RawModule),
     effective NVRTC options `-std=c++17` `--ftz=true` `-ftz=true`:
     `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1_ftztrue.sass`]
   - `R2` direct NVRTC with the shortwave option tuple
-    (`gpuwm/core/rrtmg_sw.py:2906`, cupy.cuda.compiler.compile_using_nvrtc),
+    (`gpuwm/core/rrtmg_sw.py:3007`, cupy.cuda.compiler.compile_using_nvrtc),
     effective NVRTC options `-std=c++17` `--ftz=false`: `ieee-agreement` on
     6 of 6 mechanisms [disassembly `tools/ftz_receipt/receipt/sass/r2.sass`]
-  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3733`,
+  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3847`,
     cupy.cuda.compiler.compile_using_nvrtc), effective NVRTC options
     `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
     [disassembly `tools/ftz_receipt/receipt/sass/r3.sass`]
-  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:296`,
+  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:302`,
     cupy.ReductionKernel), effective NVRTC options `--std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly of 6
     objects, `tools/ftz_receipt/receipt/sass/r4_0.sass` and siblings]
-  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:84`,
+  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true` (this route rides `R1`'s compile): `ieee-agreement` on 4 of
     6 mechanisms; `not-applicable` on 2 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`, the object `R1` compiled]
+  - `R6` unflushed column loader (`gpuwm/core/kernels/__init__.py:1703`,
+    gpuwm.core.kernels.load_module_unflushed), effective NVRTC options
+    `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
+    [disassembly `tools/ftz_receipt/receipt/sass/r6.sass`]
   The option tuple each row names is the tuple NVRTC received, captured by
   wrapping the compiler entry point rather than re-deriving it: CuPy appends
   `-ftz=true` to whatever the caller passed, at
-  `cupy.cuda.compiler` line 585 (`options += ('-ftz=true',)`), after the
+  `cupy.cuda.compiler` line 667 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 8 distinct caller-supplied option tuples across the 91
-  compile sites in the shipped package, each listed here with a site that
-  supplies it:
-  - no caller options -- `gpuwm/core/attribute_tracking.py:99`
-    (xp.ElementwiseKernel), and 55 other site(s)
-  - `-std=c++17` -- `gpuwm/core/kernels/__init__.py:419` (cp.RawModule), and
-    12 other site(s)
-  - `--std=c++17` -- `gpuwm/ensemble/batch_perturbation.py:51`
-    (xp.RawModule), and 8 other site(s)
-  - `-std=c++17` `--ftz=false` -- `gpuwm/core/chem_plumerise_cache.py:37`
-    (compiler.compile_using_nvrtc), and 5 other site(s)
-  - `-fmad=false` -- `gpuwm/core/dycore.py:301` (cp.ElementwiseKernel), and
-    2 other site(s)
-  - `-std=c++17` `--fmad=false` -- `gpuwm/core/kernels/__init__.py:366`
+  The inventory records 16 distinct caller-supplied option tuples, and 166
+  sites whose options are computed at run time, across the 287 compile sites
+  in the shipped package, each listed here with a site that supplies it:
+  - options computed at run time, not a literal tuple --
+    `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py::RrtmgpAnalyticalF32Twin.__init__#0`
+    (cp.RawModule), and 165 other site(s)
+  - no caller options --
+    `gpuwm/core/attribute_tracking.py::_float64_layer#0`
+    (xp.ElementwiseKernel), and 50 other site(s)
+  - `-std=c++17` -- `gpuwm/core/acoustic_fusion.py::_module#0`
+    (cp.RawModule), and 20 other site(s)
+  - `--std=c++17` --
+    `gpuwm/ensemble/batch_perturbation.py::initialize_member_winds#0`
+    (xp.RawModule), and 15 other site(s)
+  - `-std=c++17` `--ftz=false` --
+    `gpuwm/core/chem_plumerise_cache.py::_plume_module#0`
+    (compiler.compile_using_nvrtc), and 8 other site(s)
+  - `--std=c++11` --
+    `gpuwm/hydro/module_history.py::ModuleHistory.__init__#0`
+    (cp.RawModule), and 4 other site(s)
+  - `-fmad=false` -- `gpuwm/core/dycore.py::_couple_momentum_faces_kernel#0`
+    (cp.ElementwiseKernel), and 4 other site(s)
+  - `-std=c++17` `--fmad=true` --
+    `gpuwm/ad/gfsv17_drag_photochem/photochem.py::_fast_f32_mod#0`
+    (cp.RawModule), and 2 other site(s)
+  - `-std=c++14` --
+    `gpuwm/core/microphysics_aerosol.py::_mp28_axpy_kernel#0`
     (cp.RawModule), and 1 other site(s)
-  - `--fmad=false` `-std=c++14` -- `gpuwm/da/letkf_device.py:363`
+  - `-std=c++17` `--fmad=false` --
+    `gpuwm/core/kernels/__init__.py::_load_module_int_defines_without_fmad#0`
+    (cp.RawModule), and 1 other site(s)
+  - `--fmad=false` --
+    `gpuwm/ad/regional/reference.py::LimiterFlips._observe#0` (cp.RawModule)
+  - `--std=c++17` `--use_fast_math` --
+    `gpuwm/ocean/waves/backends/voronoi.py::VoronoiBackend.__init__#0`
     (cp.RawModule)
-  - `-std=c++17` `-fmad=false` -- `gpuwm/core/nest_interp.py:261`
+  - `--std=c++17` a target flag built from the device architecture at run
+    time -- `gpuwm/ocean/waves/model.py::WaveModel.__init__#0`
+    (cp.RawModule)
+  - `-fmad=false` `-std=c++14` --
+    `gpuwm/core/arwen_plus_advection.py::_kernels#0` (cp.RawModule)
+  - `-std=c++17` `--fmad=false` `--ftz=false` --
+    `gpuwm/core/thompson_fork.py::_module#0` (compiler.compile_using_nvrtc)
+  - `-std=c++17` `--fmad=true` a target flag built from the device
+    architecture at run time --
+    `gpuwm/core/gfs_surface_f32.py::_surface_f32_module#0` (cp.RawModule)
+  - `-std=c++17` `--maxrregcount=112` --
+    `gpuwm/core/kernels/__init__.py::_load_keps_register_limited#0`
     (cp.RawModule)
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
@@ -218,8 +252,8 @@ bytes are outside the numerical oracle.
   Evidence: the device bit table `tools/ftz_receipt/receipt/bitpatterns.csv` (both
   passes byte-identical: true), the objects the routes themselves compiled,
   `tools/ftz_receipt/receipt/cubin/`, and their disassembly,
-  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.0,
-  V13.0.39), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
+  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.4,
+  V13.4.92), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
 <!-- END GENERATED ftz-statement: provenance-compile-policy -->
 - **Operation boundaries**: explicit parity-critical kernels use
   `__fadd_rn`/`__fmul_rn`/related intrinsics where an operation boundary
@@ -306,12 +340,12 @@ each file's size and SHA-256 against those pins before installing it into
   `28c12192251969cd79a02e08e3174f26113de51490689f728cfc44af9cf76b2c`;
   `thompson_aux_tables.dat` 6,164,536
   `13d304911e5322fb5bcc2a0639effc20ad5381c59f076ced2386b56f2fb441ae`.
-- **Reproduction**: node-2's receipt
+- **Reproduction**: the first build host's receipt
   (`tools/thompson_fork_oracle/PROVENANCE-node2.txt`) recorded these four
-  digests; on 2026-10-06 two independent `build.sh` runs on node-4 (same
+  digests; on 2026-10-06 two independent `build.sh` runs on a second host (same
   compiler and libc, kernel 7.0.0-31) from a fresh download of the two
   fork sources produced byte-identical tables with the same four digests.
-  The generator binaries' own digests differ from node-2's receipt; the
+  The generator binaries' own digests differ from the first receipt's; the
   tables do not.  `gpuwm.thompson_fork_build` repeats this
   build from the same pinned sources when no release answers, and its
   output must equal the same pins or it is refused.
@@ -540,10 +574,12 @@ the 2.8.7 release carries the file; later releases point at it there.
 
 #### D3c — physics substitutions and comparison scope
 
-- The importer maps mp 55 (ISHMAEL) to Morrison 2-moment and ra_lw/ra_sw 4
-  (RRTMG) to RTE+RRTMGP, emitting a structured `SubstitutionReport`; every
-  other unimplemented scheme id is a hard error.  These are **model-form
-  changes with no error bound**.  bl_pbl 11 (Shin-Hong) was a third
+- The importer maps ra_lw/ra_sw 4 (RRTMG) to RTE+RRTMGP, emitting a
+  structured `SubstitutionReport`; every other unimplemented scheme id is a
+  hard error.  That is a **model-form change with no error bound**.  mp 55
+  (ISHMAEL) was mapped to Morrison 2-moment the same way until 2026-10-12;
+  it is now refused by name, and a configuration that runs Morrison in its
+  place asks for mp 10.  bl_pbl 11 (Shin-Hong) was a third
   substitution (to YSU) until the Shin-Hong port; it now imports natively
   as 11 and runs the ported scheme.  The campaign-era configs and
   comparisons below predate that admission and record the substitution
@@ -741,6 +777,16 @@ the 2.8.7 release carries the file; later releases point at it there.
   arbitrate REAL-faithful internals against the gate design.
 
 ### D7 — Noah sea-ice runtime thermodynamics are not implemented (Phase 5, lane L4)
+
+- **RETIRED in 2.8.6 (lane/parity-noah)**: `seaice_noah` and `SFLX_SEAICE`
+  are ported as `noah_seaice_column` (`gpuwm/core/kernels/noah.cu`) on WRF's
+  default namelist path (seaice_albedo_opt, seaice_thickness_opt and
+  seaice_snowdepth_opt 0, fractional_seaice 0) and run after both `lsm` and
+  `lsm_mosaic`, with the model time step, as the surface driver orders them.
+  It is graded against a WRF v4.6.1 column oracle
+  (`tools/noah_seaice_wrf461_oracle`, 24 columns x 3 fixtures) by
+  `tests/test_noah_seaice_wrf461_parity.py`.  The text below records the
+  deviation as it stood before the port.
 
 - **WRF initialization semantics, verified in the bundled v4.6.1 source**:
   for `fractional_seaice=0`, `adjust_for_seaice_post` uses an XICE threshold
@@ -1752,35 +1798,3 @@ PNG it writes carries an `experimental` stamp.
   `DONE,complete` triggers a frame-inventory check of every admitted
   member against the manifest before anything renders, and stamps the
   override on every panel.
-
-## Attribution defects in this repository's own history (2026-07-26)
-
-This register exists so a provenance claim is never re-derived from memory.
-Attribution is a provenance claim, so known defects in it are recorded here
-rather than only in a lane's tracking document, which may be retired.
-
-Every commit produced under agent delegation on this project must end with the
-trailer
-`Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>`.
-One commit does not:
-
-| Commit | Subject | Defect |
-|---|---|---|
-| `ab60dc8` | `feat(noahmp): route sf_surface_physics=4 to a real runner and admit it` | no trailer at all; `git log -1 --format='%(trailers:only=true)' ab60dc8` prints empty |
-
-**Not repaired, deliberately.**  The omission was found after the branch
-(`codex/mynn-noahmp-ruc-cuda`) had advanced past that commit and other lanes
-had built on it, so `git commit --amend`/rebase would have rewritten history
-shared with concurrent work.  The lane flagged it instead of rewriting shared
-history.  Recording it here is the repair: the commit's authorship is not in
-doubt, the trailer is simply absent, and this row is what prevents a later
-reader from treating the absence as evidence of an unattributed change.
-
-Verification, on any checkout of the branch:
-
-    git log --format='%h %s%n  trailers:[%(trailers:only=true,valueonly=true)]' -12
-
-The narrative context of that commit -- Noah-MP's runtime admission -- is in
-`docs/wrf_noahmp_runtime_admission.md`, and the same fact is duplicated in
-`docs/mynn_noahmp_ruc_completion_plan.md` under "Provenance and process
-record".

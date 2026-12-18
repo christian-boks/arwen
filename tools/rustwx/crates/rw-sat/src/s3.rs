@@ -10,7 +10,6 @@
 //! GETs for objects, TLS through rustls + rustls-rustcrypto (pure Rust).
 
 use std::error::Error;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 
 use rw_store::atomic::atomic_write_bytes;
 
+use crate::boxed_error;
 use crate::goes::{GoesSatellite, parse_goes_abi_filename};
 
 /// One listed S3 object.
@@ -231,7 +231,7 @@ pub fn list_s3_objects(
             }
             (None, None) => {}
         }
-        let mut response = agent.get(&url).call()?;
+        let mut response = rw_http::get(agent, &url)?;
         let xml = response.body_mut().read_to_string()?;
         let page = parse_s3_list_xml(&xml);
         objects.extend(page.objects);
@@ -266,7 +266,7 @@ pub fn download_object(
         });
     }
     let url = object_url(bucket, &object.key);
-    let mut response = agent.get(&url).call()?;
+    let mut response = rw_http::get(agent, &url)?;
     let limit = object
         .size_bytes
         .saturating_add(16 * 1024 * 1024)
@@ -465,10 +465,6 @@ pub fn build_agent() -> ureq::Agent {
         )
         .build()
         .new_agent()
-}
-
-fn boxed_error(message: impl Into<String>) -> Box<dyn Error> {
-    Box::new(io::Error::new(io::ErrorKind::InvalidData, message.into()))
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use rustwx_core::{CycleSpec, ModelId, SourceId};
 use rustwx_models::{model_summary, plot_recipe_store_requirements};
@@ -665,10 +665,11 @@ pub fn run_batch_render(
     let available_bytes = host_memory::available_bytes();
     let worker_count = product_worker_count_within(per_hour.len(), available_bytes);
     advise_if_memory_bound(worker_count, per_hour.len(), available_bytes);
-    let pool = if worker_count > 1 {
+    let processors = render_processor_budget();
+    let pool = if processors > 1 {
         Some(
             rayon::ThreadPoolBuilder::new()
-                .num_threads(worker_count)
+                .num_threads(processors)
                 .thread_name(|index| format!("rustwx-batch-render-{index}"))
                 .build()
                 .map_err(|err| format!("build the batch render worker pool: {err}"))?,
@@ -694,6 +695,7 @@ pub fn run_batch_render(
                 hour,
             )
             .map_err(|err| err.to_string())
+            .and_then(StoreFieldSource::following_the_nest)
         }) {
             Ok(store) => store,
             Err(error) => {
@@ -727,12 +729,28 @@ pub fn run_batch_render(
             request.native_domain_slug.as_deref(),
             &store,
             &mut native_domain,
+            true,
         )?;
         let mut config = render_config(&request, model, &cycle, source, domain);
+        if store.follows_moving_nest() {
+            name_the_nest_area(&mut config, NEST_FRAME_AREA);
+        }
         apply_planned_canvas(&mut config, &store, &mut planned_canvas)?;
 
+        // Full-domain requests carry multiple mesh-sized fields and geometry.
+        // Bound concurrent products by grid size, independently of the pool
+        // whose threads also execute disjoint rows within each product.
+        let product_bytes = (store.grid_coordinates().0.len() as u64)
+            .saturating_mul(320)
+            .max(PRODUCT_WORKER_BYTES);
+        let product_workers = product_worker_count_within_bytes(
+            per_hour.len(),
+            host_memory::available_bytes(),
+            product_bytes,
+        );
         render_hour_items(
             pool.as_ref(),
+            product_workers,
             &config,
             &store,
             hour,
@@ -775,9 +793,25 @@ pub fn run_batch_render(
                     request.native_domain_slug.as_deref(),
                     &store,
                     &mut native_domain,
+                    true,
                 )?;
                 let mut config = render_config(&request, model, &cycle, source, domain);
                 apply_planned_canvas(&mut config, &store, &mut planned_canvas)?;
+                // A moving nest's run-total swaths cover every place it has
+                // visited: they are framed on that whole track.
+                let track_domain = resolve_render_domain(
+                    &request.domain,
+                    request.native_domain_slug.as_deref(),
+                    &store,
+                    &mut native_domain,
+                    false,
+                )?;
+                let mut track_config = render_config(&request, model, &cycle, source, track_domain);
+                apply_planned_canvas(&mut track_config, &store, &mut planned_canvas)?;
+                if config.domain.bounds != track_config.domain.bounds {
+                    name_the_nest_area(&mut config, NEST_FRAME_AREA);
+                    name_the_nest_area(&mut track_config, NEST_TRACK_AREA);
+                }
                 for slug in &product_request.windowed {
                     emit(BatchRenderEvent::ItemStarted {
                         hour: Some(anchor_hour),
@@ -794,6 +828,7 @@ pub fn run_batch_render(
                 let outcomes = protected(|| {
                     render_windowed_items(
                         &config,
+                        &track_config,
                         &store,
                         &request.store_root,
                         &request.model_slug,
@@ -888,52 +923,23 @@ pub fn run_batch_render(
 
 /// How many of an hour's products render at the same time.
 ///
-/// Ordinary batch renders use half the logical processors, as the derived
-/// lane does. Live frames reserve one processor for the foreground forecast
-/// and divide the remainder between `RUSTWX_LIVE_RENDER_SLOTS` processes.
-/// The existing `RUSTWX_RENDER_THREADS` variable still overrides the default;
-/// `RUSTWX_BATCH_RENDER_THREADS` narrows this loop alone, which is the
-/// knob for a memory-tight box (each concurrent product holds its own
-/// decoded planes, so peak RAM scales with this number).
-///
-/// One divergence from the derived lane's version: an explicit override
-/// wins even when `available_parallelism` cannot answer, rather than
-/// being silently discarded in favour of 1.
-///
-/// The default is capped by MEMORY as well as by cores and by the work,
-/// because the two limits are independent and cores are the one users
-/// have more of.  Peak resident memory over this loop is measured, on a
-/// 337-plot gallery of a 250x200 12 km grid and again of a 501x501
-/// 1.33 km grid, as
-///
-/// ```text
-/// peak(width) ~= PRODUCT_LOOP_BASE_BYTES + width * PRODUCT_WORKER_BYTES
-/// ```
-///
-/// -- flat in grid size, because a product's cost is dominated by the
-/// fixed per-plot work (projection, basemap, encoding a 1200x900 PNG)
-/// rather than by the field it draws, which is the same reason the
-/// speedup holds at both resolutions.  So the width a box can afford is
-///
-/// ```text
-/// cap = (available_physical_bytes * BUDGET_FRACTION) / PRODUCT_WORKER_BYTES
-/// cores = logical processors / 2, or (logical processors - 1) / live slots
-/// width = min(cores, products in the hour, cap), at least 1
-/// ```
-///
-/// [`BUDGET_FRACTION`] is half: a render is a guest on the box, and the
-/// number it divides is already what is free rather than what is
-/// installed.  A platform that will not report free memory imposes no
-/// cap at all, which is what this loop did before the cap existed.
-///
-/// An override skips the cap entirely.  A user who names a width has
-/// said what their box can take, and refusing to honour it would leave
-/// no way to ask for more.
-///
-/// `available_bytes` is a PARAMETER rather than a query inside, so the
-/// rule can be tested at memory sizes this box does not have, and so the
-/// width and the line explaining the width read one number, not two.
+/// The CPU pool uses the available processor budget. Concurrent products are
+/// limited separately because decoded planes and projected geometry grow with
+/// the input grid. The per-product allowance is the larger of the small-grid
+/// floor and 320 bytes per grid point, including temporary field/mesh copies.
+/// Half the currently available memory is shared between live render slots.
+/// Explicit product limits retain their existing override semantics.
+/// `RUSTWX_BATCH_RENDER_THREADS` limits concurrent products only; nested
+/// projection and raster work can still use the CPU pool.
 fn product_worker_count_within(item_count: usize, available_bytes: Option<u64>) -> usize {
+    product_worker_count_within_bytes(item_count, available_bytes, PRODUCT_WORKER_BYTES)
+}
+
+fn product_worker_count_within_bytes(
+    item_count: usize,
+    available_bytes: Option<u64>,
+    product_bytes: u64,
+) -> usize {
     if item_count <= 1 {
         return 1;
     }
@@ -946,15 +952,13 @@ fn product_worker_count_within(item_count: usize, available_bytes: Option<u64>) 
         return width.min(item_count);
     }
     let live_slots = live_render_slots();
-    let detected = std::thread::available_parallelism()
-        .map(|count| default_product_worker_count(count.get(), live_slots))
-        .unwrap_or(1);
+    let detected = render_processor_budget();
     let affordable = match available_bytes {
         Some(bytes) => {
             let budget = (bytes as f64 * BUDGET_FRACTION) as u64
                 / live_slots.unwrap_or(1) as u64;
             let for_workers = budget.saturating_sub(PRODUCT_LOOP_BASE_BYTES);
-            usize::try_from(for_workers / PRODUCT_WORKER_BYTES)
+            usize::try_from(for_workers / product_bytes)
                 .unwrap_or(usize::MAX)
                 .max(1)
         }
@@ -971,10 +975,46 @@ fn live_render_slots() -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
+/// How many live frames share the processors now: the frames drawing as this
+/// one starts (`RUSTWX_LIVE_RENDER_DRAWING`, never more than the slots), else
+/// the slots. THE BREAKAGE: divided by the planned three slots, a lone live
+/// frame on an eight-processor box drew its products two at a time while
+/// five processors sat idle (2.25 km / 750 m HRRR nest, 2026-10-24:
+/// 1.4 s of a 4.6 s frame render at two cores).
+fn live_processor_share() -> Option<usize> {
+    let drawing = std::env::var("RUSTWX_LIVE_RENDER_DRAWING")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0);
+    match (drawing, live_render_slots()) {
+        (Some(drawing), Some(slots)) => Some(drawing.min(slots)),
+        (drawing, slots) => drawing.or(slots),
+    }
+}
+
+/// One CPU budget for nested image work and the product scheduler.
+fn render_processor_budget() -> usize {
+    let processors = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let requested = ["RUSTWX_RENDER_THREADS", "RAYON_NUM_THREADS"]
+        .iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+        });
+    default_product_worker_count(
+        requested.unwrap_or(processors).min(processors),
+        live_processor_share(),
+    )
+}
+
 fn default_product_worker_count(processors: usize, live_slots: Option<usize>) -> usize {
     match live_slots {
         Some(slots) => processors.saturating_sub(1) / slots.max(1),
-        None => processors / 2,
+        None => processors,
     }
     .max(1)
 }
@@ -1008,10 +1048,7 @@ fn advise_if_memory_bound(width: usize, item_count: usize, available_bytes: Opti
     {
         return;
     }
-    let uncapped = std::thread::available_parallelism()
-        .map(|count| default_product_worker_count(count.get(), live_render_slots()))
-        .unwrap_or(1)
-        .min(item_count);
+    let uncapped = render_processor_budget().min(item_count);
     if width >= uncapped {
         return;
     }
@@ -1060,6 +1097,7 @@ type ProductReport = (usize, Option<Result<ProductOutcome, String>>, Vec<Advisor
 #[allow(clippy::too_many_arguments)]
 fn render_hour_items(
     pool: Option<&rayon::ThreadPool>,
+    product_workers: usize,
     config: &StoreRenderConfig,
     store: &StoreFieldSource,
     hour: u16,
@@ -1105,25 +1143,31 @@ fn render_hour_items(
             let (sender, receiver) = std::sync::mpsc::channel::<ProductReport>();
             scope.spawn(move || {
                 pool.install(move || {
-                    work.par_iter().for_each_with(
-                        sender,
-                        |sender: &mut Sender<ProductReport>, &(index, kind, slug)| {
-                            // Cancellation is observed when a product is
-                            // PICKED UP.  The renders already in flight
-                            // (at most one per worker) are allowed to
-                            // finish so renderer state is never abandoned
-                            // halfway through a file write.
-                            let report = if cancel.load(Ordering::Relaxed) {
-                                (index, None, Vec::new())
-                            } else {
-                                let (outcome, advice) = advisory::hold(|| {
-                                    protected(|| render_hour_item(config, store, hour, kind, slug))
-                                });
-                                (index, Some(outcome), advice)
-                            };
-                            let _ = sender.send(report);
-                        },
-                    );
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    (0..product_workers.min(work.len()))
+                        .into_par_iter()
+                        .for_each_with(sender, |sender: &mut Sender<ProductReport>, _| {
+                            while let Some(&(index, kind, slug)) =
+                                work.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                // Cancellation is observed when a product is
+                                // PICKED UP.  The renders already in flight
+                                // (at most one per worker) are allowed to
+                                // finish so renderer state is never abandoned
+                                // halfway through a file write.
+                                let report = if cancel.load(Ordering::Relaxed) {
+                                    (index, None, Vec::new())
+                                } else {
+                                    let (outcome, advice) = advisory::hold(|| {
+                                        protected(|| {
+                                            render_hour_item(config, store, hour, kind, slug)
+                                        })
+                                    });
+                                    (index, Some(outcome), advice)
+                                };
+                                let _ = sender.send(report);
+                            }
+                        });
                 });
             });
             receiver
@@ -1298,8 +1342,31 @@ fn render_hour_item(
     ))
 }
 
+/// What a moving nest's per-frame map shows, said in its header.
+pub const NEST_FRAME_AREA: &str = "nest at frame position";
+/// What a moving nest's run-total swath shows, said in its header: its
+/// frame is every place the nest visited, and a blank cell is ground the
+/// nest never covered, not missing data.
+pub const NEST_TRACK_AREA: &str = "union of nest track, blank = never covered";
+
+/// Add the area a moving nest's map shows to its header row (the segment
+/// after the grid spacing).  A per-frame map and a run-total swath of one
+/// moving nest show different areas; read without this, the swath's blank
+/// margins looked like missing data.
+pub(crate) fn name_the_nest_area(config: &mut StoreRenderConfig, area: &str) {
+    config.subtitle_spacing = Some(match config.subtitle_spacing.take() {
+        Some(spacing) if !spacing.trim().is_empty() => format!("{spacing} | {area}"),
+        _ => area.to_string(),
+    });
+}
+
+/// `track_config` frames the products that reduce a moving nest's whole
+/// track ([`crate::render_all::windowed_store::reduces_the_nest_track`]);
+/// `config` frames the rest on the anchor frame's place.  On a fixed grid
+/// the two frames are one and every product is drawn in one pass.
 fn render_windowed_items(
     config: &StoreRenderConfig,
+    track_config: &StoreRenderConfig,
     store: &StoreFieldSource,
     store_root: &Path,
     model_slug: &str,
@@ -1307,45 +1374,55 @@ fn render_windowed_items(
     requested: &[String],
     anchor_hour: u16,
 ) -> Result<Vec<(String, ProductOutcome)>, String> {
-    let Some(mut outcome) = render_windowed_products(
-        config,
-        store,
-        store_root,
-        model_slug,
-        run_slug,
-        requested,
-        anchor_hour,
-        false,
-    )
-    .map_err(|err| err.to_string())?
-    else {
-        return Ok(requested
-            .iter()
-            .cloned()
-            .map(|slug| {
-                (
-                    slug,
+    let (track, own): (Vec<String>, Vec<String>) =
+        if config.domain.bounds == track_config.domain.bounds {
+            (Vec::new(), requested.to_vec())
+        } else {
+            requested.iter().cloned().partition(|slug| {
+                crate::render_all::windowed_store::reduces_the_nest_track(slug)
+            })
+        };
+    let mut by_slug = HashMap::new();
+    for (slugs, config) in [(&own, config), (&track, track_config)] {
+        if slugs.is_empty() {
+            continue;
+        }
+        let Some(mut outcome) = render_windowed_products(
+            config,
+            store,
+            store_root,
+            model_slug,
+            run_slug,
+            slugs,
+            anchor_hour,
+            false,
+        )
+        .map_err(|err| err.to_string())?
+        else {
+            for slug in slugs {
+                by_slug.insert(
+                    slug.clone(),
                     ProductOutcome::Skipped(
                         "windowed renderer found no usable multi-hour window".to_string(),
                     ),
-                )
-            })
-            .collect());
-    };
-    let mut by_slug = HashMap::new();
-    for rendered in outcome.rendered.drain(..) {
-        by_slug.insert(
-            rendered.slug,
-            ProductOutcome::Rendered {
-                output_path: rendered.output_path,
-                render_ms: rendered.total_ms,
-                georeference: rendered.georeference,
-                georeference_absent_reason: rendered.georeference_absent_reason,
-            },
-        );
-    }
-    for blocked in outcome.blocked.drain(..) {
-        by_slug.insert(blocked.slug, ProductOutcome::Skipped(blocked.reason));
+                );
+            }
+            continue;
+        };
+        for rendered in outcome.rendered.drain(..) {
+            by_slug.insert(
+                rendered.slug,
+                ProductOutcome::Rendered {
+                    output_path: rendered.output_path,
+                    render_ms: rendered.total_ms,
+                    georeference: rendered.georeference,
+                    georeference_absent_reason: rendered.georeference_absent_reason,
+                },
+            );
+        }
+        for blocked in outcome.blocked.drain(..) {
+            by_slug.insert(blocked.slug, ProductOutcome::Skipped(blocked.reason));
+        }
     }
     Ok(requested
         .iter()
@@ -1417,8 +1494,10 @@ fn apply_planned_canvas(
         config.output_height = height;
     }
     if config.place_label_overlay.is_none() {
-        config.place_label_overlay =
-            rustwx_products::direct::planned_place_labels(config.domain.bounds);
+        config.place_label_overlay = rustwx_products::direct::planned_place_labels(
+            config.domain.bounds,
+            store.projection(),
+        );
     }
     Ok(())
 }
@@ -1601,9 +1680,25 @@ fn resolve_render_domain(
     native_slug: Option<&str>,
     store: &StoreFieldSource,
     native_cache: &mut Option<DomainSpec>,
+    follow_nest: bool,
 ) -> Result<DomainSpec, String> {
     match requested {
         BatchRenderDomain::NativeGrid => {
+            // A moving nest's frames sit at different places: each frame's
+            // domain is its own and is never cached.
+            let moving = if store.follows_moving_nest() {
+                Some(native_grid_domain(store)?)
+            } else if follow_nest {
+                nest_footprint_domain(store)?
+            } else {
+                None
+            };
+            if let Some(mut domain) = moving {
+                if let Some(slug) = native_slug {
+                    domain.slug = safe_slug(slug, "native_grid");
+                }
+                return Ok(domain);
+            }
             if native_cache.is_none() {
                 let mut domain = native_grid_domain(store)?;
                 if let Some(slug) = native_slug {
@@ -1619,9 +1714,90 @@ fn resolve_render_domain(
     }
 }
 
+/// The map frame of one stored frame of a moving nest: the place the nest
+/// held at that frame.
+///
+/// A moving nest's frames are stored on the fixed union of the places it
+/// has visited, each with its footprint ([`NEST_FOOTPRINT_VARIABLE`]).
+/// Framed on the store grid instead, the frames before a series' first
+/// move showed the nest's own place and every later frame the union, with
+/// blank strips on the ground the nest had left: the map jumped and the
+/// nest drifted across it (a 2 h 1 km nest moved four times, 3.0.15 E2).
+/// `None` for a store with no footprint (every fixed grid), and for a
+/// frame whose footprint is the whole grid or empty: those keep the store
+/// grid's frame.
+fn nest_footprint_domain(store: &StoreFieldSource) -> Result<Option<DomainSpec>, String> {
+    use crate::render_all::NEST_FOOTPRINT_VARIABLE;
+    if store.surface_variable(NEST_FOOTPRINT_VARIABLE).is_none() {
+        return Ok(None);
+    }
+    let footprint = store
+        .generic_grid(NEST_FOOTPRINT_VARIABLE)
+        .map_err(|err| format!("read the moving nest's footprint {NEST_FOOTPRINT_VARIABLE}: {err}"))?;
+    let (latitudes, longitudes) = store.grid_coordinates();
+    if footprint.values.len() != latitudes.len() {
+        return Err(format!(
+            "the moving nest's footprint holds {} cell(s) on a {}-cell grid",
+            footprint.values.len(),
+            latitudes.len()
+        ));
+    }
+    let (mut lat, mut lon) = (Vec::new(), Vec::new());
+    for ((&covered, &a), &b) in footprint.values.iter().zip(latitudes).zip(longitudes) {
+        if covered > 0.5 {
+            lat.push(a);
+            lon.push(b);
+        }
+    }
+    if lat.is_empty() || lat.len() == latitudes.len() {
+        return Ok(None);
+    }
+    if rustwx_core::is_cartesian_projection(store.projection()) {
+        return cartesian_grid_domain_from_coordinates(&lat, &lon).map(Some);
+    }
+    native_grid_domain_from_coordinates(&lat, &lon).map(Some)
+}
+
 fn native_grid_domain(store: &StoreFieldSource) -> Result<DomainSpec, String> {
     let (latitudes, longitudes) = store.grid_coordinates();
+    if rustwx_core::is_cartesian_projection(store.projection()) {
+        return cartesian_grid_domain_from_coordinates(latitudes, longitudes);
+    }
     native_grid_domain_from_coordinates(latitudes, longitudes)
+}
+
+/// The render domain of a Cartesian model plane (an idealized grid whose
+/// coordinates are kilometres north and east, `GridProjection::Cartesian`):
+/// its own kilometre box, exactly, with none of the degree rules of
+/// [`native_grid_domain_from_coordinates`] (antimeridian choice, pole
+/// clamp, half-degree padding), which would stretch or wrap a plane's
+/// kilometres.  Every projected-map builder frames a plane on its whole
+/// grid and ignores these bounds for placement; they stay kilometres.
+pub fn cartesian_grid_domain_from_coordinates(
+    north_km: &[f32],
+    east_km: &[f32],
+) -> Result<DomainSpec, String> {
+    if north_km.is_empty() || north_km.len() != east_km.len() {
+        return Err(format!(
+            "grid.rwg coordinate lengths are invalid (y {}, x {})",
+            north_km.len(),
+            east_km.len()
+        ));
+    }
+    let (mut x0, mut x1, mut y0, mut y1) =
+        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for (&y, &x) in north_km.iter().zip(east_km) {
+        if x.is_finite() && y.is_finite() {
+            x0 = x0.min(f64::from(x));
+            x1 = x1.max(f64::from(x));
+            y0 = y0.min(f64::from(y));
+            y1 = y1.max(f64::from(y));
+        }
+    }
+    if ![x0, x1, y0, y1].iter().all(|value| value.is_finite()) || x1 <= x0 || y1 <= y0 {
+        return Err("grid.rwg plane grid has no finite x/y extent".to_string());
+    }
+    Ok(DomainSpec::new("native_grid", (x0, x1, y0, y1)))
 }
 
 /// The native-grid render domain of a bare lat/lon mesh.
@@ -1753,6 +1929,33 @@ mod tests {
 
     use super::*;
 
+    /// A les-batch plane's km coordinates are framed as they are: read as
+    /// degrees they were padded by half a degree and, past 180 km, wrapped
+    /// as longitudes.
+    #[test]
+    fn a_cartesian_plane_is_framed_on_its_own_kilometres() {
+        let (nx, ny) = (117usize, 117usize);
+        let mut north = Vec::new();
+        let mut east = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                north.push(((j as f64 + 0.5) * 0.12) as f32);
+                east.push(((i as f64 + 0.5) * 0.12) as f32);
+            }
+        }
+        let domain = cartesian_grid_domain_from_coordinates(&north, &east).unwrap();
+        let (x0, x1, y0, y1) = domain.bounds;
+        assert!((x0 - 0.06).abs() < 1e-6 && (x1 - 13.98).abs() < 1e-4, "{:?}", domain.bounds);
+        assert!((y0 - 0.06).abs() < 1e-6 && (y1 - 13.98).abs() < 1e-4, "{:?}", domain.bounds);
+
+        // A plane wider than 360 km keeps its width.
+        let wide_east: Vec<f32> = east.iter().map(|x| x * 40.0).collect();
+        let wide = cartesian_grid_domain_from_coordinates(&north, &wide_east).unwrap();
+        assert!(wide.bounds.1 - wide.bounds.0 > 550.0, "{:?}", wide.bounds);
+
+        assert!(cartesian_grid_domain_from_coordinates(&[1.0, 1.0], &[2.0, 2.0]).is_err());
+    }
+
     #[test]
     fn infers_operational_and_local_wrf_run_names() {
         assert_eq!(
@@ -1782,14 +1985,17 @@ mod tests {
         dir
     }
 
-    fn write_windowed_store(root: &std::path::Path, run: &str, hours: &[u16]) {
-        let shape = GridShape::new(4, 3).unwrap();
-        let grid = LatLonGrid::new(
-            shape,
+    fn batch_grid() -> LatLonGrid {
+        LatLonGrid::new(
+            GridShape::new(4, 3).unwrap(),
             (0..12).map(|cell| 35.0 + (cell / 4) as f32).collect(),
             (0..12).map(|cell| -100.0 + (cell % 4) as f32).collect(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn write_windowed_store(root: &std::path::Path, run: &str, hours: &[u16]) {
+        let grid = batch_grid();
         for &hour in hours {
             let temperature = SelectedField2D::new(
                 FieldSelector::height_agl(CanonicalField::Temperature, 2),
@@ -1969,14 +2175,7 @@ mod tests {
     /// FieldSelector nor a derived marker.  The last one used to abort
     /// `StoreFieldSource::open` for the WHOLE hour.
     fn write_mixed_store(root: &std::path::Path, run: &str) -> (String, Vec<String>) {
-        let shape = GridShape::new(4, 3).unwrap();
-        let lat = vec![
-            35.0, 35.0, 35.0, 35.0, 36.0, 36.0, 36.0, 36.0, 37.0, 37.0, 37.0, 37.0,
-        ];
-        let lon = vec![
-            -100.0, -99.0, -98.0, -97.0, -100.0, -99.0, -98.0, -97.0, -100.0, -99.0, -98.0, -97.0,
-        ];
-        let grid = LatLonGrid::new(shape, lat, lon).unwrap();
+        let grid = batch_grid();
         let temperature_selector = FieldSelector::height_agl(CanonicalField::Temperature, 2);
         let temperature_values: Vec<f32> = (0..12).map(|value| 270.0 + value as f32).collect();
         let temperature =
@@ -2122,13 +2321,7 @@ mod tests {
 
     /// One hour whose two bulk-shear planes hold `values` in `units`.
     fn write_shear_store(root: &std::path::Path, run: &str, units: &str, values: &[f32]) {
-        let shape = GridShape::new(4, 3).unwrap();
-        let grid = LatLonGrid::new(
-            shape,
-            (0..12).map(|cell| 35.0 + (cell / 4) as f32).collect(),
-            (0..12).map(|cell| -100.0 + (cell % 4) as f32).collect(),
-        )
-        .unwrap();
+        let grid = batch_grid();
         let temperature = SelectedField2D::new(
             FieldSelector::height_agl(CanonicalField::Temperature, 2),
             "K",
@@ -2402,10 +2595,10 @@ mod tests {
     fn live_frames_alone_share_the_forecast_cpu_budget() {
         for (processors, batch, single_live, three_live) in [
             (1, 1, 1, 1),
-            (2, 1, 1, 1),
-            (8, 4, 7, 2),
-            (16, 8, 15, 5),
-            (64, 32, 63, 21),
+            (2, 2, 1, 1),
+            (8, 8, 7, 2),
+            (16, 16, 15, 5),
+            (64, 64, 63, 21),
         ] {
             assert_eq!(default_product_worker_count(processors, None), batch);
             assert_eq!(default_product_worker_count(processors, Some(1)), single_live);
@@ -2414,13 +2607,10 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_batch_keeps_half_the_logical_processors() {
-        let processors = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1);
+    fn ordinary_batch_uses_the_processor_budget() {
         assert_eq!(
             product_worker_count_within(usize::MAX, None),
-            (processors / 2).max(1)
+            render_processor_budget()
         );
     }
 
@@ -2429,9 +2619,7 @@ mod tests {
     /// rule is tested at memory sizes this machine does not have.
     #[test]
     fn the_default_width_is_capped_by_free_memory() {
-        let cores = std::thread::available_parallelism()
-            .map(|count| default_product_worker_count(count.get(), live_render_slots()))
-            .unwrap_or(1);
+        let cores = render_processor_budget();
         let plenty = PRODUCT_LOOP_BASE_BYTES * 8 + PRODUCT_WORKER_BYTES * 4096;
 
         // Room for everything: cores and the work are what bind.
@@ -2463,9 +2651,7 @@ mod tests {
     /// freely never says anything.
     #[test]
     fn a_memory_bound_width_advises_and_an_unbound_one_does_not() {
-        let cores = std::thread::available_parallelism()
-            .map(|count| default_product_worker_count(count.get(), live_render_slots()))
-            .unwrap_or(1);
+        let cores = render_processor_budget();
         if cores < 2 {
             return; // Nothing to be capped below.
         }

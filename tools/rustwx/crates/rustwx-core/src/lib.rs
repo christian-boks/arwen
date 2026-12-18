@@ -151,12 +151,44 @@ pub enum GridProjection {
     Other {
         template: u16,
     },
+    /// A flat model plane with no place on the earth: WRF's `MAP_PROJ = 0`
+    /// (`MAP_PROJ_CHAR = "Cartesian"`), the idealized cases (em_les,
+    /// em_quarter_ss, ...) and `gpuwm les-batch` histories.
+    ///
+    /// On a grid carrying this projection the coordinate arrays of its
+    /// [`LatLonGrid`] are NOT degrees: `lat_deg` holds kilometres north and
+    /// `lon_deg` kilometres east of the domain's south-west (staggered)
+    /// corner, one value per mass point.  Every consumer that would place
+    /// the grid on the earth (basemap, place names, georeference, great
+    /// circle distances) must branch on [`GridProjection::is_cartesian`]
+    /// first; a map is drawn on x/y kilometre axes.
+    ///
+    /// THE BREAKAGE THIS PREVENTS (gpuwm 3.0.11 user runs, 4 Dec 2026):
+    /// `gpuwm render` refused every `gpuwm les-batch` history ("variable not
+    /// found in WRF file: XLAT"), because the renderer could only draw a grid
+    /// placed in latitude and longitude and an idealized history has none
+    /// (WRF's own em_les writes XLAT = XLONG = 0 everywhere).
+    Cartesian {
+        dx_m: f64,
+        dy_m: f64,
+    },
 }
 
 impl GridProjection {
     pub fn is_projected(&self) -> bool {
         !matches!(self, Self::Geographic)
     }
+
+    /// The grid is a flat model plane: its coordinates are kilometres, not
+    /// degrees (see [`GridProjection::Cartesian`]).
+    pub fn is_cartesian(&self) -> bool {
+        matches!(self, Self::Cartesian { .. })
+    }
+}
+
+/// Whether an optional grid projection is a flat model plane.
+pub fn is_cartesian_projection(projection: Option<&GridProjection>) -> bool {
+    projection.is_some_and(GridProjection::is_cartesian)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -374,6 +406,9 @@ pub enum CanonicalField {
     GeopotentialHeight,
     Temperature,
     RelativeHumidity,
+    SpecificHumidity,
+    Omega,
+    GeometricVerticalVelocity,
     Dewpoint,
     PressureReducedToMeanSeaLevel,
     AbsoluteVorticity,
@@ -387,12 +422,38 @@ pub enum CanonicalField {
     MiddleCloudCover,
     HighCloudCover,
     PrecipitableWater,
+    IntegratedVaporTransport,
+    IntegratedVaporTransportU,
+    IntegratedVaporTransportV,
     TotalPrecipitation,
     ModelSnowfall,
     Snowfall10to1,
     SnowfallKuchera,
+    SnowfallLiquidEquivalent,
+    /// Model snow liquid (SNOWNC, no graupel) per saved interval times the
+    /// National Blend of Models snow-to-liquid ratio valid for it.
+    SnowfallNbmRatio,
+    /// The last 24 h of a since-start snowfall: the since-start total at
+    /// the frame minus the one 24 h earlier (10:1, Kuchera, the land
+    /// model's own snow, the NBM ratio).
+    Snowfall10to1Day,
+    SnowfallKucheraDay,
+    ModelSnowfallDay,
+    SnowfallNbmRatioDay,
+    /// Liquid since the run start by precipitation type, the ensemble's
+    /// definitions (rw-wrfbatch `ptype_series`): each saved interval's
+    /// precipitation takes the type at its end.  Snow is the SNOWNC
+    /// counter alone (no graupel); sleet, freezing rain and rain (not
+    /// freezing) split the precipitation counters by the type flags.
+    SnowLiquidAccumulation,
+    IcePelletsAccumulation,
+    FreezingRainAccumulation,
+    RainAccumulation,
+    SnowDepth,
+    SnowDepthChange,
     ProbabilityOfPrecipitation,
     Visibility,
+    FogFlag,
     SimulatedInfraredBrightnessTemperature,
     RadarReflectivity,
     LightningFlashDensity,
@@ -417,10 +478,49 @@ pub enum CanonicalField {
     /// Cloud liquid water in a column, or a layer of it, where the air
     /// is colder than 0 C, g m-2.
     SupercooledLiquidWaterPath,
+    /// Total column frozen-water mass, including adaptive-habit categories, g m-2.
+    IceWaterPath,
     Pm25Dry,
     DustMassConcentration,
     OzoneConcentration,
     AerosolOpticalDepth550,
+    IvtMagnitude,
+    IvtEastward,
+    IvtNorthward,
+    IntegratedWaterVapour,
+    FullColumnIvtEastward,
+    FullColumnIvtNorthward,
+    FullColumnIvtMagnitude,
+
+    HailMaxSurface,
+    HailMaxColumn,
+    HailMaxSurfaceRun,
+    HailMaxColumnRun,
+    HailcastMax,
+    HailcastMean,
+    HailcastStd,
+    HailcastRun,
+    Wbgt,
+    HotDryWindy,
+    HainesLow,
+    HainesMid,
+    HainesHigh,
+    LightningThreat1,
+    LightningThreat2,
+    LightningThreat3,
+    Pr92FlashRate,
+    /// The model's own convective available potential energy, as its
+    /// diagnostics write it (MPAS-A's `cape`), J/kg.
+    ModelCape,
+    /// The model's own convective inhibition (MPAS-A's `cin`), J/kg,
+    /// held negative as every CIN chart is.
+    ModelCin,
+    /// Outgoing longwave radiation at the top of the atmosphere, W/m^2.
+    OutgoingLongwaveRadiationFlux,
+    /// The model's own grid-scale (microphysics) snow and ice that reached
+    /// the ground since the run began, liquid equivalent, mm (MPAS and WRF
+    /// `snownc`/SNOWNC).
+    GridScaleSnowAccumulation,
 }
 
 impl CanonicalField {
@@ -430,6 +530,9 @@ impl CanonicalField {
             Self::GeopotentialHeight => "geopotential_height",
             Self::Temperature => "temperature",
             Self::RelativeHumidity => "relative_humidity",
+            Self::SpecificHumidity => "specific_humidity",
+            Self::GeometricVerticalVelocity => "geometric_vertical_velocity",
+            Self::Omega => "omega",
             Self::Dewpoint => "dewpoint",
             Self::PressureReducedToMeanSeaLevel => "pressure_reduced_to_mean_sea_level",
             Self::AbsoluteVorticity => "absolute_vorticity",
@@ -443,12 +546,29 @@ impl CanonicalField {
             Self::MiddleCloudCover => "middle_cloud_cover",
             Self::HighCloudCover => "high_cloud_cover",
             Self::PrecipitableWater => "precipitable_water",
+            Self::IntegratedVaporTransport => "integrated_vapor_transport",
+            Self::IntegratedVaporTransportU => "integrated_vapor_transport_u",
+            Self::IntegratedVaporTransportV => "integrated_vapor_transport_v",
+
             Self::TotalPrecipitation => "total_precipitation",
             Self::ModelSnowfall => "model_snowfall",
             Self::Snowfall10to1 => "snowfall_10to1",
             Self::SnowfallKuchera => "snowfall_kuchera",
+            Self::SnowfallLiquidEquivalent => "snowfall_liquid_equivalent",
+            Self::SnowfallNbmRatio => "snowfall_nbm_ratio",
+            Self::Snowfall10to1Day => "snowfall_10to1_24h",
+            Self::SnowfallKucheraDay => "snowfall_kuchera_24h",
+            Self::ModelSnowfallDay => "model_snowfall_24h",
+            Self::SnowfallNbmRatioDay => "snowfall_nbm_ratio_24h",
+            Self::SnowLiquidAccumulation => "snow_liquid_accumulation",
+            Self::IcePelletsAccumulation => "ice_pellets_accumulation",
+            Self::FreezingRainAccumulation => "freezing_rain_accumulation",
+            Self::RainAccumulation => "rain_accumulation",
+            Self::SnowDepth => "snow_depth_total",
+            Self::SnowDepthChange => "snow_depth_change",
             Self::ProbabilityOfPrecipitation => "probability_of_precipitation",
             Self::Visibility => "visibility",
+            Self::FogFlag => "fog_flag",
             Self::SimulatedInfraredBrightnessTemperature => {
                 "simulated_infrared_brightness_temperature"
             }
@@ -468,6 +588,35 @@ impl CanonicalField {
             Self::DustMassConcentration => "dust_mass_concentration",
             Self::OzoneConcentration => "ozone_concentration",
             Self::AerosolOpticalDepth550 => "aerosol_optical_depth_550",
+            Self::IvtMagnitude => "ivt_1000_300",
+            Self::IvtEastward => "ivt_eastward_1000_300",
+            Self::IvtNorthward => "ivt_northward_1000_300",
+            Self::IntegratedWaterVapour => "integrated_water_vapour",
+            Self::FullColumnIvtEastward => "ivt_eastward_full_column",
+            Self::FullColumnIvtNorthward => "ivt_northward_full_column",
+            Self::FullColumnIvtMagnitude => "ivt_full_column",
+
+            Self::HailMaxSurface => "hail_max_surface",
+            Self::HailMaxColumn => "hail_max_column",
+            Self::HailMaxSurfaceRun => "hail_max_surface_run",
+            Self::HailMaxColumnRun => "hail_max_column_run",
+            Self::HailcastMax => "hail_max_hailcast",
+            Self::HailcastMean => "hail_max_hailcast_mean",
+            Self::HailcastStd => "hail_max_hailcast_std",
+            Self::HailcastRun => "hail_max_hailcast_run",
+            Self::Wbgt => "wbgt_2m",
+            Self::HotDryWindy => "hot_dry_windy",
+            Self::HainesLow => "haines_low",
+            Self::HainesMid => "haines_mid",
+            Self::HainesHigh => "haines_high",
+            Self::LightningThreat1 => "lightning_threat_1",
+            Self::LightningThreat2 => "lightning_threat_2",
+            Self::LightningThreat3 => "lightning_threat_3",
+            Self::Pr92FlashRate => "pr92_flash_rate",
+            Self::ModelCape => "model_cape",
+            Self::ModelCin => "model_cin",
+            Self::OutgoingLongwaveRadiationFlux => "outgoing_longwave_radiation_flux",
+            Self::GridScaleSnowAccumulation => "grid_scale_snow_accumulation",
 
             Self::CloudWaterMixingRatio => "cloud_water_mixing_ratio",
             Self::RainWaterMixingRatio => "rain_water_mixing_ratio",
@@ -475,6 +624,7 @@ impl CanonicalField {
             Self::SnowMixingRatio => "snow_mixing_ratio",
             Self::GraupelMixingRatio => "graupel_mixing_ratio",
             Self::SupercooledLiquidWaterPath => "supercooled_liquid_water_path",
+            Self::IceWaterPath => "ice_water_path",
         }
     }
 
@@ -484,6 +634,9 @@ impl CanonicalField {
             Self::GeopotentialHeight => "Geopotential Height",
             Self::Temperature => "Temperature",
             Self::RelativeHumidity => "Relative Humidity",
+            Self::SpecificHumidity => "Specific Humidity",
+            Self::GeometricVerticalVelocity => "Geometric Vertical Velocity",
+            Self::Omega => "Pressure Vertical Velocity",
             Self::Dewpoint => "Dewpoint",
             Self::PressureReducedToMeanSeaLevel => "Pressure Reduced to Mean Sea Level",
             Self::AbsoluteVorticity => "Absolute Vorticity",
@@ -497,12 +650,29 @@ impl CanonicalField {
             Self::MiddleCloudCover => "Middle Cloud Cover",
             Self::HighCloudCover => "High Cloud Cover",
             Self::PrecipitableWater => "Precipitable Water",
+            Self::IntegratedVaporTransport => "Integrated Vapor Transport",
+            Self::IntegratedVaporTransportU => "Eastward Integrated Vapor Transport",
+            Self::IntegratedVaporTransportV => "Northward Integrated Vapor Transport",
+
             Self::TotalPrecipitation => "Total Precipitation",
             Self::ModelSnowfall => "Model Snowfall",
             Self::Snowfall10to1 => "10:1 Snowfall",
             Self::SnowfallKuchera => "Kuchera Snowfall",
+            Self::SnowfallLiquidEquivalent => "Snowfall Liquid Equivalent",
+            Self::SnowfallNbmRatio => "NBM-ratio Snowfall",
+            Self::Snowfall10to1Day => "24 h Snowfall, 10:1",
+            Self::SnowfallKucheraDay => "24 h Snowfall, Kuchera Ratio",
+            Self::ModelSnowfallDay => "24 h Snowfall, Model Snow",
+            Self::SnowfallNbmRatioDay => "24 h Snowfall, NBM Snow Ratio",
+            Self::SnowLiquidAccumulation => "Snow Since the Start (Liquid)",
+            Self::IcePelletsAccumulation => "Sleet Since the Start (Liquid)",
+            Self::FreezingRainAccumulation => "Freezing Rain Since the Start (Liquid)",
+            Self::RainAccumulation => "Rain Since the Start (Not Freezing)",
+            Self::SnowDepth => "LSM Snow Depth",
+            Self::SnowDepthChange => "LSM Snow Depth Change",
             Self::ProbabilityOfPrecipitation => "Probability of Precipitation",
             Self::Visibility => "Visibility",
+            Self::FogFlag => "Low visibility (< 1000 m)",
             Self::SimulatedInfraredBrightnessTemperature => {
                 "Simulated Infrared Brightness Temperature"
             }
@@ -522,6 +692,35 @@ impl CanonicalField {
             Self::DustMassConcentration => "Dust Mass Concentration",
             Self::OzoneConcentration => "Ozone Concentration",
             Self::AerosolOpticalDepth550 => "550 nm Aerosol Optical Depth",
+            Self::IvtMagnitude => "IVT 1000-300 hPa",
+            Self::IvtEastward => "Eastward IVT 1000-300 hPa",
+            Self::IvtNorthward => "Northward IVT 1000-300 hPa",
+            Self::IntegratedWaterVapour => "Integrated Water Vapour Surface to Model Top",
+            Self::FullColumnIvtEastward => "Eastward Water Vapour Flux Surface to Model Top",
+            Self::FullColumnIvtNorthward => "Northward Water Vapour Flux Surface to Model Top",
+            Self::FullColumnIvtMagnitude => "Water Vapour Flux Surface to Model Top",
+
+            Self::HailMaxSurface => "PSD maximum hail diameter at lowest model level",
+            Self::HailMaxColumn => "PSD maximum hail diameter over column",
+            Self::HailMaxSurfaceRun => "Run maximum PSD surface hail diameter",
+            Self::HailMaxColumnRun => "Run maximum PSD column hail diameter",
+            Self::HailcastMax => "HAILCAST maximum surviving ice diameter",
+            Self::HailcastMean => "HAILCAST mean surviving ice diameter",
+            Self::HailcastStd => "HAILCAST diameter standard deviation",
+            Self::HailcastRun => "Run maximum HAILCAST diameter",
+            Self::Wbgt => "Outdoor WBGT, radiation balance",
+            Self::HotDryWindy => "Hot Dry Windy, instantaneous",
+            Self::HainesLow => "Haines index, low elevation",
+            Self::HainesMid => "Haines index, middle elevation",
+            Self::HainesHigh => "Haines index, high elevation",
+            Self::LightningThreat1 => "Lightning threat LTG1",
+            Self::LightningThreat2 => "Lightning threat LTG2",
+            Self::LightningThreat3 => "Lightning threat LTG3",
+            Self::Pr92FlashRate => "PR92 maximum-updraft flash rate",
+            Self::ModelCape => "Model CAPE",
+            Self::ModelCin => "Model CIN",
+            Self::OutgoingLongwaveRadiationFlux => "Outgoing Longwave Radiation",
+            Self::GridScaleSnowAccumulation => "Grid-scale Snow Accumulation",
 
             Self::CloudWaterMixingRatio => "Cloud Water Mixing Ratio",
             Self::RainWaterMixingRatio => "Rain Water Mixing Ratio",
@@ -529,6 +728,7 @@ impl CanonicalField {
             Self::SnowMixingRatio => "Snow Mixing Ratio",
             Self::GraupelMixingRatio => "Graupel Mixing Ratio",
             Self::SupercooledLiquidWaterPath => "Supercooled Liquid Water Path",
+            Self::IceWaterPath => "Ice Water Path",
         }
     }
 
@@ -538,6 +738,9 @@ impl CanonicalField {
             Self::GeopotentialHeight => "gpm",
             Self::Temperature => "K",
             Self::RelativeHumidity => "%",
+            Self::SpecificHumidity => "kg/kg",
+            Self::GeometricVerticalVelocity => "m/s",
+            Self::Omega => "Pa/s",
             Self::Dewpoint => "K",
             Self::PressureReducedToMeanSeaLevel => "Pa",
             Self::AbsoluteVorticity | Self::RelativeVorticity => "s^-1",
@@ -546,10 +749,17 @@ impl CanonicalField {
             Self::TotalCloudCover => "%",
             Self::LowCloudCover | Self::MiddleCloudCover | Self::HighCloudCover => "%",
             Self::PrecipitableWater => "kg/m^2",
+            Self::IntegratedVaporTransport => "kg m-1 s-1",
+            Self::IntegratedVaporTransportU => "kg m-1 s-1",
+            Self::IntegratedVaporTransportV => "kg m-1 s-1",
+
             Self::TotalPrecipitation => "kg/m^2",
-            Self::ModelSnowfall | Self::Snowfall10to1 | Self::SnowfallKuchera => "mm",
+            Self::ModelSnowfall | Self::Snowfall10to1 | Self::SnowfallKuchera | Self::SnowfallLiquidEquivalent | Self::SnowfallNbmRatio | Self::SnowDepth | Self::SnowDepthChange => "mm",
+            Self::Snowfall10to1Day | Self::SnowfallKucheraDay | Self::ModelSnowfallDay | Self::SnowfallNbmRatioDay => "mm",
+            Self::SnowLiquidAccumulation | Self::IcePelletsAccumulation | Self::FreezingRainAccumulation | Self::RainAccumulation => "mm",
             Self::ProbabilityOfPrecipitation => "%",
             Self::Visibility => "m",
+            Self::FogFlag => "1",
             Self::SimulatedInfraredBrightnessTemperature => "K",
             Self::RadarReflectivity => "dBZ",
             Self::LightningFlashDensity => "km^-2 day^-1",
@@ -567,13 +777,41 @@ impl CanonicalField {
             Self::DustMassConcentration => "ug/m^3",
             Self::OzoneConcentration => "ppb",
             Self::AerosolOpticalDepth550 => "1",
+            Self::IvtMagnitude => "kg m-1 s-1",
+            Self::IvtEastward => "kg m-1 s-1",
+            Self::IvtNorthward => "kg m-1 s-1",
+            Self::IntegratedWaterVapour => "kg m-2",
+            Self::FullColumnIvtEastward => "kg m-1 s-1",
+            Self::FullColumnIvtNorthward => "kg m-1 s-1",
+            Self::FullColumnIvtMagnitude => "kg m-1 s-1",
+
+            Self::HailMaxSurface => "mm",
+            Self::HailMaxColumn => "mm",
+            Self::HailMaxSurfaceRun => "mm",
+            Self::HailMaxColumnRun => "mm",
+            Self::HailcastMax => "mm",
+            Self::HailcastMean => "mm",
+            Self::HailcastStd => "mm",
+            Self::HailcastRun => "mm",
+            Self::Wbgt => "degC",
+            Self::HotDryWindy => "hPa m s^-1",
+            Self::HainesLow => "1",
+            Self::HainesMid => "1",
+            Self::HainesHigh => "1",
+            Self::LightningThreat1 => "flashes km^-2 (5 min)^-1",
+            Self::LightningThreat2 => "flashes km^-2 (5 min)^-1",
+            Self::LightningThreat3 => "flashes km^-2 (5 min)^-1",
+            Self::Pr92FlashRate => "flashes s^-1 cell^-1",
+            Self::ModelCape | Self::ModelCin => "J/kg",
+            Self::OutgoingLongwaveRadiationFlux => "W/m^2",
+            Self::GridScaleSnowAccumulation => "mm",
 
             Self::CloudWaterMixingRatio
             | Self::RainWaterMixingRatio
             | Self::CloudIceMixingRatio
             | Self::SnowMixingRatio
             | Self::GraupelMixingRatio => "kg/kg",
-            Self::SupercooledLiquidWaterPath => "g/m^2",
+            Self::SupercooledLiquidWaterPath | Self::IceWaterPath => "g/m^2",
         }
     }
 }
@@ -780,18 +1018,6 @@ impl FieldSelector {
 
     pub const fn with_ensemble_standard_deviation(self) -> Self {
         self.with_product(FieldProduct::EnsembleStandardDeviation)
-    }
-
-    pub const fn with_ensemble_spread(self) -> Self {
-        self.with_product(FieldProduct::EnsembleSpread)
-    }
-
-    pub const fn with_ensemble_minimum(self) -> Self {
-        self.with_product(FieldProduct::EnsembleMinimum)
-    }
-
-    pub const fn with_ensemble_maximum(self) -> Self {
-        self.with_product(FieldProduct::EnsembleMaximum)
     }
 
     pub const fn with_percentile(self, percentile: u8) -> Self {
@@ -1286,14 +1512,6 @@ pub struct ModelTimestep {
     pub valid_time: TimeStamp,
     pub source: Option<SourceId>,
 }
-
-/// Maximum representable forecast lead in rustwx's current request schema.
-///
-/// Early rustwx only used operational GRIB products whose file names fit
-/// `f000`..`f999`. Local inference archives can carry much longer leads
-/// (for example 5-year AIFS experiments), so the core type now accepts the
-/// full `u16` range and lets each model registry entry enforce its own horizon.
-pub const MAX_FORECAST_HOUR: u16 = u16::MAX;
 
 impl ModelTimestep {
     pub fn new(

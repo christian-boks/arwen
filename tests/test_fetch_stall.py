@@ -23,7 +23,7 @@ import sys
 
 import pytest
 
-from gpuwm import fetch, fetch_pool, progress as progress_mod, rustwx_fetch
+from gpuwm import fetch_connections, fetch, fetch_pool, progress as progress_mod, rustwx_fetch
 from gpuwm.fetch_bars import CERTIFIED_RECORD_BARS
 from tools import download_hrrr_native_subset as hrrr_transport
 
@@ -125,7 +125,11 @@ print(json.dumps({"schema": "gpuwm-rw-fetch-record-v1",
                         functools.partial(_run_through_python,
                                           rustwx_fetch._run))
     assert run(streams=3)["streams"] == "3"
-    assert run()["streams"] is None
+    # With no share named the backbone still runs under a box-slot grant
+    # (5a44a57908, e4ed4f3130): the bridge's default request, 16, bounded
+    # by the box cap, so it never opens more than it was granted.
+    default = run()["streams"]
+    assert default is not None and 1 <= int(default) <= 16
     for bad in (0, -2, True):
         with pytest.raises(ValueError):
             run(streams=bad)
@@ -138,19 +142,21 @@ def _run_through_python(real, command, **kwargs):
 
 
 @pytest.mark.parametrize("workers,files,host,share", [
-    (None, 74, None, fetch_pool.FETCH_STREAM_BUDGET
-     // fetch_pool.DEFAULT_FILE_WORKERS),
-    (1, 74, None, fetch_pool.FETCH_STREAM_BUDGET),
-    (6, 1, None, fetch_pool.FETCH_STREAM_BUDGET),
-    (64, 74, None, 1),
-    (6, 74, "nomads.ncep.noaa.gov",
-     fetch_pool.FETCH_STREAM_BUDGET // min(
-         6, fetch_pool.host_worker_cap("nomads.ncep.noaa.gov", 6))),
+    (None, 74, None, lambda budget: budget // fetch_pool.DEFAULT_FILE_WORKERS),
+    (1, 74, None, lambda budget: budget),
+    (6, 1, None, lambda budget: budget),
+    (64, 74, None, lambda budget: 1),
+    # NOMADS paces every request a node sends (gpuwm.nomads_governor), so
+    # each of its files moves on one stream since 5a44a57908.
+    (6, 74, "nomads.ncep.noaa.gov", lambda budget: 1),
 ])
 def test_the_stream_budget_is_split_over_the_files_in_flight(
         workers, files, host, share):
+    # The budget is this process's share of the box cap, not the whole cap.
+    budget = min(fetch_pool.FETCH_STREAM_BUDGET,
+                 fetch_connections.process_share())
     assert fetch_pool.chunk_streams_per_file(
-        workers, files=files, host=host) == share
+        workers, files=files, host=host) == share(budget)
 
 
 def test_six_files_in_flight_stay_within_the_fetch_budget():

@@ -586,12 +586,15 @@ def test_feedback_restart_continuation_is_sha_identical(monkeypatch, tmp_path):
     resumed = _feedback_model(full_exp)
     restore_tree_restart(restart_path, resumed)
     assert resumed.node(2).coupler.valid is False
+    # Restore starts a new execution-leg observation (5c54e47921d).
+    # These counters are not checkpointed meteorological state.
+    assert resumed.node(2).coupler.feedback_count == 0
     execute_experiment(
         resumed, validate_state=False, pool_trim_per_period=False)
     resumed_sha = _feedback_state_sha256(resumed)
 
-    assert resumed.node(2).coupler.feedback_count == 2
     assert resumed_sha == unbroken_sha
+    assert resumed.node(2).coupler.feedback_count == 1
 
 
 #: The ``feedback = 0`` whole-tree state digest, over the tiny
@@ -695,7 +698,7 @@ def test_feedback_zero_output_is_pinned_and_costs_nothing(monkeypatch):
 def test_check_advises_on_two_way_before_the_tree_refuses_it():
     """`gpuwm check` passed feedback=1 in silence, identically to fb0.
 
-    A node-7 validation run authored a matched A/B pair differing only
+    A test host 7 validation run authored a matched A/B pair differing only
     in the feedback value, ran `gpuwm check` on the two-way half, got a
     clean PASS and exit 0, and learned only at prepare -- after a 26 s
     hierarchy build -- that the prepared-hierarchy route refused two-way

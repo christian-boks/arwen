@@ -208,12 +208,14 @@ SLAB_ATTRIBUTE = "_radar_tten_slab"
 #: WRF's Registry value, 10 K/s (``gpuwm/config.py``, ``mp_tend_lim``).
 HRRR_MP_TEND_LIM = 0.07
 
-#: Clear-air regimes this module reads as "observed no echo"; the same
-#: allow-list, for the same reason, as the reflectivity adapter's
-#: (``gpuwm/da/obs_radar.py``): a regime built from range-folded gates may
-#: be a storm, and reading it as clear would withhold heating from it.
+#: Clear-air regimes this module reads as "observed no echo": a regime built
+#: from range-folded gates may be a storm, and reading it as clear would
+#: withhold heating from it.  The list was owned by the reflectivity
+#: adapter of the local data assimilation until 3.0.3 removed that adapter;
+#: it is held here now, unchanged.
 _CLEAR_AIR_SOURCES = ("finite_below_floor",
-                      "below_threshold_and_finite_below_floor")
+                      "below_threshold_and_finite_below_floor",
+                      "undetect_and_finite_below_floor")
 
 
 class RadarTtenError(ValueError):
@@ -2082,11 +2084,9 @@ class LatentHeatNudging:
         self._counts = cp.zeros(2, dtype=np.uint64)
         self._pending = None
 
-    def minutes(self) -> np.float32:
-        return wrf_minutes(self.elapsed_seconds)
+    minutes = RadarTtenForcing.minutes
 
-    def slot_index(self) -> int:
-        return select_slot(self.minutes(), self.slot_minutes)
+    slot_index = RadarTtenForcing.slot_index
 
     def check_state(self, state, cfg=None) -> None:
         RadarTtenForcing.check_state(self, state, cfg)
@@ -2096,15 +2096,7 @@ class LatentHeatNudging:
             self.case_mp_tend_lim = float(cfg.mp_tend_lim)
         return cfg
 
-    def before_microphysics(self, state, cfg, dt: float) -> None:
-        cp = _require_device()
-        self.check_state(state, cfg)
-        self._inactive = _ended(self)
-        if self._inactive:
-            self._pending = -1
-            return
-        cp.copyto(self._theta_before, state.thp)
-        self._pending = self.slot_index()
+    before_microphysics = RadarTtenForcing.before_microphysics
 
     def after_microphysics(self, state, cfg, dt: float, *,
                            ring_width: int = 0) -> None:

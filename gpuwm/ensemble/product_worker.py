@@ -118,13 +118,13 @@ def _parent_guard(parent_pid):
 
 def _cpu_policy():
     os.environ.update(CUDA_VISIBLE_DEVICES="", GPUWM_NO_LOCAL_GPU="1")
+    from gpuwm.ingest.cpu_backend import available_cpu_count
+    workers = str(available_cpu_count())
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                  "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS"):
-        os.environ[name] = "2"
+        os.environ[name] = workers
     if hasattr(os, "setpriority"):
         os.setpriority(os.PRIO_PROCESS, 0, max(10, os.getpriority(os.PRIO_PROCESS, 0)))
-    if hasattr(os, "sched_setaffinity"):
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-2:])
 
 
 def _atomic_json(path, value):
@@ -208,8 +208,7 @@ def execute_request(request):
     from gpuwm.ensemble.batch_product_output import NativeDiagnosticSpool
     from gpuwm.ensemble.batch_products import FieldProducts, ThresholdCondition
 
-    requests = tuple(FieldProducts(**dict(row, thresholds=tuple(row.get("thresholds", ()))))
-                     for row in request.get("requests", ()))
+    requests = tuple(FieldProducts.from_description(row) for row in request.get("requests", ()))
     if not requests or len({row.field for row in requests}) != len(requests):
         raise ValueError("product worker requires unique original field requests")
     events = request.get("events") or {}
@@ -238,9 +237,30 @@ def execute_request(request):
     spool.members, spool.member_order = len(order), tuple(order)
     spool.member_positions = {member: position for position, member in enumerate(order)}
     spool.member_metadata = tuple(request.get("member_metadata", ()))
+    from gpuwm.ensemble.member_weights import roster_weights
+    spool.member_weights = roster_weights(spool.member_order, spool.member_metadata)
     spool.requests, spool.events = requests, deepcopy(events)
     spool.latitude, spool.longitude, spool.shape = latitude, longitude, tuple(shape)
     spool.gpu_replay, spool.tile_rows = False, tile_rows
+    source_label = request.get("source_label")
+    if source_label is not None and not isinstance(source_label, str):
+        raise ValueError("product worker source_label must be text")
+    spool.source_label = source_label
+    totals_since = request.get("totals_since")
+    if totals_since is not None and not isinstance(totals_since, str):
+        raise ValueError("product worker totals_since must be text")
+    # The run's totals' start, as the parent's spool holds it: the maps name their period from it.
+    spool.totals_since = totals_since
+    # Percentiles asked for and not made: the hour lists them unavailable with this reason, as the parent would.
+    percentile_unavailable = request.get("percentile_unavailable")
+    if percentile_unavailable is not None and not isinstance(percentile_unavailable, str):
+        raise ValueError("product worker percentile_unavailable must be text")
+    spool.percentile_unavailable = percentile_unavailable
+    # The members' gust stopped for this run: each hour lists it unavailable with this reason, as the parent would.
+    gust_unavailable = request.get("gust_unavailable")
+    if gust_unavailable is not None and not isinstance(gust_unavailable, str):
+        raise ValueError("product worker gust_unavailable must be text")
+    spool.gust_unavailable = gust_unavailable
     spool._lock, spool._processing = threading.RLock(), set()
     spool.frames, spool.deleted, spool.member_files = {valid: frame}, [], []
     spool.keep_member_files, spool.unavailable_products = True, ()
@@ -248,7 +268,7 @@ def execute_request(request):
     spool.manifest_path = root / domain / "ensemble-manifest.json"
     spool._manifest = lambda: None
     row = spool._finish(valid, available_bytes=available,
-        render_products=tuple(request.get("render_products", ("mean", "spread", "min", "max", "prob", "paintball", "postage"))),
+        render_products=tuple(request.get("render_products", ("mean", "spread", "min", "max", "prob", "paintball", "postage", "pmm", "spaghetti"))),
         retire_diagnostics=False)
     artifacts = []
     for value in (*row.get("products", ()), *row.get("maps", ())):

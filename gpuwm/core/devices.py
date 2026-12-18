@@ -10,13 +10,14 @@ THE SURFACE
     # ids = [0, 1]         # the card each rank runs on; default 0 .. count-1
     # transport = "auto"   # how halos cross between cards
     # domains = [1, 2]     # a nested tree: which grids are split; default all
+    # hosts = "a:0-7,b:0-7" # EXPERIMENTAL: the ranks on several machines
 
 ``domains`` (a nested tree only) names the grids that run split, each with
 the same ``count``/``grid``/``ids``; a grid left out runs resident on the
 first card of ``ids``.  Absent, every grid of the tree is split.  The
 parent's forcing reaches a split nest through the nest coupler's rolling
-tables, windowed per slab, and a split parent serves its nest's FORCE and
-takes its feedback through the parent's host store.
+tables, windowed per slab. Forcing reads owned slab windows. Two-way
+feedback updates the split parent's host store.
 
 ``count = 1`` (the default, and what an experiment that never mentions the
 table carries) is the one-card run, unchanged: no builder, no wrapper, no
@@ -46,11 +47,23 @@ shared clock, the joined output) except the physical link between two cards.
                  device, in two copies.
     Two slabs on the SAME card always use a plain device-to-device copy.
 
+``hosts`` (EXPERIMENTAL, off unless given)
+    ``"hostA:0-7,hostB:0-7"``: the ranks run on several machines, one
+    process per host, ranks dealt to hosts in rank order and to each host's
+    listed cards in order (``count`` must equal the cards listed; ``ids``
+    is not given).  The first host is the one the command runs on; the
+    others are started over ``ssh`` with the same command (``local<N>``
+    names a virtual host on the same machine).  Halos between hosts move
+    over NCCL; every host holds the same host store.  One domain only (no
+    nested tree), no fire or chemistry, threads step mode.  See
+    :mod:`gpuwm.core.multihost`.
+
 WHAT IT CONTRIBUTES TO THE RESTART IDENTITY: NOTHING
 ----------------------------------------------------
 Same law as ``[tiles]`` (:func:`gpuwm.core.streaming.identity_payload_entry`):
-the split is an execution choice whose whole claim is that it changes no
-byte, so a checkpoint written on two cards must resume on one and back again.
+the split is an execution choice outside the checkpoint identity. The
+experimental live birth route currently refuses to rebuild an already-born
+split nest from a checkpoint.
 """
 
 from __future__ import annotations
@@ -60,10 +73,12 @@ from typing import Any
 
 
 #: The keys a ``[devices]`` table may carry.
-DEVICE_KEYS = frozenset({"count", "grid", "ids", "transport", "domains"})
+DEVICE_KEYS = frozenset({"count", "grid", "ids", "transport", "domains", "shares",
+                         "hosts"})
 
 #: The transports ``transport`` may name; see the module docstring.
 DEVICE_TRANSPORTS = ("auto", "peer", "staged", "host")
+
 
 def parse_grid(value) -> tuple[int, int] | None:
     """``"GYxGX"`` (or a two-item list) as ``(gy, gx)``; ``None`` passes."""
@@ -103,6 +118,15 @@ class DeviceOptions:
     ids: tuple[int, ...] | None = None
     transport: str = "auto"
     domains: tuple[int, ...] | None = None
+    #: EXPERIMENTAL, opt-in: relative widths of the slabs along the one split
+    #: axis, in rank order (``[2, 3]`` gives the first card two fifths of the
+    #: columns).  Absent, the axis is cut as evenly as the division allows.
+    #: For a tree whose resident grids live on the first card, a smaller first
+    #: share moves split columns off the card that also carries the parents.
+    shares: tuple[float, ...] | None = None
+    #: EXPERIMENTAL, opt-in: ``((host, (card, ...)), ...)``, the ranks on
+    #: several machines (gpuwm.core.multihost).  Absent: one machine.
+    hosts: tuple | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.count, bool) or not isinstance(self.count, int):
@@ -140,12 +164,43 @@ class DeviceOptions:
                 raise ValueError(f"[devices] domains = {list(self.domains)} "
                                  "names a grid twice")
             object.__setattr__(self, "domains", tuple(int(v) for v in self.domains))
+        if self.shares is not None:
+            if (not isinstance(self.shares, (list, tuple)) or len(self.shares) < 2
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                           or not (float(v) > 0.0) or float(v) == float("inf")
+                           for v in self.shares)):
+                raise ValueError(
+                    f"[devices] shares = {self.shares!r} must list one positive "
+                    "finite width per slab along the split axis")
+            object.__setattr__(self, "shares", tuple(float(v) for v in self.shares))
+        if self.hosts is not None:
+            from gpuwm.core.multihost import parse_hosts
+            if (isinstance(self.hosts, tuple) and self.hosts
+                    and all(isinstance(h, tuple) and len(h) == 2 for h in self.hosts)):
+                parsed = tuple((str(n), tuple(int(c) for c in cards)) for n, cards in self.hosts)
+            else:
+                parsed = tuple((h.name, h.cards) for h in parse_hosts(self.hosts))
+            if len(parsed) < 2:
+                raise ValueError(
+                    f"[devices] hosts = {self.hosts!r} names one host; ranks on one "
+                    "machine are ids, not hosts")
+            total = sum(len(cards) for _name, cards in parsed)
+            if self.count != total:
+                raise ValueError(
+                    f"[devices] hosts lists {total} cards but count = {self.count}; "
+                    "one rank per listed card")
+            if self.ids is not None:
+                raise ValueError("[devices] hosts names each host's cards; leave ids out")
+            if self.domains is not None:
+                raise ValueError("[devices] hosts runs one domain; a split tree on "
+                                 "several hosts is not built")
+            object.__setattr__(self, "hosts", parsed)
         if self.count == 1:
             # A SURFACE THAT IS OFF MUST BE EMPTY, the [tiles] and
             # [relocation] discipline.  The breakage it prevents: a table
             # inherited with grid/ids/transport set and count flipped to 1
             # somewhere else would read as a split that is not running.
-            stray = [k for k in ("grid", "ids", "domains")
+            stray = [k for k in ("grid", "ids", "domains", "shares")
                      if getattr(self, k) is not None]
             if self.transport != "auto":
                 stray.append("transport")
@@ -159,6 +214,15 @@ class DeviceOptions:
             raise ValueError(
                 f"[devices] grid = '{grid[0]}x{grid[1]}' makes "
                 f"{grid[0] * grid[1]} slabs but count = {self.count}")
+        if self.shares is not None and len(self.shares) != self.count:
+            raise ValueError(
+                f"[devices] shares = {list(self.shares)} gives {len(self.shares)} "
+                f"width(s) for count = {self.count} slabs; shares cut one axis, "
+                "so give one width per slab")
+        if self.shares is not None and grid is not None and min(grid) > 1:
+            raise ValueError(
+                f"[devices] shares cut one axis; grid = '{grid[0]}x{grid[1]}' "
+                "splits both")
         if self.ids is not None and len(self.ids) != self.count:
             raise ValueError(
                 f"[devices] ids = {list(self.ids)} names {len(self.ids)} "
@@ -171,8 +235,32 @@ class DeviceOptions:
         return self.count > 1
 
     def device_ids(self) -> tuple[int, ...]:
-        """The card each rank runs on, rank order (row-major over the grid)."""
+        """The card each rank runs on, rank order (row-major over the grid).
+
+        With ``hosts``, each card number is on that rank's own host."""
+        if self.hosts is not None:
+            return tuple(card for _name, cards in self.hosts for card in cards)
         return self.ids if self.ids is not None else tuple(range(self.count))
+
+    def host_of_rank(self) -> tuple[int, ...]:
+        """The host each rank runs on (all 0 without ``hosts``)."""
+        if self.hosts is None:
+            return (0,) * len(self.device_ids())
+        return tuple(index for index, (_name, cards) in enumerate(self.hosts)
+                     for _card in cards)
+
+    def local_ranks(self) -> tuple[int, ...]:
+        """The ranks of the host this process runs on."""
+        if self.hosts is None:
+            return tuple(range(len(self.device_ids())))
+        from gpuwm.core.multihost import host_index
+        here = host_index()
+        return tuple(rank for rank, host in enumerate(self.host_of_rank()) if host == here)
+
+    def local_device_ids(self) -> tuple[int, ...]:
+        """The cards of this host's ranks, rank order."""
+        ids = self.device_ids()
+        return tuple(ids[rank] for rank in self.local_ranks())
 
     def split_grid_ids(self, grid_ids) -> tuple[int, ...]:
         """Which of a tree's ``grid_ids`` run split, in the tree's order.
@@ -211,6 +299,8 @@ class DeviceOptions:
             if self.count % gy:
                 continue
             gx = self.count // gy
+            if self.shares is not None and min(gx, gy) > 1:
+                continue
             seam = (gx - 1) * int(ny) + (gy - 1) * int(nx)
             phases = int(gx > 1) + int(gy > 1)
             key = (seam, phases)
@@ -245,7 +335,17 @@ class DeviceOptions:
             out["transport"] = self.transport
         if self.domains is not None:
             out["domains"] = list(self.domains)
+        if self.shares is not None:
+            out["shares"] = list(self.shares)
+        if self.hosts is not None:
+            out["hosts"] = self.hosts_text()
         return out
+
+    def hosts_text(self) -> str | None:
+        if self.hosts is None:
+            return None
+        return ",".join(f"{name}:{'+'.join(str(c) for c in cards)}"
+                        for name, cards in self.hosts)
 
     def to_json(self) -> dict[str, object]:
         """The receipt form."""
@@ -256,6 +356,11 @@ class DeviceOptions:
                "transport": self.transport}
         if self.domains is not None:
             out["domains"] = list(self.domains)
+        if self.shares is not None:
+            out["shares"] = list(self.shares)
+        if self.hosts is not None:
+            out["hosts"] = self.hosts_text()
+            out["experimental"] = "hosts"
         return out
 
 
@@ -267,8 +372,8 @@ DEVICES_OFF = DeviceOptions()
 def identity_payload_entry(options: "DeviceOptions | None") -> dict:
     """What ``[devices]`` contributes to the restart identity: NOTHING.
 
-    See the module docstring.  A checkpoint written on two cards resumes on
-    one and back again, because the split changes no byte.
+    See the module docstring for the restriction on resuming a split nest
+    after its experimental live birth.
     """
     return {}
 
@@ -285,18 +390,14 @@ def validate_ranked_physics(cfg):
     """Refuse physics whose full-domain state the rank factory cannot build."""
     grid = int(getattr(cfg, "grid_id", 0))
     chem_sets = getattr(cfg, "chem_sets", "")
-    # The coupled-fire bulk smoke profiles keep their ledger on one global
-    # owner across resident ranks (tilestream.global_inventory; the SFIRE
-    # port's ranked fire and smoke tests check full state, history and disk
-    # against the resident run), so only the AQ sets are refused here.
-    from gpuwm.chem_table import chem_names
-    fire_smoke_only = bool(chem_sets) and set(chem_names(chem_sets)) <= {
-        "sfire_smoke", "sfire_smoke_mixed"}
+    # Only profiles with a tested domain ledger owner can run on ranks.
+    from tilestream.sfire_smoke import ranked_accepts
+    fire_smoke_only = bool(chem_sets) and ranked_accepts(cfg)
     if chem_sets and not fire_smoke_only:
         raise DevicesRefused(
             f"[devices] grid_id = {grid} enables chem_sets: chemistry carries "
             "per-domain (species,) ledger vectors and reduces mass over the "
-            "complete domain. Resident slabs have no shared chemistry ledger "
+            "complete domain. These chemistry profiles have no qualified rank ledger "
             "owner, so halo copies would duplicate mass accounting and the "
             "gather would slice those vectors as grid fields. Run this grid "
             "resident by leaving it out of [devices] domains.")
@@ -307,18 +408,28 @@ def validate_ranked_physics(cfg):
             "radiation-time state that resident slabs do not carry. "
             "Run this grid resident (leave it out of [devices] domains), "
             "or set slope_rad = 0.")
-    if int(getattr(cfg, "sf_surface_mosaic", 0) or 0) == 1:
-        raise DevicesRefused(
-            f"[devices] grid_id = {grid} sets sf_surface_mosaic = 1: the "
-            "rank factory does not build Noah's land-use tiles from LANDUSEF, "
-            "so its first Noah step would have no mosaic state. Run this "
-            "grid resident (leave it out of [devices] domains), or set "
-            "sf_surface_mosaic = 0.")
+    for key, reads in (
+            ("cloud_shadow_3d", "the ray to the sun crosses up to a hundred "
+             "kilometres of neighbouring columns at a low sun"),
+            ("pbl3d_opt", "the turbulence terms read the neighbouring columns' "
+             "QKE, which no halo exchange carries")):
+        if int(getattr(cfg, key, 0) or 0) == 1:
+            raise DevicesRefused(
+                f"[devices] grid_id = {grid} sets {key} = 1: {reads}, and a "
+                "slab holds only its own columns and a narrow halo. Run this "
+                "grid resident (leave it out of [devices] domains), or set "
+                f"{key} = 0.")
+    # sf_surface_mosaic = 1 is accepted: the rank factory
+    # (gpuwm.core.streaming.prepared_tile_state_factory) builds each slab's
+    # land-use tiles with the initialization door's builder, and the slab
+    # gather fills them from the domain's store.
 
 
 def validate_device_road(options, tiles=None, domains=()):
     if not options.enabled:
         return
+    from gpuwm.core.storm_scale_fast import refuse_if_split_or_streamed
+    refuse_if_split_or_streamed(road="[devices]")
     if (getattr(tiles, "enabled", False)
             or any(getattr(getattr(dc, "tiles", None), "enabled", False)
                    for dc in domains)):
@@ -353,9 +464,8 @@ def validate_tree_devices(exp):
       the nest from a full SINT of the live parent and rebuilds its domain;
       nothing rebuilds a split nest's slabs, so they would keep stepping the
       old position.
-    * a split grid that starts after the run does: its birth restore rebuilds
-      a ``[tiles]`` store domain (``_restore_streamed_child_at_start``), not
-      slabs, so the grid would come up unsplit on one card.
+    * a split grid with a delayed analysis start: this restore does not
+      rebuild the slabs. Time-triggered nests use a separate live birth.
     * a split parent with a resident nest: the nest coupler serves a resident
       nest from its parent's resident device arrays, and a split parent has
       none (its arrays are host store arrays).  MEASURED on the SF tree with
@@ -365,6 +475,8 @@ def validate_tree_devices(exp):
     options = getattr(exp, "devices", DEVICES_OFF)
     if not options.enabled:
         return ()
+    from gpuwm.core.storm_scale_fast import refuse_if_split_or_streamed
+    refuse_if_split_or_streamed(road="[devices]")
     domains = tuple(exp.domains)
     split = options.split_grid_ids(dc.grid_id for dc in domains)
     for dc in domains:
@@ -378,6 +490,34 @@ def validate_tree_devices(exp):
             "re-initialized from a full SINT of its live parent and its domain "
             "rebuilt at each move, and nothing rebuilds a split grid's slabs, so "
             "they would keep stepping the old position")
+    spawned = {int(dc.grid_id): dc for dc in domains
+               if int(dc.grid_id) in split and getattr(dc, "spawn", None) is not None}
+    for gid, dc in spawned.items():
+        prefix = f"[devices] experimental spawn for d{gid:02d}"
+        parent = next(candidate for candidate in domains
+                      if int(candidate.grid_id) == int(dc.parent_id))
+        if options.domains is None or gid not in options.domains:
+            raise DevicesRefused(
+                f"{prefix} requires explicit selection in [devices] domains")
+        if dc.spawn.trigger != "time" or getattr(dc, "retire", None) is not None:
+            raise DevicesRefused(f"{prefix} supports a single time-triggered birth")
+        if dc.parent_id in split or getattr(parent, "spawn", None) is not None:
+            raise DevicesRefused(
+                f"{prefix} needs an established resident parent d{dc.parent_id:02d} "
+                "to supply live donors")
+        if any(candidate.parent_id == gid for candidate in domains):
+            raise DevicesRefused(f"{prefix} requires a leaf nest")
+        if int(exp.feedback) != 0:
+            raise DevicesRefused(f"{prefix} requires one-way nesting (feedback = 0)")
+        cfg = dc.run
+        if cfg.mp_physics != parent.run.mp_physics:
+            raise DevicesRefused(f"{prefix} needs the parent's microphysics scheme "
+                                 "for live donor reconstruction on every card")
+        if cfg.ifire or cfg.chem_sets:
+            raise DevicesRefused(f"{prefix} cannot initialize fire or chemistry owners")
+        from gpuwm.core.streaming import _periodic_axes
+        if any(_periodic_axes(cfg)):
+            raise DevicesRefused(f"{prefix} requires nonperiodic slab windows")
     resident_under_split = [int(dc.grid_id) for dc in domains
                             if int(dc.parent_id) in split
                             and int(dc.grid_id) not in split]
@@ -391,7 +531,7 @@ def validate_tree_devices(exp):
     start = getattr(exp, "start_time", None)
     timing = getattr(exp, "domain_start_time", None)
     if timing is not None:
-        late = [gid for gid in split if timing(gid) != start]
+        late = [gid for gid in split if gid not in spawned and timing(gid) != start]
         if late:
             raise DevicesRefused(
                 f"[devices] splits grid(s) {late} that start after the run does: "
@@ -442,11 +582,34 @@ def refuse_unrouted_devices(exp, route):
 
 
 def validate_device_count(options, visible_count):
-    ids = options.device_ids()
+    # On several hosts each host checks the cards of its own ranks.
+    ids = (options.local_device_ids() if getattr(options, "hosts", None)
+           else options.device_ids())
     if options.enabled and any(dev >= visible_count for dev in ids):
         raise DevicesRefused(
             f"[devices] ids = {list(ids)} but visible card count = {visible_count}; "
             "refused before allocation on a nonexistent card")
+
+
+def override_hosts(options, hosts, *, log=print):
+    """``--hosts`` (EXPERIMENTAL): the split's ranks on the machines named.
+
+    ``count`` becomes the cards listed and ``ids`` gives way to the hosts; a
+    ``grid`` that no longer multiplies to the count is refused by the table's
+    own check."""
+    if hosts is None:
+        return options
+    from dataclasses import replace
+    from gpuwm.core.multihost import parse_hosts
+    try:
+        parsed = parse_hosts(hosts)
+        updated = replace(options, count=sum(len(h.cards) for h in parsed), ids=None,
+                          hosts=tuple((h.name, h.cards) for h in parsed))
+    except ValueError as error:
+        raise DevicesRefused(f"--hosts {hosts} refused: {error}") from error
+    log(f"--hosts {updated.hosts_text()} (experimental): {updated.count} ranks on "
+        f"{len(updated.hosts)} hosts replace [devices] {options.to_mapping()}")
+    return updated
 
 
 def override_device_count(options, count, *, log=print):
@@ -477,7 +640,7 @@ for dev in range(count):
                      "profile": {"name": name.decode() if isinstance(name, bytes) else str(name),
                          "multiprocessor_count": int(props["multiProcessorCount"]),
                          "max_threads_per_multiprocessor": int(props["maxThreadsPerMultiProcessor"]),
-                         "default_stack_limit_bytes": int(cp.cuda.runtime.deviceGetLimit(0))}}
+                         "default_stack_limit_bytes": (0 if cp.cuda.runtime.is_hip else int(cp.cuda.runtime.deviceGetLimit(0)))}}
 print(json.dumps({"visible_count": count, "cards": rows}))
 """
 
@@ -499,5 +662,5 @@ def probe_devices():
     return json.loads(completed.stdout)
 
 __all__ += ["DevicesRefused", "validate_device_road", "refuse_unrouted_devices",
-            "validate_device_count", "override_device_count", "probe_devices",
+            "validate_device_count", "override_device_count", "override_hosts", "probe_devices",
             "validate_tree_devices"]

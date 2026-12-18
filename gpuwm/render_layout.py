@@ -178,7 +178,10 @@ _DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T_ ]|$)")
 #: -- ten of the twenty-four cycle hours, GFS 00Z and 06Z among them.  A
 #: parser that demanded two digits returned None for all of them, and
 #: every frame of those runs was left flat under a front door printing
-#: ``layout nested``.
+#: ``layout nested``.  The DELIVERED name writes the hour in two digits
+#: (:func:`padded_cycle_hour`, at ``gpuwm.render._rebrand_engine_output``),
+#: so the one-digit form is read here for the engine's own names and for
+#: trees rendered before 3.0.8.
 #:
 #: The LEAD is THREE OR MORE digits, for the same reason the episode
 #: segment above is: three is the ZERO-PADDING WIDTH the engine formats
@@ -210,6 +213,24 @@ _ENGINE_NAME = re.compile(rf"^{_HEAD}_(?P<tail>.+)$")
 #: so the two cannot drift into disagreeing about what a frame is.
 _DELIVERED_NAME = re.compile(rf"^{_HEAD}(?P<rest>.*)$")
 
+
+def padded_cycle_hour(name: str) -> str:
+    """``name`` with a one-digit cycle hour written in two (``_3z_`` -> ``_03z_``).
+
+    The engine formats the cycle hour with a plain ``{}``, so a 03Z run's
+    maps were ``arwen_wrf_20261128_3z_f003.png`` beside a 12Z run's
+    ``..._12z_...``: they sort out of cycle order and read as a different
+    grammar (3.0.8 usability round).  The product's name pads it, at the
+    one seam every engine-written picture passes through.  A name the
+    grammar does not read, or one already in two digits, is unchanged.
+    """
+
+    match = _DELIVERED_NAME.match(name)
+    if match is None or len(match.group("cycle")) != 1:
+        return name
+    start = match.start("cycle")
+    return name[:start] + "0" + name[start:]
+
 #: A domain slug at the head of that tail: ``d02-3km``, ``d05-111m``, a
 #: bare ``d02``, or the anonymous ``native_grid``.  The same three
 #: degradation steps :func:`gpuwm.render.domain_token` produces, which
@@ -240,6 +261,15 @@ _TAIL = re.compile(
 _EXACT_TIME = re.compile(
     r"^(?P<product>.+)_valid_(?P<stamp>\d{8}_\d{6})z"
     r"_lead_\d{3,}h\d{2}m\d{2}s$")
+
+#: A native SFIRE panel's file name (``rw-wrfbatch`` ``sfire::map_path``):
+#: ``<product>_<YYYYMMDD>T<HHMMSS>.png``, the stamp being the frame's own
+#: valid time, filed by the engine itself under
+#: ``<domain>/<product>/<YYYYMMDD>/``.  Every fire product (perimeter,
+#: rate of spread, heat flux, fuel, fire-grid terrain) is drawn per frame
+#: under this name, the static fuel and terrain maps included.
+NATIVE_PANEL = re.compile(
+    r"(?P<product>[a-z][a-z0-9_]+)_(?P<stamp>[0-9]{8}T[0-9]{6})\.png")
 
 
 def fs_path(path, *, descend: bool = False) -> str:
@@ -394,12 +424,19 @@ def history_frames(root) -> list["HistoryFrame"]:
     that nest reported that it published no history after writing a
     full one.
 
-    Two things this does that a bare ``rglob`` does not.
+    Three things this does that a bare ``rglob`` does not.
 
-    It SKIPS the writer's in-flight temporaries (``wrfout*.tmp*``,
+    It SKIPS readiness JSON sidecars and the writer's in-flight temporaries (``wrfout*.tmp*``,
     ``gpuwm.io.wrfout``'s own spelling) and anything that is not a
     regular file, so a half-written frame is never handed to a reader
     as though it were finished.
+
+    It SKIPS every frame under a dot-prefixed folder, the rule
+    :func:`gpuwm.io.wrfout.is_wrfout_frame` makes: ``.quarantine`` holds
+    swept frames and a head-bound attempt the forecast discarded
+    (:data:`gpuwm.prepared_domain_tree_forecast.STREAMED_ATTEMPT_PARENT`),
+    whose frames carry the sealed forecast's names and are not its
+    history.
 
     It orders on ``(name, episode)`` rather than on the path string.
     ``p.name`` already carries domain-then-valid-time, so it is the time
@@ -410,6 +447,12 @@ def history_frames(root) -> list["HistoryFrame"]:
     the re-armed episode's activation frame -- and the writer's
     duplicate guard is keyed on the full path, so it does not catch that
     collision.
+
+    A run resumed from a checkpoint keeps the resumed part in its own
+    ``segment-NNN`` folder beside the earlier frames; a later segment
+    supersedes earlier frames from its first valid time on
+    (:func:`gpuwm.stage_reuse.drop_superseded_frames`), so each valid
+    time is read once.
     """
 
     root = Path(root)
@@ -418,14 +461,19 @@ def history_frames(root) -> list["HistoryFrame"]:
         return []
     found: list[HistoryFrame] = []
     for path in walk_root.rglob("wrfout_d*"):
-        if ".tmp" in path.name or not path.is_file():
+        if ".tmp" in path.name or path.suffix.lower() == ".json" or not path.is_file():
             continue
         relative = path.relative_to(walk_root)
+        if any(part.startswith(".") for part in relative.parts[:-1]):
+            continue
         grid = _HISTORY_NAME.match(path.name)
         found.append(HistoryFrame(
             root / relative,
             grid.group("grid") if grid is not None else None,
             episode_number(path.parent.name)))
+    from gpuwm.stage_reuse import drop_superseded_frames
+
+    found = drop_superseded_frames(root, found, path=lambda frame: frame.path)
     return sorted(found, key=lambda frame: (frame.path.name,
                                             frame.episode or 0))
 
@@ -663,9 +711,18 @@ def engine_output_time(name: str) -> datetime.datetime | None:
     999 h is read in full (``f1000`` is 1000 hours, not 100), which is
     the same three-or-more-digit grammar ``_HEAD`` pins.
 
-    The instant is naive UTC, as the engine writes it.
+    The instant is naive UTC, as the engine writes it.  A native SFIRE
+    panel (:data:`NATIVE_PANEL`) carries its valid time as
+    ``YYYYMMDDTHHMMSS`` and is read from that stamp.
     """
 
+    native = NATIVE_PANEL.fullmatch(Path(name).name)
+    if native is not None:
+        try:
+            return datetime.datetime.strptime(
+                native.group("stamp"), "%Y%m%dT%H%M%S")
+        except ValueError:
+            return None
     stem = Path(name).stem
     head = _DELIVERED_NAME.match(stem)
     if head is None:
@@ -763,9 +820,23 @@ def deliver(root, source, *, domain: str | None, product: str | None,
     if target == source:
         return source, None
     spelled = fs_path(target)
+    # The renderer's thumbnail of the picture (rustwx-render's experimental
+    # RUSTWX_THUMBS, <name>.thumb.jpg beside the PNG) is filed with it under
+    # the picture's delivered name; without one nothing here changes.
+    thumb = (source.with_name(source.name[:-len(".png")] + ".thumb.jpg")
+             if source.name.endswith(".png") and target.name.endswith(".png")
+             else None)
+    if thumb is not None and not os.path.isfile(fs_path(thumb)):
+        thumb = None
     try:
         Path(spelled).parent.mkdir(parents=True, exist_ok=True)
         os.replace(fs_path(source), spelled)
+        if thumb is not None:
+            try:
+                os.replace(fs_path(thumb), fs_path(target.with_name(
+                    target.name[:-len(".png")] + ".thumb.jpg")))
+            except OSError:
+                pass
         return target, None
     except OSError as error:
         first = error

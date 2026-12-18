@@ -39,9 +39,12 @@ def load_tables(kind, root=None):
         from gpuwm import data_assets
         root = data_assets.rrtmgp_data_dir()
     path = Path(root) / f'rrtmgp-aerosols-merra-{kind}.nc'
+    from gpuwm.tables import table_path
+    path = table_path("rrtmgp-aerosol", path)
     if hashlib.sha256(path.read_bytes()).hexdigest() != TABLE_PINS[kind]:
         raise ValueError(f'aerosol table hash mismatch: {path}')
-    with Dataset(path) as nc:
+    from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+    with netcdf4_session(), Dataset(path) as nc:
         def read(name, dims):
             v = nc.variables[name]
             if set(v.dimensions) != set(dims):

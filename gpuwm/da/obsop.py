@@ -205,8 +205,21 @@ Q_ACTIVE_THRESHOLD = 1.0e-9
 #: :data:`CLEAR_AIR_FLOOR_IS_NOT_ONE_NUMBER`, which is a different
 #: statement from being absent.
 CLEAR_AIR_FLOOR_DBZ: dict[int, float] = {
+    2: -35.0,
+    # WSM7's own refl10cm kernel floors every clear cell at -35 dBZ.
+    # No standalone DA route is added here; its native field is available
+    # through the output-due WSM-family runner.
+    24: -35.0,
+    7: -35.0,
     1: -35.0,
+    # WSM3 runs refl10cm_wsm6's kernel on its phase-split qr
+    # (gpuwm.core.refl.wsm3_precipitation_phases), which floors every cell
+    # at -35 dBZ exactly as mp=6 does.
+    3: -35.0,
+    4: -35.0,  # wsm5_refl10cm_column final clamp.
     6: -35.0,
+    # WSM6R's H(x) is the same refl10cm_wsm6 operator (gpuwm.core.refl).
+    106: -35.0,
     8: -35.0,
     # WDM6 shares the refl10cm family's floor and always did: its operator
     # arm is gpuwm.core.refl.launch_refl10cm_wdm6, and
@@ -216,9 +229,22 @@ CLEAR_AIR_FLOOR_DBZ: dict[int, float] = {
     # selector compute_refl_10cm dispatches that this table lacked; the
     # absence was drift, not a decision (audit R-015).
     16: -35.0,
+    # SBU-YLin's Z is gpuwm.core.refl's refl10cm_wsm6 operator over the
+    # scheme's snow/graupel partition, so it takes that kernel's floor.
+    13: -35.0,
+    # Stock refl10cm_wdm5 and refl10cm_wdm7 clamp every cell to -35 dBZ.
+    # CUDA: wdm_family_refl.cuh:560 and wdm7_refl.cu:901; the committed
+    # strict native replays compare these diagnostic words as well.
+    14: -35.0,
+    26: -35.0,
     10: -35.0,
+    40: -35.0,
     18: 0.0,
+    38: -35.0,
     28: -35.0,
+    # Goddard GCE: refl10cm_gsfc stores MAX(-35., dBZ) in every cell
+    # (module_mp_gsfcgce.F:2899; kernels/gsfcgce_refl.cu), one number.
+    97: -35.0,
     # Milbrandt-Yau reports ONE clear-air number and it is not -35.  Its Z
     # block (module_mp_milbrandt2mom.F:3400-3466, transcribed at
     # gpuwm/core/kernels/milbrandt2_zet.cu) sums five species terms, takes
@@ -244,9 +270,24 @@ CLEAR_AIR_FLOOR_DBZ: dict[int, float] = {
     # no-hydrometeor skip (:3972) never diagnoses; that sentinel is not a
     # reflectivity, and the OPERATOR does not reproduce it, which is what
     # gives P3 one floor.  Not interchangeable with the -35 family in one
-    # obs array, as for NSSL's 0 and Milbrandt-Yau's -99.
+    # obs array, as for NSSL's 0 and Milbrandt-Yau's -99.  mp=51 is the
+    # same Z (rain and ice only; the predicted droplet number does not enter
+    # it, :4722-4895), so the same operator and the same floor.
     50: -36.98970031738281,
+    53: -36.98970031738281,
+    # Ferrier-Aligo: EGCP01COLUMN initialises every level's DBZ_col to
+    # DBZmin = -20 (module_mp_fer_hires.F:1191, :1279) and replaces it only
+    # where Zrain+Zsnow exceeds Zmin = 0.01 mm6 m-3 (:2496), so clear air
+    # reads -20 exactly (kernels/fer_hires.cu writes the same word).
+    5: -20.0,
+    51: -36.98970031738281,
+    52: -36.98970031738281,
+    # NTU (mp=56): WOOF's own 10 cm operator over the scheme's predicted
+    # distributions (gpuwm/core/kernels/ntu.cu ntu_refl_cell) floors at
+    # the -35 dBZ family value in every cell.
+    56: -35.0,
 }
+CLEAR_AIR_FLOOR_DBZ[15] = -20.0
 
 #: Schemes whose H(x) has NO single clear-air value, and the paragraph that
 #: says why for each.
@@ -587,7 +628,6 @@ def mass_point_heights(state):
     base state, extended to the perturbed column.
     """
     php = state.php
-    xp = _array_module(php)
     phb = state.phb
     if getattr(phb, "ndim", 0) == 1:
         phb = phb[:, None, None]
@@ -758,6 +798,14 @@ def mass_point_winds(state, *, rotate_to_earth: bool = True):
 # reflectivity: adapter over the product-side authority
 # --------------------------------------------------------------------------
 
+#: Schemes whose H_Z(x) has a float64 column mirror on the host
+#: (:func:`_host_reflectivity`).  Every other routed scheme is answered on
+#: the CUDA path only, so a caller holding host arrays has to move them to
+#: the device for those (gpuwm.da.radar_assimilation.
+#: scheme_reflectivity_provider does).
+HOST_REFLECTIVITY_MIRRORS = frozenset({1, 6, 10})
+
+
 def _host_reflectivity(state, cfg, temperature, pressure):
     """Column-by-column float64 mirror path (host states only).
 
@@ -800,14 +848,26 @@ def _host_reflectivity(state, cfg, temperature, pressure):
                     qv[:, j, i], qr[:, j, i], nr[:, j, i],
                     qs[:, j, i], ns[:, j, i], qg[:, j, i], ng[:, j, i],
                     t[:, j, i], p[:, j, i], morr_rimed_ice=rimed)
-    elif mp == 6:
+    elif mp in (6, 106):
         qr, qs, qg = field("qr"), field("qs"), field("qg")
-        hail = int(getattr(cfg, "wsm6_hail_opt", 0))
+        hail = int(getattr(cfg, "wsm6_hail_opt", 0)) if mp == 6 else 0
         for j in range(ny):
             for i in range(nx):
                 out[:, j, i] = npref.np_refl10cm_wsm6_column(
                     qv[:, j, i], qr[:, j, i], qs[:, j, i], qg[:, j, i],
                     t[:, j, i], p[:, j, i], hail_opt=hail)
+    elif mp == 3:
+        from gpuwm.core.refl import wsm3_precipitation_phases
+        rain, snow = wsm3_precipitation_phases(
+            np, np.asarray(state.qr, np.float32), np.asarray(t, np.float32))
+        rain = rain.astype(np.float64)
+        snow = snow.astype(np.float64)
+        no_graupel = np.zeros_like(rain)
+        for j in range(ny):
+            for i in range(nx):
+                out[:, j, i] = npref.np_refl10cm_wsm6_column(
+                    qv[:, j, i], rain[:, j, i], snow[:, j, i],
+                    no_graupel[:, j, i], t[:, j, i], p[:, j, i], hail_opt=0)
     elif mp == 1:
         qr = field("qr")
         for j in range(ny):
@@ -840,10 +900,11 @@ def _host_reflectivity(state, cfg, temperature, pressure):
             "nothing about the scheme: mp=9 has a floor "
             "(CLEAR_AIR_FLOOR_DBZ) and a device operator, and a CuPy state "
             "is answered")
-    elif mp == 16:
+    elif mp in (14, 16, 26):
+        label = {14: "WDM5", 16: "WDM6", 26: "WDM7"}[mp]
         raise NotImplementedError(
             "the host reflectivity fallback covers mp_physics 1, 6 and 10; "
-            "mp_physics=16 (WDM6) has no float64 column mirror in "
+            f"mp_physics={mp} ({label}) has no float64 column mirror in "
             "gpuwm.verify.npref, so it is only available on the CUDA path, "
             "through gpuwm.core.refl.launch_refl10cm_wdm6")
     else:
@@ -855,192 +916,9 @@ def _host_reflectivity(state, cfg, temperature, pressure):
     return out
 
 
-def _nssl_reflectivity(state, temperature, pressure):
-    """``mp_physics=18`` through the product's own NSSL diagnostic.
-
-    Not a fourth Z formula and not a mapping onto Morrison: the same
-    ``gpuwm.core.nssl2_diagnostics.diagnose_radardd02_if_due`` the
-    production coordinator calls, reading the state's own five ice
-    categories, five number moments and two volume moments.
-
-    Two things differ from the 1/6/8/10 routes and a DA caller has to know
-    both.  NSSL's ``radardd02`` floors at **0 dBZ**, not -35, so clear air
-    in an NSSL H(x) column reads 0 and an innovation against a -35 dBZ
-    observation floor is meaningless -- give reflectivity observations a
-    matching floor or mask the clear-air cells.  And the moments here are
-    per unit mass of dry air (``concentration_space=False``), which is what
-    a ``DomainState`` carries; the coordinator passes ``True`` because it
-    hands over the scheme's internal per-volume slab.
-    """
-    import cupy as cp
-
-    from gpuwm.core.nssl2_diagnostics import (       # noqa: PLC0415
-        diagnose_radardd02_if_due,
-    )
-    from gpuwm.core.state import DTYPE               # noqa: PLC0415
-
-    shape = tuple(state.p.shape)
-    # Dry-air density, formed the way the NSSL runtime forms it
-    # (nssl2_runtime._prepare_fields: rho = 1/alt).
-    rho = state.scratch(shape, "da_nssl_rho")
-    rho[...] = DTYPE(1.0) / state.alt
-    if temperature is None:
-        thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
-        t = state.scratch(shape, "da_nssl_t")
-        t[...] = (thb + state.thp) * cp.power(
-            state.p / DTYPE(c.P0), DTYPE(c.RCP))
-    else:
-        t = temperature
-    refl = state.scratch(shape, "refl_10cm")
-    diagnose_radardd02_if_due(state, rho, t, refl, output_due=True,
-                              concentration_space=False)
-    return refl
-
-
-def _thompson_graupel_number(state, temperature, pressure, *,
-                             version: str = "wrf_461", aerosol: bool = False):
-    """Classic Thompson's transient graupel number, diagnosed here.
-
-    ``version`` is the generation (:func:`thompson_generation`): the
-    v4.6.1 wrapper diagnosis below, or, for the operational fork, the
-    fork's own reflectivity intercept.
-
-    ``mp_physics=8`` carries no graupel number in the Registry.  WRF's
-    ``mp_gt_driver`` DIAGNOSES one from qg at the beginning of every
-    call, evolves that private moment through the source and
-    sedimentation operators, applies one final lower bound and MVD
-    reconstruction, and hands the result to ``calc_refl10cm``
-    (module_mp_thompson.F 1265-1281, 1915-1939 and 4059-4077).  gpuwm
-    transcribes the two ends of that as
-    ``launch_classic_graupel_number_init`` and
-    ``launch_classic_graupel_number_finalize``, and the microphysics
-    adapter passes the evolved moment to the reflectivity operator on
-    every output-due step.  The operator requires it rather than
-    inventing one, which is right for an in-call caller: a shadow that
-    skipped the call's source and fallout tendencies would not be the
-    moment WRF's own Z read.
-
-    AN OBSERVATION OPERATOR IS NOT AN IN-CALL CALLER.  H_Z(x) is
-    evaluated BETWEEN steps, on a state no microphysics call is in the
-    middle of, and for that state the wrapper's diagnosis IS the moment:
-    no tendency has acted since, so init followed by finalize is exactly
-    the sequence WRF would carry into ``calc_refl10cm`` on a call whose
-    graupel tendency was zero.  Both ends read only qg, T, p and qv off
-    the state, so the derivation asks for nothing the analysis does not
-    already hold.
-
-    Written into the microphysics adapter's own shadow slot rather than
-    a second buffer: it is the same quantity, the slot is scratch the
-    scheme rewrites unconditionally at the entry of its next call, and a
-    DA operator runs between calls, so there is no value here for this
-    to destroy.
-
-    The graupel MASS is a different matter, and the finalize runs on a
-    private copy of it.  ``launch_classic_graupel_number_finalize`` also
-    carries WRF's terminal graupel zero (module_mp_thompson.F:4058-4063):
-    every ``qg <= R1`` is written as zero IN PLACE.  Inside the call that
-    is a state update the scheme owns; here it rewrote the background the
-    operator observes.  The DA cycle evaluates H_Z(x) on a restored
-    member right after its pending increment is applied (the start
-    composite of a leg 0, which a ``--resume-ensemble`` run has and the
-    same leg of the uninterrupted run does not), so the zero moved the
-    resumed trajectory off the continuous one: every member of a resumed
-    step diverged while the unanalysed control, which carries no
-    sub-R1 residue, stayed bit-identical.  The copy changes neither
-    output: the shadow is formed from identical values, and
-    ``refl10cm_thompson_column`` reads graupel only where ``qg > 1e-6``,
-    far above R1.
-
-    Returns ``(temperature, pressure, shadow)`` because the temperature
-    the shadow was diagnosed at is the temperature the reflectivity has
-    to be diagnosed at; handing the pair on is what keeps the two from
-    being formed twice and differing.
-    """
-    import cupy as cp                                  # noqa: PLC0415
-
-    from gpuwm.core.state import DTYPE                 # noqa: PLC0415
-    from gpuwm.core.thompson import (                  # noqa: PLC0415
-        launch_classic_graupel_number_finalize,
-        launch_classic_graupel_number_init,
-    )
-
-    shape = tuple(state.p.shape)
-    if temperature is None:
-        thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
-        pressure = state.p
-        temperature = state.scratch(shape, "refl_t")
-        temperature[...] = (thb + state.thp) * cp.power(
-            state.p / DTYPE(c.P0), DTYPE(c.RCP))
-    shadow = state.scratch(shape, "mp_thompson_graupel_number_shadow")
-    # A transient copy, not a scratch slot: it is dead when this returns,
-    # and a slot would enter the pinned mp=8 arena layout for a DA-only
-    # temporary.
-    if version == "wrf_39_noaa":
-        # The fork's calc_refl10cm does not read an evolved number at all:
-        # it diagnoses its own graupel intercept from the final state
-        # (fork :5486-5510, from graupel content and supercooled rain,
-        # non-increasing downward), and the mp=28 adapter forms exactly
-        # that moment on every output-due step
-        # (gpuwm/core/microphysics_aerosol.py, WRF39_INTERCEPT_REFLECTIVITY)
-        # before the shared column kernel reads it.  H_Z(x) under the fork
-        # has to form the same moment: the v4.6.1 wrapper diagnosis below
-        # (gonv 1e2..1e6, graupel content alone) is a different PSD, and a
-        # DA that inverts dBZ through it against history written through
-        # the fork's intercept is inverting a different model than it
-        # integrates.  Measured on the Iowa 2024-05-21 18Z f01 crop: the
-        # two intercepts on one state differ by 1..5 dBZ in the 30..50 dBZ
-        # band (box S, WOOF-FIX-PROGRAM-2026-10-06/dbz/REPORT.md).
-        from gpuwm.core.thompson_aerosol_launch import (   # noqa: PLC0415
-            thompson_version_scope)
-        from gpuwm.core.thompson_aerosol_state import (    # noqa: PLC0415
-            WRF39_INTERCEPT_REFLECTIVITY, launch_wrf39_graupel_intercept)
-
-        with thompson_version_scope(version):
-            launch_wrf39_graupel_intercept(
-                state.qg, state.qr, state.nr, temperature, pressure,
-                state.qv, shadow, mode=WRF39_INTERCEPT_REFLECTIVITY)
-        return temperature, pressure, shadow
-    graupel_mass = state.qg.copy()
-    if aerosol:
-        from gpuwm.core.thompson_aerosol_state import (
-            launch_aa_graupel_number_init, launch_aa_graupel_number_finalize,
-            launch_tau1_density)
-        launch_aa_graupel_number_init(
-            graupel_mass, temperature, pressure, state.qv, shadow)
-        # Between steps there is no evaporation tendency. Form the scheme's
-        # terminal density on the observed state, without writing that state.
-        density = cp.empty_like(graupel_mass)
-        launch_tau1_density(temperature, pressure, state.qv, density)
-        launch_aa_graupel_number_finalize(graupel_mass, shadow, density)
-    else:
-        launch_classic_graupel_number_init(
-            graupel_mass, temperature, pressure, state.qv, shadow)
-        launch_classic_graupel_number_finalize(
-            graupel_mass, temperature, pressure, state.qv, shadow)
-    del graupel_mass
-    return temperature, pressure, shadow
-
-
-def thompson_generation(cfg) -> str:
-    """The Thompson generation whose graupel PSD H_Z(x) must read.
-
-    ``RunConfig.thompson_version`` (``wrf_461`` by default, ``wrf_39_noaa``
-    for the operational fork) is what the mp=28 adapter runs the scheme
-    and writes REFL_10CM through; the operator reads the same selector so
-    the two never diverge.  Classic mp=8 has one generation.  A config
-    object without the field (the ``SimpleNamespace`` the tests build) is
-    the default generation, as it is for the adapter.
-    """
-    from gpuwm.core.thompson_aerosol_launch import (       # noqa: PLC0415
-        THOMPSON_VERSIONS)
-
-    if int(cfg.mp_physics) != 28:
-        return "wrf_461"
-    version = getattr(cfg, "thompson_version", "wrf_461")
-    if version not in THOMPSON_VERSIONS:
-        raise ValueError(
-            f"thompson_version={version!r} is not one of {THOMPSON_VERSIONS}")
-    return version
+from gpuwm.core.state_reflectivity import (
+    _nssl_reflectivity, _thompson_graupel_number, thompson_generation,
+)
 
 
 #: Shipped ``mp_physics`` selectors whose reflectivity is NATIVE to the
@@ -1077,13 +955,45 @@ def thompson_generation(cfg) -> str:
 #: gpuwm/core/kernels/p3_zdiag.cu over the forecast port's own device
 #: helpers, which updates nothing, and ``gpuwm.core.p3_device.reflectivity``
 #: is its scheme-diagnostic H(x).  The table stays, empty, for the class.
-NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP: dict[int, str] = {}
+NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP: dict[int, str] = {
+    5: (
+        "mp_physics=5: Ferrier-Aligo forms its reflectivity inside EGCP01COLUMN from "
+        "quantities that exist only in the middle of the column update: the "
+        "rain intercept N0r and mean diameter INDEXR2 of the rain_pass "
+        "iteration (module_mp_fer_hires.F:2292-2345), the updated rime "
+        "factor, the mean ice diameter INDEXS and the large-ice fraction "
+        "FLIMASS of the ice block (:2232-2251), and the falling rain and "
+        "snow fluxes from the levels above.  Recomputing them from a state "
+        "means running the scheme, which moves the background; the forecast "
+        "REFL_10CM (the scheme's own DBZ_col, stashed by "
+        "gpuwm/core/fer_hires.py) is the field, and gpuwm.da.hotstart "
+        "accepts it through simulated_dbz=."),
+    55: ("mp_physics=55: ISHMAEL forms its reflectivity inside the column "
+         "update -- the rain term at module_mp_jensen_ishmael.F:2094-2095 and "
+         "the three ice categories' reflectivity moments from its "
+         "sedimentation pass at :2646-2649 -- so the native REFL_10CM is a "
+         "product of the step.  gpuwm.core.ishmael.reflectivity reads the "
+         "state without advancing it, but this public radar operator has no "
+         "bound route or clear-air floor for it yet; use the "
+         "forecast-produced REFL_10CM."),
+    7: ("mp_physics=7: NU-WRF DBZ is formed inside saticel_s "
+        "(module_mp_gsfcgce_4ice_nuwrf.F:4313-4317, written to refl_10cm at "
+        ":4498) from process-local slopes and intercept factors after its "
+        "state update; replaying that update as H(x) would change the "
+        "analyzed moisture. The standalone refl10cm_gsfc (:4781-4950) is not "
+        "the mp7 active diagnostic. Use the forecast-produced REFL_10CM."),
+}
+NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP[15] = NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP[5].replace("mp_physics=5:", "mp_physics=15:")
 
 #: Schemes whose H_Z(x) is the scheme's own state-reading diagnostic and
 #: which take BOTH a device and a host state themselves, dispatched ahead
 #: of the host/device split.  A row, not a branch: ``module:function``.
 STATE_REFLECTIVITY_OPERATORS: dict[int, str] = {
     50: "gpuwm.core.p3_device:reflectivity",
+    51: "gpuwm.core.p3_device:reflectivity",
+    52: "gpuwm.core.p3_device:reflectivity",
+    53: "gpuwm.core.p3_device:reflectivity",
+    56: "gpuwm.core.ntu:reflectivity",
 }
 
 
@@ -1127,12 +1037,10 @@ def _refuse_unrouted_reflectivity(mp_physics: int) -> None:
     reason = row.get("reflectivity_route_reason") or (
         "gpuwm/physics_registry_v2.json records no route for it")
     raise NotImplementedError(
-        f"mp_physics={mp_physics} produces REFL_10CM, and this operator "
-        f"has no H(x) route to it: {reason}.  The scheme's own field is "
-        "on the state -- its adapter stashes it into the DomainState "
-        "'refl_10cm' scratch slot on every output-due microphysics step, "
-        "and gpuwm.da.hotstart accepts it through simulated_dbz=.  Use "
-        "that field, or assimilate velocity only for this scheme.")
+        f"mp_physics={mp_physics} has no H(x) route for reflectivity: "
+        f"{reason}.  Supply an independently verified field through "
+        "gpuwm.da.hotstart simulated_dbz=, or assimilate velocity only "
+        "for this scheme.")
 
 
 def simulated_reflectivity(state, cfg, *, temperature=None, pressure=None,
@@ -1200,6 +1108,14 @@ def simulated_reflectivity(state, cfg, *, temperature=None, pressure=None,
         module_name, function_name = operator.split(":")
         return getattr(importlib.import_module(module_name), function_name)(
             state, temperature=temperature, pressure=pressure)
+    from gpuwm.core.mp_column_schemes import MP_COLUMN_SCHEMES
+    if int(cfg.mp_physics) in MP_COLUMN_SCHEMES:
+        # A table-admitted scheme's H_Z(x) is its own refl routine on the
+        # state's columns (the row names it), ahead of the host/device
+        # split because the routine is device-only and says so itself.
+        from gpuwm.core.mp_column_schemes import reflectivity
+        return reflectivity(state, cfg, temperature=temperature,
+                            pressure=pressure)
     _refuse_unrouted_reflectivity(int(cfg.mp_physics))
 
     xp = _array_module(state.p)
@@ -1212,7 +1128,7 @@ def simulated_reflectivity(state, cfg, *, temperature=None, pressure=None,
                 "the NSSL radardd02 diagnostic diagnoses its own density "
                 "and reads pressure off the state; it does not take the "
                 "t1d/p1d microphysics-time pair the 1/6/8/10 routes do")
-        return _nssl_reflectivity(state, temperature, pressure)
+        return _nssl_reflectivity(state, temperature, pressure, cfg)
 
     if int(cfg.mp_physics) == 9:
         # Milbrandt-Yau owns REFL_10CM natively and its Z block updates
@@ -1676,10 +1592,24 @@ def _require_agreement_with_the_registry() -> None:
         "microphysics", "radar_da", observed, project=project,
         cited_absences={
             0: "no microphysics, no reflectivity operator",
+            11: ("CAMMGMP never writes REFL_10CM; initialized zeros are "
+                 "retained by gpuwm.core.refl, and no radar H(x) is bound"),
             30: ("FAST_SBM writes no REFL_10CM (gpuwm.core.fast_sbm_runtime."
                  "apply refuses a due frame), so radar DA has no H(x) on "
                  "mp_physics=30 until a reflectivity operator over the bin "
                  "spectra is wired"),
+            95: "WRF module_mp_etanew.F has no REFL_10CM producer or radar operator",
+            # 3.0.0 port folds: each scheme keeps its own native field (or
+            # none) and no standalone radar H(x) is bound for it yet.
+            27: ("UDM writes REFL_10CM inside udm_step (gpuwm.core.refl."
+                 "SCHEME_NATIVE_REFL_10CM[27]); no standalone radar H(x) or "
+                 "clear-air floor is bound for mp_physics=27"),
+            29: ("RCON computes REFL_10CM inside rcon_step (gpuwm.core.refl."
+                 "SCHEME_NATIVE_REFL_10CM[29]); no standalone radar H(x) or "
+                 "clear-air floor is bound for mp_physics=29"),
+            96: ("WRF's MADWRF_MP arm is empty and never writes REFL_10CM "
+                 "(gpuwm.core.refl.SCHEME_ABSENT_REFL_10CM[96]); there is no "
+                 "reflectivity to assimilate"),
         })
 
 

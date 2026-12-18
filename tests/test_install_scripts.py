@@ -82,7 +82,14 @@ if kind == 'git':
     checkout = cwd / args[-1]
     for name in ('gpuwm', 'gpuwm-data', 'tools/grib1_bridge', 'tools/rustwx',
                  'tools/arwen-tui', 'tools/zarr_bridge', 'tools/rw_wps',
-                 'tools/region_global_dealias'):
+                 'tools/region_global_dealias', 'tools/nextgen_hydrofabric',
+                 'tools/nextgen_forcing', 'tools/nextgen_verify', 'tools/hydro_world',
+                 'tools/hydro_world_params', 'tools/nextgen_reservoir_prepare',
+                 'tools/hydro_world_init', 'tools/ocean_prepare',
+                 'tools/rw-bathy', 'tools/wind-table', 'tools/nextgen_output', 'tools/rw_icechunk',
+                 'tools/cam_tables', 'tools/waves_data', 'tools/dfi-runtime', 'tools/tslist_bridge',
+                 'tools/aerosol_grid', 'tools/storm_merge', 'tools/tc_vitals', 'tools/tc_frames_io',
+                 'tools/tc-verify'):
         (checkout / name).mkdir(parents=True, exist_ok=True)
         if name.startswith('tools/'):
             # The real manifests: the installers read their rust-version.
@@ -126,7 +133,22 @@ if kind == 'uv':
         (home / 'installed').touch()
     else:
         raise AssertionError(args)
-if kind == 'curl':
+if kind == 'curl' and 'https://sh.rustup.rs' in args:
+    # rustup-init, fetched to a file the installer then runs with sh: it puts
+    # a rustup proxy in ~/.cargo/bin and installs its --default-toolchain.
+    if os.environ.get('GPUWM_INSTALL_TEST_FAIL') == 'rustup-download':
+        sys.exit(6)
+    target = pathlib.Path(args[args.index('-o') + 1])
+    target.write_text('"$GPUWM_INSTALL_TEST_PYTHON" "$GPUWM_INSTALL_TEST_BACKEND" rustup-init "$@" || exit $?\n'
+                      '[ "$RUSTUP_INIT_SKIP_PATH_CHECK" = yes ] || exit 9\n'
+                      'want=; while [ $# -gt 0 ]; do [ "$1" = --default-toolchain ] && want="$2"; shift; done\n'
+                      '[ -n "$want" ] || exit 8\n'
+                      'mkdir -p "$HOME/.cargo/bin" "$GPUWM_INSTALL_TEST_RUSTUPHOME"\n'
+                      "printf '#!/bin/sh\\nexec \"$GPUWM_INSTALL_TEST_PYTHON\" "
+                      "\"$GPUWM_INSTALL_TEST_BACKEND\" rustup \"$@\"\\n' > \"$HOME/.cargo/bin/rustup\"\n"
+                      'chmod 755 "$HOME/.cargo/bin/rustup"\n'
+                      ': > "$GPUWM_INSTALL_TEST_RUSTUPHOME/$want"\n')
+elif kind == 'curl':
     # The uv installer, fetched to a file the installer then runs with sh.
     assert 'https://astral.sh/uv/install.sh' in args, args
     if os.environ.get('GPUWM_INSTALL_TEST_FAIL') == 'uv-download':
@@ -194,7 +216,25 @@ elif kind == 'rustup':
     installed.mkdir(parents=True, exist_ok=True)
     (installed / args[2]).touch()
 elif kind == 'cargo':
-    assert args == ['build', '--release', '--locked', '--offline'], args
+    hydro = cwd.name in ('nextgen_hydrofabric', 'nextgen_forcing', 'nextgen_verify', 'hydro_world',
+                         'hydro_world_params', 'nextgen_reservoir_prepare', 'hydro_world_init',
+                         # 2.9.4 cap-waves-couple: rw_ocean, locked registry deps fetched first.
+                         'ocean_prepare',
+                         # cap-surge: rw_bathy, same reason.
+                         'rw-bathy',
+                         # labs/windfarm (2.9.11): rw-wind-table, the same loop.
+                         'wind-table',
+                         # librw_nextgen_output (coupled hydro output), same loop.
+                         'nextgen_output', 'cam_tables', 'waves_data', 'dfi-runtime', 'tslist_bridge',
+                         # 3.0: public aerosol preparation and the TC tools, same loop.
+                         'aerosol_grid', 'storm_merge', 'tc_vitals', 'tc_frames_io', 'tc-verify')
+    if args == ['fetch', '--locked']:
+        assert hydro, cwd
+        (cwd / '.dependencies-fetched').touch()
+    else:
+        assert args == ['build', '--release', '--locked', '--offline'], args
+        if hydro:
+            assert (cwd / '.dependencies-fetched').is_file(), 'fresh hydro cache was not prepared'
     if cwd.name == 'arwen-tui':
         if os.environ.get('GPUWM_INSTALL_TEST_FAIL') == 'tui':
             sys.exit(19)
@@ -251,7 +291,10 @@ def _run(tmp_path, platform, *, no_render=False, failure='', companion_gate=True
     log = tmp_path / 'commands.jsonl'
     env = dict(os.environ)
     for key in ('GPUWM_INSTALL_CUDA', 'GPUWM_INSTALL_NO_RENDER', 'GPUWM_INSTALL_YES',
-                'GPUWM_INSTALL_NO_FETCH_TABLES', 'GPUWM_PYTHON', 'RUSTUP_TOOLCHAIN'):
+                'GPUWM_INSTALL_NO_FETCH_TABLES', 'GPUWM_PYTHON', 'RUSTUP_TOOLCHAIN',
+                # The runner's own Rust homes (a release gate host may export CARGO_HOME): install.sh
+                # honours them, so a fixture that expects ~/.cargo under its fake HOME must not inherit them.
+                'CARGO_HOME', 'RUSTUP_HOME'):
         env.pop(key, None)
     env.update({
         'GPUWM_REPO_URL': 'https://example.invalid/local-source-fixture',
@@ -426,12 +469,17 @@ def test_clean_clone_installs_matching_companion_then_engine_and_builds_tui(tmp_
     assert installs == [
         ['-m', 'pip', 'install', '--upgrade', 'pip'],
         ['-m', 'pip', 'list', '--format=freeze', '--disable-pip-version-check'],
-        ['-m', 'pip', 'install', '-e', 'gpuwm-data'],
+        ['-m', 'pip', 'install', '-e', 'gpuwm-data', '-e', 'gpuwm-kernels', '-e', 'gpuwm-kernels-startup'],
         ['-m', 'pip', 'install', '-e', '.[gpu-cu13,render]'],
     ]
-    built = [Path(row['cwd']).name for row in rows if row['kind'] == 'cargo']
+    built = [Path(row['cwd']).name for row in rows
+             if row['kind'] == 'cargo' and row['args'][0] == 'build']
     assert built == ['grib1_bridge', *([] if no_render else ['rustwx']), 'arwen-tui', 'zarr_bridge',
-                     'rw_wps', 'region_global_dealias']
+                     'rw_icechunk', 'rw_wps', 'region_global_dealias', 'nextgen_hydrofabric',
+                     'nextgen_forcing', 'nextgen_verify', 'hydro_world', 'hydro_world_params', 'nextgen_reservoir_prepare', 'hydro_world_init',
+                     'ocean_prepare', 'rw-bathy', 'wind-table', 'nextgen_output',
+                     'cam_tables', 'waves_data', 'dfi-runtime', 'tslist_bridge',
+                     'aerosol_grid', 'storm_merge', 'tc_vitals', 'tc_frames_io', 'tc-verify']
     # A workspace the bundle roster builds from and the installer skips leaves
     # doctor reporting its default route MISSING on every source install.
     assert _required_workspaces(no_render) <= set(built)
@@ -565,7 +613,7 @@ def test_a_fresh_install_makes_its_venv_on_the_python314t_already_on_path(tmp_pa
     # cftime 1.6.6 has no cp314t wheel; 1.6.5 does, and only --prefer-binary picks it.
     assert _engine_install(rows) == ['-m', 'pip', 'install', '--prefer-binary', '-e', '.[gpu-cu13,render]']
     # The engine re-runs itself with PYTHON_GIL=0; the installer never exports it,
-    # because a Python with the lock refuses to start when it sees PYTHON_GIL=0.
+    # because a Python 3.13+ with the lock refuses to start when it sees PYTHON_GIL=0.
     assert all(row.get('python_gil') is None for row in rows)
     assert not any(row['kind'] in ('uv', 'curl', 'uv-installer') for row in rows)
 
@@ -974,7 +1022,7 @@ def _declared_minimum():
 def test_each_workspace_declares_the_rust_its_own_packages_require():
     """tools/rustwx declared rust-version 1.85 while its rw-simradar member
     and the vendored radar writers declared 1.94, so the field the
-    installers read named a toolchain cargo then refused (node-1, default
+    installers read named a toolchain cargo then refused (test host 1, default
     Rust 1.93.1, 2026-10-10).  A workspace that declares a rust-version
     declares at least every package inside it, and the newest top-level
     declaration is the newest cargo enforces anywhere in the roster."""
@@ -1017,7 +1065,7 @@ def test_an_old_rustc_under_rustup_gets_the_declared_minimum_for_this_build(tmp_
     assert [row['args'] for row in rows if row['kind'] == 'rustup'] == [
         ['toolchain', 'install', wanted, '--profile', 'minimal']]
     cargo = [row for row in rows if row['kind'] == 'cargo']
-    assert len(cargo) == 6
+    assert sum(row['args'][0] == 'build' for row in cargo) == len(_required_workspaces())
     assert all(row['rustup_toolchain'] == wanted for row in cargo)
     # Installed before the .venv, so pip's sdist builds use it too.
     order = [row['kind'] for row in rows]
@@ -1043,13 +1091,46 @@ def test_a_failed_toolchain_install_stops_the_install(tmp_path, platform):
 
 
 @pytest.mark.parametrize('platform', ['posix', 'powershell'])
-def test_an_old_rustc_without_rustup_stops_and_names_the_version(tmp_path, platform):
-    """A distribution's rustc with no rustup beside it: a remedy naming the
-    version, before the .venv, instead of cargo's refusal after it."""
+def test_an_old_rustc_without_rustup_or_consent_stops_and_names_the_version(tmp_path, platform):
+    """A distribution's rustc with no rustup beside it and no consent: a
+    remedy naming the version, before the .venv, instead of cargo's refusal
+    after it."""
     _, wanted = _declared_minimum()
-    done, rows = _run(tmp_path, platform, rustc='1.93.1', fresh=True)
+    done, rows = _run(tmp_path, platform, rustc='1.93.1', fresh=True, yes=False)
     assert done.returncode != 0
     said = ' '.join((done.stdout + done.stderr).split())
     assert f'install Rust {wanted} or newer' in said, said[-600:]
     assert 'rustc 1.93.1' in said
-    assert not [row for row in rows if row['kind'] in ('cargo', 'python', 'py314t', 'py3')]
+    assert not [row for row in rows if row['kind'] in ('cargo', 'python', 'py314t', 'py3', 'curl', 'rustup-init')]
+
+
+def test_an_old_distribution_rustc_with_consent_gets_rustup_and_the_declared_minimum(tmp_path):
+    """THE MEASURED DEFECT: the published 2.9.4 install.sh run with --yes on
+    a host with a source-built rustc 1.93.1 in /usr/bin and no rustup cloned, then
+    stopped with "there is no rustup to add it", while the same consent
+    installs rustup when cargo is missing.  With consent it now installs
+    rustup in ~/.cargo with the minimum as its default, before the .venv,
+    and builds every workspace on it."""
+    _, wanted = _declared_minimum()
+    done, rows = _run(tmp_path, 'posix', rustc='1.93.1', fresh=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    fetched = [row['args'] for row in rows if row['kind'] == 'curl' and 'https://sh.rustup.rs' in row['args']]
+    assert len(fetched) == 1, fetched
+    init = [row['args'] for row in rows if row['kind'] == 'rustup-init']
+    assert len(init) == 1 and init[0][init[0].index('--default-toolchain') + 1] == wanted, init
+    assert '--no-modify-path' in init[0]
+    cargo = [row for row in rows if row['kind'] == 'cargo']
+    assert sum(row['args'][0] == 'build' for row in cargo) == len(_required_workspaces())
+    assert all(row['rustup_toolchain'] == wanted for row in cargo)
+    home_cargo = str(tmp_path / 'home' / '.cargo' / 'bin')
+    assert all(row['path'].split(os.pathsep)[0] == home_cargo for row in cargo), cargo[0]['path']
+    order = [row['kind'] for row in rows]
+    assert order.index('rustup-init') < min(order.index(k) for k in ('py3', 'py314t', 'uv', 'python') if k in order)
+    assert 'there is no rustup to add it' not in done.stdout + done.stderr
+
+
+def test_a_failed_rustup_download_for_an_old_distribution_rustc_stops_the_install(tmp_path):
+    done, rows = _run(tmp_path, 'posix', rustc='1.93.1', fresh=True, failure='rustup-download')
+    assert done.returncode != 0
+    assert 'https://sh.rustup.rs' in done.stderr
+    assert not [row for row in rows if row['kind'] in ('cargo', 'python', 'py314t', 'py3', 'rustup-init')]

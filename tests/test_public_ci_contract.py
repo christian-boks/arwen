@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -25,11 +26,10 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.battery import python_floor, run_must_run_gates, run_stage1  # noqa: E402
+from tools.battery import python_floor, run_must_run_gates, run_stage1, stage1_select  # noqa: E402
 
 #: The modules that reached cupy only through a sibling test module.
-SIBLING_CARD_MODULES = ("tests/test_da_cycle_join_gpu.py",
-                        "tests/test_noahmp_cold_start_device.py",
+SIBLING_CARD_MODULES = ("tests/test_noahmp_cold_start_device.py",
                         "tests/test_noahmp_device_wiring.py")
 
 
@@ -159,7 +159,7 @@ def test_the_cpu_job_uses_the_complete_release_list_and_platform_worker_counts(c
     assert '--basetemp="$RUNNER_TEMP/b"' in _runs(job)
     assert "-n ${{ matrix.workers }} --dist loadfile" in _runs(job)
     assert {item["os"]: item["workers"] for item in job["strategy"]["matrix"]["include"]} == {
-        "ubuntu-24.04": 2, "windows-2025": 4}
+        "ubuntu-24.04": 4, "windows-2025": 4}  # four on both since 3.0.14 (stage1_by_test_files.txt)
     assert {item["os"]: item["platform"] for item in job["strategy"]["matrix"]["include"]} == {
         "ubuntu-24.04": "linux", "windows-2025": "windows"}
     files = run_stage1.selected_files(ROOT, platform="linux")
@@ -167,6 +167,16 @@ def test_the_cpu_job_uses_the_complete_release_list_and_platform_worker_counts(c
     assert set(run_stage1.publication_files(ROOT)) <= set(files)
     assert set(run_stage1.CONTRACT_FILES) <= set(files)
     assert len(files) == len(set(files)) and all((ROOT / name).is_file() for name in files)
+
+
+def test_stage1_keeps_the_full_publication_contracts_after_tag_smoke_is_narrowed(ci):
+    # These six vanished from R5 when its union still read publish.yml/test.
+    full = set(re.findall(r'tests/\S+\.py', _runs(ci['jobs']['publication_contracts'])))
+    assert full == set(run_stage1.publication_files(ROOT))
+    assert {'tests/test_carried_channel.py', 'tests/test_carried_release_packet.py',
+            'tests/test_gpu_pin_set.py', 'tests/test_native_build_inputs.py',
+            'tests/test_precut_gate_completion.py', 'tests/test_release_bump_version.py'} <= full
+
 
 
 def _stage1_root(tmp_path, text):
@@ -205,6 +215,240 @@ def test_stage1_runner_passes_the_full_union_without_shell_translation(tmp_path,
     assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", *arguments]) == 0
     assert calls == [([sys.executable, "-m", "pytest", *arguments, "tests/test_release.py",
                       "tests/test_publication.py", *run_stage1.CONTRACT_FILES], {"cwd": root})]
+
+
+def test_stage1_runner_hands_a_long_list_to_pytest_by_folder(tmp_path, monkeypatch):
+    # 3.0.8 and 3.0.9's public Windows CPU job selected 1,122 and 1,131 files and passed every path on one command
+    # line; Windows refused it with WinError 206 before pytest started, so the job ran no test.
+    names = [f"tests/test_long_{index:04d}_{'x' * 40}.py" for index in range(1200)]
+    root = _stage1_root(tmp_path, "".join(name + "\n" for name in names))
+    for name in names:
+        (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    seen = []
+
+    def call(command, **kwargs):
+        listing = pathlib.Path(kwargs["env"][stage1_select.LIST_VARIABLE])
+        seen.append((command, kwargs, listing.read_text(encoding="utf-8").splitlines()))
+        return 0
+
+    monkeypatch.setattr(run_stage1.subprocess, "call", call)
+    arguments = ["-q", "-n", "4", "-m", "not gpu and not slow and not network"]
+    assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", *arguments]) == 0
+    (command, kwargs, listed), = seen
+    assert command == [sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, *arguments, "tests"]
+    assert len(subprocess.list2cmdline(command)) < run_stage1.COMMAND_LINE_BUDGET
+    assert listed == [*names, *run_stage1.CONTRACT_FILES] and kwargs["cwd"] == root
+    assert kwargs["env"][stage1_select.ROOT_VARIABLE] == str(root.resolve())
+
+
+def _serial_root(tmp_path, known=()):
+    root = _stage1_root(tmp_path, "tests/test_light.py\ntests/test_heavy.py\n")
+    for name in ("tests/test_light.py", "tests/test_heavy.py"):
+        (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
+    (root / run_stage1.SERIAL).write_text(
+        "# heavy\ntests/test_heavy.py # a pool sized to the machine\n", encoding="utf-8")
+    (root / run_stage1.KNOWN_WINDOWS).write_text("".join(row + "\n" for row in known), encoding="utf-8")
+    return root
+
+
+def test_windows_runs_the_serial_files_after_the_parallel_pass_with_no_workers(tmp_path, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: on the hosted windows-2025 runner (16 GB, no overcommit) the census and
+    composition pricing pools ran beside three xdist siblings and ran out of memory (public ci 48102746724:
+    ArrayMemoryError 496 MiB, BrokenProcessPool, 6 errors). They now run after the parallel pass, alone; none
+    of their tests is dropped."""
+    root = _serial_root(tmp_path, ["tests/test_light.py::test_x | light known",
+                                   "tests/test_heavy.py::test_x | heavy known"])
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    calls = []
+
+    def call(command, **kwargs):
+        known = kwargs["env"].get(stage1_select.KNOWN_VARIABLE)
+        calls.append((command, pathlib.Path(known).read_text(encoding="utf-8") if known else None))
+        return 0
+
+    monkeypatch.setattr(run_stage1.subprocess, "call", call)
+    arguments = ["-q", "-n", "4", "--dist", "loadfile", "--junitxml=out/stage1.xml", "-m", "not gpu"]
+    assert run_stage1.main(["--root", str(root), "--platform", "windows", "--minimum", "1",
+                            "--", *arguments]) == 0
+    (parallel, parallel_known), (serial, serial_known) = calls
+    assert "tests/test_heavy.py" not in parallel and "tests/test_light.py" in parallel
+    assert parallel[parallel.index("-n") + 1] == "4" and parallel_known == "tests/test_light.py::test_x | light known\n"
+    assert serial == [sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, "-q",
+                      "--junitxml=out/stage1-serial.xml", "-m", "not gpu", "tests/test_heavy.py"]
+    assert serial_known == "tests/test_heavy.py::test_x | heavy known\n"
+
+
+def test_linux_runs_the_serial_files_alone_too(tmp_path, monkeypatch):
+    """The Linux leg runs four workers on the same 16 GB runner since 3.0.14, so it takes the serial pass."""
+    root = _serial_root(tmp_path)
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    calls = []
+    monkeypatch.setattr(run_stage1.subprocess, "call", lambda command, **kwargs: calls.append(command) or 0)
+    assert run_stage1.main(["--root", str(root), "--minimum", "1", "--", "-n", "4"]) == 0
+    parallel, serial = calls
+    assert "tests/test_heavy.py" not in parallel and "tests/test_light.py" in parallel
+    assert serial[-1] == "tests/test_heavy.py" and "-n" not in serial
+
+
+def _by_test_root(tmp_path, known=()):
+    root = _serial_root(tmp_path, known)
+    (root / run_stage1.MANIFEST).write_text(
+        "tests/test_light.py\ntests/test_heavy.py\ntests/test_long.py\n", encoding="utf-8")
+    (root / "tests/test_long.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    (root / run_stage1.BY_TEST).write_text("# long\ntests/test_long.py # 40 min by file\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_long_files_run_first_by_test_then_the_rest_by_file_then_the_serial_files(tmp_path, monkeypatch, platform):
+    """THE BREAKAGE THIS PREVENTS: public ci 48102746724 cancelled the Linux cpu job at its 300-minute limit at
+    [ 96%] and the Windows job took 262 minutes, because by-file scheduling left the long files to one worker
+    each at the end. Every selected file is in exactly one pass and every pass runs whatever another returned."""
+    root = _by_test_root(tmp_path, ["tests/test_long.py::test_x | long known",
+                                    "tests/test_light.py::test_x | light known"])
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    codes = iter([3, 0, 0])
+    calls = []
+
+    def call(command, **kwargs):
+        known = kwargs.get("env", {}).get(stage1_select.KNOWN_VARIABLE)
+        calls.append((command, pathlib.Path(known).read_text(encoding="utf-8") if known else None))
+        return next(codes)
+
+    monkeypatch.setattr(run_stage1.subprocess, "call", call)
+    arguments = ["-q", "-n", "4", "--dist", "loadfile", "--junitxml=out/stage1.xml", "-m", "not gpu"]
+    assert run_stage1.main(["--root", str(root), "--platform", platform, "--minimum", "1",
+                            "--", *arguments]) == 3
+    (by_test, by_test_known), (by_file, by_file_known), (serial, _serial_known) = calls
+    assert by_test[-1] == "tests/test_long.py" and "tests/test_light.py" not in by_test
+    assert by_test[by_test.index("--dist") + 1] == "worksteal" and "--junitxml=out/stage1-by-test.xml" in by_test
+    assert by_file[by_file.index("--dist") + 1] == "loadfile" and "--junitxml=out/stage1.xml" in by_file
+    assert "tests/test_light.py" in by_file and "tests/test_long.py" not in by_file
+    assert "tests/test_heavy.py" not in by_file and serial[-1] == "tests/test_heavy.py"
+    if platform == "windows":
+        assert by_test_known == "tests/test_long.py::test_x | long known\n"
+        assert by_file_known == "tests/test_light.py::test_x | light known\n"
+    else:
+        assert by_test_known is None and by_file_known is None
+    files = run_stage1.selected_files(root, platform=platform)
+    passes = [by_test[-1:], [name for name in by_file if name in files], serial[-1:]]
+    assert sorted(name for part in passes for name in part) == sorted(files)
+
+
+def test_the_by_test_arguments_change_only_the_scheduling_and_the_report():
+    assert run_stage1.by_test_arguments(["-n", "4", "--dist", "loadfile", "--junitxml", "a/s.xml", "-q"]) == \
+        ["-n", "4", "--dist", "worksteal", "--junitxml", "a/s-by-test.xml", "-q"]
+    assert run_stage1.by_test_arguments(["--dist=loadfile", "--junitxml=s.xml"]) == \
+        ["--dist=worksteal", "--junitxml=s-by-test.xml"]
+
+
+@pytest.mark.parametrize("row,named", [("tests/test_nowhere.py # long", "no Stage 1 list selects"),
+                                       ("tests/test_heavy.py # long", "both the serial and the by-test")])
+def test_a_by_test_row_outside_stage1_or_also_serial_refuses(tmp_path, monkeypatch, capsys, row, named):
+    root = _by_test_root(tmp_path)
+    (root / run_stage1.BY_TEST).write_text(row + "\n", encoding="utf-8")
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    monkeypatch.setattr(run_stage1.subprocess, "call", lambda *a, **k: pytest.fail("ran pytest"))
+    assert run_stage1.main(["--root", str(root), "--minimum", "1"]) == 2
+    assert named in capsys.readouterr().err
+
+
+def test_the_shipped_by_test_list_names_stage1_files_with_reasons():
+    rows = run_stage1.by_test_files(ROOT)
+    assert rows and all(rows.values())
+    assert set(rows) <= set(run_stage1.selected_files(ROOT, platform="linux"))
+    assert not set(rows) & set(run_stage1.serial_files(ROOT))
+
+
+def test_a_failed_parallel_pass_still_runs_the_serial_files_and_fails_the_leg(tmp_path, monkeypatch):
+    root = _serial_root(tmp_path)
+    monkeypatch.setattr(run_stage1, "publication_files", lambda root: [])
+    codes = iter([1, 0])
+    calls = []
+    monkeypatch.setattr(run_stage1.subprocess, "call",
+                        lambda command, **kwargs: calls.append(command) or next(codes))
+    assert run_stage1.main(["--root", str(root), "--platform", "windows", "--minimum", "1"]) == 1
+    assert len(calls) == 2 and calls[1][-1] == "tests/test_heavy.py"
+    assert "-p" not in calls[1]  # no known failure of its own: the selection plugin is not loaded
+
+
+def test_the_shipped_serial_list_names_files_both_legs_select_with_reasons():
+    serial = run_stage1.serial_files(ROOT)
+    assert serial and all(serial.values())
+    assert set(serial) <= set(run_stage1.selected_files(ROOT, platform="windows"))
+    assert set(serial) <= set(run_stage1.selected_files(ROOT, platform="linux"))
+
+
+def _select_tree(tmp_path, listed):
+    (tmp_path / "tests").mkdir()
+    for index in range(4):
+        (tmp_path / "tests" / f"test_file_{index}.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    listing = tmp_path / "files.txt"
+    listing.write_text("".join(name + "\n" for name in listed), encoding="utf-8")
+    # Not the leg's own known-failure list: the Windows leg sets it for this process, and a child tree that does
+    # not hold those tests refuses them (the emulated Windows partition, 3.0.14: "names tests that were not
+    # collected").
+    environment = {key: value for key, value in os.environ.items() if key != stage1_select.KNOWN_VARIABLE}
+    environment.update({stage1_select.LIST_VARIABLE: str(listing),
+                        stage1_select.ROOT_VARIABLE: str(tmp_path.resolve()), "PYTHONPATH": str(ROOT)})
+    # The child tree is its own rootdir: a setup.py or ini file above the temporary folder (a desktop Temp held one)
+    # otherwise becomes the rootdir, and the node ids no longer read tests/test_file_N.py.
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path),
+                           "-p", stage1_select.PLUGIN, "tests"], cwd=tmp_path, env=environment, capture_output=True,
+                          text=True, timeout=300)
+
+
+def test_the_selection_plugin_collects_only_the_listed_files(tmp_path):
+    result = _select_tree(tmp_path, ["tests/test_file_0.py", "tests/test_file_2.py"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
+
+
+def test_the_selection_plugin_stops_on_a_listed_file_it_never_collected(tmp_path):
+    result = _select_tree(tmp_path, ["tests/test_file_0.py", "tests/sub/test_elsewhere.py"])
+    assert result.returncode != 0
+    assert "tests/sub/test_elsewhere.py" in result.stdout + result.stderr
+
+
+def _known_tree(tmp_path, known):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_known.py").write_text(
+        "def test_fails():\n    assert False\n\n\ndef test_passes():\n    pass\n", encoding="utf-8")
+    listing = tmp_path / "known.txt"
+    listing.write_text("# a comment\n" + "".join(row + "\n" for row in known), encoding="utf-8")
+    environment = {**os.environ, stage1_select.KNOWN_VARIABLE: str(listing), "PYTHONPATH": str(ROOT)}
+    environment.pop(stage1_select.LIST_VARIABLE, None)
+    # The child tree is its own rootdir: a setup.py or ini file above the temporary folder (a desktop Temp held one)
+    # otherwise becomes the rootdir, and the node ids no longer read tests/test_file_N.py.
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path),
+                           "-p", stage1_select.PLUGIN, "tests"], cwd=tmp_path, env=environment, capture_output=True,
+                          text=True, timeout=300)
+
+
+def test_a_known_windows_failure_runs_and_is_reported_as_expected(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_fails | asserts False"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed, 1 xfailed" in result.stdout
+
+
+def test_a_known_failure_that_passes_fails_the_run(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_fails | asserts False",
+                                    "tests/test_known.py::test_passes | listed by mistake"])
+    assert result.returncode != 0
+    assert "XPASS(strict)" in result.stdout
+
+
+def test_a_known_failure_that_is_not_collected_stops_the_run(tmp_path):
+    result = _known_tree(tmp_path, ["tests/test_known.py::test_gone | removed"])
+    assert result.returncode != 0
+    assert "tests/test_known.py::test_gone" in result.stdout + result.stderr
+
+
+def test_the_windows_known_failure_list_reads_and_names_a_reason_for_each_test():
+    rows = stage1_select.known_failures(ROOT / run_stage1.KNOWN_WINDOWS)
+    assert all(nodeid.startswith(("tests/", "tilestream/")) and "::" in nodeid for nodeid in rows)
+    assert all(reason for reason in rows.values())
 
 
 def test_stage1_runner_holds_the_declared_minimum(tmp_path, monkeypatch, capsys):
@@ -284,6 +528,20 @@ def test_the_windows_partition_emulation_reaches_no_native_route(tmp_path):
     assert env["LANG"] == "C.UTF-8"
 
 
+def test_the_windows_partition_emulation_keeps_the_runners_cargo_reachable(tmp_path):
+    """The hosted runner has rustup's cargo on PATH and gpuwm builds a missing bridge with it: public ci
+    48251380541 passed test_soil_smcdry_floor, test_island_soil_column and test_domain_wizard_forcing that way,
+    which the emulation, with no cargo under its empty HOME, had called native-only."""
+    from tools.battery import emulate_windows_cpu_partition as emulation
+    real = tmp_path / "real-home"
+    (real / ".cargo" / "bin").mkdir(parents=True)
+    environ = {"PATH": str(tmp_path / "system"), "HOME": str(real)}
+    env = emulation.emulated_environment(environ, tmp_path / "home", tmp_path / "venv")
+    assert env["PATH"].split(os.pathsep)[-1] == str(real / ".cargo" / "bin")
+    assert env["CARGO_HOME"] == str(real / ".cargo") and env["RUSTUP_HOME"] == str(real / ".rustup")
+    assert env["HOME"] == str(tmp_path / "home")
+
+
 def test_the_windows_partition_emulation_names_only_the_fetcher_the_job_builds(tmp_path):
     """The Windows cpu leg builds rw_fetch alone, outside the tree, and names it.
 
@@ -328,6 +586,13 @@ def test_the_windows_partition_emulation_never_removes_a_directory_it_did_not_ma
     assert kept.read_text(encoding="utf-8") == "not the emulation's\n"
 
 
+def test_the_windows_partition_emulation_installs_what_the_cpu_job_installs(ci):
+    from tools.battery import emulate_windows_cpu_partition as emulation
+    step = next(step for step in ci["jobs"]["cpu"]["steps"]
+                if step.get("name") == "install matching editable packages from this checkout")
+    assert tuple(re.findall(r'-e\s+"?([^\s"]+)"?', step["run"])) == emulation.EDITABLE_PACKAGES
+
+
 def test_the_windows_partition_emulation_selects_what_the_cpu_job_selects(ci):
     from tools.battery import emulate_windows_cpu_partition as emulation
     assert emulation.cpu_leg(ROOT, "windows")["os"] == "windows-2025"
@@ -351,7 +616,9 @@ def test_numeric_hosted_jobs_pin_the_measured_platform_numpy_profiles(ci, job):
     strategy = ci["jobs"][job]["strategy"]["matrix"]
     assert {item["os"]: item["numpy"] for item in strategy["include"]} == {
         "ubuntu-24.04": "2.4.6", "windows-2025": "2.2.6"}
-    assert 'python -m pip install -e ./gpuwm-data -e ".[dev]" numpy==${{ matrix.numpy }}' in _runs(ci["jobs"][job])
+    # Both kernel companions are pinned at the engine's own version, so the numeric jobs install them too.
+    assert ('python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ".[dev]" '
+            'numpy==${{ matrix.numpy }}') in _runs(ci["jobs"][job])
 
 
 def test_every_oracles_entry_exists():
@@ -394,3 +661,34 @@ def test_the_runner_passes_every_manifest_deck_to_pytest_without_shell_translati
     assert run_must_run_gates.main(["--minimum", "20", "--", *arguments]) == 0
     assert calls == [([sys.executable, "-m", "pytest", *arguments,
                       *run_must_run_gates.listed_decks(ROOT)], {"cwd": ROOT})]
+
+
+def _listed(path: pathlib.Path) -> list[str]:
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        entry = line.split("#")[0].strip()
+        if entry:
+            rows.append(entry)
+    return rows
+
+
+def test_every_stage1_file_that_compiles_a_cxx_host_library_is_a_native_row():
+    """A Stage 1 file that builds a C++ library with the PATH's compiler for ctypes is a native row.
+
+    THE BREAKAGE: tests/test_urban_slucm_regime_wrf461.py compiled the SLUCM host twin with ``$CXX`` (default
+    ``c++``) and loaded it through ctypes. The windows-2025 runner's MinGW ``c++`` builds a library that needs
+    runtime DLLs Python does not search, so all ten regime cases errored in public ci at the 2.9.0 r7 snapshot.
+    The Linux partition emulation could not see it, because on Linux the same compiler links and loads. The
+    three sibling suites that build the same twin were already in tools/battery/stage1_native_files.txt.
+    """
+
+    import re
+
+    battery = ROOT / "tools" / "battery"
+    native = set(_listed(battery / "stage1_native_files.txt"))
+    compiles = re.compile(r"""os\.environ\.get\(\s*["']CXX["']""")
+    missing = [name for name in _listed(battery / "stage1_files.txt")
+               if (ROOT / name).is_file() and name not in native
+               and compiles.search((ROOT / name).read_text(encoding="utf-8"))]
+    assert not missing, ("these Stage 1 files build a C++ library with $CXX but are not in "
+                         "tools/battery/stage1_native_files.txt, so the Windows cpu job runs them: " + ", ".join(missing))

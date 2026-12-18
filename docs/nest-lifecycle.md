@@ -98,7 +98,16 @@ rearm  = { max_firings = 2, cooldown_s = 300.0 }
 `retire`'s `at_s` is EPISODE AGE in seconds, not model time: the slot
 above is born 300 s in, retires 900 s later at t = 1200, re-arms after
 its cooldown at t = 1500 and retires again at t = 2400. `spawn`'s `at_s`
-is model time and must land on a whole number of parent steps. A `time`
+is model time and must land on a whole number of parent steps.
+
+Each of those times is taken where it is declared, whatever the root's
+history interval is: `at_s = 300.0` births the nest at 300 s under hourly
+history. The walk ends a leg there, writes no extra parent frame, and goes
+back to its ordinary boundaries. A leg ends on a whole ROOT step, so a time
+inside one (a nest below d02, whose parent's step is finer) is taken at the
+end of that step, and `at_s = 0` one root step in. With the adaptive clock
+the root's step is shortened to end on the birth, as it is for a history
+frame, and goes on from the step it had reached. A `time`
 trigger refuses `threshold` (it reads no field) and a field trigger
 refuses `at_s` (the field chooses its own instant); every key is honored
 or refused, never ignored.
@@ -107,6 +116,13 @@ Prefer the time form for any test, gate or proof. A field trigger's
 instant moves with the physics, so what lands on disk cannot be checked
 against a timetable -- which is what makes it right in production and
 useless as evidence.
+
+A FIELD trigger is read at the leg boundaries: the root's history interval
+unless a `[relocation]` cadence or a dormant slot's `cadence_s` sets them. A
+boundary taken between two of those for a `time` trigger asks the `time`
+triggers only. It evaluates no field watch and spends no watch's "strongest
+since I last looked" window, so a timed slot does not change when its field
+siblings fire.
 
 Retirement is evaluated only at completed spawn-leg boundaries. It therefore
 changes the domain set used to build the next schedule; it never skips an op in
@@ -185,14 +201,21 @@ same fold an unbroken run would have read.
 The resume rebuilds the tree the checkpoint describes -- spawned children
 materialized at their FIRED placement through the same seams a leg boundary
 uses, then moved in one hop to their persisted CURRENT placement -- before a
-single array lands. A checkpoint taken exactly on the leg lattice was taken
-before that boundary was evaluated, so the resume replays that one boundary
-pass; a resumed episode-2 domain writes `dNN/episode-002/` from its first frame.
+single array lands. A checkpoint taken exactly on the leg lattice, or on the
+instant of a `time` trigger, was taken before that boundary was evaluated, so
+the resume replays that one boundary pass; a resumed episode-2 domain writes `dNN/episode-002/` from its first frame.
 
 The contract is bit-identity: a run split at a checkpoint and resumed produces
 the same wrfout frames and the same final state as the unbroken run, for any
 number of segments. Receipts (`spawn_receipts.jsonl`, relocation receipts) are
 outside it -- each segment owns its own ledger.
+
+A prepared tree (`gpuwm go`, then `gpuwm sim --restart`) resumes from a
+checkpoint taken before a nest is born or on the instant of its birth. A
+checkpoint written after a birth holds a domain the prepared tree does not start
+with, and the resume refuses it by name (`tree restart refuses a
+partial/mismatched domain set`); resume such a run from a checkpoint taken at or
+before the birth.
 
 ## Cost over a long forecast
 
@@ -212,7 +235,8 @@ Each one costs a full schedule rebuild, and a re-armable slot used to keep
 asking for them for the whole run -- ~4,600 rebuilds at 384 h to re-read one
 cooldown clock. A cooldown that has not elapsed, a window that has not opened,
 a manual trigger's `at_s` and a minimum lifetime that has not run out are all
-known instants, so the walk runs straight to the earliest of them. Anything
+known instants, so the walk runs straight to the earliest of them (a `time`
+trigger's on its own root step, the others on the next leg boundary). Anything
 that reads the live field (a field retirement past its `min_lifetime_s`, a
 field spawn inside its window) keeps every boundary, and so does a run with a
 mounted relocation runner, which stays on its follower's cadence.
@@ -237,3 +261,45 @@ is unknown or the key set is not the one this build reads; the block names a
 domain the member set does not carry, or names a retired domain that still owns
 a member; or the leg cadence differs from the one the resuming run stops on,
 which would evaluate the same policy at different instants.
+
+### Nest precipitation and fixed-frame swaths
+
+`nest_accumulation_archive = true` (the default) preserves each nest's own
+integrated precipitation across placements. Relocation archives the outgoing
+interior on its native fixed lattice, restores revisited cells, and initializes
+unvisited strips to zero. The specified boundary ring cannot overwrite an
+archived interior total. Parent interpolation still supplies prognostic fields,
+including hydrometeors, but supplies no accumulated precipitation. A late birth
+also starts its counters at zero. Counters describe sampled nest exposure,
+not an estimate of rainfall while the nest was absent.
+
+Archive arrays are checkpointed with their lattice origin. Streamed relocation
+keeps the archive on the domain template, outside the per-tile transport set.
+Old parent-seeded checkpoints cannot resume into the new counter policy. Set
+`nest_accumulation_archive = false` explicitly to reproduce the historical
+parent-seeded counters and their restart identity for a control run.
+
+The committed-step cyclone products retain extrema over the union of sampled
+footprints. Strict full-duration coverage is a separate wind field used for
+ensemble probabilities and coastal duration. Request `rain` for both nest-only
+rain and its sampling-exposure map. Neither partial wind coverage nor partial
+rain exposure proves a complete-window non-event. Native history imports with
+a fixed parent retain the union of all recorded nest placements rather than
+cropping every frame onto the final placement. A moving ancestor whose recorded
+placements disagree with Earth coordinates retains the existing verified
+coordinate-alignment path.
+
+For comparable history wind sheets, `RUSTWX_WINDOWED_WIND_MAX_KT` sets a
+fixed positive ceiling in knots on native stored windowed wind maps. It
+leaves field values unchanged. An unset value keeps the existing scale;
+set the same ceiling for every frame and check that no core exceeds it.
+
+`RUSTWX_WIND_MAX_KT` supplies the same kind of fixed positive ceiling for
+standalone `10m_wind_speed_and_direction` member maps. It leaves the default
+scale unchanged when unset.
+
+History-only moving-nest rain swaths retain the largest saved counter at
+each visited point. They can miss increments between the last saved frame
+and departure from a strip. Committed-step cyclone rain retains that last
+integrated sample; use it for complete sampled-exposure totals. Hourly
+wind fallback maps likewise bound the every-step wind maximum from below.

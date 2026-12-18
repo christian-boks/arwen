@@ -6,17 +6,21 @@ This module adapts state only; the shared forecast runner owns integration.
 
 from __future__ import annotations
 
+from gpuwm.config import ConfigurationRefused
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Mapping, Sequence
 
 
 from gpuwm import netcdf_bridge
 from gpuwm.wrf_exact import ENABLED as WRF_EXACT
+from gpuwm.core.mp_column_schemes import SIX_MASS_TABLE_SCHEMES
 import numpy as np
 from gpuwm.ingest.wrfinput_sfire import SFIRE_INPUT_DIMENSIONS, fire_input_extents
+from gpuwm.ingest.wrfinput_pbl import ALL_PBL_WRFINPUT, pbl_input_map, restore_pbl_scalars
 
 # Every science-field entry below has one explicit gpuwm consumer.  The
 # importer is intentionally closed-world: variables outside these inventories
@@ -69,6 +73,30 @@ MOISTURE_MAP = {
     # ``read_wrfinput`` rejects the file as carrying "unmapped WRF
     # variable(s)" before any inventory check is reached.
     "QIR": "qir", "QIB": "qib",
+    # mp_physics=5 (Ferrier-Aligo).  QICE is already above and carries the
+    # scheme's total ice.  CWM is the Registry's output name for the
+    # scalar qt (Registry.EM_COMMON:529-530, IO ``i0rhusdf``), so real.exe
+    # writes it; FER_HIRES rebuilds qt from qc+qr+qi on entry
+    # (module_mp_fer_hires.F:388), so it is restored when present and not
+    # required.  F_ICE_PHY/F_RAIN_PHY/F_RIMEF_PHY carry ``rhdu`` with no
+    # ``i`` (:1333-1335) and are never in a wrfinput.
+    "CWM": "qt",
+    "RIMI": "rimi",
+    "QICE2": "qi2", "QNICE2": "ni2", "QIR2": "qir2", "QIB2": "qib2",
+    # mp_physics=53 (P3 three-moment ice).  QNCLOUD is already above and
+    # carries its prognostic droplet number; QZI (Registry.EM_COMMON:563,
+    # IO string ``i0rhusdf``, so real.exe writes it) is the advected ice
+    # moment (N*Z)**0.5 and is new here.
+    "QZI": "qzi",
+    "QICE3": "qi3",
+    "QNICE3": "ni3",
+    "QVOLI": "qvoli",
+    "QAOLI": "qaoli",
+    "QVOLI2": "qvoli2",
+    "QAOLI2": "qaoli2",
+    "QVOLI3": "qvoli3",
+    "QAOLI3": "qaoli3",
+    "QRIMEF": "qrimef",
     # mp_physics=9 (Milbrandt-Yau double-moment, seven class).  QNCLOUD,
     # QNRAIN, QNICE, QNSNOW and QNGRAUPEL are already above and carry
     # Milbrandt's five prognostic number moments unchanged; QHAIL and
@@ -82,6 +110,11 @@ MOISTURE_MAP = {
     # separate rather than merging.
     "QHAIL": "qh", "QNHAIL": "nh",
 }
+
+# NTU's transported higher moments share their WRF names with history output.
+from gpuwm.io.wrf_output_schema import NTU_OUTPUT_FIELDS
+MOISTURE_MAP.update({row.netcdf_name: attr for attr,row in NTU_OUTPUT_FIELDS.items()})
+NTU_MOISTURE_WRFINPUT = ("QICE", "QSNOW", "QGRAUP", "QHAIL", "QNCLOUD", "QNRAIN", "QNICE", "QNSNOW", "QNGRAUPEL", "QNHAIL") + tuple(row.netcdf_name for row in NTU_OUTPUT_FIELDS.values())
 
 # NSSL reuses several WRF Registry names carried by Morrison, but the state
 # names are scheme-native (for example QNRAIN -> qnr, not nr).  Keep this as
@@ -152,7 +185,7 @@ WDM6_NUMBER_WRFINPUT = ("QNCCN", "QNCLOUD", "QNRAIN")
 #: 9 belongs for the same reason 16 does: Milbrandt-Yau PREDICTS the
 #: droplet number (its ``scalar:qnc,...`` package), so QNCLOUD is a
 #: prognostic there, not Morrison's diagnosed convenience field.
-REQUIRED_QNCLOUD_MICROPHYSICS = frozenset({9, 16, 28, 30})
+REQUIRED_QNCLOUD_MICROPHYSICS = frozenset({9, 11, 16, 28, 29, 30, 40, 51, 52, 53, 56})
 #: mp_physics=50 (P3 one-category).  ``Registry.EM_COMMON:3038`` declares
 #: the package as ``moist:qv,qc,qr,qi;scalar:qni,qnr,qir,qib`` -- ONE ice
 #: mass, and no snow and no graupel anywhere in the package, because P3
@@ -195,12 +228,52 @@ MILBRANDT_MOISTURE_WRFINPUT = (
     "QNHAIL",
 )
 P3_MOISTURE_WRFINPUT = ("QICE", "QNICE", "QNRAIN", "QIR", "QIB")
+#: mp_physics=5 (Ferrier-Aligo, Registry.EM_COMMON:3019): one total-ice
+#: mass, added through this tuple for P3's reason (no QSNOW/QGRAUP exists
+#: in the package).  CWM, the scalar qt, is optional: see MOISTURE_MAP.
+FERRIER_MOISTURE_WRFINPUT = ("QICE",)
+FERRIER_OPTIONAL_MOISTURE_WRFINPUT = ("CWM",)
+#: mp_physics=24 (WSM7).  ``Registry.EM_COMMON:3034`` declares the package
+#: as ``moist:qv,qc,qr,qi,qs,qg,qh`` -- WSM6's six masses plus HAIL, no
+#: scalar package.  QHAIL is a MASS, listed here rather than in
+#: ICE_MASS_WRFINPUT for the reason MILBRANDT_MOISTURE_WRFINPUT gives.
+WSM7_MOISTURE_WRFINPUT = ("QHAIL",)
+#: mp_physics=51 (P3 one-category, predicted droplet number):
+#: ``Registry.EM_COMMON:3039`` is mp=50's package plus ``scalar:qnc``,
+#: whose IO string carries the wrfinput stream (QNCLOUD, :541), so it is
+#: required like the four P3 scalars beside it.
+P3_NC_MOISTURE_WRFINPUT = P3_MOISTURE_WRFINPUT + ("QNCLOUD",)
+#: mp_physics=53 (P3 three-moment ice, Registry.EM_COMMON:3041,
+#: ``scalar:qnc,qni,qnr,qir,qib,qzi``): mp=50's inventory plus the two
+#: further transported prognostics, both in the wrfinput stream
+#: (QNCLOUD :541, QZI :563).
+P3_3MOM_MOISTURE_WRFINPUT = P3_MOISTURE_WRFINPUT + ("QNCLOUD", "QZI")
 NSSL_MOISTURE_WRFINPUT = (
     "QHAIL", "QNDROP", "QNRAIN", "QNICE", "QNSNOW", "QNGRAUPEL",
     "QNHAIL", "QNCCN", "QVGRAUPEL", "QVHAIL",
 )
 
 PHYSICS_FIELD_ALIASES = {
+    **{name: (name.upper(),) for name in (
+        "te_temf", "kh_temf", "km_temf", "shf_temf", "qf_temf", "uw_temf",
+        "vw_temf", "wupd_temf", "mf_temf", "thup_temf", "qtup_temf",
+        "qlup_temf", "cf3d_temf", "hd_temf", "lcl_temf", "hct_temf",
+        "cfm_temf", "wm_temf")},
+    "pek_pbl": ("PEK_PBL",), "pep_pbl": ("PEP_PBL",),
+
+    "sst": ("SST",), "sstsk": ("SSTSK",), "dtw": ("DTW",),
+
+    "td_fraction": ("TD_FRACTION",),
+    "landusef": ("LANDUSEF",), "soilctop": ("SOILCTOP",),
+    "soilcbot": ("SOILCBOT",), "imperv": ("IMPERV",), "canfra": ("CANFRA",),
+    **{name: (name.upper(),) for name in (
+        "ra", "rs", "capg", "vegf_px", "lai_px", "t2obs", "q2obs",
+        "wwlt_px", "wfc_px", "wsat_px", "clay_px", "csand_px", "fmsand_px",
+        "t2_ndg_old", "t2_ndg_new", "q2_ndg_old", "q2_ndg_new",
+        "sn_ndg_old", "sn_ndg_new", "sfcevp")},
+    **{name:(wrf,) for name,wrf in (("fdepthxy","FDEPTH"),("eqzwt","EQZWT"),("riverbedxy","RIVERBED"),("rechclim","RECHCLIM"))},
+    "season_gdd": ("SEASON_GDD",), "croptype": ("CROPTYPE",),
+    **{name:(name.upper(),) for name in ("irfract","sifract","mifract","fifract","planting","harvest")},
     "landmask": ("LANDMASK",), "xland": ("XLAND",),
     "tsk": ("TSK",), "pblh": ("PBLH",), "ivgtyp": ("IVGTYP", "LU_INDEX"),
     "isltyp": ("ISLTYP",), "vegfra": ("VEGFRA",), "tmn": ("TMN",),
@@ -218,9 +291,16 @@ PHYSICS_FIELD_ALIASES = {
     "snowfallac": ("SNOWFALLAC",), "soilt1": ("SOILT1",),
     # Stock v4.6.1 names this field qke; real.exe products also use QKE.
     "qke": ("qke", "QKE"),
+    "qke_adv": ("qke_adv",),
+    "keps_tke": ("TKE_PBL",), "keps_diss": ("DISS_PBL",),
+    "keps_tpe": ("TPE_PBL",), "keps_pr": ("PR_PBL",),
+    "keps_tke_adv": ("TKE_ADV",), "keps_diss_adv": ("DISS_ADV",),
+    "keps_tpe_adv": ("TPE_ADV",),
 }
 
 RUC_INPUT_FIELDS = frozenset({"ACRUNOFF", "RHOSNF", "SNOWFALLAC", "SOILT1"})
+from gpuwm.static.orographic import OROGRAPHIC_ROWS, required_static_fields
+OROGRAPHIC_WRFINPUT = frozenset(OROGRAPHIC_ROWS)
 MYNN_QKE_INPUT_FIELDS = frozenset(PHYSICS_FIELD_ALIASES["qke"])
 #: The MYNN subgrid cloud a cycled start (RunConfig.cycling) continues;
 #: restored onto the physics fields of the same lower-case names.
@@ -230,6 +310,10 @@ MYNN_CYCLED_WRFINPUT = frozenset({"QC_BL", "CLDFRA_BL"})
 # ``restore_domain_state``.  They are permitted when present but are not
 # synthesized when absent.
 OPTIONAL_WRFINPUT = (
+    "ICCG_IN_NUM", "ICCG_IN_DEN",
+    "TML", "T0ML", "HML", "H0ML", "HUML", "HVML", "TMOML",
+    "OM_TMP", "OM_S", "OM_U", "OM_V", "OM_DEPTH", "OM_TINI", "OM_SINI",
+    "IRRIGATION", "IRR_PH_FIELD", "ALBSI", "ICEDEPTH", "SNOWSI",
     "H_DIABATIC", "RAINNC", "RAINC", "QNCLOUD", "SST", "CANWAT", "LAKEMASK",
     "QNWFA2D", "QNIFA2D",
     "MAPFAC_MX", "MAPFAC_MY", "MAPFAC_UX", "MAPFAC_UY", "MAPFAC_VX", "MAPFAC_VY",
@@ -264,18 +348,61 @@ _WRFINPUT_GEOMETRY_DIMENSIONS = frozenset({
 # resulting shape, so a truncated variable cannot borrow an unrelated
 # dimension of the same length.
 WRFINPUT_DIMENSIONS: dict[str, tuple[str, ...]] = {
-    **SFIRE_INPUT_DIMENSIONS,
     **{name: _MASS_3D_DIMS for name in (
-        "T", "T_INIT", "P", "PB", "AL", "ALB", "QVAPOR", "QCLOUD",
+        "TE_TEMF", "KH_TEMF", "KM_TEMF", "SHF_TEMF", "QF_TEMF", "UW_TEMF",
+        "VW_TEMF", "WUPD_TEMF", "MF_TEMF", "THUP_TEMF", "QTUP_TEMF",
+        "QLUP_TEMF", "CF3D_TEMF")},
+    **{name: _MASS_2D_DIMS for name in (
+        "HD_TEMF", "LCL_TEMF", "HCT_TEMF", "CFM_TEMF", "WM_TEMF")},
+
+    **{name:_MASS_2D_DIMS for name in ("FDEPTH","EQZWT","RIVERBED","RECHCLIM")},
+    "TD_FRACTION": _MASS_2D_DIMS,
+    "CROPTYPE": ("crop_types_stag","south_north","west_east"),
+    "SEASON_GDD": _MASS_2D_DIMS,
+    **{name:_MASS_2D_DIMS for name in ("IRFRACT","SIFRACT","MIFRACT","FIFRACT","PLANTING","HARVEST")},
+    **{f"SOILCL{k}": _MASS_2D_DIMS for k in range(1, 5)},
+    "SOILCOMP": ("soil_composition_layers_stag", "south_north", "west_east"),
+    **{name+"_3D":("soil_layers_stag","south_north","west_east")
+       for name in ("SMCWLT","SMCREF","SMCMAX","BEXP","PSISAT","DKSAT","DWSAT","SMCDRY","QUARTZ")},
+    "LANDUSEF": ("land_cat_stag", "south_north", "west_east"),
+    **{name: ("soil_cat_stag", "south_north", "west_east")
+       for name in ("SOILCTOP", "SOILCBOT")},
+    **{name: _MASS_2D_DIMS for name in (
+        "IMPERV", "CANFRA", "RA", "RS", "CAPG", "VEGF_PX", "LAI_PX",
+        "T2OBS", "Q2OBS", "WWLT_PX", "WFC_PX", "WSAT_PX", "CLAY_PX",
+        "CSAND_PX", "FMSAND_PX", "SFCEVP", "T2_NDG_OLD", "T2_NDG_NEW",
+        "Q2_NDG_OLD", "Q2_NDG_NEW", "SN_NDG_OLD", "SN_NDG_NEW")},
+    **{name: ("ocean_levels", "south_north", "west_east") for name in (
+        "OM_TMP", "OM_S", "OM_U", "OM_V", "OM_DEPTH", "OM_TINI", "OM_SINI")},
+    "ICCG_IN_NUM": _MASS_2D_DIMS, "ICCG_IN_DEN": _MASS_2D_DIMS,
+    "RESM": (),
+    "PC": _MASS_2D_DIMS,
+    "O3_GFS_DU": _MASS_2D_DIMS,
+    **{name: () for name in (
+        "HFX_FORCE","LH_FORCE","TSK_FORCE","HFX_FORCE_TEND",
+        "LH_FORCE_TEND","TSK_FORCE_TEND")},
+    **{name: _MASS_2D_DIMS for name in OROGRAPHIC_WRFINPUT},
+    "AEROMCU": ("aerosol_species_cu","months_per_year","aerosol_levels_cu","south_north","west_east"),
+    "AEROPCU": ("months_per_year","aerosol_levels_cu","south_north","west_east"),
+    **SFIRE_INPUT_DIMENSIONS,
+    **{name: _MASS_3D_DIMS for name in ALL_PBL_WRFINPUT},
+    **{name: _MASS_3D_DIMS for name in (
+        "T", "THM", "T_INIT", "P", "PB", "AL", "ALB", "QVAPOR", "QCLOUD",
         "QRAIN", "QICE", "QSNOW", "QGRAUP", "QNRAIN", "QNICE",
         "QNSNOW", "QNGRAUPEL", "QNCLOUD", "QHAIL", "QNDROP",
         "QNHAIL", "QNCCN", "QVGRAUPEL", "QVHAIL", "H_DIABATIC",
-        "QIR", "QIB", "QNWFA", "QNIFA", "QNBCA", "qke", "QKE", "qke_adv",
+        "QIR", "QIB", "QZI", "QICE2", "QNICE2", "QIR2", "QIB2", "QNWFA", "QNIFA", "QNBCA", "qke", "QKE", "qke_adv",
+        "QICE3", "QNICE3", "QVOLI", "QAOLI", "QVOLI2", "QAOLI2", "QVOLI3", "QAOLI3",
+        "CWM", "QRIMEF",
+        "DISS_PBL", "TPE_PBL", "PR_PBL", "TKE_ADV", "DISS_ADV", "TPE_ADV",
         "fire_smoke",
-        "QC_BL", "CLDFRA_BL",
+        "RIMI",
+        "QC_BL", "CLDFRA_BL", "PEK_PBL", "PEP_PBL",
     )},
+    **{name: _MASS_3D_DIMS for name in NTU_MOISTURE_WRFINPUT},
     "U": _U_3D_DIMS, "V": _V_3D_DIMS, "W": _W_3D_DIMS,
     "PH": _W_3D_DIMS, "PHB": _W_3D_DIMS,
+    "TKE_PBL": _W_3D_DIMS,
     **{name: _MASS_2D_DIMS for name in (
         "MU", "MUB", "HGT", "MAPFAC_M", "MAPFAC_MX", "MAPFAC_MY", "F", "E", "SINALPHA",
         "COSALPHA", "LANDMASK", "LU_INDEX", "ISLTYP", "TSK", "TMN",
@@ -285,7 +412,9 @@ WRFINPUT_DIMENSIONS: dict[str, tuple[str, ...]] = {
         "SWDOWN", "GLW", "QNWFA2D", "QNIFA2D", "FRC_URB2D",
         "PBLH", "UST", "ZNT", "HFX", "QFX", "LH", "GRDFLX", "RAINNC",
         "RAINC", "XLAT", "XLONG", "SST", "CANWAT", "LAKEMASK",
+        "IRRIGATION", "IRR_PH_FIELD", "ALBSI", "ICEDEPTH", "SNOWSI",
         "ACRUNOFF", "RHOSNF", "SNOWFALLAC", "SOILT1",
+        "TML", "T0ML", "HML", "H0ML", "HUML", "HVML", "TMOML",
     )},
     "MAPFAC_U": _U_2D_DIMS, "MAPFAC_V": _V_2D_DIMS,
     "MAPFAC_UX": _U_2D_DIMS, "MAPFAC_UY": _U_2D_DIMS,
@@ -303,21 +432,80 @@ WRFINPUT_DIMENSIONS: dict[str, tuple[str, ...]] = {
     **{name: () for name in (
         "P_TOP", "CF1", "CF2", "CF3", "XTIME", "ITIMESTEP",
         "P00", "T00", "TLP", "TISO", "TLP_STRAT", "P_STRAT",
+        "SAVE_TOPO_FROM_REAL",
     )},
 }
+from gpuwm.core.pxlsm_runtime import PX_STATE_2D
+WRFINPUT_DIMENSIONS.update({name.upper(): _MASS_2D_DIMS for name in PX_STATE_2D})
+from gpuwm.io.wrf_input_history_schema import WRF_INPUT_HISTORY_ROWS
+WRFINPUT_DIMENSIONS.update({name: tuple(row["input_dimensions"])
+                           for name, row in WRF_INPUT_HISTORY_ROWS.items()})
+
+# Registry urban static records are present in ordinary real.exe files even
+# when their optional gridded morphology and external heat are all zero.
+# They are not forecast prognostics. The current cold initializer uses the
+# selected URBPARM morphology. Nonzero active records need the missing
+# gridded-morphology/external-heat handover and must never be discarded.
+URBAN_TABLE_ONLY_INPUTS = {
+    **{name: ("Time", "south_north", "west_east") for name in (
+        "BUILD_AREA_FRACTION", "BUILD_HEIGHT", "BUILD_SURF_RATIO",
+        "LF_URB2D_S", "MH_URB2D", "STDH_URB2D", "Z0_URB2D")},
+    "LF_URB2D": ("Time", "urban_wind_directions_stag", "south_north", "west_east"),
+    "AHE": ("Time", "month_hour", "south_north", "west_east"),
+}
+
+
+def urban_static_input_dispositions(dataset, path, cfg, expected_dimensions):
+    """Admit inactive static records, retaining a concrete active-data refusal."""
+    active = int(getattr(cfg, "sf_urban_physics", 0)) > 0
+    dispositions = {}
+    for name, dimensions in URBAN_TABLE_ONLY_INPUTS.items():
+        if name not in dataset.variables:
+            continue
+        variable = dataset.variables[name]
+        value = np.asarray(variable[...])
+        shape = tuple(1 if dim == 'Time' else expected_dimensions[dim]
+                      if dim in expected_dimensions else len(dataset.dimensions[dim])
+                      for dim in dimensions)
+        if tuple(variable.dimensions) != dimensions or value.shape != shape or any(n <= 0 for n in shape):
+            raise ValueError(f'{path}: urban static input {name} has incompatible dimensions or shape; expected {dimensions} {shape}')
+        if active and (not np.isfinite(value).all() or np.any(value != 0)):
+            raise ValueError(f'{path}: nonzero or nonfinite urban static input {name} requires the missing gridded urban morphology or external anthropogenic-heat handover; the table-only cold initializer cannot preserve it')
+        dispositions[name] = ('zero optional urban morphology/external-heat record; the cold start uses the selected URBPARM table'
+                              if active else 'urban static record is inactive with sf_urban_physics=0')
+    return dispositions
 
 
 def _mapped_wrfinput_names() -> set[str]:
     names = set(REQUIRED_WRFINPUT) | set(OPTIONAL_WRFINPUT)
+    names.update(WRF_INPUT_HISTORY_ROWS)
     names.update(SFIRE_INPUT_DIMENSIONS)
+    names.add("RESM")
+    names.update(("PC", "O3_GFS_DU"))
+    names.update(("HFX_FORCE","LH_FORCE","TSK_FORCE","HFX_FORCE_TEND",
+                  "LH_FORCE_TEND","TSK_FORCE_TEND"))
     names.update(alias for aliases in ALIASES.values() for alias in aliases)
     names.update(ALL_MOISTURE_WRFINPUT)
+    names.update(OROGRAPHIC_WRFINPUT)
+    names.update(ALL_PBL_WRFINPUT)
+    from gpuwm.core.passive_tracer_contract import TRACER_NAMES, TRACER_INPUT_NAMES
+    names.update(TRACER_INPUT_NAMES.values())
+    names.update(("CLDMASK", "CLDTOPZ", "CLDBASEZ", "BRTEMP"))
+    from gpuwm.core.trajectory_contract import COORDINATES
+    names.update(name.upper() for name in COORDINATES)
     names.update(
         alias for aliases in PHYSICS_FIELD_ALIASES.values() for alias in aliases)
     return names
 
 
 WRFINPUT_DIMENSIONS.update({name:WRFINPUT_DIMENSIONS["QVAPOR"] for name in _FSBM_BIN_SPECIES + ("EFF_RADIUS","ICE_EFF_RADIUS","TOT_EFF_RADIUS")})
+from gpuwm.core.passive_tracer_contract import TRACER_NAMES, TRACER_INPUT_NAMES
+WRFINPUT_DIMENSIONS.update({name: _MASS_3D_DIMS for name in TRACER_INPUT_NAMES.values()})
+WRFINPUT_DIMENSIONS.update({name: _MASS_3D_DIMS for name in ("P_HYD", "CLDFRA")})
+WRFINPUT_DIMENSIONS.update({name: ("south_north", "west_east")
+                           for name in ("CLDMASK", "CLDTOPZ", "CLDBASEZ", "BRTEMP")})
+from gpuwm.core.trajectory_contract import COORDINATES as _TRAJECTORY_COORDINATES
+WRFINPUT_DIMENSIONS.update({name.upper(): ("num_traj_stag",) for name in _TRAJECTORY_COORDINATES})
 
 MAPPED_WRFINPUT = frozenset(_mapped_wrfinput_names())
 # Registry writes QNBCA for mp28 even when wif_input_opt != 2. In that
@@ -325,13 +513,11 @@ MAPPED_WRFINPUT = frozenset(_mapped_wrfinput_names())
 # (module_mp_thompson.F:1807-1811,3983-3988). Retain and validate the input
 # without claiming a prognostic black-carbon consumer exists in ArWen.
 INACTIVE_AEROSOL_WRFINPUT = frozenset({"QNBCA"})
-# Registry.EM_COMMON:3168 allocates qke_adv for every MYNN run. The three
-# read/write sites in module_bl_mynn.F:837-841,861-864,1442-1445 are gated
-# by bl_mynn_tkeadvect. Retain and validate it only under the explicitly
-# selected inactive operation; it is not an alias for the live qke carrier.
-INACTIVE_MYNN_WRFINPUT = frozenset({"qke_adv"})
-ALLOWED_WRFINPUT = (MAPPED_WRFINPUT | frozenset(EXPLICIT_AUXILIARY_WRFINPUT)
-                   | INACTIVE_AEROSOL_WRFINPUT | INACTIVE_MYNN_WRFINPUT)
+# Registry.EM_COMMON:1118,3168 allocates the MYNN scalar QKE carrier.
+# With advection selected it is restored independently from diagnostic QKE.
+MYNN_SCALAR_WRFINPUT = frozenset({"qke_adv"})
+ALLOWED_WRFINPUT = (frozenset({"AEROMCU","AEROPCU"}) | MAPPED_WRFINPUT | frozenset(EXPLICIT_AUXILIARY_WRFINPUT)
+                   | INACTIVE_AEROSOL_WRFINPUT | MYNN_SCALAR_WRFINPUT)
 
 #: WRF's 1-D base-state profiles.  real.exe never assigns them
 #: (Registry.EM_COMMON:372 and :1247-1249 name them "BASE STATE ... IN
@@ -356,6 +542,8 @@ BASE_SCALAR_PROFILE_WRFINPUT = ("T_BASE", "QV_BASE")
 #: use_theta_m=0 restoration; SST/land-use climatology fields are superseded
 #: by the mapped surface restoration set.
 IGNORED_WRFINPUT = frozenset({
+    "POWER", "TKE_WINDFARM", "THRUST",  # diagnostics recomputed by resident wind physics
+
     "BATHYMETRY_FLAG", "CFN", "CFN1", "CLAT", "CLDFRA", "CPLMASK",
     "DTS", "DTSEPS", "DZS", "EROD", "FCX", "FNDALBSI", "FNDICEDEPTH",
     "FNDSNOWH", "FNDSNOWSI", "FNDSOILW", "GCX", "GOT_VAR_SSO",
@@ -365,14 +553,14 @@ IGNORED_WRFINPUT = frozenset({
     "LAT_UR_D", "LAT_UR_T", "LAT_UR_U", "LAT_UR_V", "LON_LL_D", "LON_LL_T",
     "LON_LL_U", "LON_LL_V", "LON_LR_D", "LON_LR_T", "LON_LR_U", "LON_LR_V",
     "LON_UL_D", "LON_UL_T", "LON_UL_U", "LON_UL_V", "LON_UR_D", "LON_UR_T",
-    "LON_UR_U", "LON_UR_V", "MF_VX_INV", "O3_GFS_DU",
-    "PC", "PCB", "P_HYD", "QV_BASE", "RDX", "RDY", "RESM",
+    "LON_UR_U", "LON_UR_V", "MF_VX_INV",
+    "PCB", "P_HYD", "QV_BASE", "RDX", "RDY",
     "SAVE_TOPO_FROM_REAL", "SHDAVG", "SMCREL", "SNOWC", "SOILCBOT",
     "SOILCTOP", "SR", "STEP_NUMBER", "THIS_IS_AN_IDEAL_RUN",
     "THM", "TOPOSLPX", "TOPOSLPY", "T_BASE",
     "UOCE", "U_BASE", "U_FRAME", "VAR", "VAR_SSO", "VOCE", "V_BASE",
     "V_FRAME", "WATER_DEPTH", "ZETATOP", "ZS", "Z_BASE",
-})
+}) - OROGRAPHIC_WRFINPUT
 
 #: Variables a WRF input file carries that this model has no state for and
 #: an in-place analysis may read or rewrite, each with the reason it is
@@ -400,8 +588,10 @@ _ANALYSIS_PASSTHROUGH_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("a radar-derived temperature tendency for the forecast's latent-heating "
      "forcing, which the cloud analysis writes "
      "(cplr_wrf_netcdf_interface.f90:1229, :3245) and a WRF input carries "
-     "as four 15-minute slots and their times; this model has no radar "
-     "tendency forcing, so the tendency is carried and not applied",
+     "as four 15-minute slots and their times; it is not initial state.  "
+     "Under mp_tend_radar = 1 the forecast applies it "
+     "(gpuwm/ingest/wrfinput_radar.py reads it from this file); otherwise "
+     "it is carried and not applied, as wrf.exe does",
      ("RAD_TTEN_DFI", "RAD_TTEN_DFI_1", "RAD_TTEN_DFI_2", "RAD_TTEN_DFI_3",
       "RAD_TTEN_DFI_4", "TTEN_TIMES")),
     ("a forecast diagnostic (an accumulation, a maximum or minimum since the "
@@ -435,11 +625,12 @@ _ANALYSIS_PASSTHROUGH_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
       "DZ_LAKE3D", "T_SOISNO3D", "H2OSOI_ICE3D", "H2OSOI_LIQ3D",
       "H2OSOI_VOL3D", "Z3D", "DZ3D", "ZI3D", "WATSAT3D", "CSOL3D", "TKMG3D",
       "TKDRY3D", "TKSATU3D")),
-    ("a static sub-grid orography statistic of the gravity-wave drag "
-     "schemes; no analysis changes it and this reader does not restore it",
-     ("CON", "OA1", "OA2", "OA3", "OA4", "OL1", "OL2", "OL3", "OL4", "VARSS",
-      "CONSS", "OA1SS", "OA2SS", "OA3SS", "OA4SS", "OL1SS", "OL2SS", "OL3SS",
-      "OL4SS")),
+    # The sub-grid orography statistics of the gravity-wave drag schemes
+    # (CON, OA1..OA4, OL1..OL4 and their SS/LS sets) left this table when
+    # the verification lane (901a3fd0927) mapped OROGRAPHIC_WRFINPUT: the
+    # reader restores them for gpuwm.core.terrain_drag, so they are
+    # ALLOWED_WRFINPUT, and a name cannot be both restored and passed
+    # through (tests/test_analysis_exchange.py).
     ("a random-number seed of the stochastic perturbation schemes, which "
      "this model does not run",
      ("ISEEDARR_SPPT", "ISEEDARR_SKEBS", "ISEEDARR_RAND_PERTURB",
@@ -468,6 +659,13 @@ def _analysis_passthrough(rows) -> Mapping[str, str]:
 ANALYSIS_PASSTHROUGH_WRFINPUT: Mapping[str, str] = _analysis_passthrough(
     _ANALYSIS_PASSTHROUGH_ROWS)
 
+#: The radar temperature tendency ``mp_tend_radar = 1`` applies: four
+#: 15-minute slots in NOAA's file convention and their end times in
+#: minutes (the operational fork's Registry; RAD_TTEN_DFI, the single
+#: static field of the older RAP arrangement, is not one of them).
+RADAR_TENDENCY_VARIABLES = ("RAD_TTEN_DFI_1", "RAD_TTEN_DFI_2",
+                            "RAD_TTEN_DFI_3", "RAD_TTEN_DFI_4", "TTEN_TIMES")
+
 
 # ==========================================================================
 # The scheme matrix: which real.exe products this door restores, by name.
@@ -488,47 +686,72 @@ ANALYSIS_PASSTHROUGH_WRFINPUT: Mapping[str, str] = _analysis_passthrough(
 #: an inventory for, in one table so the refusal and the reader cannot
 #: disagree about what is supported.
 SUPPORTED_MICROPHYSICS: Mapping[int, str] = MappingProxyType({
+    96: "MAD-WRF passive cloud",
+    11: "CAM Morrison-Gettelman",
+    56: "NTU multi-moment",
+    95: "Eta Ferrier",
     0: "passive water vapor (microphysics off)",
     1: "Kessler warm rain",
+    2: "Purdue Lin",
+    3: "WSM3",
+    4: "WSM5",
     6: "WSM6",
+    7: "Goddard four-ice",
     8: "Thompson",
+    106: "WSM6R (revised WSM6)",
     9: "Milbrandt-Yau double-moment (seven class)",
     10: "Morrison double-moment",
+    13: "MP13 five-class with riming intensity",
+    14: "WDM5 double-moment warm rain",
+    26: "WDM7 double-moment warm rain and hail",
+    27: "UDM seven-class with CCN, cloud and rain number",
+    40: "Morrison aerosol",
     16: "WDM6 double-moment warm rain",
     18: "NSSL double-moment",
+    19: "NSSL 1-moment",
+    21: "NSSL 1-moment lfo",
+    5: "Ferrier-Aligo",
+    24: "WSM7 single-moment (seven class)",
+    15: "Ferrier-Aligo, advected species",
     28: "Thompson aerosol-aware",
+    29: "RCON aerosol-aware",
     30: "FAST_SBM warm and cold spectral bin",
+    38: "Thompson graupel-hail",
     50: "P3 one-category",
+    97: "Goddard GCE three-ice",
+    51: "P3 one-category, predicted droplet number",
+    52: "P3 two-category",
+    53: "P3 one-category, three-moment ice",
+    55: "ISHMAEL adaptive-habit ice",
+    # gpuwm's TEMPO id (WOOF id 900, not a WRF selector; WRF v4.7+ numbers
+    # TEMPO 88).  Its inventory is its capability row in
+    # gpuwm.microphysics_schemes (active_moisture_inventory).  Named
+    # breakage: without the row an HRRR analysis carrying number fields
+    # (QNCLOUD/QNRAIN/QNICE/QNWFA/QNIFA) was refused at the start state
+    # under mp_physics = "tempo", so TEMPO could not start from HRRR/RAP.
+    900: "TEMPO (gpuwm id; aerosol- and hail-aware)",
 })
 
 #: ``mp_physics`` values that are real WRF v4.6.1 packages this port does
 #: NOT restore, each with the reason and the remedy.  Every one of these
 #: writes a wrfinput whose hydrometeor names ArWen has no state field for,
 #: so restoring it would mean dropping prognostics on the floor.  The
-#: three P3 siblings recite ``gpuwm.config``'s own refusal text, which is
-#: where their missing physics is argued in detail.
+#: Supported ports belong only to SUPPORTED_MICROPHYSICS, so help and
+#: refusal lookup cannot describe an admitted package as missing.
+#:
+#: The names are WRF v4.6.1's own (Registry/Registry.EM_COMMON:3014-3047,
+#: the ``package ... mp_physics==N`` rows).  A WRF package missing from
+#: this table was refused as "not a WRF microphysics package", which is
+#: false for a real one, and 55/56 used to carry P3 names although WRF
+#: assigns them to Jensen ISHMAEL and NTU.  tests/test_wrfinput_mp_names.py
+#: pins every Registry row to this table or to SUPPORTED_MICROPHYSICS.
 UNSUPPORTED_MICROPHYSICS: Mapping[int, str] = MappingProxyType({
-    2: "Lin et al.",
-    3: "WSM3",
-    4: "WSM5",
-    5: "Ferrier (Eta)",
-    7: "Goddard 4-ice",
-    11: "CAM 5.1",
-    13: "SBU-YLin",
-    14: "WDM5",
     17: "NSSL 2-moment 4-ice",
-    19: "NSSL 1-moment",
-    21: "NSSL 1-moment lfo",
     22: "NSSL 2-moment, no hail",
-    24: "WSM7",
-    26: "WDM7",
     32: "HUJI spectral bin (full)",
-    40: "Morrison + CESM aerosol",
-    51: "P3 with prognostic droplet number",
-    52: "P3, two ice categories",
-    53: "P3 one category, three-moment ice",
-    55: "P3 multi-category with liquid fraction",
-    56: "P3 multi-category, three-moment ice",
+    56: "NTU multi-moment",
+    95: "Ferrier (Eta, old)",
+
 })
 
 #: WRF ``sf_surface_physics`` -> (scheme name, the soil-layer count the
@@ -678,7 +901,7 @@ def check_supported_schemes(attributes: Mapping[str, object], *,
         if value not in accepted:
             problems.append(f"{source}: {refusal(value)}")
     if problems:
-        raise ValueError("\n".join(problems))
+        raise ConfigurationRefused("\n".join(problems))
     return resolved
 @dataclass(frozen=True)
 class RestoredDomain:
@@ -811,7 +1034,7 @@ def require_zero_base_state_profiles(dataset, path, cfg) -> None:
                      "either mix_full_fields value)")
             remedy = ("set mix_full_fields = true and kvdif = 0, or run a "
                       "PBL scheme")
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} carries a nonzero base-state profile "
             f"({', '.join(nonzero)}) {where}, and the engine's operators "
             "carry only the zero profile real.exe writes, so this run would "
@@ -823,17 +1046,17 @@ def require_zero_base_state_profiles(dataset, path, cfg) -> None:
 def _read_numeric(variable, *, decoded=None) -> np.ndarray:
     value = np.ma.asarray(variable[...] if decoded is None else decoded)
     if np.ma.isMaskedArray(value) and np.any(np.ma.getmaskarray(value)):
-        raise ValueError(f"WRF input variable {variable.name} contains masked data")
+        raise ConfigurationRefused(f"WRF input variable {variable.name} contains masked data")
     array = np.asarray(value)
     if variable.dimensions and variable.dimensions[0] == "Time":
         if array.shape[0] != 1:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"WRF input {variable.name} must carry exactly one Time record")
         array = array[0]
     if array.dtype.kind not in "iufb":
         raise TypeError(f"WRF input {variable.name} is not numeric")
     if array.dtype.kind == "f" and not np.all(np.isfinite(array)):
-        raise ValueError(f"WRF input {variable.name} contains non-finite values")
+        raise ConfigurationRefused(f"WRF input {variable.name} contains non-finite values")
     # ``np.ascontiguousarray`` promotes a zero-dimensional value to ``(1,)``.
     # WRF writes Registry scalars as ``(Time,)`` records, so preserve the
     # scalar produced by removing that singleton Time dimension.
@@ -853,7 +1076,7 @@ def _explicit_wrfinput_dimensions(
     missing = sorted(_WRFINPUT_GEOMETRY_DIMENSIONS - names)
     extra = sorted(names - _WRFINPUT_GEOMETRY_DIMENSIONS)
     if missing or extra:
-        raise ValueError(
+        raise ConfigurationRefused(
             "explicit WRF geometry dimension inventory mismatch: "
             f"missing={missing}, extra={extra}")
     normalized = {}
@@ -862,7 +1085,7 @@ def _explicit_wrfinput_dimensions(
         if (isinstance(value, (bool, np.bool_))
                 or not isinstance(value, (int, np.integer))
                 or int(value) <= 0):
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"explicit WRF geometry {name} must be a positive integer")
         normalized[name] = int(value)
     for mass, staggered in (
@@ -870,7 +1093,7 @@ def _explicit_wrfinput_dimensions(
             ("south_north", "south_north_stag"),
             ("west_east", "west_east_stag")):
         if normalized[staggered] != normalized[mass] + 1:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"explicit WRF geometry {staggered} must equal {mass} + 1")
     return MappingProxyType(normalized)
 
@@ -900,10 +1123,10 @@ def active_moisture_inventory(cfg) -> tuple[frozenset[str], frozenset[str]]:
         # NAMED, with a remedy.  This used to read "unsupported active
         # wrfinput mp_physics=55", which tells a reader the number they
         # already typed and nothing else.
-        raise ValueError(unsupported_microphysics_refusal(mp_physics))
+        raise ConfigurationRefused(unsupported_microphysics_refusal(mp_physics))
     if not moist:
         if mp_physics != 0:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"mp_physics={mp_physics} requires cfg.moist=True")
         return frozenset(), frozenset()
     if mp_physics == 0:
@@ -911,30 +1134,85 @@ def active_moisture_inventory(cfg) -> tuple[frozenset[str], frozenset[str]]:
         # disabled. Cloud and precipitation species remain inactive.
         vapor = frozenset(("QVAPOR",))
         return vapor, vapor
+    from gpuwm.microphysics_schemes import NAMED_MP_IDS, scheme as _named_scheme
+    named = _named_scheme(mp_physics) if mp_physics >= min(NAMED_MP_IDS) else None
+    if named is not None and mp_physics >= 900:
+        # A WOOF-side named scheme (TEMPO): its capability row is the
+        # inventory -- the three base masses, its ice masses, and every
+        # number moment and aerosol tracer that has a WRF input name.  Its
+        # graupel volume (``volg``) has none: WRF writes no such field for
+        # this scheme and the adapter seeds it from graupel mass.
+        by_state = {state: wrf for wrf, state in MOISTURE_MAP.items()}
+        species = (named.ice_mass_species + named.moment_species
+                   + named.aerosol_species)
+        required = frozenset(BASE_MOISTURE_WRFINPUT + tuple(
+            by_state[name] for name in species if name in by_state))
+        return required, required
+    from gpuwm.physics_registry import consumer_row_for_selector
+    column = consumer_row_for_selector("microphysics", "column_kernel", mp_physics)
+    if column is not None:
+        inventory = consumer_row_for_selector("microphysics", "stock_wrf_export", mp_physics)
+        required = frozenset(field["netcdf_name"] for field in inventory["wrfinput_fields"])
+        return required, required
+    native = consumer_row_for_selector("microphysics", "native_column", mp_physics)
+    if native:
+        required = tuple(name for name, state_name in MOISTURE_MAP.items()
+                         if state_name in native["transport"])
+        assert len(required) == len(native["transport"])
+        return frozenset(required), frozenset(required)
+    if mp_physics == 96:
+        required = frozenset(("QVAPOR", "QCLOUD", "QICE", "QSNOW"))
+        return required, required
     required = BASE_MOISTURE_WRFINPUT
+    from gpuwm.physics_registry import column_microphysics_binding
+    column_binding = column_microphysics_binding(mp_physics)
+    if column_binding is not None:
+        extras = column_binding['transported_extras']
+        inverse = {state_name: wrf_name for wrf_name, state_name in NSSL_MOISTURE_MAP.items()}
+        required += tuple(inverse[name] for name in extras)
+    if mp_physics == 56:
+        required += NTU_MOISTURE_WRFINPUT
     # 16 belongs with the ice-carrying set: wdm6scheme's moist inventory
     # (Registry.EM_COMMON:3031) is qv,qc,qr,qi,qs,qg -- WSM6's, character
     # for character.  WDM6 is double-moment in the WARM half only.
-    if mp_physics in (6, 8, 9, 10, 16, 18, 28, 30):
+    if mp_physics == 14:
+        required += ("QICE", "QSNOW")
+    from gpuwm.core.column_schemes import COLUMN_SCHEMES
+    if mp_physics in COLUMN_SCHEMES:
+        names = {"qi": "QICE", "qs": "QSNOW", "qg": "QGRAUP"}
+        required += tuple(names[n] for n in COLUMN_SCHEMES[mp_physics].species if n in names)
+    if mp_physics in (2, 6, 8, 9, 10, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 106) + SIX_MASS_TABLE_SCHEMES:
         required += ICE_MASS_WRFINPUT
+    if mp_physics == 11:
+        required += ("QICE", "QSNOW", "QNCLOUD", "QNICE", "QNRAIN", "QNSNOW")
     if mp_physics == 30:
         required += _FSBM_BIN_SPECIES + ("QNCCN","QNCLOUD","QNRAIN","QNICE","QNSNOW","QNGRAUPEL","EFF_RADIUS","ICE_EFF_RADIUS","TOT_EFF_RADIUS")
+    if mp_physics == 24:
+        required += WSM7_MOISTURE_WRFINPUT
     if mp_physics == 9:
         # Milbrandt-Yau: WSM6's six masses (added just above) plus hail
         # and six number moments.  See MILBRANDT_MOISTURE_WRFINPUT.
         required += MILBRANDT_MOISTURE_WRFINPUT
-    if mp_physics == 16:
+    if mp_physics in (14, 16):
         required += WDM6_NUMBER_WRFINPUT
+    if mp_physics in (26, 27):
+        # WDM7 (Registry.EM_COMMON:3035): WDM6's inventory plus QHAIL, the
+        # one hail mass; WDM7 carries no hail number.
+        required += ("QHAIL",) + WDM6_NUMBER_WRFINPUT
     if mp_physics == 8:
         required += THOMPSON_NUMBER_WRFINPUT
-    elif mp_physics == 28:
+    elif mp_physics in THOMPSON_AEROSOL_FAMILY:
         # Thompson aerosol-aware: classic Thompson's two moments plus the
         # prognostic droplet number and the two aerosol tracers.
         required += THOMPSON_AEROSOL_NUMBER_WRFINPUT
-    elif mp_physics == 10:
+        if THOMPSON_AEROSOL_FAMILY[mp_physics].hail_aware:
+            required += ("QNGRAUPEL", "QVGRAUPEL")
+    elif mp_physics in (10, 40):
         required += MORRISON_NUMBER_WRFINPUT
     elif mp_physics == 18:
-        required += NSSL_MOISTURE_WRFINPUT
+        required += nssl_moisture_wrfinput(cfg)
+    elif mp_physics == 52:
+        required += P3_MOISTURE_WRFINPUT + ("QNCLOUD", "QICE2", "QNICE2", "QIR2", "QIB2")
     elif mp_physics == 50:
         # P3 one-category.  Its whole inventory beyond the three base
         # masses arrives in one tuple because its ice mass does NOT come
@@ -944,10 +1222,77 @@ def active_moisture_inventory(cfg) -> tuple[frozenset[str], frozenset[str]]:
         # is refused as carrying inactive moisture rather than restored
         # with two frozen species dropped on the floor.
         required += P3_MOISTURE_WRFINPUT
+    elif mp_physics == 15:
+        required += FERRIER_MOISTURE_WRFINPUT + ("QRIMEF",)
+    elif mp_physics == 5:
+        required += FERRIER_MOISTURE_WRFINPUT
+    elif mp_physics == 51:
+        # P3 with predicted droplet number: the mp=50 inventory plus
+        # QNCLOUD (see P3_NC_MOISTURE_WRFINPUT).
+        required += P3_NC_MOISTURE_WRFINPUT
+    elif mp_physics == 53:
+        # P3 three-moment ice: the mp=50 inventory plus QNCLOUD and QZI.
+        required += P3_3MOM_MOISTURE_WRFINPUT
+    if mp_physics == 40:
+        required += ("QNCLOUD",)
     allowed = frozenset(required)
-    if mp_physics == 10:
+    if mp_physics == 95:
+        required += ("QSNOW",)
+        # A cold start from another real.exe package has no CWM scalar.
+        # Native mp95 inputs must carry it, checked against the file's MP id.
+        allowed = frozenset(required) | {"CWM"}
+    if mp_physics in (10, 40):
         allowed |= frozenset(MORRISON_OPTIONAL_MOISTURE_WRFINPUT)
-    return frozenset(required), allowed
+    if mp_physics == 5:
+        allowed |= frozenset(FERRIER_OPTIONAL_MOISTURE_WRFINPUT)
+    return frozenset(required) - _nssl_cold_start_optional_moisture(cfg), allowed
+
+
+def _nssl_cold_start_optional_moisture(cfg) -> frozenset[str]:
+    """MP21's passive compatibility CCN may be absent from real.exe input.
+
+    WRF 4.7.1 module_check_a_mundo.F:3425-3433 disables the CCN package
+    for option 21, so real.exe writes no QNCCN. Our 4.6.1 compatibility
+    spelling retains that carrier. Its cold-start value is defined by
+    start_em.F:1751-1775, rather than requiring an input record. Keep the
+    other NSSL inventories (including option 19) and all restart restores
+    unchanged; the one-moment module does not consume this passive field.
+    """
+    if int(getattr(cfg, "mp_physics", 0)) != 18:
+        return frozenset()
+    from gpuwm.core.nssl2_contract import NSSL2_SELECTOR_FIELDS, resolve_nssl2_mode
+    mode = resolve_nssl2_mode(**{
+        name: getattr(cfg, name) for name in NSSL2_SELECTOR_FIELDS
+        if getattr(cfg, name, None) is not None})
+    if (not mode.two_moment and not mode.hail and mode.predicted_ccn
+            and mode.density_moments == 0 and mode.sixth_moments == 0):
+        return frozenset(("QNCCN",))
+    return frozenset()
+
+
+def nssl_moisture_wrfinput(cfg) -> tuple[str, ...]:
+    """The NSSL names beyond the six masses that ``cfg``'s variant carries.
+
+    WRF allocates, and real.exe writes, only the fields of the packages the
+    resolved variant selects (Registry.EM_COMMON:3049-3056 after
+    module_check_a_mundo.F:3377-3465).  The deprecated ``mp_physics = 17``
+    turns predicted CCN off and ``22`` turns hail and CCN off, so their
+    wrfinput carries no QNCCN, and 22's none of QHAIL, QNHAIL or QVHAIL
+    either.  Requiring the full option-18 set refused 26 combo-sweep runs
+    (2026-10-07, round 2) whose variants have a ported path
+    (``PORTED_VARIANT_MODES``); the state pins the absent fields to zero
+    (``pin_absent_nssl2_fields``) as WRF's absent packages are.  A ``cfg``
+    without the selectors resolves WRF's option-18 defaults, the full set.
+    """
+    from gpuwm.core.nssl2_contract import (NSSL2_SELECTOR_FIELDS,
+                                           resolve_nssl2_mode)
+    selectors = {name: getattr(cfg, name) for name in NSSL2_SELECTOR_FIELDS
+                 if getattr(cfg, name, None) is not None}
+    mode = resolve_nssl2_mode(**selectors)
+    by_state = {state: wrf for wrf, state in NSSL_MOISTURE_MAP.items()}
+    carried = {by_state[field] for field in mode.transported_fields
+               if field in by_state}
+    return tuple(name for name in NSSL_MOISTURE_WRFINPUT if name in carried)
 
 
 def active_moisture_map(cfg) -> Mapping[str, str]:
@@ -967,9 +1312,10 @@ def active_moisture_map(cfg) -> Mapping[str, str]:
 def _validate_wrfinput_geometry(name: str, variable,
                                 expected_extents: Mapping[str, int],
                                 value: np.ndarray) -> None:
+    expected_extents = dict(expected_extents,aerosol_species_cu=10,months_per_year=12,aerosol_levels_cu=30)
     expected_dimensions = WRFINPUT_DIMENSIONS.get(name)
     if expected_dimensions is None:
-        raise ValueError(f"WRF input variable {name} has no mapped geometry")
+        raise ConfigurationRefused(f"WRF input variable {name} has no mapped geometry")
     actual_dimensions = tuple(variable.dimensions)
     if actual_dimensions[:1] == ("Time",):
         actual_dimensions = actual_dimensions[1:]
@@ -987,11 +1333,11 @@ def _validate_wrfinput_geometry(name: str, variable,
         expected_shape = tuple(
             expected_extents[dim] for dim in expected_dimensions)
     except KeyError as exc:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"pinned WRF geometry has no dimension {exc.args[0]} for "
             f"WRF input {name}") from exc
     if actual_dimensions != expected_dimensions or value.shape != expected_shape:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"WRF input {name} shape mismatch: expected pinned {expected_shape} "
             f"on {expected_dimensions}, got {value.shape} on {actual_dimensions}")
 
@@ -1018,17 +1364,47 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
     path = Path(path)
     expected_extents = _explicit_wrfinput_dimensions(expected_dimensions)
     expected_extents = {**expected_extents, **fire_input_extents(cfg, expected_extents)}
+    if (int(getattr(cfg, "sf_surface_physics", 0)) == 4
+            and int(getattr(cfg, "opt_soil", 1)) == 3):
+        # registry.noahmp's soilc axis is sand then clay, four layers each.
+        # Its extent is fixed by the selected native physics, never the file.
+        expected_extents["soil_composition_layers_stag"] = 8
+    if cfg is not None:
+        expected_extents["num_traj_stag"] = cfg.num_traj
+    if int(getattr(cfg,"sf_surface_physics",0))==4 and getattr(cfg,"opt_crop",0):expected_extents["crop_types_stag"]=5
     required_moisture, allowed_moisture = active_moisture_inventory(cfg)
+    active_pbl = pbl_input_map(cfg)
     # Foreign input: WRF real.exe's own wrfinput, decoded field by
     # field through the Rust bridge. Times is validated by file identity.
     with netcdf_bridge.open_dataset(path) as dataset:
         dimensions = {name: len(dim) for name, dim in dataset.dimensions.items()}
         attrs = {name: dataset.getncattr(name) for name in dataset.ncattrs()}
+        if cfg is not None and int(cfg.sf_surface_physics) == 7:
+            from gpuwm.core.pxlsm import px_dataset
+            ncat = int(attrs.get("NUM_LAND_CAT", 0))
+            px_dataset(ncat)
+            expected_extents.update(land_cat_stag=ncat, soil_cat_stag=16)
+        if _integral_attribute(attrs.get("MP_PHYSICS")) == 95:
+            required_moisture = required_moisture | {"CWM"}
         from gpuwm.ingest.wrfinput_noahmp import input_dispositions
-        surface_dispositions = input_dispositions(cfg)
+        from gpuwm.ingest.wrfinput_surface_statics import (
+            surface_static_dispositions)
+        surface_dispositions = {**input_dispositions(cfg),
+                                **surface_static_dispositions(cfg)}
+        surface_dispositions.update(urban_static_input_dispositions(
+            dataset, path, cfg, expected_dimensions))
+        from gpuwm.core.noahmp_soil_options import active_soil_inputs
+        soil_inputs=(active_soil_inputs(getattr(cfg,"opt_soil",1))
+                     if int(getattr(cfg,"sf_surface_physics",0))==4 else ())
         if surface_dispositions or _integral_attribute(attrs.get("SF_SURFACE_PHYSICS")) == 4:
             from gpuwm.ingest.wrfinput_noahmp import require_cold_start
-            require_cold_start(dataset)
+            try:
+                require_cold_start(dataset)
+            except ValueError as exc:
+                if int(getattr(cfg, "opt_crop", 0)) == 2:
+                    from gpuwm.core.noahmp_gecros_slab import LABEL
+                    raise ValueError(f"{LABEL}. {exc}") from None
+                raise
         recorded_surface_dispositions = {
             name: reason for name, reason in surface_dispositions.items()
             if name in dataset.variables}
@@ -1041,10 +1417,11 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
             check_supported_schemes(attrs, source=str(path))
         unknown = sorted(
             set(dataset.variables) - ALLOWED_WRFINPUT - IGNORED_WRFINPUT
+            - {"CLDMASK", "CLDTOPZ", "CLDBASEZ", "BRTEMP"}
             - ANALYSIS_PASSTHROUGH_WRFINPUT.keys()
-            - surface_dispositions.keys())
+            - surface_dispositions.keys() - set(soil_inputs))
         if "fire_smoke" in dataset.variables and not bool(getattr(cfg, "fire_smoke", False)):
-            raise ValueError("native fire_smoke input requires the active endogenous bulk smoke profile; "
+            raise ConfigurationRefused("native fire_smoke input requires the active endogenous bulk smoke profile; "
                              "enable fire_smoke to preserve its g_smoke/kg_air volume")
         if unknown:
             # Reached only when the scheme attributes said the package is
@@ -1056,8 +1433,11 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
                      f" The file declares {_named_microphysics(claimed)},"
                      " whose inventory this door does map, so these names"
                      " are outside every scheme it knows.")
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"{path} has unmapped WRF variable(s): {unknown}.{claim}")
+        inactive_pbl = sorted((set(dataset.variables) & ALL_PBL_WRFINPUT) - active_pbl.keys())
+        if inactive_pbl:
+            raise ValueError(f"{path} has inactive WRF PBL scalar variable(s): {inactive_pbl}; selected PBL has no state for these carriers, so restoration would discard them.")
         raw = {}
         soil_conversions = {}
         # A cycled start (cfg.cycling) continues the input's MYNN subgrid
@@ -1066,9 +1446,39 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
         # other start passes them through unread, as before.
         carried = (MYNN_CYCLED_WRFINPUT
                    if cfg is not None and bool(getattr(cfg, "cycling", False))
-                   else frozenset())
+                   else frozenset()) | OROGRAPHIC_WRFINPUT
+        # Stock records the history schema writes straight from wrfinput
+        # (grid constants, flags) are carried even where the model has no
+        # state for them: IGNORED_WRFINPUT only says nothing is restored.
+        carried |= frozenset(WRF_INPUT_HISTORY_ROWS)
+        # A nest's start reads it: med_nest_initial blends the parent's
+        # terrain into the nest's frame only when the file says 1
+        # (gpuwm/ingest/wrfinput_nest_initial.py).
+        carried |= {"SAVE_TOPO_FROM_REAL"}
+        if getattr(cfg, "madwrf_cldinit", 0):
+            carried |= {"CLDMASK", "CLDTOPZ", "CLDBASEZ", "BRTEMP", "P_HYD", "CLDFRA"}
+        if int(getattr(cfg, "use_theta_m", 0)) == 1:
+            carried |= {"THM"}
+
+        if int(getattr(cfg,"sf_surface_physics",0))==4 and getattr(cfg,"opt_crop",0):
+            soil_inputs=(*soil_inputs,"CROPTYPE","PLANTING","HARVEST","SEASON_GDD")
+        from gpuwm.core.noahmp_runoff_split import carrier_of as _runoff_carrier_of
+        if int(getattr(cfg,"sf_surface_physics",0))==4 and _runoff_carrier_of(cfg)==5:
+            soil_inputs=(*soil_inputs,"FDEPTH","EQZWT","RIVERBED","RECHCLIM")
+        missing_soil=set(soil_inputs)-dataset.variables.keys()
+        if missing_soil:
+            from gpuwm.core.noahmp_soil_options import SOIL4_LABEL
+            label = "; "+SOIL4_LABEL if getattr(cfg,"opt_soil",1)==4 else ""
+            raise ConfigurationRefused(f"Noah-MP soil parameter inputs missing: {sorted(missing_soil)}"+label)
+        for name in soil_inputs:
+            recorded_surface_dispositions[name]="consumed by native soil parameter selection"
+        if cfg is not None and int(cfg.sf_surface_physics) == 7:
+            from gpuwm.core.pxlsm_runtime import PX_STATE_2D, PX_FRACTIONS
+            carried |= {name.upper() for name in (*PX_STATE_2D, *PX_FRACTIONS)}
         def unread(name):
-            return (name == "Times" or name in IGNORED_WRFINPUT
+            if name in soil_inputs: return False
+            return (name == "Times"
+                    or (name in IGNORED_WRFINPUT and name not in carried)
                     or (name in ANALYSIS_PASSTHROUGH_WRFINPUT
                         and name not in carried)
                     or name in surface_dispositions)
@@ -1116,6 +1526,8 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
         raw.update(recovered)
         soil_recovery = recovery or {}
     _validate_supplied_physics_fields(raw, cfg, attrs)
+    if require_complete:
+        wrfinput_terrain_drag_inputs(SimpleNamespace(raw=raw), cfg)
     if "QNBCA" in raw and int(getattr(cfg, "wif_input_opt", 0)) == 2:
         # The fact and the way out come from the table that owns this
         # selector, so this door and the namelist importer cannot describe
@@ -1132,13 +1544,13 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
     present_moisture = set(raw) & ALL_MOISTURE_WRFINPUT
     extra_moisture = sorted(present_moisture - allowed_moisture)
     if extra_moisture:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} has inactive WRF moisture variable(s) for the active "
             f"physics: {extra_moisture}")
     if require_complete:
-        missing = missing_required_wrfinput(raw, cfg)
+        missing = missing_required_wrfinput(raw, cfg, attrs=attrs)
         if missing:
-            raise ValueError(f"{path} is missing mapped WRF variable(s): {missing}")
+            raise ConfigurationRefused(f"{path} is missing mapped WRF variable(s): {missing}")
     mapped = MAPPED_WRFINPUT & set(raw)
     auxiliary = (set(EXPLICIT_AUXILIARY_WRFINPUT) - {"Times"}) & set(raw)
     return RestoredDomain(
@@ -1152,26 +1564,42 @@ def read_wrfinput(path: str | Path, *, require_complete: bool = True,
         soil_recovery=MappingProxyType(soil_recovery))
 
 
-def missing_required_wrfinput(raw: Mapping[str, np.ndarray], cfg) -> list[str]:
+def missing_required_wrfinput(raw: Mapping[str, np.ndarray], cfg, *,
+                              attrs: Mapping[str, object] | None = None
+                              ) -> list[str]:
     """The names a forecast start needs that ``raw`` does not carry.
 
     The completeness half of :func:`read_wrfinput`, on its own so a caller
     that reads a file without starting from it (an analysis exchange, an
     inventory) can still say what a start would lack.  ``cfg`` selects the
-    moisture inventory as it does for the reader.
+    moisture inventory as it does for the reader; ``attrs``, the file's
+    global attributes, carry the one exemption a file declares itself
+    (below), so a caller that passes them reports what the reader refuses.
     """
     required_moisture, _ = active_moisture_inventory(cfg)
     present_moisture = set(raw) & ALL_MOISTURE_WRFINPUT
     non_moisture_required = set(REQUIRED_WRFINPUT) - ALL_MOISTURE_WRFINPUT
     missing = sorted(name for name in non_moisture_required if name not in raw)
     missing.extend(sorted(required_moisture - present_moisture))
-    if int(getattr(cfg, "mp_physics", 0)) == 28:
+    pbl_names = pbl_input_map(cfg).keys()
+    if pbl_names & raw.keys():
+        missing.extend(name for name in pbl_names if name not in raw)
+    if int(getattr(cfg, "mp_physics", 0)) in THOMPSON_AEROSOL_FAMILY:
         missing.extend(name for name in ("QNWFA2D", "QNIFA2D")
                        if name not in raw)
     missing.extend(sorted(
         name for name, alternatives in ALIASES.items()
         if not any(alias in raw for alias in alternatives)))
+    # The public GSD WRF 3.9 registry marks AL/ALB as restart-only.
+    # Cold start recomputes both before physics; retain the missing
+    # fields rather than inventing file values. Warm input still needs
+    # every carried density word.
+    if (attrs is not None and "V3.9" in str(attrs.get("TITLE", ""))
+            and int(attrs.get("FLAG_RESTART", 0)) == 0):
+        missing = [name for name in missing if name not in ("AL", "ALB")]
     return missing
+
+
 def resolve_map_factors(raw):
     """Select positive native directional aliases when legacy factors are zero.
 
@@ -1188,11 +1616,11 @@ def resolve_map_factors(raw):
             continue
         x, y = raw.get(name + "X"), raw.get(name + "Y")
         if x is None or y is None:
-            raise ValueError(f"{name} is nonpositive and has no supplied directional factors; grid metric divisions would be invalid")
+            raise ConfigurationRefused(f"{name} is nonpositive and has no supplied directional factors; grid metric divisions would be invalid")
         if x.shape != legacy.shape or y.shape != legacy.shape or not bool(np.all(np.isfinite(x) & (x > 0))):
-            raise ValueError(f"{name} directional factor shape or values cannot define positive native grid metrics")
+            raise ConfigurationRefused(f"{name} directional factor shape or values cannot define positive native grid metrics")
         if not np.array_equal(x, y):
-            raise ValueError(f"{name} directional X/Y factors differ; collapsing anisotropic metrics would change flux divergence")
+            raise ConfigurationRefused(f"{name} directional X/Y factors differ; collapsing anisotropic metrics would change flux divergence")
         receipt[name] = dict(source=name + "X", equivalent=name + "Y",
             original_sha256=hashlib.sha256(legacy.tobytes()).hexdigest(),
             selected_sha256=hashlib.sha256(x.tobytes()).hexdigest())
@@ -1208,26 +1636,17 @@ def _validate_supplied_physics_fields(raw, cfg, attributes):
            else _integral_attribute(attributes.get("BL_PBL_PHYSICS")))
     ruc = RUC_INPUT_FIELDS & raw.keys()
     if ruc and surface != 3:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"WRF physics input {sorted(ruc)} requires the RUC "
             "sf_surface_physics=3 consumer")
-    mynn = (MYNN_QKE_INPUT_FIELDS | INACTIVE_MYNN_WRFINPUT
+    mynn = (MYNN_QKE_INPUT_FIELDS | MYNN_SCALAR_WRFINPUT
             | MYNN_CYCLED_WRFINPUT) & raw.keys()
     if mynn and pbl != 5:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"WRF physics input {sorted(mynn)} requires the MYNN "
             "bl_pbl_physics=5 consumer")
     if "qke" in raw and "QKE" in raw and not np.array_equal(raw["qke"], raw["QKE"]):
-        raise ValueError("WRF physics input qke and QKE contain conflicting aliases")
-    if bool(getattr(cfg, "bl_mynn_tkeadvect", False)):
-        raise NotImplementedError(
-            "bl_mynn_tkeadvect=True requires the qke_adv transport and "
-            "MYNN feedback operation, which is not implemented")
-    if "qke_adv" in raw and getattr(cfg, "bl_mynn_tkeadvect", None) is not False:
-        raise ValueError(
-            "WRF qke_adv can be retained only with an explicit "
-            "bl_mynn_tkeadvect=False selection; active qke_adv transport "
-            "and MYNN feedback are not implemented")
+        raise ConfigurationRefused("WRF physics input qke and QKE contain conflicting aliases")
 
 def _expect_shape(name: str, value: np.ndarray, expected: tuple[int, ...]) -> None:
     if value.shape != expected:
@@ -1244,6 +1663,39 @@ def _first(raw: Mapping[str, np.ndarray], names: Sequence[str], *,
     return None
 
 
+def _close_input_numbers(state, cfg, hn, pairs, xland=None):
+    """Use the preparation closure on device, bounding the active-cell work arrays."""
+    nz, ny, nx = state.qv.shape
+    aerosol = getattr(state, "nwfa", None) if ("qc", "nc") in pairs else None
+    depth = max(1, (1 << 20) // (ny * nx))
+    theta = None
+
+    def temperature(idx):
+        nonlocal theta
+        if theta is None:
+            theta = state.total_theta()
+        return hn.temperature_from_theta(theta[levels][idx], state.p[levels][idx])
+
+    def density(idx):
+        return hn.density_from_state(state.p[levels][idx], temperature(idx),
+                                     state.qv[levels][idx])
+
+    from gpuwm.boundary_fields import graupel_volume_field
+    moments = [n for _, n in pairs]
+    volume = graupel_volume_field(cfg.mp_physics)
+    if volume is not None and "ng" in moments:
+        moments.append(volume)
+    for start in range(0, nz, depth):
+        levels = slice(start, start + depth)
+        hn.close_numbers(int(cfg.mp_physics),
+                         {m: getattr(state, m)[levels] for m, _ in pairs},
+                         {n: getattr(state, n)[levels] for n in moments},
+                         rho=density, temperature=temperature,
+                         rimed=int(getattr(cfg, "morr_rimed_ice", 1)),
+                         nwfa=None if aerosol is None else aerosol[levels],
+                         xland=xland)
+
+
 def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
                              array_module, *, warm: bool = False) -> None:
     """Restore the scheme-native moisture fields and their RK ``*0`` copies.
@@ -1251,6 +1703,8 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
     ``warm`` is a WRF restart: the species are the producing run's own
     evolved state, so no cold-start replacement (WDM6's CCN fill) applies.
     """
+    if warm:
+        state._native_wrf_moisture = True
     # The QNCLOUD exemption is Morrison's alone (WRF diagnoses cloud number
     # there).  For mp=28 QNCLOUD is the prognostic droplet number the whole
     # scheme turns on, and a wrfinput without it must fail here rather than
@@ -1268,6 +1722,8 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
             _expect_shape(wrf_name, raw[wrf_name], target.shape)
             target[...] = array_module.asarray(
                 raw[wrf_name], dtype=array_module.float32)
+    if cfg is not None and int(cfg.mp_physics) == 95:
+        optional_moisture = frozenset({"CWM"})
     state_names = []
     for wrf_name, state_name in active_moisture_map(cfg).items():
         target = getattr(state, state_name, None)
@@ -1280,18 +1736,40 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
             _expect_shape(wrf_name, raw[wrf_name], target.shape)
             target[...] = array_module.asarray(
                 raw[wrf_name], dtype=array_module.float32)
+        elif not warm and wrf_name in _nssl_cold_start_optional_moisture(cfg):
+            # WRF start_em.F:1756,1767-1775: the absent/zero input has
+            # MAXVAL < 1, so fill the allocated compatibility carrier.
+            # This is a cold GPU fill before the RK copy, with no step
+            # readback. A supplied record and a restart keep their words.
+            target[...] = array_module.float32(
+                np.float32(cfg.nssl_cccn) / np.float32(1.225))
         elif wrf_name not in optional_moisture:
             raise ValueError(
                 f"WRF input lacks active mp_physics={cfg.mp_physics} "
                 f"field {wrf_name}")
 
-    if cfg is not None and int(cfg.mp_physics) == 16 and not warm:
+    if cfg is not None and int(cfg.mp_physics) in (14, 16, 26, 27) and not warm:
         # WRF module_mp_wdm6.F:220-227 replaces the complete cold-start
         # CCN reservoir with ccn_conc on its first step, even when wrfinput
         # carries a nonzero QNCCN. Preserve that initialization after the
         # file restore, before saving the RK-beginning copies. Checkpoint
         # restoration has its separate transport and does not enter here.
         state.nn[...] = array_module.float32(cfg.wdm6_ccn_conc)
+
+    from gpuwm.boundary_fields import HANDOVER_SEEDED_NUMBERS
+    if not warm and cfg is not None and int(cfg.mp_physics) in (
+            10, *HANDOVER_SEEDED_NUMBERS):
+        # A supplied analysis can add condensate after preparation without
+        # adding its particle number. Close the restored state before both
+        # the RK copies and the first history. Leave the input words intact.
+        from gpuwm.ingest import handover_numbers as hn
+        pairs = hn.handover_number_pairs(int(cfg.mp_physics), cfg)
+        if pairs:
+            xland = raw.get("XLAND")
+            _close_input_numbers(
+                state, cfg, hn, pairs,
+                xland=None if xland is None or int(cfg.mp_physics) == 10
+                else np.asarray(xland, dtype=np.float32).reshape(1, *state.qv.shape[1:]))
 
     # DomainState owns RK-beginning copies only for prognostic fields.  Sync
     # every active one that exists, including all ten NSSL-only fields.
@@ -1302,7 +1780,7 @@ def _restore_active_moisture(state, raw: Mapping[str, np.ndarray], cfg,
             initial[...] = source
 
 
-def wrf_coordinate_and_base(restored, hypsometric_opt=None):
+def wrf_coordinate_and_base(restored, hypsometric_opt=None, *, cold_start=None):
     """The file's vertical coordinate and WRF's cold-start base state.
 
     The coordinate is the file's.  The base state is the one WRF's
@@ -1310,13 +1788,14 @@ def wrf_coordinate_and_base(restored, hypsometric_opt=None):
     not a restart (:func:`wrf_start_base_state`), not the file's words.
     """
     from gpuwm.core.grid import VerticalCoord, BaseState
+    from gpuwm.ingest.wrfinput_identity import effective_hybrid_opt
 
     raw = restored.raw
     names = ('znw', 'znu', 'dnw', 'rdnw', 'dn', 'rdn', 'fnp', 'fnm',
              'c1f', 'c2f', 'c3f', 'c4f', 'c1h', 'c2h', 'c3h', 'c4h')
     top = float(np.asarray(raw['P_TOP']).item())
     coord = VerticalCoord(**{name: raw[name.upper()] for name in names},
-                          hybrid_opt=int(restored.global_attributes['HYBRID_OPT']),
+                          hybrid_opt=effective_hybrid_opt(restored.global_attributes),
                           etac=float(restored.global_attributes['ETAC']), p_top=top)
     if hypsometric_opt is None:
         hypsometric_opt = int(restored.global_attributes.get(
@@ -1328,7 +1807,8 @@ def wrf_coordinate_and_base(restored, hypsometric_opt=None):
         start = {name: np.asarray(raw[name], np.float32)
                  for name in ('MUB', 'PB', 'T_INIT', 'ALB', 'PHB')}
     else:
-        start = wrf_start_base_state(raw, int(hypsometric_opt))
+        start = (wrf_start_base_state(raw, int(hypsometric_opt))
+                 if cold_start is None else cold_start)
     # WRF writes T_INIT minus t0.  DomainState.thb is absolute base
     # potential temperature.
     theta_base = start['T_INIT'] + np.float32(300.0)
@@ -1478,6 +1958,19 @@ def wrf_start_base_state(raw, hypsometric_opt: int):
     return {'MUB': mub, 'PB': pb, 'T_INIT': t_init, 'ALB': alb, 'PHB': phb}
 
 
+def oml_cold_start_fields(cfg) -> frozenset:
+    """The slab-ocean carriers a cold start takes from OMLINIT, not the file.
+
+    The file's H0ML/HUML/HVML/TMOML reach the ocean initialization as
+    ocean_initial; the cold-start field pass must not copy them back
+    afterwards.  Ported from jacobbieker/woof pull request 450 (Apache-2.0).
+    """
+    if int(getattr(cfg, "sf_ocean_physics", 0) or 0) != 1:
+        return frozenset()
+    from gpuwm.surface_ocean import ocean_fields
+    return frozenset(ocean_fields(cfg))
+
+
 def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
                          dycore_state_workspace=None, radiation=None,
                          radiation_start_time=None, radiation_latitude=None,
@@ -1487,7 +1980,14 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
     from gpuwm.core.state import DomainState
 
     raw = restored.raw
+    selected_theta = int(getattr(cfg, "use_theta_m", 0))
+    thermal_name = "THM" if selected_theta else "T"
+    if selected_theta and int(restored.global_attributes.get("USE_THETA_M", 0)) != 1:
+        raise ConfigurationRefused("use_theta_m=1 requires WRF input USE_THETA_M=1")
+    if thermal_name not in raw:
+        raise ConfigurationRefused("use_theta_m=1 requires the WRF 4 prognostic THM input field")
     nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
+    warm = getattr(restored, "warm_start", None) is not None
     expected = {
         "U": (nz, ny, nx + 1), "V": (nz, ny + 1, nx),
         "W": (nz + 1, ny, nx), "T": (nz, ny, nx),
@@ -1498,6 +1998,8 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
         "ALB": (nz, ny, nx),
     }
     for name, shape in expected.items():
+        if name in ("AL", "ALB") and name not in raw and not warm:
+            continue
         _expect_shape(name, raw[name], shape)
     state_kwargs = {}
     if scratch_arena is not None:
@@ -1514,8 +2016,10 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
         "restoring this wrfinput onto the card", cfg,
         shared_symbols=getattr(dycore_state_workspace, "_symbol_shapes", ()))
     state = DomainState(cfg, **state_kwargs)
+    cold_start = wrf_start_base_state(
+        raw, int(getattr(cfg, 'hypsometric_opt', 2)))
     coord, base = wrf_coordinate_and_base(
-        restored, int(getattr(cfg, 'hypsometric_opt', 2)))
+        restored, int(getattr(cfg, 'hypsometric_opt', 2)), cold_start=cold_start)
     state.load_base(coord, base)
 
     for wrf_name, state_name in (("U", "u"), ("V", "v"), ("W", "w"),
@@ -1526,26 +2030,88 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
         # Keep the native perturbation word throughout integration. A round
         # trip through full theta cannot recover its low bits.
         state.thb[...] = cp.float32(300.0)
-        state.thp[...] = cp.asarray(raw["T"], dtype=cp.float32)
+        state.thp[...] = cp.asarray(raw[thermal_name], dtype=cp.float32)
+        if cfg.diff_opt == 1:
+            # horizontal_diffusion_3dmp uses start_em's base thermal
+            # reference, not the full initial atmospheric theta. Keep the
+            # original T_INIT words before thb becomes the 300 K RK basis.
+            state.scratch(state.thp.shape, "diff1_theta_initial")[...] = (
+                cp.asarray(cold_start["T_INIT"], dtype=cp.float32))
     else:
         state.thp[...] = cp.asarray(
-            (raw["T"].astype(np.float32) + np.float32(300.0))
+            (raw[thermal_name].astype(np.float32) + np.float32(300.0))
             - base.thb, dtype=cp.float32)
+    if selected_theta:
+        state._wrf_start_history_t = cp.asarray(raw["T"], dtype=cp.float32)
     state.p[...] = cp.asarray(raw["P"] + raw["PB"], dtype=cp.float32)
     from gpuwm.wrf_exact import DIAGNOSTICS_ENABLED
     if DIAGNOSTICS_ENABLED:
         state.p_perturbation = cp.asarray(raw["P"], dtype=cp.float32)
-    state.al[...] = cp.asarray(raw["AL"], dtype=cp.float32)
-    state.alt[...] = cp.asarray(raw["AL"] + raw["ALB"], dtype=cp.float32)
+    if "AL" in raw and "ALB" in raw:
+        state.al[...] = cp.asarray(raw["AL"], dtype=cp.float32)
+        state.alt[...] = cp.asarray(raw["AL"] + raw["ALB"], dtype=cp.float32)
     for name in ("CF1", "CF2", "CF3"):
         source = np.asarray(raw[name]).reshape(-1)
         _expect_shape(name, source, (1,))
         setattr(state, name.lower(), cp.float32(source[0]))
+    # wrf.exe integrates on the file's top extrapolation pair, not on one
+    # rebuilt from FNP (start_em never recomputes it).  A file whose pair is
+    # not real.exe's formula of its own DN/DNW (the direct exporter wrote a
+    # template's pair before 2026-10-29) moved every top-level ph tendency:
+    # the nested 9 km d01 differed from wrf.exe 4.6.1 in 495,278 U words at
+    # step 1 with every physics scheme off.  read_wrfinput carries the pair
+    # as input-history records; a file without it keeps the FNP-derived one
+    # load_base installed.
+    for name in ("CFN", "CFN1"):
+        if name in raw:
+            source = np.asarray(raw[name]).reshape(-1)
+            _expect_shape(name, source, (1,))
+            setattr(state, name.lower(), cp.float32(source[0]))
     state.set_map_coriolis(
         raw["MAPFAC_M"], raw["MAPFAC_U"], raw["MAPFAC_V"], raw["F"],
-        raw["E"], sina=raw["SINALPHA"], cosa=raw["COSALPHA"])
+        raw["E"], sina=raw["SINALPHA"], cosa=raw["COSALPHA"],
+        msfv_inv=raw.get("MF_VX_INV"))
     warm = getattr(restored, "warm_start", None) is not None
     _restore_active_moisture(state, raw, cfg, cp, warm=warm)
+    restore_pbl_scalars(state, raw, cfg, cp)
+    state._madwrf_native_tracers = cfg.madwrf_opt == 2 and all(TRACER_INPUT_NAMES[name] in raw for name in ("tr_qc","tr_qi","tr_qs"))
+    # Registry package cldinit writes these only when real.exe has already
+    # applied Init_madwrf_clouds. Reapplying it here would initialize twice.
+    state._madwrf_native_clouds = (
+        "REAL_EM" in str(restored.global_attributes.get("TITLE", ""))
+        and "CLDMASK" in raw
+        and not restored.global_attributes.get("ARWEN_MADWRF_APPLY_INIT", 0))
+    if cfg.madwrf_cldinit and not state._madwrf_native_clouds:
+        state._madwrf_observations = {
+            name:cp.asarray(raw[name.upper()], dtype=cp.float32)
+            for name in ("cldmask", "cldtopz", "cldbasez", "brtemp")
+            if name.upper() in raw}
+        if "P_HYD" in raw:
+            state._madwrf_hydrostatic_pressure = cp.asarray(raw["P_HYD"], dtype=cp.float32)
+    from gpuwm.core.passive_tracer_contract import active_tracers
+    if active_tracers(cfg):
+        for name in active_tracers(cfg):
+            input_name = TRACER_INPUT_NAMES[name]
+            if input_name in raw:
+                _expect_shape(input_name, raw[input_name], (nz, ny, nx))
+                getattr(state, name)[...] = cp.asarray(raw[input_name], dtype=cp.float32)
+    from gpuwm.core.trajectory_contract import enabled as trajectories_enabled, COORDINATES
+    if trajectories_enabled(cfg):
+        present = [name.upper() in raw for name in COORDINATES]
+        if any(present) and not all(present):
+            raise ValueError("native trajectory input has an incomplete five-coordinate inventory")
+        if all(present):
+            for index, name in enumerate(COORDINATES):
+                value = np.asarray(raw[name.upper()]).reshape(-1)
+                _expect_shape(name.upper(), value, (cfg.num_traj,))
+                state.traj_coordinates[index] = cp.asarray(value, dtype=cp.float32)
+            # The point metadata defines the native particle roster. Native
+            # restarts need that same immutable wrfinput_traj_dNN authority.
+            from gpuwm.core.trajectory_contract import parse_points
+            state.traj_status[0] = np.float32(len(parse_points(cfg.trajectory_input)) if cfg.dm_has_traj else 0)
+            state.traj_status[1] = 0
+        elif warm:
+            raise ValueError("native trajectory restart is missing TRAJ_I/J/K/LONG/LAT")
     if "H_DIABATIC" in raw:
         state.h_diabatic[...] = cp.asarray(raw["H_DIABATIC"], dtype=cp.float32)
     # WRF's cold start does not keep the file's P, AL or ALT either:
@@ -1559,7 +2125,15 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
     # ULP twin).  The runtime's own EOS diagnostic, so the start P is the
     # one every later stage diagnoses from the same prognostics.
     from gpuwm.core.diagnostics import update_diagnostics
-    update_diagnostics(state, int(cfg.hypsometric_opt))
+    if warm and selected_theta:
+        # start_em.F:640 excludes restart from the cold-start EOS rebuild.
+        # These diagnostics precede the last microphysics update; rebuilding
+        # from post-physics theta/qv changes the next physics call.
+        if "ALT" in raw:
+            state.alt[...] = cp.asarray(raw["ALT"], dtype=cp.float32)
+        state._wrf_start_diagnostics_carried = True
+    else:
+        update_diagnostics(state, int(cfg.hypsometric_opt))
 
     # WRF start_domain_em diagnoses a cold-start W column after reading
     # real.exe's zero W, before its first history frame. The native door
@@ -1588,15 +2162,33 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
     return state
 
 
+def wrfinput_terrain_drag_inputs(restored, cfg):
+    """Use the native file's active orography, without rebuilding its values."""
+    from gpuwm.static.orographic import required_static_fields_for
+    names = required_static_fields_for(cfg)
+    if not names:
+        return {}
+    missing = sorted(set((*names, "HGT")) - restored.raw.keys())
+    if missing:
+        raise ValueError(f"WRF input lacks terrain-drag fields {missing}; "
+                         "the active drag would otherwise read absent statistics. "
+                         "Run geogrid and real.exe with the selected orographic datasets.")
+    return {"terrain_drag_static": {"HGT_M": restored.raw["HGT"],
+                                    **{name: restored.raw[name] for name in names}}}
+
+
 def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
                                radiation_start_time=None, radiation_latitude=None,
                                radiation_longitude=None, landuse=None,
                                constant_glw_wm2=None, cam_ozone=None,
-                               fractional_seaice=False):
+                               fractional_seaice=False, hydro_parent_geometry=None):
     """Initialize physics from the file's actual surface and land categories.
 
     ``fractional_seaice`` is the run namelist's (&physics, WRF default 0,
     not a wrfinput header); only the Noah mosaic tile door reads it.
+    ``hydro_parent_geometry`` is the run's ProjectedGrid, reconstituted from
+    the wrfinput's own projection attributes (gpuwm.wrfinput_door); the
+    coupled hydro exchange binds to it.
     """
     _validate_supplied_physics_fields(restored.raw, cfg, restored.global_attributes)
     from gpuwm.core.physics import physics_driver_required
@@ -1609,9 +2201,15 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
     import cupy as cp
     from gpuwm.core.physics import initialize_physics
     from gpuwm.ingest.ruc_mosaic import wrfinput_ruc_mosaic_inputs
+    from gpuwm.core.pxlsm_runtime import wrfinput_inputs as px_inputs
     from gpuwm.ingest.lake_physics import wrfinput_lake_physics_inputs
+    from gpuwm.surface_ocean import ocean_input_fields
 
     raw = restored.raw
+    if cfg.aercu_opt>0:
+        from gpuwm.core.cumulus_aerosol import restore_monthly_aerosol, load_native_monthly_aerosol
+        aerosol_raw=load_native_monthly_aerosol(raw,restored.path.parent)
+        restore_monthly_aerosol(state,aerosol_raw,cfg,radiation_start_time)
     xice = _first(raw, ALIASES["XICE"])
     albbck = _first(raw, ALIASES["ALBBCK"])
     lai = _first(raw, ALIASES["LAI"])
@@ -1631,8 +2229,15 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
             np.asarray(raw["TSK"])[water], tslb[:, water].shape)
     raw = {**raw, "TSLB": tslb}  # alias loop below re-reads raw (immutable)
     from gpuwm.ingest.wrfinput_sfire import fire_static_fields
-    driver = initialize_physics(
+    # The file's own LAKEMASK is restored over the driver's by the alias
+    # pass below; the lake bind runs inside this build, before it, and is
+    # told how many lake cells the file holds so its line can say why it
+    # binds none of them when the land use names none.
+    from gpuwm.ingest.lake_state import knowing_input_lake_cells
+    driver = knowing_input_lake_cells(raw.get("LAKEMASK"), initialize_physics)(
         state, cfg, landmask=raw["LANDMASK"], tsk=raw["TSK"],
+        irrigation=raw.get("IRRIGATION"), irr_ph_field=raw.get("IRR_PH_FIELD"),
+        seaice_inputs={name.lower(): raw[name] for name in ("ALBSI", "ICEDEPTH", "SNOWSI") if name in raw},
         landuse=landuse, xland=raw.get("XLAND"),
         landuse_dataset=str(restored.global_attributes["MMINLU"]),
         sst=raw.get("SST", raw["TSK"]),
@@ -1646,12 +2251,19 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
         # radiation/PBL calls, so preserve that start-of-run convention.
         glw=glw,
         pblh=(0.0 if pblh is None else pblh),
+        lightning_inputs={key.lower(): raw[key] for key in ("ICCG_IN_NUM", "ICCG_IN_DEN") if key in raw},
         radiation=radiation,
         radiation_start_time=radiation_start_time,
         radiation_latitude=radiation_latitude,
         radiation_longitude=radiation_longitude,
+        **({"wind_legacy_static": {key: raw.get(key) for key in ("XLAT_U", "XLONG_U", "XLAT_V")}}
+           if cfg.wind_farm_scheme == "fitch_legacy" else {}),
+        **wrfinput_terrain_drag_inputs(restored, cfg),
+        radiation_center_lat=restored.global_attributes.get("CEN_LAT"),
         **wrfinput_ruc_mosaic_inputs(restored, cfg),
+        **px_inputs(raw, cfg),
         **wrfinput_lake_physics_inputs(restored, cfg),
+        **ocean_input_fields(cfg, raw),
         **({"fire_static_data": fire_static_fields(restored, cfg)}
            if int(getattr(cfg, "ifire", 0)) == 2 else {}),
         # The file's own urban fraction reaches urban_var_init, which keeps
@@ -1660,12 +2272,27 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
         **({"frc_urb2d": raw["FRC_URB2D"]}
            if int(getattr(cfg, "sf_urban_physics", 0)) > 0
            and raw.get("FRC_URB2D") is not None else {}),
-        **({"cam_ozone": cam_ozone} if cam_ozone is not None else {}))
+        **({"cam_ozone": cam_ozone} if cam_ozone is not None else {}),
+        # Breakage it prevents: on any domain the global hydro row covers,
+        # `gpuwm run --wrfinput` exited 2 with "parent runoff exchange needs
+        # the actual forecast ProjectedGrid".
+        hydro_parent_geometry=hydro_parent_geometry,
+        **({"noahmp_crop_inputs":{name.lower():raw[name] for name in ("CROPTYPE","PLANTING","HARVEST","SEASON_GDD")}}
+           if int(cfg.sf_surface_physics)==4 and cfg.opt_crop else {}),
+        **({"noahmp_groundwater_inputs":{**{name:raw[name] for name in ("FDEPTH","EQZWT","RIVERBED","RECHCLIM","HGT")},
+            "MAPFAC_MX":raw.get("MAPFAC_MX",raw["MAPFAC_M"]),"MAPFAC_MY":raw.get("MAPFAC_MY",raw["MAPFAC_M"])}}
+           if int(cfg.sf_surface_physics)==4 and __import__("gpuwm.core.noahmp_runoff_split",fromlist=["carrier_of"]).carrier_of(cfg)==5 else {}))
+    if (int(getattr(cfg, "sf_urban_physics", 0)) > 0
+            and "utype_urb2d" in driver.fields):
+        from gpuwm.ingest.wrfinput_surface_statics import (
+            require_table_urban_morphology)
+        require_table_urban_morphology(
+            restored, cp.asnumpy(driver.fields["utype_urb2d"]))
     # landuse_init resets Noah's background albedo to the seasonal table
     # when USEMONALB is false (WRF module_physics_init.F:1958). The native
     # file can also contain a distinct monthly ALBBCK. Restoring that over
     # the initialized carrier undoes the cold-start authority.
-    retain_landuse_albbck = (int(cfg.sf_surface_physics) == 2
+    retain_landuse_albbck = (int(cfg.sf_surface_physics) in (2, 3)
                             and landuse is not None and not cfg.usemonalb)
     from gpuwm.ingest.wrfinput_noahmp import NOAHMP_INITIALIZED_SURFACE_FIELDS
     # A WRF restart's carriers are the producing run's own and are applied
@@ -1673,7 +2300,20 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
     # (gpuwm.ingest.wrfrst.apply_warm_start_physics); the cold-start alias
     # pass would read a restart's staggered PBL carriers as surface inputs.
     warm = getattr(restored, "warm_start", None) is not None
+    oml_initialized = oml_cold_start_fields(cfg)
     for field in (() if warm else driver.fields):
+        if field in oml_initialized:
+            # OMLINIT owns these at start_of_simulation
+            # (module_sf_oml.F:200-230) and has already read the file's
+            # H0ML/HUML/HVML/TMOML as ocean_initial.  real.exe writes
+            # H0ML = TMOML = 0, so copying the file back left a zero initial
+            # depth, which pinned HML at its start value, and no deep-layer
+            # temperature floor.
+            continue
+        if int(cfg.bl_pbl_physics) == 10 and field in ("te_temf", "cf3d_temf"):
+            # TEMFINIT runs after the input read and replaces these at cold
+            # start (module_bl_temf.F:1431-1446), even if real.exe wrote them.
+            continue
         if (int(cfg.sf_surface_physics) == 3
                 and field in ("sh2o", "smfr3d", "mavail", "znt")):
             # RUCLSMINIT owns these cold-start outputs. real.exe's file
@@ -1685,17 +2325,35 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
         if (int(cfg.sf_surface_physics) == 4
                 and field in NOAHMP_INITIALIZED_SURFACE_FIELDS):
             continue
+        from gpuwm.core.noahmp_runoff_split import carrier_of as _runoff_carrier_of
+        if int(cfg.sf_surface_physics)==4 and _runoff_carrier_of(cfg)==5:
+            from gpuwm.core.noahmp_groundwater_slab import CARRIERS
+            if field in (*CARRIERS,"smoiseq"):continue
         if field == "glw" and constant_glw_wm2 is not None:
             continue
         aliases = PHYSICS_FIELD_ALIASES.get(field, (field.upper(),))
         value = _first(raw, aliases, required=False)
         if value is not None:
+            if (field == "keps_tke" and value.ndim == 3
+                    and value.shape == (driver.fields[field].shape[0] + 1,
+                                        *driver.fields[field].shape[1:])):
+                # Registry TKE_PBL is staggered; KEPS writes the mass
+                # levels and never consumes the extra allocated top word.
+                value = value[:-1]
             if value.shape != driver.fields[field].shape:
                 raise ValueError(
                     f"WRF physics field {aliases[0]} shape {value.shape} != "
                     f"gpuwm {field} shape {driver.fields[field].shape}")
             driver.fields[field][...] = cp.asarray(
                 value, dtype=driver.fields[field].dtype)
+    if not warm and int(cfg.sf_sfclay_physics) in (2, 4):
+        # WRF module_physics_init.F:1324-1325 seeds these diagnostics
+        # from the input winds before the first surface-layer call.
+        # This cold-start rule also applies to dry theta and one domain.
+        driver.fields["u10e"][...] = driver.fields["u10"]
+        driver.fields["v10e"][...] = driver.fields["v10"]
+    if cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect and "qke_adv" not in raw:
+        state.qke_adv[...] = driver.fields["qke"]
     if not retain_landuse_albbck:
         driver.fields["albbck"][...] = cp.asarray(albbck, dtype=cp.float32)
     if int(cfg.sf_surface_physics) != 4:
@@ -1704,17 +2362,41 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
         driver.microphysics.rainnc[...] = cp.asarray(raw["RAINNC"], dtype=cp.float32)
     if driver.rainc is not None and "RAINC" in raw:
         driver.rainc[...] = cp.asarray(raw["RAINC"], dtype=cp.float32)
-    if (int(cfg.sf_surface_physics) == 2
+    if (int(cfg.sf_surface_physics) in (2, 7)
             and getattr(restored, "warm_start", None) is None):
         # LSMINIT follows native cold-start field restoration. A later
         # checkpoint load replaces this initial state, including SH2O.
         # A WRF restart is that later load: lsminit skips the partition
         # under restart (module_sf_noahdrv.F's .NOT.restart branch), and
         # the file's SH2O is the producing run's own.
+        # Native inputs already contain fractional SNOALB. WRF retains it
+        # when RDMAXALB is true, but otherwise replaces it from MAXALB.
+        if int(cfg.sf_surface_physics) == 7:
+            from gpuwm.core.noah import load_tables, pack_params
+            init_params = pack_params(load_tables(mminlu=str(restored.global_attributes["MMINLU"])))
+        else:
+            init_params = driver.noah_params
+        if not cfg.rdmaxalb:
+            from gpuwm.core.noah import VEG_COLS
+            from gpuwm.static.rust_bridge import wrf_noah_snow_albedo
+            driver.fields["snoalb"][...] = cp.asarray(wrf_noah_snow_albedo(
+                init_params.veg[:, VEG_COLS.index("maxalb")],
+                raw.get("IVGTYP", raw["LU_INDEX"])), dtype=cp.float32)
         from gpuwm.core.noah import initialize_noah_liquid_water
         from gpuwm.core.physics import NOAH_LAYER_THICKNESS_M
-        initialize_noah_liquid_water(driver.fields, driver.noah_params,
-                                    NOAH_LAYER_THICKNESS_M)
+        if int(cfg.sf_surface_physics) == 7:
+            from gpuwm.core.pxlsm_runtime import cold_start
+            cold_start(driver.fields, init_params)
+        else:
+            initialize_noah_liquid_water(driver.fields, driver.noah_params,
+                                        NOAH_LAYER_THICKNESS_M)
+    elif int(cfg.sf_surface_physics) == 3:
+        # RUCLSMINIT owns the initial liquid/frozen partition, availability
+        # and roughness. Native wrfinput placeholders restored above must
+        # precede this cold start, just as LSMINIT does for Noah. A later
+        # checkpoint restore replaces the resulting prognostic state.
+        from gpuwm.core.ruc_runtime import ruc_cold_start
+        ruc_cold_start(driver.fields, params=driver.ruc_params)
     if getattr(cfg, "sf_surface_mosaic", 0) == 1:
         from gpuwm.core.noah_mosaic_door import attach_wrfinput_noah_mosaic
         attach_wrfinput_noah_mosaic(driver, cfg, restored,
@@ -1724,10 +2406,10 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
 def _decode_times(variable) -> tuple[datetime, ...]:
     data = np.ma.asarray(variable[...])
     if np.ma.isMaskedArray(data) and np.any(np.ma.getmaskarray(data)):
-        raise ValueError(f"WRF time variable {variable.name} contains masked data")
+        raise ConfigurationRefused(f"WRF time variable {variable.name} contains masked data")
     data = np.asarray(data)
     if data.ndim != 2 or data.shape[1] != 19:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"WRF time variable {variable.name} must have shape (records, 19), "
             f"got {data.shape}")
     values = []
@@ -1736,16 +2418,16 @@ def _decode_times(variable) -> tuple[datetime, ...]:
             text = b"".join(np.asarray(row, dtype="S1").tolist()).decode(
                 "ascii")
         except UnicodeDecodeError as exc:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"WRF time variable {variable.name} is not ASCII") from exc
         try:
             value = datetime.strptime(text, "%Y-%m-%d_%H:%M:%S")
         except ValueError as exc:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"WRF time variable {variable.name} has invalid timestamp "
                 f"{text!r}") from exc
         if value.strftime("%Y-%m-%d_%H:%M:%S") != text:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"WRF time variable {variable.name} timestamp is not canonical: "
                 f"{text!r}")
         values.append(value)
@@ -1766,7 +2448,7 @@ def _wrfbdy_side_table(variable, index: int, side_name: str) -> np.ndarray:
     """Transpose WRF ``(width,z,side)`` into gpuwm's side convention."""
     value = np.ma.asarray(variable[index])
     if np.ma.isMaskedArray(value) and np.any(np.ma.getmaskarray(value)):
-        raise ValueError(f"wrfbdy_d01 {variable.name} contains masked data")
+        raise ConfigurationRefused(f"wrfbdy_d01 {variable.name} contains masked data")
     value = np.asarray(value, dtype=np.float32)
     if value.ndim == 3:
         axes = ((1, 2, 0) if side_name in ("west", "east")
@@ -1776,10 +2458,10 @@ def _wrfbdy_side_table(variable, index: int, side_name: str) -> np.ndarray:
         value = (np.transpose(value, (1, 0))[None]
                  if side_name in ("west", "east") else value[None])
     else:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"wrfbdy_d01 {variable.name} must be a 2-D or 3-D side table")
     if not np.all(np.isfinite(value)):
-        raise ValueError(f"wrfbdy_d01 {variable.name} contains non-finite data")
+        raise ConfigurationRefused(f"wrfbdy_d01 {variable.name} contains non-finite data")
     return np.ascontiguousarray(value)
 
 
@@ -1987,7 +2669,8 @@ def wrf_initial_boundary_head(raw, layouts=None, *, moist_theta: bool,
             raw, np.asarray(raw["MU"], dtype=np.float32))
     head = {}
     for key, (name, *_dimensions) in layouts.items():
-        field = np.asarray(raw[name], dtype=np.float32)
+        input_name = "qke_adv" if key == "qke_adv" else name
+        field = np.asarray(raw[input_name], dtype=np.float32)
         if key == "theta" and moist_theta:
             field = _moist_theta_from_dry(field, raw["QVAPOR"])
         if key == "mu":
@@ -2064,7 +2747,7 @@ def _check_initial_boundary_pair(restored, tables, width, *, layouts=None):
             tolerance = _coupled_build_tolerance(expected, field_bound, side, width)
             if actual.shape != expected.shape or np.any(np.abs(actual - expected) > tolerance):
                 other_strip = None if other is None else _boundary_strip(other, side, width)
-                raise ValueError(_initial_boundary_refusal(
+                raise ConfigurationRefused(_initial_boundary_refusal(
                     restored, name, side, actual, expected, tolerance,
                     other_strip, moist_theta,
                     None if other is None else _coupled_build_tolerance(
@@ -2201,20 +2884,209 @@ def _check_boundary_identity(dataset, restored):
     for name in ("GRID_ID", "DX", "DY", "MAP_PROJ", "TRUELAT1", "TRUELAT2",
                  "STAND_LON", "CEN_LAT", "CEN_LON", "HYBRID_OPT", "ETAC", "USE_THETA_M"):
         if name not in dataset.ncattrs() or name not in restored.global_attributes:
-            raise ValueError(f"wrfbdy/wrfinput pair lacks {name} identity")
+            raise ConfigurationRefused(f"wrfbdy/wrfinput pair lacks {name} identity")
         found = dataset.getncattr(name)
         expected = restored.global_attributes[name]
         if not np.isfinite([found, expected]).all() or float(found) != float(expected):
-            raise ValueError(f"wrfbdy {name}={found} differs from wrfinput {expected}")
+            raise ConfigurationRefused(f"wrfbdy {name}={found} differs from wrfinput {expected}")
     if int(dataset.getncattr("USE_THETA_M")) not in (0, 1):
-        raise ValueError("wrfbdy USE_THETA_M must identify dry (0) or moist (1) theta")
+        raise ConfigurationRefused("wrfbdy USE_THETA_M must identify dry (0) or moist (1) theta")
+
+
+def _morrison_boundary_numbers(restored, tables, side, width, seconds,
+                               weights, target_weights, missing, cfg):
+    """Seed absent number tables from a linear export at one forcing knot.
+
+    The producer can carry snow and graupel as single moments. Use the
+    same handover as the initial state, with this knot's dry density.
+    The WRF variables are still coupled here. Only the returned numbers
+    use the destination's mass order. ``missing`` maps each absent moment to
+    its mass; a scheme that also holds graupel's volume has both as moments
+    of ``qg``.
+    """
+    from gpuwm.ingest import handover_numbers
+
+    def endpoint(name):
+        value, tendency = tables[name][side]
+        return np.asarray(value + np.float32(seconds) * tendency, np.float64)
+
+    mass = _boundary_strip(weights["qv"], side, width)
+    full = _boundary_strip(weights["phi"], side, width)
+    ph = endpoint("phi") / full + _boundary_strip(restored.raw["PHB"], side, width)
+    # Hydrostatic dry mass per area is -DNW * mass / g. The geopotential
+    # difference is g times the physical layer thickness.
+    thickness = np.diff(ph, axis=0)
+    if not np.isfinite(thickness).all() or np.any(thickness <= 0):
+        raise ValueError(f"wrfbdy {side} has invalid layer thickness for number closure")
+    rho = -np.asarray(restored.raw["DNW"])[:, None, None] * mass / thickness
+    if not np.isfinite(rho).all() or np.any(rho <= 0):
+        raise ValueError(f"wrfbdy {side} has invalid dry density for number closure")
+
+    factor = 1. + float(_WRF_RVOVRD) * endpoint("qv") / mass
+    theta = 300. + endpoint("theta") / mass
+    if int(restored.global_attributes["USE_THETA_M"]):
+        theta = theta / factor
+    pressure = 1.e5 * (rho * 287. * theta * factor / 1.e5) ** 1.4
+    masses = {key: endpoint(key) / mass for key in set(missing.values())}
+    numbers = {key: np.zeros_like(mass) for key in missing}
+    # Droplets read the scheme's aerosol: the boundary's own, or the start's.
+    aerosol = None
+    if "nwfa" in tables:
+        aerosol = endpoint("nwfa") / mass
+    elif "QNWFA" in active_moisture_map(cfg) and "QNWFA" in restored.raw:
+        aerosol = _boundary_strip(restored.raw["QNWFA"], side, width)
+    handover_numbers.close_numbers(
+        int(cfg.mp_physics), masses, numbers, rho=rho,
+        temperature=handover_numbers.temperature_from_theta(theta, pressure),
+        rimed=cfg.morr_rimed_ice, nwfa=aerosol)
+    target = _boundary_strip(target_weights["qv"], side, width)
+    return {key: (value * target).astype(np.float64) for key, value in numbers.items()}
+
+
+def _linear_export_fields(statement, by_state):
+    """Opt in only to declared tables. Ordinary wrfbdy files can have zero placeholders."""
+    from gpuwm.ingest.lateral_bc import _HYDROMETEOR_RING_FIELDS
+
+    prefix = "hydrometeor LBC arrays "
+    if not statement.startswith(prefix) or statement.startswith(prefix + "are not carried"):
+        return []
+    names, sep, rule = statement[len(prefix):].partition(" carry ")
+    if not sep or "the linear table as prepared (lbc_hydrometeor_envelope_km = 0)" not in rule:
+        raise ValueError("wrfbdy hydrometeors already held or unrecognized. "
+                         "Prepare with lbc_hydrometeor_envelope_km = 0 before --edge-hold.")
+    supplied = set(names.split())
+    return [name for name, wrf in by_state.items()
+            if name in _HYDROMETEOR_RING_FIELDS and wrf in supplied]
+
+
+def _advected_wrf_side(interval, raw, side, width, spacing, count):
+    """Intermediate knots for one side on the GPU, with along-edge axis last.
+
+    Trace back to the earlier record and forward to the later one with the
+    mean tangential wind in grid cells per interval. Both samples come from
+    the same strip. No estimate of motion across the edge is possible here.
+    """
+    import cupy as cp
+
+    vertical = side in ("west", "east")
+    tangent = "v" if vertical else "u"
+    seconds = interval.end_seconds - interval.start_seconds
+
+    def orient(x):
+        return x.swapaxes(-1, -2) if vertical else x
+
+    def strip(name):
+        return cp.asarray(orient(_boundary_strip(raw[name], side, width)),
+                          dtype=cp.float64)
+
+    def ends(name):
+        table = getattr(interval.fields[name], side)
+        a = cp.asarray(orient(table.value))
+        return cp.stack((a, a + seconds*cp.asarray(orient(table.tendency))))
+
+    def faces(mass):
+        return cp.concatenate((mass[..., :1],
+                               .5*(mass[..., :-1]+mass[..., 1:]),
+                               mass[..., -1:]), axis=-1)
+
+    # Inward index zero is the physical face on either side. The innermost
+    # normal wind face is between the last two available mass rows.
+    total = ends("mu") + strip("MUB")
+    normal = cp.concatenate((total[..., :1, :],
+                             .5*(total[..., :-1, :]+total[..., 1:, :])), axis=-2)
+    c1, c2 = (cp.asarray(raw[k], dtype=cp.float64)[:, None, None]
+              for k in ("C1H", "C2H"))
+    mass = c1*total + c2
+    along = c1*faces(total) + c2
+    across = c1*normal + c2
+    wind = ends(tangent)
+    # Undo the 1/map factor in the coupled table, then convert the
+    # physical velocity to grid displacement with the same map factor.
+    mapping = strip("MAPFAC_" + tangent.upper())
+    displacement = (wind/along).mean(axis=0)*mapping**2*(seconds/spacing)
+    centres = .5*(displacement[..., :-1] + displacement[..., 1:])
+    normals = cp.concatenate((centres[..., :1, :],
+                              .5*(centres[..., :-1, :]+centres[..., 1:, :])), axis=-2)
+    f = cp.arange(1, count, dtype=cp.float64)[:, None, None, None]/count
+    result = {}
+    for name in ("qv", "theta", "u", "v"):
+        if name == tangent:
+            scale, offset = along/mapping, displacement
+        elif name in ("u", "v"):
+            scale, offset = across/strip("MAPFAC_" + name.upper()), normals
+        else:
+            scale, offset = mass, centres
+        coupled = wind if name == tangent else ends(name)
+        a, b = coupled/scale
+        size = a.shape[-1]
+        i = cp.arange(size)
+        # Keep the two representations of every corner identical. Taper the
+        # translation over one displacement where a trajectory leaves a side.
+        distance = cp.minimum(i, size-1-i) - (width-1)
+        blend = cp.clip(distance/cp.maximum(cp.abs(offset), 1.), 0., 1.)
+
+        def sample(values, position):
+            p = cp.clip(position, 0., size-1.)
+            j = cp.minimum(cp.floor(p).astype(cp.int32), size-2)
+            left = cp.take_along_axis(values[None], j, axis=-1)
+            right = cp.take_along_axis(values[None], j+1, axis=-1)
+            return left + (p-j)*(right-left)
+
+        moved = ((1-f)*sample(a, i-f*offset) + f*sample(b, i+(1-f)*offset))
+        recoupled = moved*((1-f)*scale[0]+f*scale[1])
+        linear = (1-f)*coupled[0]+f*coupled[1]
+        knots = linear + blend*(recoupled-linear)
+        result[name] = cp.asnumpy(orient(knots))
+    return result
+
+
+def advect_wrf_boundaries(boundaries, raw, *, dx, dy, seconds):
+    """Subdivide linear WRF records once, outside the forecast step loop."""
+    from dataclasses import replace
+    from gpuwm.ingest.lateral_bc import BoundaryInterval, FieldBoundary, SideBoundary
+
+    sides = ("west", "east", "south", "north")
+    intervals = []
+    for iv in boundaries.intervals:
+        duration = iv.end_seconds - iv.start_seconds
+        if seconds <= 0 or duration <= seconds or duration % seconds:
+            raise ValueError("--edge-advect-minutes must subdivide each WRF interval")
+        if any(getattr(field, side).time_law is not None
+               for field in iv.fields.values() for side in sides):
+            raise ValueError("--edge-advect-minutes cannot replace nonlinear "
+                             "moist-to-dry theta conversion with linear segments")
+        count = int(duration // seconds)
+        pieces = [{name: {} for name in iv.fields} for _ in range(count)]
+        for side in sides:
+            knots = _advected_wrf_side(
+                iv, raw, side, boundaries.spec_bdy_width,
+                dy if side in ("west", "east") else dx, count)
+            for name, field in iv.fields.items():
+                source = getattr(field, side)
+                start = source.value
+                for j, fields in enumerate(pieces):
+                    if name in knots:
+                        end = (knots[name][j] if j+1 < count else
+                               source.value + duration*source.tendency)
+                        fields[name][side] = SideBoundary(start, (end-start)/seconds)
+                        start = end
+                    else:
+                        fields[name][side] = SideBoundary(
+                            start + j*seconds*source.tendency, source.tendency)
+        for j, fields in enumerate(pieces):
+            intervals.append(BoundaryInterval(
+                iv.start_seconds + j*seconds, iv.start_seconds + (j+1)*seconds,
+                {name: FieldBoundary(**tables) for name, tables in fields.items()}))
+    return replace(boundaries, intervals=tuple(intervals))
 
 
 def read_wrfbdy(path: str | Path, *, run_seconds: float,
                 restored: RestoredDomain,
                 forcing_interval_seconds: float,
                 spec_bdy_width: int = 5,
-                first_interval_only: bool = False, cfg=None):
+                first_interval_only: bool = False, cfg=None, use_linear_export=False,
+                pair_restored: RestoredDomain | None = None,
+                derived_numbers: set[str] | None = None):
     """Build coupled gpuwm d01 boundary intervals from real.exe tables.
 
     ``restored`` normally initializes the run at wrfbdy's first record, and
@@ -2233,6 +3105,13 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
     file's own ``bdy_width`` dimension must equal it.  It was pinned at the
     registered N5S value of 5 while this was a verification importer, which
     would have refused any user who set it otherwise.
+
+    ``pair_restored`` is the state the first record must be the coupling of when that is not
+    the state the run starts from: an incremental analysis update starts from the background
+    and forces the analysis in over its window, and its boundary was rebased onto the
+    ANALYSIS (gpuwm.da.analysis_door, WRFDA's da_update_bc), so the rim and the interior
+    head for one atmosphere.  The check is the same check, against that state; it is
+    ``None`` (the start itself) on every other route.
 
     ``first_interval_only`` keeps a run inside the FIRST forcing interval
     -- the registered N5S contract, which is scored only there.  A front
@@ -2258,15 +3137,38 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
         raise ValueError(
             "forcing_interval_seconds must be a positive whole number")
     forcing_interval = int(forcing_interval_seconds)
-    from gpuwm.boundary_fields import external_scalar_fields
+    from gpuwm.boundary_fields import (
+        HANDOVER_SEEDED_NUMBERS, external_scalar_fields, handover_graupel_moments)
     layouts = dict(_WRFBDY_FIELDS)
     if cfg is not None:
         by_state = {state: wrf for wrf, state in active_moisture_map(cfg).items()}
         for name in external_scalar_fields(cfg):
             layouts[name] = (by_state[name], "bottom_top", "south_north", "west_east")
     field_names = {name: layout[0] for name, layout in layouts.items()}
+    missing = {}
     with netcdf_bridge.open_dataset(path) as dataset:
         _check_boundary_identity(dataset, restored)
+        if cfg is not None and use_linear_export:
+            from gpuwm.wrf_direct import WRFBDY_HYDROMETEOR_ATTRIBUTE as attr
+            statement = dataset.getncattr(attr) if attr in dataset.ncattrs() else ""
+            # Scheme conversions can leave optional number tables on the
+            # boundary without the matching moment in the initial state.
+            by_state = {key: wrf for key, wrf in by_state.items() if wrf in restored.raw}
+            for name in _linear_export_fields(statement, by_state):
+                layouts[name] = (by_state[name], "bottom_top", "south_north", "west_east")
+                field_names[name] = by_state[name]
+            if int(cfg.mp_physics) in (10, *HANDOVER_SEEDED_NUMBERS) and not WRF_EXACT:
+                from gpuwm.ingest.handover_numbers import handover_number_pairs
+                missing = {n: q for q, n in (
+                               *handover_number_pairs(int(cfg.mp_physics), cfg),
+                               *(("qg", n) for n in handover_graupel_moments(cfg)))
+                           if q in field_names and n not in field_names}
+        if (cfg is not None and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect
+                and any(name.upper().startswith("QKE_ADV_B") for name in dataset.variables)):
+            prefix = ("qke_adv" if any(name.startswith("qke_adv_B")
+                                      for name in dataset.variables) else "QKE_ADV")
+            layouts["qke_adv"] = (prefix, "bottom_top", "south_north", "west_east")
+            field_names["qke_adv"] = prefix
         if "Times" not in dataset.variables:
             raise ValueError("wrfbdy_d01 has no Times variable")
         if "bdy_width" not in dataset.dimensions:
@@ -2300,7 +3202,19 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
                 raise ValueError(
                     "single-record wrfbdy_d01 nextbdytime does not pin the "
                     f"requested {forcing_interval}-second forcing interval")
-        elif next_name in dataset.variables:
+        lead = None
+        if len(times) > 1:
+            # A first record covering less than the cadence: a cold start
+            # inside a boundary interval (gpuwm.da.analysis_boundary).
+            cadence, lead = lead_interval_seconds(
+                times, _decode_times(dataset.variables[next_name])
+                if next_name in dataset.variables else ())
+            if lead is not None and cadence != forcing_interval:
+                raise ValueError(
+                    f"{path} steps by {cadence} seconds after its first "
+                    f"record, not the requested {forcing_interval}-second "
+                    "forcing cadence")
+        if len(times) > 1 and next_name in dataset.variables:
             # WRF products encountered in the wild use either one metadata
             # record for the final endpoint or one next-time record per Times
             # record.  Accept only those two explicit encodings.
@@ -2308,6 +3222,8 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             expected_all = tuple(
                 value + timedelta(seconds=forcing_interval)
                 for value in times)
+            if lead is not None:
+                expected_all = (times[1],) + expected_all[1:]
             expected_final = (expected_all[-1],)
             if next_times not in (expected_all, expected_final):
                 raise ValueError(
@@ -2353,6 +3269,8 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
         starts = [(time - origin).total_seconds() for time in times]
         forcing_intervals = [
             later - earlier for earlier, later in zip(starts, starts[1:])]
+        if lead is not None:
+            forcing_intervals = forcing_intervals[1:]
         if any(interval != forcing_interval
                for interval in forcing_intervals):
             observed = sorted({int(value) for value in forcing_intervals})
@@ -2380,6 +3298,11 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
                 "further interval).  Shorten the run to at most "
                 f"{coverage_end:.0f} s, or re-run real.exe over a longer "
                 "window so wrfbdy_d01 carries more records.")
+        # Boundary variables share the same bounded Rust decode path as
+        # initial-state fields. Keep first-use order and each variable's
+        # mask/scale policy while avoiding a process per side and tendency.
+        decode = netcdf_bridge.BatchedDecode(dataset, [
+            name for record in required_records for name in record[3:]])
         intervals = []
         for index, start in enumerate(starts):
             if index + 1 < len(starts):
@@ -2389,13 +3312,17 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             raw_tables = {gpu_name: {} for gpu_name in field_names}
             for (gpu_name, wrf_name, side_name, value_name,
                  tendency_name) in required_records:
+                decode.ready(value_name)
                 value = _wrfbdy_side_table(
                     dataset.variables[value_name], index, side_name)
+                decode.ready(tendency_name)
                 tendency = _wrfbdy_side_table(
                     dataset.variables[tendency_name], index, side_name)
                 raw_tables[gpu_name][side_name] = (value, tendency)
             if index == 0 and getattr(restored, "warm_start", None) is None:
-                _check_initial_boundary_pair(restored, raw_tables, width, layouts=layouts)
+                _check_initial_boundary_pair(
+                    restored if pair_restored is None else pair_restored,
+                    raw_tables, width, layouts=layouts)
             duration = float(end - start)
             mu_start_sides = {
                 side_name: pair[0]
@@ -2417,7 +3344,8 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
             for gpu_name, sides in raw_tables.items():
                 for side_name, (value, tendency) in sides.items():
                     if (gpu_name == "theta" and
-                            int(restored.global_attributes["USE_THETA_M"]) == 1):
+                            int(restored.global_attributes["USE_THETA_M"]) == 1
+                            and not int(getattr(cfg, "use_theta_m", 0))):
                         side_tables[gpu_name][side_name] = _moist_theta_time_law(
                             restored, side_name, raw_tables, width,
                             wrf_start, gpuwm_start)
@@ -2450,11 +3378,21 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
                         - normalized.astype(np.float64)) / duration
                     side_tables[gpu_name][side_name] = SideBoundary(
                         normalized.astype(np.float64), target_tendency)
-            fields = {
-                gpu_name: FieldBoundary(**side_tables[gpu_name])
-                for gpu_name in field_names
-            }
+            if missing:
+                # Keep the file identity check and the supplied moments
+                # intact. Derive numbers before any optional spatial hold.
+                side_tables.update({key: {} for key in missing})
+                for side in raw_tables["mu"]:
+                    first = _morrison_boundary_numbers(
+                        restored, raw_tables, side, width, 0., wrf_start, gpuwm_start, missing, cfg)
+                    last = _morrison_boundary_numbers(
+                        restored, raw_tables, side, width, duration, wrf_end, gpuwm_end, missing, cfg)
+                    for key, value in first.items():
+                        side_tables[key][side] = SideBoundary(value, (last[key] - value) / duration)
+            fields = {name: FieldBoundary(**sides) for name, sides in side_tables.items()}
             intervals.append(BoundaryInterval(start, end, fields))
+    if derived_numbers is not None:
+        derived_numbers.update(missing)
     return LateralBoundaries(tuple(intervals), width, 1, width - 1)
 
 
@@ -2483,6 +3421,10 @@ class WrfinputMetadata:
     start_date: str
     global_attributes: Mapping[str, object]
     has_qv: bool = False
+    #: The file carries the cloud analysis's radar temperature tendency,
+    #: all of :data:`RADAR_TENDENCY_VARIABLES` (the four 15-minute slots
+    #: and their times), which ``mp_tend_radar = 1`` applies.
+    has_radar_tendency: bool = False
 
     @property
     def nx(self) -> int:
@@ -2523,16 +3465,18 @@ def read_wrfinput_metadata(path: str | Path) -> WrfinputMetadata:
         attrs = {name: dataset.getncattr(name)
                  for name in dataset.ncattrs()}
         has_qv = "QVAPOR" in dataset.variables
+        has_radar_tendency = all(name in dataset.variables
+                                 for name in RADAR_TENDENCY_VARIABLES)
     missing = sorted(_WRFINPUT_GEOMETRY_DIMENSIONS - set(dimensions))
     if missing:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} is missing WRF grid dimension(s) {missing}; a "
             "real.exe wrfinput declares all seven "
             f"({sorted(_WRFINPUT_GEOMETRY_DIMENSIONS)})")
     resolved = check_supported_schemes(attrs, source=str(path))
     grid_id = _integral_attribute(attrs.get("GRID_ID"))
     if grid_id is None:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} has no integer GRID_ID global attribute, so which "
             "domain of the nest hierarchy it initializes cannot be "
             "established")
@@ -2543,7 +3487,8 @@ def read_wrfinput_metadata(path: str | Path) -> WrfinputMetadata:
         mp_physics=resolved["MP_PHYSICS"],
         sf_surface_physics=resolved["SF_SURFACE_PHYSICS"],
         start_date=str(attrs.get("START_DATE", "")),
-        global_attributes=MappingProxyType(attrs), has_qv=has_qv)
+        global_attributes=MappingProxyType(attrs), has_qv=has_qv,
+        has_radar_tendency=has_radar_tendency)
 
 
 def check_grid_agreement(metadata: WrfinputMetadata, cfg, *,
@@ -2574,7 +3519,7 @@ def check_grid_agreement(metadata: WrfinputMetadata, cfg, *,
         f"  {axis}: {metadata.path.name} has {found}, "
         f"{source} resolves to {wanted}"
         for axis, found, wanted in bad)
-    raise ValueError(
+    raise ConfigurationRefused(
         f"{metadata.path} and {source} disagree about the grid:\n{lines}\n"
         "Entering at wrfinput means real.exe already baked the domain "
         "layout and the vertical grid, so the namelist cannot change "
@@ -2591,6 +3536,9 @@ class BoundaryCoverage:
     forcing_interval_seconds: int
     spec_bdy_width: int
     coverage_seconds: float
+    #: The first record's own interval when it is shorter than the cadence
+    #: (:func:`lead_interval_seconds`), else ``None``.
+    lead_interval_seconds: int | None = None
 
     @property
     def start(self) -> datetime:
@@ -2599,6 +3547,51 @@ class BoundaryCoverage:
     @property
     def end(self) -> datetime:
         return self.times[0] + timedelta(seconds=self.coverage_seconds)
+
+
+def lead_interval_seconds(times, next_times) -> tuple[int, int | None]:
+    """``(cadence, lead)`` of a multi-record ``wrfbdy``'s ``Times``.
+
+    Every interval is the cadence, except that the FIRST record may cover
+    a shorter lead interval, ``lead`` (``None`` when it does not): the
+    file a cold start inside a boundary interval runs from
+    (:func:`gpuwm.da.analysis_boundary.rebase_first_record`), whose first
+    record was restamped to the start instant and ends where the
+    original interval ended, at the second record.  The cadence is the
+    step of the later records, or, with two records, the last record's
+    own ``nextbdytime`` interval; a lead is accepted only where that
+    metadata says so (record 0's ``nextbdytime`` is record 1, or only a
+    final one is written), because it is the file's own statement of
+    where each interval ends.  The breakage the uniform-cadence refusal
+    prevents is still refused: a file whose later intervals differ,
+    a first interval LONGER than the cadence, or a short one no
+    metadata declares.
+    """
+    steps = [int((later - earlier).total_seconds())
+             for earlier, later in zip(times, times[1:])]
+    later = sorted(set(steps[1:]))
+    if len(later) > 1:
+        raise ValueError(
+            "Times records do not step by one uniform forcing interval: "
+            f"{sorted(set(steps))} seconds")
+    if later:
+        cadence = later[0]
+    elif next_times:
+        cadence = int((next_times[-1] - times[-1]).total_seconds())
+    else:
+        cadence = steps[0]
+    if steps[0] == cadence:
+        return cadence, None
+    declared = bool(next_times) and (
+        (len(next_times) == len(times) and next_times[0] == times[1])
+        or len(next_times) == 1)
+    if not (0 < steps[0] < cadence) or not declared:
+        raise ValueError(
+            "Times records do not step by one uniform forcing interval: "
+            f"{sorted(set(steps))} seconds (a first record covering less "
+            "than the cadence is read as a start inside an interval only "
+            "when its nextbdytime declares it)")
+    return cadence, steps[0]
 
 
 def wrfbdy_coverage(path: str | Path) -> BoundaryCoverage:
@@ -2614,45 +3607,44 @@ def wrfbdy_coverage(path: str | Path) -> BoundaryCoverage:
     path = Path(path)
     with netcdf_bridge.open_dataset(path) as dataset:
         if "Times" not in dataset.variables:
-            raise ValueError(f"{path} has no Times variable")
+            raise ConfigurationRefused(f"{path} has no Times variable")
         if "bdy_width" not in dataset.dimensions:
-            raise ValueError(f"{path} has no bdy_width dimension")
+            raise ConfigurationRefused(f"{path} has no bdy_width dimension")
         width = len(dataset.dimensions["bdy_width"])
         times = _decode_times(dataset.variables["Times"])
         if not times:
-            raise ValueError(f"{path} has no records")
+            raise ConfigurationRefused(f"{path} has no records")
         if any(later <= earlier for earlier, later in zip(times, times[1:])):
-            raise ValueError(f"{path} records must increase")
+            raise ConfigurationRefused(f"{path} records must increase")
         next_name = "md___nextbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_"
         next_times = (_decode_times(dataset.variables[next_name])
                       if next_name in dataset.variables else ())
+    lead = None
     if len(times) > 1:
-        steps = {int((later - earlier).total_seconds())
-                 for earlier, later in zip(times, times[1:])}
-        if len(steps) != 1:
-            raise ValueError(
-                f"{path} Times records do not step by one uniform forcing "
-                f"interval: {sorted(steps)} seconds")
-        interval = steps.pop()
+        try:
+            interval, lead = lead_interval_seconds(times, next_times)
+        except ValueError as error:
+            raise ConfigurationRefused(f"{path} {error}") from None
     elif next_times:
         # real.exe's standard single-interval product declares its own
         # cadence in the nextbdytime metadata, and that is the only place
         # a one-record file states it.
         interval = int((next_times[-1] - times[0]).total_seconds())
     else:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} carries a single Times record and no nextbdytime "
             "metadata, so the forcing interval it covers cannot be "
             "established; a real.exe wrfbdy always writes one")
     if interval <= 0:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{path} declares a non-positive forcing interval of "
             f"{interval} seconds")
     return BoundaryCoverage(
         path=path, times=times, forcing_interval_seconds=interval,
         spec_bdy_width=width,
         coverage_seconds=float(
-            (times[-1] - times[0]).total_seconds() + interval))
+            (times[-1] - times[0]).total_seconds() + interval),
+        lead_interval_seconds=lead)
 
 
 def check_boundary_coverage(coverage: BoundaryCoverage,
@@ -2660,7 +3652,7 @@ def check_boundary_coverage(coverage: BoundaryCoverage,
     """Refuse, BEFORE any integration, a run longer than its forcing."""
     if 0.0 < float(run_seconds) <= coverage.coverage_seconds:
         return
-    raise ValueError(
+    raise ConfigurationRefused(
         f"{source} requests a run of {float(run_seconds):.0f} s but "
         f"{coverage.path} carries only {coverage.coverage_seconds:.0f} s "
         f"of lateral forcing ({len(coverage.times)} record(s) from "
@@ -2741,3 +3733,5 @@ __all__ = [
     "unsupported_land_surface_refusal", "unsupported_microphysics_refusal",
     "wrfbdy_coverage",
 ]
+
+from gpuwm.config import THOMPSON_AEROSOL_FAMILY

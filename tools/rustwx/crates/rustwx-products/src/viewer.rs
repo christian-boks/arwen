@@ -140,6 +140,10 @@ pub struct StoreVariableStyle {
     /// Stepped vs smooth-ramp colorbar painting (also carried inside
     /// `colormap_options.legend.mode`).
     pub legend_mode: LegendMode,
+    /// The product's note for a map with nothing to draw
+    /// (`MapRenderRequest::empty_note`); `None` keeps the renderer's
+    /// generic note.
+    pub empty_note: Option<String>,
 }
 
 /// One operational color-table template a UI can clone into a user-editable
@@ -455,6 +459,7 @@ pub fn category_style_for_store_variable(
         },
         cbar_tick_step: None,
         legend_mode: legend.mode,
+        empty_note: None,
     })
 }
 
@@ -497,6 +502,7 @@ fn generic_style_on_a_settled_range(
         },
         cbar_tick_step: None,
         legend_mode: legend.mode,
+        empty_note: None,
     }
 }
 
@@ -511,6 +517,21 @@ const CURATED_CHART_LEVELS_HPA: [u16; 6] = [850, 700, 500, 300, 250, 200];
 fn borrowed_style_identity(mut style: StoreVariableStyle, var_name: &str) -> StoreVariableStyle {
     style.title = format!("{var_name} ({} palette)", style.title);
     style
+}
+
+/// Plain headlines for curated planes a product page shows as a map of
+/// its own (WOOF city templates request `var:wrf_snownc`).  The palette
+/// stays the borrowed production one; the headline names the quantity
+/// the plane really holds, so the borrowed table still cannot impersonate
+/// the product it came from, and the map no longer reads
+/// "wrf_snownc (Total QPF palette)".
+fn curated_headline(name: &str) -> Option<&'static str> {
+    match name {
+        "snownc" => Some("Snow since start, liquid equivalent"),
+        "graupelnc" => Some("Graupel since start, liquid equivalent"),
+        "hailnc" => Some("Hail since start, liquid equivalent"),
+        _ => None,
+    }
 }
 
 /// Curated colortable mapping for stored variables the production style
@@ -626,9 +647,26 @@ pub fn curated_style_for_store_variable(
         ("wspd10", "m/s") => {
             canonical(FieldSelector::height_agl(CanonicalField::WindSpeed, 10))
         }
+        // A field cut on a level the user named (`var:W@1500m`,
+        // `var:REFL_10CM@700hPa`) and observed radar gridded onto the frame
+        // (`var:obs_radar_composite`) take the palette of the named product
+        // for the same quantity.
+        (level, "m s-1") if level.starts_with("W@") => canonical(FieldSelector::height_agl(
+            CanonicalField::GeometricVerticalVelocity,
+            1000,
+        )),
+        (level, "dBZ") if level.starts_with("REFL_10CM@") || level.starts_with("obs_radar_") => {
+            canonical(FieldSelector::height_agl(CanonicalField::RadarReflectivity, 1000))
+        }
         _ => None,
     };
-    style.map(|style| borrowed_style_identity(style, var_name))
+    style.map(|mut style| match curated_headline(name) {
+        Some(headline) => {
+            style.title = headline.to_string();
+            style
+        }
+        None => borrowed_style_identity(style, var_name),
+    })
 }
 
 /// Resolve the production styling for the stored variable `var_name`
@@ -686,6 +724,14 @@ pub fn operational_style_for_store_variable(
         return None;
     }
 
+    // A stored u or v plane keeps the generic ramp it has always had. The
+    // signed wind-component maps (10m/850/700/500mb_u_wind and _v_wind) are
+    // their own named products; borrowing their identity here would recolour
+    // every raw component plane of the browser as well.
+    if matches!(selector.field, CanonicalField::UWind | CanonicalField::VWind) {
+        return None;
+    }
+
     let recipe = direct_recipe_for_selector(var_name, selector, model)?;
     let scale = crate::plot_design::operational_fill_scale_for_recipe(recipe, selector);
     let (convert, units_override) = direct_fill_unit_conversion(recipe, selector);
@@ -702,6 +748,7 @@ pub fn operational_style_for_store_variable(
         colormap_options: filtered_options(render_density, legend),
         cbar_tick_step,
         legend_mode: legend.mode,
+        empty_note: None,
     })
 }
 
@@ -731,6 +778,7 @@ fn derived_style(slug: &str, stored_units: &str) -> Option<StoreVariableStyle> {
         colormap_options: filtered_options(lane.render_density, lane.legend),
         cbar_tick_step: lane.cbar_tick_step,
         legend_mode: lane.legend.mode,
+        empty_note: lane.empty_note,
     })
 }
 
@@ -886,6 +934,7 @@ fn weather_product_style(slug: &str, stored_units: &str) -> Option<StoreVariable
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: request.empty_note.clone(),
     })
 }
 
@@ -903,6 +952,7 @@ fn windowed_uh_style(stored_units: &str) -> StoreVariableStyle {
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: None,
     }
 }
 
@@ -921,6 +971,7 @@ fn windowed_wind10m_style() -> StoreVariableStyle {
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: None,
     }
 }
 
@@ -931,6 +982,7 @@ fn windowed_qpf_1h_style() -> StoreVariableStyle {
     let scale = crate::windowed_decoder::windowed_product_scale(HrrrWindowedProduct::Qpf1h);
     let mut request = MapRenderRequest::from_core_field(probe_core_field(), scale);
     apply_probe_static_design(&mut request);
+    request.legend.mode = crate::qpf::qpf_legend_mode();
     StoreVariableStyle {
         title: HrrrWindowedProduct::Qpf1h.title().to_string(),
         display_units: "in".to_string(),
@@ -939,6 +991,7 @@ fn windowed_qpf_1h_style() -> StoreVariableStyle {
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: None,
     }
 }
 
@@ -950,6 +1003,9 @@ fn windowed_product_style(product: HrrrWindowedProduct) -> Option<StoreVariableS
     let scale = crate::windowed_decoder::windowed_product_scale(product);
     let mut request = MapRenderRequest::from_core_field(probe_core_field(), scale);
     apply_probe_static_design(&mut request);
+    if product.is_qpf() {
+        request.legend.mode = crate::qpf::qpf_legend_mode();
+    }
     let (convert, display_units) = windowed_product_units(product);
     Some(StoreVariableStyle {
         title: product.title().to_string(),
@@ -959,6 +1015,7 @@ fn windowed_product_style(product: HrrrWindowedProduct) -> Option<StoreVariableS
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: None,
     })
 }
 
@@ -1093,9 +1150,15 @@ fn direct_recipe_for_selector_with_supported(
             return Some(recipe);
         }
     }
+    // A smooth-fill row (plot_design::SMOOTH_FILL_ROWS) never styles a stored plane: its fill is not the plane as
+    // stored (the companion wind speed, or the plane signed by hemisphere), so its ladder would mislabel the plane.
     built_in_plot_recipes()
         .iter()
-        .find(|recipe| recipe.filled.selector == Some(selector) && is_supported(recipe.slug))
+        .find(|recipe| {
+            recipe.filled.selector == Some(selector)
+                && is_supported(recipe.slug)
+                && crate::plot_design::smooth_fill_row(recipe.slug).is_none()
+        })
 }
 
 /// The render density + legend controls a single-product operational static
@@ -1201,11 +1264,14 @@ mod tests {
         for (name, units, convert, display) in cases {
             let style = curated_style_for_store_variable(name, &derived, units, model)
                 .unwrap_or_else(|| panic!("{name} [{units}] must resolve a curated style"));
-            assert!(
-                style.title.starts_with(name) && style.title.contains("palette"),
-                "{name}: borrowed identity must name the variable and the palette: {}",
-                style.title
-            );
+            match curated_headline(name.strip_prefix("wrf_").unwrap_or(name)) {
+                Some(headline) => assert_eq!(style.title, headline, "{name} headline"),
+                None => assert!(
+                    style.title.starts_with(name) && style.title.contains("palette"),
+                    "{name}: borrowed identity must name the variable and the palette: {}",
+                    style.title
+                ),
+            }
             assert!(
                 !style.title.contains("(generic"),
                 "{name}: curated style must not be the generic ramp: {}",
@@ -1224,6 +1290,25 @@ mod tests {
         let dp2m = curated_style_for_store_variable("wrf_dp2m", &derived, "degC", model).unwrap();
         assert_eq!(dp2m.convert, UnitConvert::CelsiusToFahrenheit);
         assert!((UnitConvert::CelsiusToFahrenheit.apply(20.0) - 68.0).abs() < 1.0e-4);
+    }
+
+    /// The WOOF city snow map (`var:wrf_snownc`) headlined
+    /// "wrf_snownc (Total QPF palette)": it reads as the product page
+    /// names it, on the same QPF palette and mm -> in conversion.
+    #[test]
+    fn accumulated_snow_graupel_hail_wear_plain_headlines() {
+        let derived = derived_marker("anything");
+        for (name, headline) in [
+            ("wrf_snownc", "Snow since start, liquid equivalent"),
+            ("wrf_graupelnc", "Graupel since start, liquid equivalent"),
+            ("wrf_hailnc", "Hail since start, liquid equivalent"),
+        ] {
+            let style = curated_style_for_store_variable(name, &derived, "mm", ModelId::WrfGdex)
+                .unwrap_or_else(|| panic!("{name} must resolve a curated style"));
+            assert_eq!(style.title, headline);
+            assert_eq!(style.convert, UnitConvert::MmToInches, "{name} conversion");
+            assert_eq!(style.display_units, "in", "{name} display units");
+        }
     }
 
     #[test]
@@ -1853,12 +1938,26 @@ mod tests {
         let hourly = style_for("apcp_1h", &selector, "kg/m^2").expect("1h resolves");
         assert_eq!(total.convert, UnitConvert::MmToInches);
         assert_eq!(total.display_units, "in");
+        // The run total draws on the total scale (to 30 in); the 1-h window
+        // on its window's one scale (to 3 in), whose bands the total scale opens with.
         assert_eq!(
-            total.scale, hourly.scale,
-            "both windows share the QPF scale"
+            total.scale.resolved_discrete(),
+            crate::qpf::qpf_total_inches_scale(),
+            "the run total draws on the total QPF scale"
+        );
+        assert_eq!(
+            hourly.scale.resolved_discrete(),
+            crate::qpf::qpf_window_inches_scale(1),
+            "the 1-h window draws on its window's one scale"
         );
         assert_eq!(total.title, "Total QPF");
         assert_eq!(hourly.title, "1-h QPF", "titles pin the window identity");
+        // The viewer draws rain as the static maps do: one listed colour per
+        // band (`crate::qpf::qpf_inches_scale` names the breakage).
+        for style in [&total, &hourly] {
+            assert_eq!(style.legend_mode, LegendMode::Thresholds);
+            assert_eq!(style.colormap_options.legend.mode, LegendMode::Thresholds);
+        }
     }
 
     #[test]
@@ -1921,6 +2020,19 @@ mod tests {
         );
     }
 
+    /// A stored plane is styled by its older row, never by a globe demo row that shares its selector: the stored
+    /// 500 hPa absolute vorticity is not signed by hemisphere. Fails if the lookup reached the new row.
+    #[test]
+    fn a_stored_plane_is_never_styled_by_a_smooth_fill_row() {
+        let supported: Vec<String> = built_in_plot_recipes().iter().map(|r| r.slug.to_string()).collect();
+        let selector = FieldSelector::isobaric(CanonicalField::AbsoluteVorticity, 500);
+        let found = direct_recipe_for_selector_with_supported("absolute_vorticity_500hpa", selector, &supported)
+            .expect("a row styles the stored plane");
+        assert_eq!(found.slug, "500mb_absolute_vorticity_height_winds");
+        let only_new = vec!["500mb_cyclonic_vorticity_height_winds".to_string()];
+        assert!(direct_recipe_for_selector_with_supported("absolute_vorticity_500hpa", selector, &only_new).is_none());
+    }
+
     #[test]
     fn shared_filled_selectors_agree_on_style_and_scale() {
         // `direct_recipe_for_selector` resolves a stored selector by
@@ -1947,6 +2059,12 @@ mod tests {
                     continue;
                 };
                 if selector != other {
+                    continue;
+                }
+                // direct_recipe_for_selector never resolves a smooth-fill row, so it is not in a first-match pair.
+                if crate::plot_design::smooth_fill_row(a.slug).is_some()
+                    || crate::plot_design::smooth_fill_row(b.slug).is_some()
+                {
                     continue;
                 }
                 shared_pairs += 1;
@@ -2141,5 +2259,6 @@ fn snow_level_style() -> StoreVariableStyle {
         colormap_options: filtered_options(request.render_density, request.legend),
         cbar_tick_step: request.cbar_tick_step,
         legend_mode: request.legend.mode,
+        empty_note: None,
     }
 }

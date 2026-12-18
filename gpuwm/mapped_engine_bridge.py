@@ -77,7 +77,8 @@ ENGINE_CRATE_RELATIVE = "tools/rw_wps"
 #: never the problem.
 ABI_MARKER = (
     b"gpuwm-mapped-engine-abi frameset=gpuwm-mapped-frameset-v1 "
-    b"height-interfaces=1 grib2-drt=0,2,3,4,40,41,42,50,51,61,200")
+    b"height-interfaces=1 window-fields=omega bound-clocks=window-start "
+    b"grib2-drt=0,2,3,4,40,41,42,50,51,61,200,40000,40010")
 
 #: Output schemas the engine writes.
 FRAMESET_SCHEMA = "gpuwm-mapped-frameset-v1"
@@ -301,12 +302,8 @@ def engine_record_inventory(
     if completed.returncode != 0:
         refusal = parse_refusal(completed.stderr or "")
         if refusal is None:
-            tail = (completed.stderr or "").strip().splitlines()
-            raise RuntimeError(
-                f"{ENGINE_NAME} inventory exited {completed.returncode} "
-                f"without a {REFUSAL_SCHEMA} object on its last stderr "
-                "line, so there is no class to map and no remedy to "
-                "relay: " + (tail[-1] if tail else "it printed nothing"))
+            raise _engine_death("inventory", completed.returncode,
+                                completed.stderr or "", paths)
         raise refusal_error(refusal, command)
     document = None
     for line in reversed((completed.stdout or "").splitlines()):
@@ -1668,6 +1665,45 @@ def engine_command(
     return command
 
 
+#: How many input paths an engine-death message spells out before it
+#: counts the rest: a window decode reads two files per valid time, and
+#: the sentence must still name the files, not bury them.
+_DEATH_NAMED_INPUTS = 8
+
+
+def _engine_death(subcommand: str, returncode: int, stderr: str,
+                  files: Sequence[str | Path]) -> RuntimeError:
+    """The engine died without a refusal: say how, and on which inputs.
+
+    A refusal names the file it could not read; a death cannot, so this
+    sentence names the signal (a negative return code is the signal
+    number) and the input files of the call, which is where the reader
+    starts.  Named breakage: an engine that died on a damaged input (a
+    signal or a panic) left a sentence with its exit code and no file.
+    """
+
+    import signal as _signal
+
+    how = f"exited {returncode}"
+    if returncode < 0:
+        try:
+            how += f" (killed by {_signal.Signals(-returncode).name})"
+        except ValueError:
+            how += f" (killed by signal {-returncode})"
+    paths = [str(path) for path in files]
+    named = ", ".join(paths[:_DEATH_NAMED_INPUTS])
+    if len(paths) > _DEATH_NAMED_INPUTS:
+        named += f" and {len(paths) - _DEATH_NAMED_INPUTS} more"
+    reading = (f" while reading {len(paths)} input file(s): {named}"
+               if paths else " with no input files")
+    tail = (stderr or "").strip().splitlines()
+    return RuntimeError(
+        f"{ENGINE_NAME} {subcommand} {how}{reading}, without a "
+        f"{REFUSAL_SCHEMA} object on its last stderr line, so "
+        "there is no class to map and no remedy to relay: "
+        + (tail[-1] if tail else "it printed nothing"))
+
+
 def parse_refusal(stderr: str) -> dict[str, str] | None:
     """The refusal object, or ``None`` when the last line is not one.
 
@@ -1808,6 +1844,7 @@ def run_engine(
     engine: str | Path | None = None,
     on_progress: Callable[[dict], None] | None = None,
     atmospheric_grids=(),
+    full_initial_frame: bool = False,
     threads: int | None = None,
     lead_batch: bool = False,
     memory_budget_bytes: int | None = None,
@@ -1909,7 +1946,8 @@ def run_engine(
         if memory_budget_bytes is not None:
             environment[ENGINE_MEMORY_BUDGET_ENV] = str(memory_budget_bytes)
     if window_enabled:
-        completed = _run_window_engine(command, grids, env=environment)
+        completed = _run_window_engine(command, grids, env=environment,
+                                       **({"full_initial_frame": True} if full_initial_frame else {}))
     else:
         completed = subprocess.run(
             command, capture_output=True, text=True, check=False,
@@ -1922,13 +1960,8 @@ def run_engine(
     if completed.returncode != 0:
         refusal = parse_refusal(completed.stderr or "")
         if refusal is None:
-            tail = (completed.stderr or "").strip().splitlines()
-            raise RuntimeError(
-                f"{ENGINE_NAME} {subcommand} exited "
-                f"{completed.returncode} without a "
-                f"{REFUSAL_SCHEMA} object on its last stderr line, so "
-                "there is no class to map and no remedy to relay: "
-                + (tail[-1] if tail else "it printed nothing"))
+            raise _engine_death(subcommand, completed.returncode,
+                                completed.stderr or "", files)
         raise refusal_error(refusal, command)
     receipt = _drain_progress(completed.stdout or "", on_progress)
     return {
@@ -1941,7 +1974,7 @@ def run_engine(
     }
 
 
-def _run_window_engine(command, grids, env=None):
+def _run_window_engine(command, grids, env=None, *, full_initial_frame=False):
     """One owned process; metadata replies precede atmospheric publication.
 
     Stderr goes to a real file so decoder diagnostics cannot deadlock the
@@ -1951,6 +1984,8 @@ def _run_window_engine(command, grids, env=None):
     import tempfile
     from gpuwm.ingest.atmospheric_window import window_request_response
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
+        # One JSON reply per line: the engine reads it with read_line + serde_json, which takes a trailing CR as
+        # whitespace (mapped-engine window.rs exchange), so a Windows CRLF cannot change a reply. text-pipe-ok: above
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=errors, text=True, encoding="utf-8", env=env)
         lines = []
@@ -1964,6 +1999,11 @@ def _run_window_engine(command, grids, env=None):
                 if isinstance(event, dict) and event.get("schema") == PROGRESS_SCHEMA \
                         and event.get("event") == "atmospheric_window_request":
                     response = window_request_response(event, grids)
+                    # The initial transform needs complete pressure columns.
+                    # Later forcing frames retain their ordinary bounded window.
+                    if full_initial_frame and event["geometry"]["frame_index"] == 0:
+                        response = {"schema": response["schema"],
+                                    "geometry": response["geometry"], "mode": "full"}
                     child.stdin.write(json.dumps(response, allow_nan=False) + "\n")
                     child.stdin.flush()
             code = child.wait()

@@ -61,12 +61,13 @@ import math
 import os
 from pathlib import Path
 from dataclasses import dataclass
+import sys
 import threading
 import time
 from typing import Callable
 from urllib.parse import urlsplit
 
-from gpuwm import fetch_endpoints
+from gpuwm import fetch_endpoints, fetch_connections
 
 
 @functools.lru_cache(maxsize=1)
@@ -163,20 +164,8 @@ def completion_hook(callback):
     finally:
         _COMPLETION_LOCAL.callback = prior
 
-#: Chunk streams one fetch keeps open at once, across all of its files.
-#:
-#: A file the Rust backbone moves is itself split into 16 MiB chunks
-#: fetched over several connections.  Those were one per CPU thread per
-#: file: 24 x 6 = 144 connections from a 24-thread machine running the
-#: default pool (576 from a 96-thread one, each holding a chunk in
-#: memory), sharing one link so thinly that a chunk took minutes and ran
-#: into the backbone's old 300 s whole-request timeout.  The budget is
-#: split evenly over the files in flight, at least one stream each.
-#:
-#: 48 is measured, not guessed.  From a link about 100 ms from S3 one
-#: stream carries about 1 MB/s, and six HRRR files in flight moved at
-#: 6 MB/s on 6 streams, 12 MB/s on 12 and 24, and the link's 24 to 34 MB/s
-#: from 36 streams up to 144; 48 fills that link with room to spare.
+#: Streams are table-driven, then clipped to the box connection cap.
+#: File workers are clipped too, including explicit --fetch-workers values.
 FETCH_STREAM_BUDGET = next(row["stream_budget"] for row in _width_table()["rows"]
                             if row["id"] == _width_table()["default"])
 
@@ -187,15 +176,20 @@ def chunk_streams_per_file(workers: int | None, *, files: int,
 
     ``workers`` is the pool size the route asked for, ``files`` how many
     it has to move and ``host`` the host they come from, whose own cap
-    may keep fewer in flight.  At least 1, so a pool wider than the
-    budget still moves every file.
+    may keep fewer in flight. File workers are clipped to this process's
+    share of the box cap (:func:`gpuwm.fetch_connections.process_share`),
+    so other gpuwm processes on the box still find slots; every admitted
+    file gets at least one stream.
     """
 
     pool = resolve_file_workers(workers)
     in_flight = min(pool, max(1, files))
     if host:
         in_flight = min(in_flight, host_worker_cap(host, pool))
-    return max(1, worker_profile()["stream_budget"] // max(1, in_flight))
+    budget = min(worker_profile()["stream_budget"], fetch_connections.process_share())
+    if host and host.lower() == "nomads.ncep.noaa.gov":
+        return 1
+    return max(1, budget // max(1, in_flight))
 
 
 @dataclass(frozen=True)
@@ -244,14 +238,16 @@ def host_key(url: str | None) -> str:
 
 
 def host_worker_cap(host: str, workers: int) -> int:
-    """How many of ``workers`` may target ``host`` at once."""
+    """How many of ``workers`` may target ``host`` at once: the table's own answer
+    (:func:`gpuwm.fetch_endpoints.host_worker_cap`).
 
-    if fetch_endpoints.aws_fetch_policy() and host.lower() == "nomads.ncep.noaa.gov":
-        return min(1, workers)
-    cap = HOST_FILE_WORKER_CAPS.get(host.lower())
-    if cap is None:
-        return workers
-    return min(cap, workers)
+    Breakage it prevents: the pool used to read its caps from :data:`HOST_FILE_WORKER_CAPS`, a copy
+    taken at import, while every other reader asks the table.  A host the table gained after the
+    import (the kept-alive fetch's local DWD stand-in) was capped by the endpoints and not by the pool,
+    so its 24 workers ran uncapped and opened up to 23 connections where the row allows ten.
+    """
+
+    return fetch_endpoints.host_worker_cap(host, workers)
 
 
 def resolve_file_workers(requested: int | None) -> int:
@@ -263,13 +259,31 @@ def resolve_file_workers(requested: int | None) -> int:
     """
 
     if requested is None:
-        return worker_profile()["workers"]
+        row = worker_profile()["workers"]
+        if fetch_connections.ASSIGNED_SHARE.get() is not None:
+            # A share a caller split the box budget into (the ensemble door).
+            return min(row, fetch_connections.process_share())
+        # Not clipped by the slots free at this instant.  Every transfer
+        # leases its own box slots and waits for one when none is free, so
+        # the box cap holds at any width; a pool sized from a momentary
+        # probe stayed that narrow for its whole life.  The breakage it
+        # prevents (a storm-scale ensemble, 10 Dec 2026, member a8ifs): started
+        # beside another member's GFS fetch, ECMWF's 17 files were sized to
+        # one worker and came one after another, 61.5 s, and m9's 19 GFS
+        # files 371.6 s against 50.4 s at 10 at once.  Chunk streams per
+        # file are still sized from the free share (chunk_streams_per_file).
+        return min(row, fetch_connections.max_connections())
     workers = int(requested)
     if workers < 1:
         raise ValueError(
             f"--fetch-workers {requested} is not a schedulable pool; pass "
             "a positive count (1 is the serial transport)")
-    return workers
+    if fetch_connections.ASSIGNED_SHARE.get() is not None:
+        return min(workers, fetch_connections.process_share())
+    # Bounded by the box cap, not by the slots free this instant (see above):
+    # run_transfers resolves the route's already-resolved width again, and a
+    # probe here undid the default's width.
+    return min(workers, fetch_connections.max_connections())
 
 
 class TransferCancelled(RuntimeError):
@@ -300,6 +314,8 @@ class _Stop:
         self._lock = threading.Lock()
         self._processes: set = set()
         self._conditions: set[threading.Condition] = set()
+        self.streams_used: dict[str, int] = {}
+        self.connection_slots: dict[str, int] = {}
         #: Submission index of the job whose failure fired the stop, or
         #: None (not fired, or fired by an interrupt on the caller's
         #: thread).  The first to fire wins.
@@ -412,6 +428,58 @@ class _HostTurns:
                 raise ValueError("host transfer slot released more than acquired")
             self._free += 1
             self._cond.notify_all()
+
+    def widen(self, cap: int) -> bool:
+        """Raise this host's cap to ``cap`` (never lower it); True when it rose."""
+
+        with self._cond:
+            if cap <= self._cap:
+                return False
+            self._free += cap - self._cap
+            self._cap = cap
+            self._cond.notify_all()
+            return True
+
+
+class _Widening:
+    """One host's ``transfer`` row applied to a request: when to widen it.
+
+    Fed each landed file's bytes and seconds; once ``sample`` downloaded
+    files of at least the row's ``sample_min_bytes`` are in and the last
+    ``sample`` of them averaged below the row's
+    ``wide_below_bytes_per_s``, the host's turns widen to ``cap`` once,
+    for the rest of the request (see
+    :class:`gpuwm.fetch_endpoints.TransferWatch`).
+    """
+
+    def __init__(self, watch, turns: _HostTurns, cap: int) -> None:
+        self.watch, self.turns, self.cap = watch, turns, cap
+        self._lock = threading.Lock()
+        self._landed: list[tuple[int, float]] = []
+        self.widened: dict | None = None
+
+    def landed(self, entry: dict, seconds: float) -> None:
+        size = entry.get("bytes") if isinstance(entry, dict) else None
+        if (self.widened is not None or not isinstance(size, int) or isinstance(size, bool)
+                or size <= 0 or size < self.watch.sample_min_bytes or seconds <= 0
+                or entry.get("reused") or entry.get("adopted")
+                or entry.get("downloaded") is False):
+            return
+        with self._lock:
+            if self.widened is not None:
+                return
+            self._landed.append((size, seconds))
+            last = self._landed[-self.watch.sample:]
+            if len(last) < self.watch.sample:
+                return
+            rate = sum(b for b, _ in last) / sum(s for _, s in last)
+            if rate >= self.watch.wide_below_bytes_per_s or not self.turns.widen(self.cap):
+                return
+            self.widened = {"after_files": len(self._landed), "files_in_flight": self.cap,
+                            "bytes_per_s": round(rate)}
+        print(f"gpuwm fetch: {self.watch.host} is serving {rate / 1e6:.2f} MB/s per file "
+              f"over the last {len(last)} files (below {self.watch.wide_below_bytes_per_s / 1e6:.2f}); "
+              f"moving up to {self.cap} of its files at once", file=sys.stderr, flush=True)
 
 
 class TransferContext:
@@ -541,9 +609,19 @@ def sleep_unless_stopped(seconds: float, *,
     job.sleep(seconds, injected)
 
 
+def record_streams(streams: int, slots: int | None = None) -> None:
+    """Record the transport limits actually selected for this file."""
+    job = current_job()
+    if job is not None:
+        with job._stop._lock:
+            job._stop.streams_used[job.name] = max(streams, job._stop.streams_used.get(job.name, 1))
+            job._stop.connection_slots[job.name] = max(slots or streams, job._stop.connection_slots.get(job.name, 1))
+
+
 def _receipt(*, entries: list[dict], workers_requested: int,
              workers_effective: int, host_caps: dict[str, int],
-             wall_seconds: float, serial_seconds: float) -> dict:
+             wall_seconds: float, serial_seconds: float,
+             streams_used: dict, connection_slots: dict) -> dict:
     total_bytes = sum(
         entry["bytes"] for entry in entries
         if isinstance(entry.get("bytes"), int)
@@ -557,7 +635,10 @@ def _receipt(*, entries: list[dict], workers_requested: int,
         "workers_requested": workers_requested,
         "workers_effective": workers_effective,
         "worker_row": worker_profile()["id"],
-        "stream_budget": worker_profile()["stream_budget"],
+        "stream_budget": min(worker_profile()["stream_budget"], fetch_connections.max_connections()),
+        "max_connections": fetch_connections.max_connections(),
+        "streams_used": dict(streams_used),
+        "connection_slots_per_file": dict(connection_slots),
         "host_caps": dict(host_caps),
         "wall_seconds": round(wall_seconds, 6),
         "modeled_serial_seconds": round(serial_seconds, 6),
@@ -653,7 +734,7 @@ def _raise_first_failure(futures, origin: int | None) -> None:
 def run_transfers(jobs, *, workers: int,
                   on_admitted: Callable[[int, dict], None] | None = None,
                   on_completed: Callable[[int, dict], None] | None = None,
-                  monitor=None) -> tuple[list[dict], dict]:
+                  monitor=None, widen: bool = True) -> tuple[list[dict], dict]:
     """Run every job; return ``(entries, receipt)`` in submission order.
 
     ``on_admitted(index, entry)`` fires on the caller's thread, in
@@ -681,6 +762,12 @@ def run_transfers(jobs, *, workers: int,
     -- whether it lands here or inside an action -- stops the rest the
     same way and propagates, so route-level interrupt handling keeps
     working unchanged.
+
+    ``widen`` lets a host whose ``host_policy`` row has a ``transfer``
+    object move more of its files at once while it serves each one slowly
+    (:class:`gpuwm.fetch_endpoints.TransferWatch`); a caller that asked
+    for an exact width passes False.  The receipt's ``host_widened`` says
+    when that happened.
     """
 
     jobs = list(jobs)
@@ -737,13 +824,31 @@ def run_transfers(jobs, *, workers: int,
             entries=entries, workers_requested=workers,
             workers_effective=workers_effective, host_caps=host_caps,
             wall_seconds=time.perf_counter() - started,
-            serial_seconds=serial_seconds)
+            serial_seconds=serial_seconds, streams_used=stop.streams_used,
+            connection_slots=stop.connection_slots)
 
     turns = {
         host: _HostTurns(host_worker_cap(host, workers),
                          [index for index, job in enumerate(jobs)
                           if host_key(job.url) == host])
         for host in seen_hosts if host}
+    # A host whose table row widens it while it serves slowly gets the
+    # threads for that width now; its turns stay at the pool's width
+    # until the row's evidence is in (_Widening).
+    widenings: dict[str, _Widening] = {}
+    if widen:
+        share = None
+        for host in sorted(turns):
+            watch = fetch_endpoints.transfer_watch(host)
+            if watch is None:
+                continue
+            if share is None:
+                share = fetch_connections.process_share()
+            mine = sum(1 for job in jobs if host_key(job.url) == host)
+            cap = min(watch.wide_files_in_flight, share, mine)
+            if cap > host_worker_cap(host, workers):
+                widenings[host] = _Widening(watch, turns[host], cap)
+    threads = max([workers_effective] + [w.cap for w in widenings.values()])
     timing_lock = threading.Lock()
 
     announced: set[int] = set()
@@ -769,10 +874,13 @@ def run_transfers(jobs, *, workers: int,
                 gate.release()
         with timing_lock:
             serial_seconds += elapsed
+        widening = widenings.get(host_key(job.url))
+        if widening is not None:
+            widening.landed(entry, elapsed)
         return entry
 
     executor = ThreadPoolExecutor(
-        max_workers=workers_effective,
+        max_workers=threads,
         thread_name_prefix="gpuwm-fetch")
     futures: list = []
     admitted = 0
@@ -842,11 +950,16 @@ def run_transfers(jobs, *, workers: int,
         raise
     finally:
         executor.shutdown(wait=True)
-    return entries, _receipt(
+    receipt = _receipt(
         entries=entries, workers_requested=workers,
         workers_effective=workers_effective, host_caps=host_caps,
         wall_seconds=time.perf_counter() - started,
-        serial_seconds=serial_seconds)
+        serial_seconds=serial_seconds, streams_used=stop.streams_used,
+        connection_slots=stop.connection_slots)
+    widened = {host: w.widened for host, w in widenings.items() if w.widened}
+    if widened:
+        receipt["host_widened"] = widened
+    return entries, receipt
 
 
 __all__ = [

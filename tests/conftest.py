@@ -26,7 +26,17 @@ import ast
 import functools
 import os
 import pathlib
+import sys
 import re
+
+# Kernel numerics for the battery (owner ruling 2026-10-16: fast is the default, strict the opt-in).  The
+# column oracles grade units word for word against WRF, so the battery names strict before gpuwm loads;
+# tests of the fast default select it themselves (tests/test_numerics_default.py).
+os.environ["GPUWM_NUMERICS"] = "strict"
+# The battery runs the engine as ArWen's own doors run it: a test that selects fast numerics gets the fast
+# defaults (gpuwm.core.regional_speed.arwen_door_scope), as every test did before the defaults were scoped to
+# those doors.  tests/test_fast_defaults_scope.py holds the other side: a process outside them runs none.
+os.environ.setdefault("GPUWM_FAST_DEFAULTS", "1")
 
 import pytest
 
@@ -78,7 +88,22 @@ def has_gpu() -> bool:
 
 
 HAS_GPU = has_gpu()
-requires_gpu = pytest.mark.skipif(not HAS_GPU, reason="no CUDA GPU / cupy")
+
+#: The reason ``requires_gpu`` skips with.  It is also how the collection hook
+#: below recognises the decorator: every test carrying it is marked ``gpu``.
+#: Without that mark a test that reaches the card through an engine module
+#: (no cupy in its own source) was skipped on every CPU leg for want of a card
+#: and deselected on every GPU leg for want of the marker, so it ran on no
+#: gate: 55 stage-1 tests across 11 files at 3.0.9 (R5 of 3 Dec 2026), 295
+#: across the tree.
+REQUIRES_GPU_REASON = "no CUDA GPU / cupy"
+requires_gpu = pytest.mark.skipif(not HAS_GPU, reason=REQUIRES_GPU_REASON)
+
+
+def _carries_requires_gpu(item) -> bool:
+    """Whether ``item`` is decorated (or module-marked) with ``requires_gpu``."""
+    return any(mark.kwargs.get("reason") == REQUIRES_GPU_REASON
+               for mark in item.iter_markers("skipif"))
 
 
 def _is_cupy_import(node: ast.AST) -> bool:
@@ -175,7 +200,7 @@ def _imports_cupy(path: str) -> bool:
 # question it does not answer, and until 2026-09-17 nothing did: can this
 # selection even be COLLECTED on an install that has no cupy at all?
 #
-# MEASURED on node-1 in a venv built from the runtime dependencies with no
+# MEASURED on a test host in a venv built from the runtime dependencies with no
 # cupy extra: ``-m "not gpu and not slow and not network"`` over the stage-1
 # and always lists ends in ``Interrupted: 8 errors during collection`` and
 # runs NOTHING.  Six of those eight are cupy: a test module imports a
@@ -277,14 +302,14 @@ def _sibling_targets(node: ast.AST, path: str) -> set[str]:
     without ``__init__.py`` contributes siblings.  The key is the file path,
     which no dotted first-party name can be mistaken for.
     """
-    folder = pathlib.Path(path).resolve().parent
-    if (folder / "__init__.py").is_file():
-        return set()
     if isinstance(node, ast.Import):
         tops = {alias.name.split(".")[0] for alias in node.names}
     elif isinstance(node, ast.ImportFrom) and not node.level:
         tops = {(node.module or "").split(".")[0]}
     else:
+        return set()
+    folder = pathlib.Path(path).resolve().parent
+    if (folder / "__init__.py").is_file():
         return set()
     found: set[str] = set()
     for top in tops:
@@ -317,23 +342,31 @@ def _import_time_edges(path: str) -> tuple[frozenset[str], bool]:
         tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"))
     except (OSError, SyntaxError, UnicodeDecodeError):
         return frozenset(), False
-    functions = [node for node in ast.walk(tree)
-                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    inside_function = {id(inner) for fn in functions for inner in ast.walk(fn)}
-    guarded = {id(inner) for node in ast.walk(tree)
-               if isinstance(node, ast.Try)
-               for statement in node.body for inner in ast.walk(statement)}
     imports: set[str] = set()
     cupy = False
-    for node in ast.walk(tree):
-        if id(node) in inside_function or id(node) in guarded:
+    # Visit only the same unguarded import-time scope as before. Walking
+    # every function subtree to build exclusion sets made a small CPU-only
+    # collection traverse millions of irrelevant nodes. In particular, a
+    # try's handlers/else/finally still count; only its body is guarded.
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
+        if isinstance(node, ast.Try):
+            pending.extend(node.handlers)
+            pending.extend(node.orelse)
+            pending.extend(node.finalbody)
+            continue
+        pending.extend(ast.iter_child_nodes(node))
         if isinstance(node, ast.Import):
             if any(a.name.split(".")[0] == "cupy" for a in node.names):
                 cupy = True
         elif isinstance(node, ast.ImportFrom):
             if (node.module or "").split(".")[0] == "cupy":
                 cupy = True
+        else:
+            continue
         imports |= _first_party_targets(node)
         imports |= _sibling_targets(node, path)
     return frozenset(imports), cupy
@@ -432,7 +465,7 @@ _CUPY_IS_ABSENT = "No module named 'cupy'"
 def _is_the_missing_cupy(error: BaseException) -> str | None:
     """Why this failure is only the absent cupy, or None for everything else.
 
-    MEASURED, on the cupy-less venv on node-1: the absence arrives in three
+    MEASURED, on the cupy-less venv on a test host: the absence arrives in three
     shapes, and a hook that knew only the first left twelve tests failing
     for it.
 
@@ -506,7 +539,7 @@ def pytest_runtest_call(item):
     """The runtime half, which no source scan can reach.
 
     THE MEASURED REMAINDER.  With the import-time closure above in place,
-    the cupy-less venv on node-1 still reported 214 failures, and 136 of
+    the cupy-less venv on a test host still reported 214 failures, and 136 of
     them were ``ModuleNotFoundError: No module named 'cupy'`` raised
     DURING the test -- an engine function importing a device module when
     called, most often through the command line and
@@ -821,6 +854,10 @@ def pytest_collection_modifyitems(config, items):
             # ``originalname`` is the undecorated name for parametrised items.
             name = getattr(item, "originalname", None) or item.name
             detected = name.split("[")[0] in functions
+        if not detected and _carries_requires_gpu(item):
+            # The author declared the card; the -m vocabulary must agree, or
+            # "gpu" legs deselect what "not gpu" legs skip.
+            detected = True
         if detected:
             item.add_marker(pytest.mark.gpu)
         if NO_LOCAL_GPU and (detected
@@ -845,6 +882,41 @@ def pytest_collection_modifyitems(config, items):
     _gate_on_case_inputs(items)
 
 
+@pytest.fixture
+def path_budget_root(tmp_path_factory):
+    """A unique short root for tests that reproduce exact Windows path lengths.
+
+    The usual per-test directory repeats 30 characters of the test name.
+    That alone can consume the remaining space under the requested parent.
+    """
+    return tmp_path_factory.mktemp("w")
+
+
+@pytest.fixture
+def _posted_gfs_cycle(monkeypatch):
+    """These dry runs inspect commands for a fixed, already posted cycle.
+
+    Asking the live archive can exit 75 before the commands are printed.
+    Keep the readiness window and routing real, including the first probe.
+    """
+    from gpuwm import fetch_endpoints
+
+    monkeypatch.setattr(fetch_endpoints, "settled_object_answer",
+                        lambda url, *, missing_path=False: True)
+
+
+@pytest.fixture
+def classic_history_frames(monkeypatch):
+    """History frames written and priced as classic CDF-2 (``--history-compression none``).
+
+    For tests of the classic frame layout and of frame counting, whose expected bytes are
+    classic frame bytes. The default (lossless compressed frames, priced at
+    ``disk_budget.COMPRESSED_HISTORY_FRACTION``) is tested in
+    tests/test_compressed_history_pricing.py.
+    """
+    monkeypatch.setenv("GPUWM_HISTORY_COMPRESSION", "none")
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _isolated_fetch_lock_root(tmp_path_factory):
     """Keep every test's output locks out of the machine-wide lock root.
@@ -867,6 +939,77 @@ def _isolated_fetch_lock_root(tmp_path_factory):
         os.environ.pop(fetch_guard.LOCK_ROOT_ENV, None)
     else:
         os.environ[fetch_guard.LOCK_ROOT_ENV] = previous
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolated_fetch_connection_slots(tmp_path_factory):
+    """Keep the suite's fetch connection slots off the box-wide /tmp/gpuwm-fetch-connections.
+
+    Pools size themselves from the slots free on the box
+    (:func:`gpuwm.fetch_connections.process_share`), so on a farm host where
+    real fetches run the expected widths would depend on whoever else holds
+    slots.  Tests that need their own slot directory set the variable per test.
+    """
+    from gpuwm import fetch_connections
+
+    root = tmp_path_factory.mktemp("fetch-connections")
+    previous = os.environ.get(fetch_connections.DIRECTORY_ENV)
+    os.environ[fetch_connections.DIRECTORY_ENV] = str(root)
+    yield root
+    if previous is None:
+        os.environ.pop(fetch_connections.DIRECTORY_ENV, None)
+    else:
+        os.environ[fetch_connections.DIRECTORY_ENV] = previous
+
+
+#: Variables a door writes into this process's own environment for the work it starts: a door's --scale terms
+#: (gpuwm.colour_scales.install) and gpuwm go --hosts (gpuwm.go_cli.go_main, experimental).
+_DOOR_WRITTEN_ENVIRONMENT = ("RUSTWX_SCALES", "GPUWM_HOSTS")
+
+
+@pytest.fixture(autouse=True)
+def _door_written_environment_restored():
+    """Restore what a door wrote into os.environ once the test ends.
+
+    THE BREAKAGE THIS PREVENTS (public Stage 1 at 3.0.15): a test that ran a door with --scale left RUSTWX_SCALES set
+    (monkeypatch.delenv(raising=False) on an absent name records nothing to restore), and a later test on the same
+    worker, test_render_products_reaches_the_render_command_verbatim, failed in the full suite only.
+    """
+    saved = {name: os.environ.get(name) for name in _DOOR_WRITTEN_ENVIRONMENT}
+    yield
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _explain_pointer_forgotten():
+    """Forget the command line a test handed the go door directly.
+
+    THE BREAKAGE THIS PREVENTS (3.0.16 cut, Stage 1 with every test file on it): cli._dispatch_argv records its argv for
+    the "--explain" pointer, and a test that called it without cli.main's scope left it there, so later refusals on the
+    same worker named that test's command (seven tests of five files failed in the full suite only).
+    """
+    yield
+    explain = sys.modules.get("gpuwm.explain")
+    if explain is not None:
+        explain._INVOCATION, explain._EXPLAIN_ACTIVE = None, False
+
+
+@pytest.fixture(autouse=True)
+def _isolated_fetch_store(tmp_path_factory, monkeypatch):
+    """Give every test its own box fetch store (gpuwm.fetch_store).
+
+    The store is shared by every fetch on a machine by design, so without
+    this one test's stand-in bytes for a cycle's object would be linked into
+    the next test's folder, and a suite run would leave objects at the top of
+    the temp file system.
+    """
+    from gpuwm import fetch_store
+
+    monkeypatch.setenv(fetch_store.STORE_ENV, str(tmp_path_factory.mktemp("fetch-store")))
 
 
 @pytest.fixture(autouse=True)
@@ -899,6 +1042,115 @@ def _wizard_probe_pinned_to_a_24gib_card(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _multi_card_doors_pinned_to_a_free_threaded_interpreter(monkeypatch):
+    """Pin the interpreter-lock answer every multi-card door refuses on.
+
+    ``gpuwm go``/``check``/``sim``/ensemble refuse ``--devices N>1`` on an
+    interpreter whose lock is on (gpuwm.free_threading.
+    refuse_multi_card_under_gil).  This suite and its CI legs run on GIL
+    CPython, and its [devices] tests exercise plumbing and admission, not
+    stepping threads, so unpinned every one of them would stop at the
+    refusal.  The refusal itself is tested in tests/test_free_threading.py,
+    which restores the real answer.  In-process invocations only.
+    """
+
+    from gpuwm import free_threading
+
+    monkeypatch.setattr(free_threading, "multi_card_lock_reason", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _hydro_door_tools_unprobed_outside_hydro_tests(request, monkeypatch):
+    """Outside the hydro test modules, the default-on hydro door sees no builder.
+
+    A natives env.sh exports GPUWM_RW_HYDRO_WORLD and the other hydro provider
+    tools, so every `gpuwm go` a test drives (33 test files) reached the real
+    door: its tool probe ran through the tests' stage-counting Popen doubles
+    (test_a_failing_stage_replays_its_output_and_stops returned 2, not 3), and
+    non-dry launches prepared a real continental fabric, its parameters and a
+    90-day spin-up in the shared cache (test_the_memory_gate_warns_*,
+    2026-10-21). Without the env the door finds no tools; this makes
+    the env battery see the same. Hydro behaviour is tested in the modules
+    named *hydro*, which keep the real probe (or pass their own probe_row).
+    """
+
+    module = getattr(request.node, "module", None)
+    if "hydro" in getattr(module, "__name__", "hydro"):
+        return
+    from gpuwm.hydro import door as hydro_door
+    monkeypatch.setattr(hydro_door, "probe", lambda row: [
+        "hydro provider tools not probed outside the hydro test modules"])
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _reader_probe_answered_by_the_real_reader():
+    """The door's rw_netcdf probe is asked once, of the real reader, before any test doubles Popen.
+
+    Since 387b4d3d2a (3.0.15) every forecast door checks the selected native
+    bridges before it starts (gpuwm.bridges.check_startup_bridges).  With
+    natives staged, the reader's ``--abi`` probe ran through the tests'
+    stage-counting Popen doubles (test_a_failing_stage_replays_its_output_and_stops
+    returned 2, not 3), and gpuwm.netcdf_bridge keeps each binary's answer for
+    the process, so every later `gpuwm go` in that worker was refused as "cannot
+    report its capabilities": 36 cases in four files on one worker, by test order
+    alone (a test host, 15 Dec 2026).  The real answer is the one a run gets; asked
+    here first, it is the one kept.  A reader that really fails still fails.
+    """
+
+    try:
+        from gpuwm.netcdf_bridge import netcdf_candidates, reader_abi_problem
+
+        reader = next((p for p in netcdf_candidates() if p.is_file()), None)
+        if reader is not None:
+            reader_abi_problem(reader.resolve())
+    except Exception:                                   # noqa: BLE001
+        pass
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _launch_observer_slot_left_as_found():
+    """A test that attaches a launch observer leaves the slot as it found it.
+
+    The slot (``gpuwm.core.launch_observer.OBSERVER``) is process-global.  A
+    test that attached an observer (a regional tape, a limiter counter) and
+    did not detach it left it attached for every later test in the same
+    worker: on the 3.0.11 stage 1, ``GPUWM_THOMPSON_F32=1`` was then refused
+    "while a launch observer is attached" and the loaders handed back watched
+    kernels where the next file asserted plain ones -- reds that only came in
+    file order, never alone.  The slot is emptied, and the loaders' handle
+    caches with it, only when it was empty before the test.
+    """
+
+    from gpuwm.core import launch_observer
+
+    before = launch_observer.OBSERVER
+    yield
+    if before is None and launch_observer.OBSERVER is not None:
+        from gpuwm.ad.observer import detach
+        detach()
+
+
+@pytest.fixture(autouse=True)
+def _seam_handler_slot_left_as_found():
+    """A test that attaches a seam handler leaves the slot as it found it.
+
+    ``gpuwm.core.ad_seams.HANDLER`` is process-global like the launch
+    observer slot above.  A regional adjoint test that left its seam
+    dispatch attached made every later seam test in the worker fail
+    ("a seam handler is already attached"; the slot read as not empty):
+    3.0.11 stage-1 reds that came only in file order.
+    """
+
+    from gpuwm.core import ad_seams
+
+    before = ad_seams.HANDLER
+    yield
+    if before is None and ad_seams.HANDLER is not None:
+        ad_seams.detach()
+
+
+@pytest.fixture(autouse=True)
 def _run_disk_pinned_to_ample_free_space(monkeypatch):
     """Pin the free disk run-plan's refusal before the download compares with.
 
@@ -906,7 +1158,7 @@ def _run_disk_pinned_to_ample_free_space(monkeypatch):
     preparation, history, checkpoints and pictures) is larger than the
     free space on the run directory's disk.  The plans this suite executes
     stub every stage and write almost nothing, yet unpinned their verdict
-    followed the host's disk: on node-4 with 12 GB free, 17 run-plan tests
+    followed the host's disk: on a test host with 12 GB free, 17 run-plan tests
     failed with "This run would write about 29.0 GiB" before reaching the
     stage they test.  The pin is a petabyte; the refusal itself is tested
     by the disk-budget tests, which pin their own free space.
@@ -939,13 +1191,149 @@ def _chain_static_staging_kept_off_the_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _rust_backbone_kept_off_the_network(monkeypatch, request, tmp_path_factory):
+    """Keep the Rust download backbone (rw_fetch) off real hosts here.
+
+    rw_fetch is a process of its own, so no in-process socket guard sees
+    its connections.  A CLI fetch test whose refusal had become an
+    admission (gfs --transport s3, admitted since 4b7931a3fa) resolved the
+    built backbone and moved 1.5 GB of GFS from the AWS archive inside
+    tests/test_fetch.py (a test host, 2026-11-28).  A built backbone (any
+    rw_fetch outside this session's temporary tree, where tests write their
+    stand-ins) starts only for a command whose every URL is a loopback host;
+    one that names no URL composes the producer's own.  The live smoke
+    (``@pytest.mark.network``) keeps the real backbone.
+    """
+
+    if request.node.get_closest_marker("network"):
+        return
+    import ipaddress
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    from gpuwm import rustwx_fetch
+
+    scratch = Path(tmp_path_factory.getbasetemp()).resolve()
+
+    def loopback(host):
+        if host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    def built_backbone(executable):
+        path = Path(executable)
+        if not path.name.lower().startswith("rw_fetch"):
+            return False
+        try:
+            path.resolve().relative_to(scratch)
+        except ValueError:
+            return True
+        return False
+
+    real_run_process = rustwx_fetch._run_process
+
+    # The subcommands that open connections (rustwx_fetch._run's socket-
+    # leased set); `hash` and the other local ones read files only.
+    networked = {"fetch", "object", "asset", "encoded-asset", "probe", "latest"}
+
+    def local(url):
+        # A file:// URL is this machine's disk (rw_fetch asset --url
+        # file:///...: the static-asset and table stagers' local-mirror leg).
+        if url.startswith("file://"):
+            return True
+        return loopback(urlsplit(url).hostname or "")
+
+    def run_process(command, **kwargs):
+        urls = [word for word in map(str, command)
+                if word.startswith(("http://", "https://", "file://"))]
+        if (built_backbone(command[0]) and len(command) > 1
+                and str(command[1]) in networked) and (
+                not urls or not all(local(url) for url in urls)):
+            raise OSError("a test tried to start the Rust download backbone "
+                          "against a real host: " + " ".join(map(str, command)))
+        return real_run_process(command, **kwargs)
+
+    monkeypatch.setattr(rustwx_fetch, "_run_process", run_process)
+
+
+@pytest.fixture(autouse=True)
+def _wif_climatology_download_kept_off_the_network(monkeypatch):
+    """Keep mp=28's automatic WIF climatology download out of this suite.
+
+    Since 2.9.7 an mp=28 preparation with no copy of
+    QNWFA_QNIFA_SIGMA_MONTHLY.dat downloads the pinned 215 MiB dataset
+    (gpuwm.ingest.wif_climatology.acquire_wif_climatology) instead of
+    falling back to the synthetic profile.  Here the download answers as an
+    offline machine does, so the refusal path is what a test without a
+    staged dataset sees.  The staging itself is tested through
+    gpuwm.table_assets.stage_wif_dataset directly.
+    """
+
+    from gpuwm.ingest import wif_climatology
+
+    monkeypatch.setattr(wif_climatology, "_download_wif_dataset",
+                        lambda root: 2)
+
+
+@pytest.fixture(autouse=True)
+def _run_door_aerosol_staging_kept_off_the_network(monkeypatch):
+    """Keep `gpuwm go`'s pre-start aerosol staging out of the chain tests.
+
+    Since 3.0.12 both of go's launch routes stage the monthly aerosol
+    dataset an mp=28 suite reads before they claim a run folder
+    (gpuwm.preparation_assets.stage_wif_for_run).  The chain tests here
+    drive mp=28 configurations with every stage stubbed, and whether this
+    machine's home holds the dataset must not decide them.  The pin stages
+    nothing; tests/test_aerosol_climatology_run_staging.py imports the real
+    function at module load and puts it back where it drives a door.
+    """
+
+    from gpuwm import preparation_assets
+
+    monkeypatch.setattr(preparation_assets, "stage_wif_for_run",
+                        lambda domains, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
+def _lake_ice_analysis_kept_off_the_network(monkeypatch, tmp_path_factory):
+    """Keep the GFS route's observed lake ice from downloading in this suite.
+
+    Since 2.9.1 a GFS preparation reads the daily IMS snow and ice analysis
+    (gpuwm.ingest.lake_ice) into ~/.gpuwm/cache/surface-obs.  Pointed at an
+    empty per-session cache and with no network answer, every preparation
+    here falls back to the forcing's ice exactly as an offline run does,
+    so fixtures recorded before the change keep their bytes.  The
+    acquisition and decision are tested in tests/test_lake_ice.py.
+    """
+
+    from urllib.error import URLError
+
+    from gpuwm.ingest import lake_ice
+
+    monkeypatch.setenv(lake_ice.CACHE_ENV,
+                       str(tmp_path_factory.getbasetemp() / "surface-obs-empty"))
+    original = lake_ice.acquire_observed_lake_ice
+
+    def offline(valid_time, **kwargs):
+        def refuse(request, timeout):
+            raise URLError("network kept off in the test suite")
+        kwargs.setdefault("opener", refuse)
+        return original(valid_time, **kwargs)
+
+    monkeypatch.setattr(lake_ice, "acquire_observed_lake_ice", offline)
+
+
+@pytest.fixture(autouse=True)
 def _the_default_geography_root_counts_as_staged(monkeypatch):
     """Answer the DEFAULT WPS_GEOG root as staged, on every test machine.
 
     Since 2.8.8 ``gpuwm go --dry-run`` asks the same geography question the
     launch asks (it exited 0 on a tree the launch refused).  The dry-run
     tests here plan configurations against whatever geography the machine
-    has at ``default_geog_root()``: none on public CI and node-4, 16 GB on
+    has at ``default_geog_root()``: none on public CI and a test host, 16 GB on
     a workstation, so without this pin the same test passed or refused by
     host.  Only the default root is answered; a root a test NAMES
     (``--geog-root``, ``[case_data].geog_root``, a direct call) gets the
@@ -1239,8 +1627,21 @@ def wrf_rust_gap() -> str | None:
 #: every collection, so `pytest tests/test_config.py` opened the NetCDF
 #: bridge, loaded the CPU library and (see grib1_bridge_gap) built a crate,
 #: for a file that reads none of them.
+def netcdf_writer_gap() -> str | None:
+    """Why the Rust NetCDF writer library cannot load here, or None."""
+
+    try:
+        from gpuwm.io.nc_writer_bridge import resolve_ncwrite_bridge
+        resolve_ncwrite_bridge()
+    except Exception as error:                          # noqa: BLE001
+        return f"the Rust NetCDF writer library is not usable here ({str(error).splitlines()[0]})"
+    return None
+
+
 CAPABILITY_PROBES = {
     "netcdf_bridge": netcdf_bridge_gap,
+    # The ensemble product collector writes its NetCDF through this library.
+    "netcdf_writer_bridge": netcdf_writer_gap,
     "wrf_eta_bridge": functools.partial(cpu_preprocess_gap,
                                        "gpuwm_wrf_eta_f32"),
     "wrf_sfcprs_bridge": functools.partial(cpu_preprocess_gap,
@@ -1267,6 +1668,7 @@ CAPABILITY_PROBES = {
 CAPABILITY_MARKER = "requires_capability"
 
 requires_netcdf_bridge = pytest.mark.requires_capability("netcdf_bridge")
+requires_netcdf_writer_bridge = pytest.mark.requires_capability("netcdf_writer_bridge")
 requires_wrf_eta_bridge = pytest.mark.requires_capability("wrf_eta_bridge")
 requires_wrf_sfcprs_bridge = pytest.mark.requires_capability(
     "wrf_sfcprs_bridge")

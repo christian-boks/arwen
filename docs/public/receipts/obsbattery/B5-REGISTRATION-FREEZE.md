@@ -7,7 +7,7 @@ everything the freeze can already carry, name exactly what it is still waiting
 for, and record the rulings of 2026-08-04 so the freeze is a transcription
 rather than a decision.
 
-Written 2026-08-04 against `171d294c` (`lane/obs-b5-shakedown`).
+Written 2026-08-04 against `171d294c` (`development branch`).
 
 ---
 
@@ -94,7 +94,7 @@ exactly why the ruling exists:
 | science core | `wrf-rust` |
 | distribution version (metadata) | **0.2.35** — and the battery's own pin is 0.2.35 |
 | module `__version__` attribute | **0.2.34** — stale; an **upstream note, not a gate** |
-| source tree | `~/wrf-rust-diamomd`, **clean** |
+| source tree | `<wrf-rust checkout>`, **clean** |
 | **source tree commit** | **`fdee84ca4c95ce9af8e56b61b323b84c0bbd301a`** |
 | **built extension** | `_wrf.cp313-win_amd64.pyd`, 2 293 248 bytes, sha256 **`3ba72379922edf56b182c03034428b5131a8a0742b94aa248b22b41b11a05e52`** |
 | Python facade | `__init__.py`, 30 311 bytes, sha256 `142f801a4029f8082125f15b597f97f85cf8976080ff9f78d4c3410128f7ec61` |

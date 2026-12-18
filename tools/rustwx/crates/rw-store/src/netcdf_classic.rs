@@ -5,9 +5,8 @@
 //! needs more than that — an unlimited `Time` dimension, an `NC_CHAR`
 //! `Times(Time, DateStrLen)` stamp, `NC_INT` bookkeeping variables such as
 //! `ITIMESTEP`, and (for a whole-mesh initial condition) 64-bit data offsets.
-//! This module is that writer.  It is a sibling rather than an extension so
-//! the exporter's proven byte path keeps its exact shape; nothing here
-//! changes what [`crate::netcdf3`] emits.
+//! This module is that writer and shares its header serializer with
+//! [`crate::netcdf3`].
 //!
 //! Still pure Rust and still no HDF5: the classic formats are big-endian byte
 //! containers written straight against the Unidata "classic format"
@@ -63,9 +62,9 @@
 //! flushes and `fsync`s.  As with [`crate::netcdf3`] the destination is
 //! written in place; on failure the partial file is the caller's to discard.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::error::{RwResult, RwStoreError};
@@ -383,6 +382,326 @@ impl NcData<'_> {
     }
 }
 
+impl NcData<'_> {
+    /// The big-endian bytes of values `range` (as `encode_into` gives them) into `out`, which holds exactly
+    /// `range.len()` values' bytes.
+    fn encode_range(&self, range: std::ops::Range<usize>, out: &mut [u8]) {
+        macro_rules! be {
+            ($v:expr, $w:expr) => {
+                for (d, x) in out.chunks_exact_mut($w).zip(&$v[range]) {
+                    d.copy_from_slice(&x.to_be_bytes());
+                }
+            };
+        }
+        match self {
+            NcData::Chars(v) => out.copy_from_slice(&v[range]),
+            NcData::Shorts(v) => be!(v, 2),
+            NcData::Ints(v) => be!(v, 4),
+            NcData::Floats(v) => be!(v, 4),
+            NcData::Doubles(v) => be!(v, 8),
+        }
+    }
+}
+
+/// An owned slab, for producers that build their values on a worker.
+#[derive(Debug, Clone)]
+pub enum NcOwned {
+    Chars(Vec<u8>),
+    Shorts(Vec<i16>),
+    Ints(Vec<i32>),
+    Floats(Vec<f32>),
+    Doubles(Vec<f64>),
+}
+
+impl NcOwned {
+    pub fn as_data(&self) -> NcData<'_> {
+        match self {
+            NcOwned::Chars(v) => NcData::Chars(v),
+            NcOwned::Shorts(v) => NcData::Shorts(v),
+            NcOwned::Ints(v) => NcData::Ints(v),
+            NcOwned::Floats(v) => NcData::Floats(v),
+            NcOwned::Doubles(v) => NcData::Doubles(v),
+        }
+    }
+}
+
+/// What a [`NcClassicWriter::put_parallel`] producer hands back: data the
+/// caller already holds, data the worker built, or bytes another classic file
+/// already stores in this file's encoding.
+pub enum NcSlab<'a> {
+    Borrowed(NcData<'a>),
+    Owned(NcOwned),
+    Copy(NcCopy<'a>),
+    /// Explicit typed positive-zero words in a fresh classic file.
+    Zero { ty: NcType, len: usize },
+}
+
+/// `elems` values of type `ty` stored big-endian at `offset` in `file` (another classic
+/// NetCDF file, e.g. a variable's whole slab there), copied byte for byte.
+///
+/// Carried variables already have the destination encoding. A positional
+/// kernel copy avoids temporary decoded and encoded arrays.
+pub struct NcCopy<'a> {
+    pub file: &'a File,
+    pub offset: u64,
+    pub ty: NcType,
+    pub elems: u64,
+}
+
+impl NcSlab<'_> {
+    fn data(&self) -> Option<NcData<'_>> {
+        match self {
+            NcSlab::Borrowed(d) => Some(*d),
+            NcSlab::Owned(o) => Some(o.as_data()),
+            NcSlab::Copy(_) | NcSlab::Zero { .. } => None,
+        }
+    }
+}
+
+/// Copy `len` bytes from `src` at `from` to `dst` at `to`.  With `skip_holes` (the destination
+/// range is known zero), stretches the source stores as holes are left as the destination's own
+/// zeros, as the encoded path leaves an all-zero slab. Stored zeros that occupy
+/// data blocks still use the ordinary copy path.
+/// A source shorter than the range is refused, never read as zeros.
+fn copy_range(src: &File, from: u64, dst: &File, to: u64, len: u64, skip_holes: bool) -> std::io::Result<()> {
+    let end = from
+        .checked_add(len)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "copy range overflows"))?;
+    if src.metadata()?.len() < end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "copy source ends before the declared slab",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if skip_holes {
+        if let Some(segments) = data_segments(src, from, end) {
+            for (a, b) in segments {
+                copy_bytes(src, a, dst, to + (a - from), b - a)?;
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = skip_holes;
+    copy_bytes(src, from, dst, to, len)
+}
+
+/// The stored (non-hole) stretches of `src` within `[from, end)`, or `None` where the filesystem
+/// does not report holes (the caller then copies everything).  `lseek` is called with explicit
+/// offsets and only its result is used, so workers sharing the descriptor do not interfere.
+#[cfg(target_os = "linux")]
+fn data_segments(src: &File, from: u64, end: u64) -> Option<Vec<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    // A separately opened description keeps the caller's cursor unchanged.
+    // Copying itself uses explicit offsets, and this handle is local to one worker.
+    let reader = File::open(format!("/proc/self/fd/{}", src.as_raw_fd())).ok()?;
+    let fd = reader.as_raw_fd();
+    let mut segments = Vec::new();
+    let mut at = from;
+    while at < end {
+        // SAFETY: plain lseek on a descriptor open for the borrow.
+        let data = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENXIO) => Some(segments), // no stored byte after `at`: the rest is a hole
+                _ => None,
+            };
+        }
+        let data = data as u64;
+        if data >= end {
+            break;
+        }
+        // SAFETY: as above.
+        let hole = unsafe { libc::lseek(fd, data as libc::off_t, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return None;
+        }
+        let stop = (hole as u64).min(end);
+        if stop <= data { return None; }
+        segments.push((data, stop));
+        at = stop;
+    }
+    Some(segments)
+}
+
+/// Copy `len` bytes: the kernel's `copy_file_range` where it takes the pair (no user buffer), else
+/// bounded positional reads and writes.  Neither file's cursor moves.
+fn copy_bytes(src: &File, from: u64, dst: &File, to: u64, len: u64) -> std::io::Result<()> {
+    // Kernel copying also consumes a core. Independent positional ranges
+    // share the existing pool instead of copying a whole large field on one
+    // caller. Fallback scratch remains bounded to 8 MiB per active worker.
+    const CHUNK: u64 = 32 << 20;
+    if len > CHUNK {
+        use rayon::prelude::*;
+        return (0..len.div_ceil(CHUNK)).into_par_iter().try_for_each(|i| {
+            let offset = i * CHUNK;
+            copy_bytes_serial(src, from + offset, dst, to + offset, (len - offset).min(CHUNK))
+        });
+    }
+    copy_bytes_serial(src, from, dst, to, len)
+}
+
+fn copy_bytes_serial(src: &File, from: u64, dst: &File, to: u64, len: u64) -> std::io::Result<()> {
+    let mut done = 0u64;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        while done < len {
+            let mut off_in = (from + done) as libc::loff_t;
+            let mut off_out = (to + done) as libc::loff_t;
+            let want = (len - done).min(1 << 30) as usize;
+            // SAFETY: both descriptors are open for the borrow; the offsets are ours, so neither
+            // file position is read or changed.
+            let n = unsafe {
+                libc::copy_file_range(src.as_raw_fd(), &mut off_in, dst.as_raw_fd(), &mut off_out, want, 0)
+            };
+            if n > 0 {
+                done += n as u64;
+                continue;
+            }
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "copy source ends before the declared slab",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // A pair the kernel does not copy (another filesystem, an old kernel, a special
+                // file): the same bytes go through a bounded buffer below.
+                Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EBADF)
+                    if done == 0 =>
+                {
+                    break
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+    let mut buf = vec![0u8; (len - done).min(8 << 20) as usize];
+    while done < len {
+        let n = (len - done).min(buf.len() as u64) as usize;
+        read_exact_at(src, &mut buf[..n], from + done)?;
+        write_all_at(dst, &buf[..n], to + done)?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Positional write: no shared cursor, so workers can write disjoint slabs at once.
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Bytes one worker encodes and writes at a time.
+const WRITE_PIECE_BYTES: usize = 8 << 20;
+
+/// Encode `data` (checked against `layout`) and write it at `at`: the bytes `encode_into` gives plus the slab's zero
+/// padding, the same file contents as one buffer of the whole slab written at once.
+///
+/// THE BREAKAGE THIS PREVENTS (30 Nov 2026, North America 3 km start, 13.4 M cells): every slab was first encoded into
+/// a buffer of its whole size (3.2 GB for a cell 3-D float, 9.7 GB for the edge field `u`, beside the values) and then
+/// copied into the file by one `pwrite` on one thread, so a 190 GB start spent its write on one core and held an extra
+/// slab of memory per field in flight. Pieces of `piece_bytes` are encoded and written by rayon workers at their own
+/// offsets: memory is one piece per worker, and the copy into the page cache runs on every worker.
+///
+/// With `skip_zero` (the range still holds the zeros `create` defined and no write has failed), an all-zero piece is
+/// left unwritten, as an all-zero slab was; the file reads the same either way. Without it every byte is written,
+/// the padding included.
+///
+/// Pieces are encoded side by side, but `lock` lets one worker at a time copy into the file: a buffered write takes
+/// the file's own lock in the kernel anyway (ext4 and XFS), and many workers queued there spin on it. Measured on
+/// conus3km (a test host, 12 threads): unordered piece writes took the artifact write from 10.2 s to 20.5 s at 5.2 cores;
+/// the boundary files, one writer each, did not slow.
+fn write_encoded_pieces(
+    file: &File,
+    layout: &VarLayout,
+    data: &NcData<'_>,
+    at: u64,
+    skip_zero: bool,
+    piece_bytes: usize,
+    lock: &std::sync::Mutex<()>,
+) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    let width = layout.ty.size() as usize;
+    let n = data.len();
+    let per = (piece_bytes / width).max(1);
+    (0..n.div_ceil(per)).into_par_iter().try_for_each(|i| {
+        let a = i * per;
+        let b = (a + per).min(n);
+        let mut buf = vec![0u8; (b - a) * width];
+        data.encode_range(a..b, &mut buf);
+        if !skip_zero || buf.iter().any(|&byte| byte != 0) {
+            let _one_writer = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            write_all_at(file, &buf, at + (a * width) as u64)?;
+        }
+        Ok::<(), std::io::Error>(())
+    })?;
+    if !skip_zero && layout.slab_stride > layout.slab_bytes {
+        let pad = vec![0u8; (layout.slab_stride - layout.slab_bytes) as usize];
+        let _one_writer = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        write_all_at(file, &pad, at + layout.slab_bytes)?;
+    }
+    Ok(())
+}
+
+/// The type and length checks every slab passes before it is written.
+fn check_slab(layout: &VarLayout, data: &NcData<'_>) -> RwResult<()> {
+    if data.nc_type() != layout.ty {
+        return Err(RwStoreError::Format(format!(
+            "netcdf_classic: variable '{}' is {} but was handed {} data",
+            layout.name,
+            layout.ty.name(),
+            data.nc_type().name()
+        )));
+    }
+    if data.len() as u64 != layout.slab_elems {
+        return Err(RwStoreError::Format(format!(
+            "netcdf_classic: variable '{}' expects {} value(s) per slab but got {}",
+            layout.name,
+            layout.slab_elems,
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Round `n` up to the next multiple of 4.
 #[inline]
 fn pad4(n: u64) -> u64 {
@@ -421,6 +740,8 @@ pub struct NcClassicWriter {
     /// One flag per slab: `written[i]` has 1 entry for a fixed variable and
     /// `num_records` entries for a record variable.
     written: Vec<Vec<bool>>,
+    /// A failed write can leave bytes in a slab that a caller retries.
+    partial_write_failed: bool,
     /// Total file length, so `finish` can size the file even when the last
     /// slab written is not the last slab in the layout.
     file_len: u64,
@@ -512,24 +833,28 @@ impl NcClassicWriter {
         }
 
         // CDF-1 and CDF-2 report vsize in a 32-bit field. A slab that does not
-        // fit is a real limit of the chosen format, not a field to clamp:
-        // refuse and name the format that would carry it.
-        if format.nonneg_width() == 4 {
-            if let Some(l) = layouts.iter().find(|l| l.slab_stride > u32::MAX as u64) {
-                return Err(RwStoreError::Format(format!(
-                    "netcdf_classic: variable '{}' needs {} bytes per slab, past what {}'s 32-bit vsize carries; write CDF-5 instead",
-                    l.name,
-                    l.slab_stride,
-                    format.label()
-                )));
-            }
+        // fit is a real limit of the requested format, not a field to clamp:
+        // the file is written as CDF-5, whose 64-bit vsize carries it (NOAA's
+        // own conus3km grid and static files are CDF-5 for the same reason).
+        // A schema whose slabs all fit keeps the requested format, so every
+        // file that could be written before is written byte for byte as it
+        // was. The caller reads the chosen format back with `format()`.
+        // A dimension longer than the 32-bit signed NON_NEG field of CDF-1/2
+        // widens the same way, rather than being truncated by `put_nonneg`.
+        let mut format = format;
+        if format.nonneg_width() == 4
+            && (layouts.iter().any(|l| l.slab_stride > u32::MAX as u64)
+                || dims.iter().any(|d| d.len as u64 > i32::MAX as u64))
+        {
+            format = NcFormat::Data64;
         }
 
         // Two-pass header serialization. Pass 1 measures with placeholder
         // begins; every width is fixed, so pass 2 has the same length.
+        let slab_strides: Vec<u64> = layouts.iter().map(|layout| layout.slab_stride).collect();
         let placeholder: Vec<u64> = vec![0; layouts.len()];
         let header_pass1 =
-            serialize_header(format, &dims, &gattrs, &vars, &layouts, &placeholder, 0);
+            serialize_header(format, &dims, &gattrs, &vars, &slab_strides, &placeholder, 0);
         let header_len = (header_pass1.len() as u64).max(min_header_bytes);
 
         // Fixed variables first, in definition order, then the record section.
@@ -570,7 +895,7 @@ impl NcClassicWriter {
             &dims,
             &gattrs,
             &vars,
-            &layouts,
+            &slab_strides,
             &begins,
             num_records,
         );
@@ -617,6 +942,7 @@ impl NcClassicWriter {
             record_stride,
             num_records,
             written,
+            partial_write_failed: false,
             file_len,
         })
     }
@@ -683,24 +1009,126 @@ impl NcClassicWriter {
         })
     }
 
+    /// Write many slabs at once on rayon workers.
+    ///
+    /// `jobs[i]` names a variable and, for a record variable, its record;
+    /// `produce(i)` builds that slab on a worker, which encodes it and writes
+    /// it at the slab's own offset.  Every slab has a fixed offset and the
+    /// file was sized at create, so the file holds the same bytes as calling
+    /// `put`/`put_record` for each job in turn.  Names, records and repeats
+    /// are checked before any worker starts.
+    pub fn put_parallel<'a, F>(&mut self, jobs: &[(&str, Option<u64>)], produce: F) -> RwResult<()>
+    where
+        F: Fn(usize) -> RwResult<NcSlab<'a>> + Sync,
+    {
+        use rayon::prelude::*;
+        let mut targets = Vec::with_capacity(jobs.len());
+        let mut seen = BTreeSet::new();
+        for &(name, record) in jobs {
+            let idx = self.index_of(name)?;
+            let record = match (self.layouts[idx].is_record, record) {
+                (true, Some(r)) if r < self.num_records => r,
+                (true, Some(r)) => {
+                    return Err(RwStoreError::Format(format!(
+                        "netcdf_classic: '{name}' record {r} is past the {} record(s) this file declares",
+                        self.num_records
+                    )))
+                }
+                (true, None) => {
+                    return Err(RwStoreError::Format(format!(
+                        "netcdf_classic: '{name}' is a record variable; use put_record with a record index"
+                    )))
+                }
+                (false, None) => 0,
+                (false, Some(_)) => {
+                    return Err(RwStoreError::Format(format!(
+                        "netcdf_classic: '{name}' is a fixed-size variable; use put"
+                    )))
+                }
+            };
+            if self.written[idx][record as usize] || !seen.insert((idx, record)) {
+                return Err(RwStoreError::Format(format!(
+                    "netcdf_classic: variable '{name}' record {record} was already written"
+                )));
+            }
+            targets.push((idx, record));
+        }
+        let file = &self.file;
+        let layouts = &self.layouts;
+        let record_stride = self.record_stride;
+        let sparse_zero_safe = !self.partial_write_failed;
+        let write_lock = std::sync::Mutex::new(());
+        let write_lock = &write_lock;
+        let result = targets
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(i, &(idx, record))| -> RwResult<()> {
+                let slab = produce(i)?;
+                let layout = &layouts[idx];
+                let at = layout.begin + record * record_stride;
+                let Some(data) = slab.data() else {
+                    if let NcSlab::Zero { ty, len } = &slab {
+                        if *ty != layout.ty || *len as u64 != layout.slab_elems {
+                            return Err(RwStoreError::Format(format!("netcdf_classic: zero slab '{}' type or length differs from its declaration", layout.name)));
+                        }
+                        if !sparse_zero_safe {
+                            let bytes=vec![0u8;(layout.slab_stride.min(8 << 20)) as usize];
+                            let mut done=0;
+                            while done<layout.slab_stride {
+                                let n=(layout.slab_stride-done).min(bytes.len() as u64) as usize;
+                                write_all_at(file,&bytes[..n],at+done)?;done+=n as u64;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let NcSlab::Copy(copy) = &slab else { unreachable!("only a copy has no data") };
+                    if copy.ty != layout.ty || copy.elems != layout.slab_elems {
+                        return Err(RwStoreError::Format(format!(
+                            "netcdf_classic: variable '{}' is {} x {} but the copied range is {} x {}",
+                            layout.name,
+                            layout.slab_elems,
+                            layout.ty.name(),
+                            copy.elems,
+                            copy.ty.name()
+                        )));
+                    }
+                    copy_range(copy.file, copy.offset, file, at, layout.slab_bytes, sparse_zero_safe)?;
+                    // Alignment padding is zero from create(); after a failed write it is rewritten.
+                    if !sparse_zero_safe && layout.slab_stride > layout.slab_bytes {
+                        let pad = vec![0u8; (layout.slab_stride - layout.slab_bytes) as usize];
+                        write_all_at(file, &pad, at + layout.slab_bytes)?;
+                    }
+                    return Ok(());
+                };
+                check_slab(layout, &data)?;
+                // Test stored bits before encoding an all-zero field.
+                let zero = match data {
+                    NcData::Chars(v) => v.par_chunks(1 << 18).all(|c| c.iter().all(|&x| x == 0)),
+                    NcData::Shorts(v) => v.par_chunks(1 << 16).all(|c| c.iter().all(|&x| x == 0)),
+                    NcData::Ints(v) => v.par_chunks(1 << 16).all(|c| c.iter().all(|&x| x == 0)),
+                    NcData::Floats(v) => v.par_chunks(1 << 16).all(|c| c.iter().all(|x| x.to_bits() == 0)),
+                    NcData::Doubles(v) => v.par_chunks(1 << 16).all(|c| c.iter().all(|x| x.to_bits() == 0)),
+                };
+                if sparse_zero_safe && zero {return Ok(());}
+                // create() truncates and set_len defines zero bytes throughout.
+                // Successful slabs cannot be written twice. After any failed
+                // write, retries must physically overwrite even zero payloads.
+                write_encoded_pieces(file, layout, &data, at, sparse_zero_safe, WRITE_PIECE_BYTES, write_lock)?;
+                Ok(())
+            });
+        if result.is_err() {
+            self.partial_write_failed = true;
+        }
+        result?;
+        for (idx, record) in targets {
+            self.written[idx][record as usize] = true;
+        }
+        Ok(())
+    }
+
     fn write_slab(&mut self, idx: usize, record: u64, data: NcData<'_>) -> RwResult<()> {
         let layout = &self.layouts[idx];
-        if data.nc_type() != layout.ty {
-            return Err(RwStoreError::Format(format!(
-                "netcdf_classic: variable '{}' is {} but was handed {} data",
-                layout.name,
-                layout.ty.name(),
-                data.nc_type().name()
-            )));
-        }
-        if data.len() as u64 != layout.slab_elems {
-            return Err(RwStoreError::Format(format!(
-                "netcdf_classic: variable '{}' expects {} value(s) per slab but got {}",
-                layout.name,
-                layout.slab_elems,
-                data.len()
-            )));
-        }
+        check_slab(layout, &data)?;
         if self.written[idx][record as usize] {
             return Err(RwStoreError::Format(format!(
                 "netcdf_classic: variable '{}' record {record} was already written",
@@ -709,19 +1137,29 @@ impl NcClassicWriter {
         }
 
         let offset = layout.begin + record * self.record_stride;
-        let mut buf = Vec::with_capacity(layout.slab_stride as usize);
-        data.encode_into(&mut buf);
-        debug_assert_eq!(buf.len() as u64, layout.slab_bytes);
-        buf.resize(layout.slab_stride as usize, 0);
-
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(&buf)?;
+        // Every byte is written, padding included, as one whole-slab write did; in pieces on every worker
+        // (see `write_encoded_pieces`), with no buffer of the whole slab.
+        let lock = std::sync::Mutex::new(());
+        if let Err(error) = write_encoded_pieces(&self.file, layout, &data, offset, false, WRITE_PIECE_BYTES, &lock) {
+            self.partial_write_failed = true;
+            return Err(error.into());
+        }
         self.written[idx][record as usize] = true;
         Ok(())
     }
 
     /// Verify every declared slab was written, then flush and `fsync`.
-    pub fn finish(mut self) -> RwResult<()> {
+    pub fn finish(self) -> RwResult<()> {
+        let file = self.finish_unsynced()?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// [`finish`](Self::finish) without the `fsync`: verify every declared
+    /// slab was written, flush, and hand the file back so the caller can
+    /// `sync_all` it off its critical path (and must, before it reports the
+    /// file as durable).
+    pub fn finish_unsynced(mut self) -> RwResult<File> {
         let mut missing: Vec<String> = Vec::new();
         for (idx, flags) in self.written.iter().enumerate() {
             let name = &self.layouts[idx].name;
@@ -753,8 +1191,7 @@ impl NcClassicWriter {
             )));
         }
         self.file.flush()?;
-        self.file.sync_all()?;
-        Ok(())
+        Ok(self.file)
     }
 }
 
@@ -965,12 +1402,12 @@ fn put_att_list(buf: &mut Vec<u8>, format: NcFormat, attrs: &[NcAttr]) {
     }
 }
 
-fn serialize_header(
+pub(crate) fn serialize_header(
     format: NcFormat,
     dims: &[NcDim],
     gattrs: &[NcAttr],
     vars: &[NcVarDef],
-    layouts: &[VarLayout],
+    slab_strides: &[u64],
     begins: &[u64],
     num_records: u64,
 ) -> Vec<u8> {
@@ -1011,7 +1448,7 @@ fn serialize_header(
             }
             put_att_list(&mut buf, format, &var.attrs);
             put_u32(&mut buf, var.ty.tag());
-            put_nonneg(&mut buf, format, layouts[i].slab_stride);
+            put_nonneg(&mut buf, format, slab_strides[i]);
             put_offset(&mut buf, format, begins[i]);
         }
     }
@@ -1114,6 +1551,221 @@ mod tests {
         let got = std::fs::read(&p).unwrap();
         assert_bytes_eq(&got, GOLDEN_CDF1, "cdf1");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn put_parallel_writes_the_cdf2_golden_byte_for_byte() {
+        let p = tmp_path("cdf2-par.nc");
+        let (dims, gattrs, vars) = golden_schema();
+        let mut w = NcClassicWriter::create(&p, NcFormat::Offset64, dims, gattrs, vars, 2).unwrap();
+        let hgt: Vec<f32> = (0..6).map(|i| i as f32 * 0.5).collect();
+        let stamps = ["2026-08-10_13:00:00", "2026-08-10_14:00:00"];
+        let jobs: Vec<(&str, Option<u64>)> = vec![
+            ("XLAT", Some(1)), ("HGT_M", None), ("Times", Some(0)), ("ITIMESTEP", Some(1)),
+            ("XLAT", Some(0)), ("Times", Some(1)), ("ITIMESTEP", Some(0)),
+        ];
+        w.put_parallel(&jobs, |i| {
+            let (name, r) = jobs[i];
+            let r = r.unwrap_or(0);
+            Ok(match name {
+                "HGT_M" => NcSlab::Borrowed(NcData::Floats(&hgt)),
+                "Times" => NcSlab::Owned(NcOwned::Chars(stamps[r as usize].as_bytes().to_vec())),
+                "ITIMESTEP" => NcSlab::Owned(NcOwned::Ints(vec![100 + r as i32])),
+                _ => NcSlab::Owned(NcOwned::Floats((0..6).map(|i| i as f32 + r as f32 * 10.0).collect())),
+            })
+        })
+        .unwrap();
+        w.finish().unwrap();
+        let got = std::fs::read(&p).unwrap();
+        assert_bytes_eq(&got, GOLDEN_CDF2, "cdf2 put_parallel");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn sparse_zero_slabs_preserve_stored_words() {
+        let serial = tmp_path("zero-serial.nc");
+        let parallel = tmp_path("zero-parallel.nc");
+        let arrays = [vec![0.0f32; 7], vec![-0.0, f32::from_bits(0x7fc01234), 0., 1., 0., 0., 0.]];
+        for (path, sparse) in [(&serial, false), (&parallel, true)] {
+            let mut writer = NcClassicWriter::create(path, NcFormat::Data64,
+                vec![NcDim::fixed("n", 7)], vec![],
+                vec![NcVarDef::new("zero", NcType::Float, vec![0]),
+                     NcVarDef::new("bits", NcType::Float, vec![0]),
+                     NcVarDef::new("declared", NcType::Int, vec![0])], 0).unwrap();
+            if sparse {
+                writer.put_parallel(&[("zero", None), ("bits", None), ("declared", None)], |i| {
+                    Ok(if i == 2 { NcSlab::Zero {ty: NcType::Int, len: 7} }
+                       else { NcSlab::Borrowed(NcData::Floats(&arrays[i])) })
+                }).unwrap();
+            } else {
+                writer.put("zero", NcData::Floats(&arrays[0])).unwrap();
+                writer.put("bits", NcData::Floats(&arrays[1])).unwrap();
+                writer.put("declared", NcData::Ints(&[0; 7])).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        assert_eq!(std::fs::read(&serial).unwrap(), std::fs::read(&parallel).unwrap());
+        std::fs::remove_file(serial).unwrap();
+        std::fs::remove_file(parallel).unwrap();
+    }
+
+    #[test]
+    fn copied_slabs_write_the_same_file_as_encoded_slabs() {
+        // Source: a classic file holding `big` (fixed) and `rec` (records 0 and 1) at known offsets.
+        let n = 300_001usize;
+        let big: Vec<f32> = (0..n).map(|i| if i % 7 == 0 { -0.0 } else { i as f32 * 0.5 - 3.0 }).collect();
+        let rec: [Vec<i32>; 2] = [(0..5).collect(), (10..15).collect()];
+        let schema = || {
+            (
+                vec![NcDim::record("Time"), NcDim::fixed("n", n), NcDim::fixed("m", 5)],
+                vec![
+                    NcVarDef::new("big", NcType::Float, vec![1]),
+                    NcVarDef::new("rec", NcType::Int, vec![0, 2]),
+                    NcVarDef::new("other", NcType::Short, vec![0, 2]),
+                ],
+            )
+        };
+        let source = tmp_path("copy-src.nc");
+        let (dims, vars) = schema();
+        let mut w = NcClassicWriter::create(&source, NcFormat::Data64, dims, vec![], vars, 2).unwrap();
+        w.put("big", NcData::Floats(&big)).unwrap();
+        for r in 0..2u64 {
+            w.put_record("rec", r, NcData::Ints(&rec[r as usize])).unwrap();
+            w.put_record("other", r, NcData::Shorts(&[1, 2, 3, 4, 5])).unwrap();
+        }
+        let (big_at, rec_at, stride) =
+            (w.layouts[w.by_name["big"]].begin, w.layouts[w.by_name["rec"]].begin, w.record_stride);
+        w.finish().unwrap();
+        let encoded = tmp_path("copy-encoded.nc");
+        let copied = tmp_path("copy-copied.nc");
+        std::fs::write(&copied, vec![0xa5; 3 << 20]).unwrap();
+        let src = File::open(&source).unwrap();
+        let jobs: [(&str, Option<u64>); 5] =
+            [("rec", Some(1)), ("big", None), ("rec", Some(0)), ("other", Some(0)), ("other", Some(1))];
+        for (path, copy) in [(&encoded, false), (&copied, true)] {
+            let (dims, vars) = schema();
+            let mut w = NcClassicWriter::create(path, NcFormat::Data64, dims, vec![], vars, 2).unwrap();
+            w.put_parallel(&jobs, |i| {
+                Ok(match (jobs[i], copy) {
+                    (("big", _), true) => {
+                        NcSlab::Copy(NcCopy { file: &src, offset: big_at, ty: NcType::Float, elems: n as u64 })
+                    }
+                    (("big", _), false) => NcSlab::Borrowed(NcData::Floats(&big)),
+                    (("rec", Some(r)), true) => NcSlab::Copy(NcCopy {
+                        file: &src,
+                        offset: rec_at + r * stride,
+                        ty: NcType::Int,
+                        elems: 5,
+                    }),
+                    (("rec", Some(r)), false) => NcSlab::Borrowed(NcData::Ints(&rec[r as usize])),
+                    _ => NcSlab::Owned(NcOwned::Shorts(vec![1, 2, 3, 4, 5])),
+                })
+            })
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let (a, b) = (std::fs::read(&encoded).unwrap(), std::fs::read(&copied).unwrap());
+        assert_eq!(a.len(), b.len());
+        assert!(a == b, "copied slabs differ from encoded slabs");
+        assert!(a == std::fs::read(&source).unwrap(), "both equal the source file");
+        // A range of the wrong type or length is refused by name, not written.
+        let (dims, vars) = schema();
+        let mut w = NcClassicWriter::create(&encoded, NcFormat::Data64, dims, vec![], vars, 2).unwrap();
+        let err = w
+            .put_parallel(&[("big", None)], |_| {
+                Ok(NcSlab::Copy(NcCopy { file: &src, offset: big_at, ty: NcType::Int, elems: n as u64 }))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("copied range"), "{err}");
+        for p in [&source, &encoded, &copied] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copied_hole_ranges_stay_unwritten_and_short_sources_are_refused() {
+        use std::io::{Seek, SeekFrom, Write};
+        let n = 3usize << 20; // 12 MiB of floats: whole 4 KiB blocks of hole in the middle
+        let source = tmp_path("hole-src.bin");
+        {
+            let mut f = File::create(&source).unwrap();
+            f.write_all(&[0x3f; 4 << 20]).unwrap();
+            f.seek(SeekFrom::Start(8 << 20)).unwrap();
+            f.write_all(&[0x40; 4 << 20]).unwrap(); // [4 MiB, 8 MiB) is a hole
+        }
+        let schema = || (vec![NcDim::fixed("n", n)], vec![NcVarDef::new("v", NcType::Float, vec![0])]);
+        let out = tmp_path("hole-dst.nc");
+        let (dims, vars) = schema();
+        let mut w = NcClassicWriter::create(&out, NcFormat::Data64, dims, vec![], vars, 0).unwrap();
+        let src = File::open(&source).unwrap();
+        w.put_parallel(&[("v", None)], |_| {
+            Ok(NcSlab::Copy(NcCopy { file: &src, offset: 0, ty: NcType::Float, elems: n as u64 }))
+        })
+        .unwrap();
+        let begin = w.layouts[0].begin as usize;
+        w.finish().unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes[begin..] == std::fs::read(&source).unwrap()[..], "copied bytes differ");
+        let alloc = std::fs::metadata(&out).map(|m| std::os::unix::fs::MetadataExt::blocks(&m) * 512).unwrap();
+        let hole_backed = std::fs::metadata(&source).map(|m| std::os::unix::fs::MetadataExt::blocks(&m) * 512).unwrap();
+        if hole_backed < (12 << 20) {
+            // The filesystem keeps holes: the destination must not allocate the hole either.
+            assert!(alloc < (12 << 20), "the hole was written: {alloc} bytes allocated");
+        }
+        // A source shorter than the slab is refused by name, never read as zeros.
+        let (dims, vars) = schema();
+        let mut w = NcClassicWriter::create(&out, NcFormat::Data64, dims, vec![], vars, 0).unwrap();
+        let err = w
+            .put_parallel(&[("v", None)], |_| {
+                Ok(NcSlab::Copy(NcCopy { file: &src, offset: 8, ty: NcType::Float, elems: n as u64 }))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("ends before"), "{err}");
+        for p in [&source, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn parallel_zero_slabs_replace_old_files_and_preserve_negative_zero() {
+        let p = tmp_path("zero-par.nc");
+        std::fs::write(&p, vec![0xff; 100_000]).unwrap();
+        let dims = vec![NcDim::fixed("n", 4097)];
+        let vars = vec![NcVarDef::new("zero", NcType::Float, vec![0]),
+                        NcVarDef::new("negative_zero", NcType::Float, vec![0])];
+        let mut w = NcClassicWriter::create(&p, NcFormat::Data64, dims, vec![], vars, 0).unwrap();
+        let jobs = [("zero", None), ("negative_zero", None)];
+        w.put_parallel(&jobs, |i| Ok(NcSlab::Owned(NcOwned::Floats(vec![if i==0 {0.0} else {-0.0};4097])))).unwrap();
+        assert!(w.put("zero", NcData::Floats(&vec![1.0;4097])).unwrap_err().to_string().contains("already written"));
+        assert!(w.put_parallel(&[("zero",None)], |_| Ok(NcSlab::Owned(NcOwned::Floats(vec![0.;4097])))).is_err());
+        let offsets:Vec<u64> = w.layouts.iter().map(|l|l.begin).collect();
+        w.finish().unwrap();
+        let got=std::fs::read(&p).unwrap();
+        assert!(got[offsets[0] as usize..offsets[0] as usize+4097*4].iter().all(|&v|v==0));
+        for word in got[offsets[1] as usize..offsets[1] as usize+4097*4].chunks_exact(4) {
+            assert_eq!(word, &(-0.0f32).to_be_bytes());
+        }
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn failed_parallel_batch_retry_zeroes_partial_nonzero_payload() {
+        let p=tmp_path("retry-zero-par.nc");
+        let vars=vec![NcVarDef::new("a",NcType::Float,vec![0]), NcVarDef::new("b",NcType::Float,vec![0])];
+        let mut w=NcClassicWriter::create(&p,NcFormat::Data64,vec![NcDim::fixed("n",2)],vec![],vars,0).unwrap();
+        let jobs=[("a",None),("b",None)];
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+            assert!(w.put_parallel(&jobs, |i| if i==0 {
+                Ok(NcSlab::Owned(NcOwned::Floats(vec![7.,8.])))
+            } else {Err(RwStoreError::Format("injected producer error".into()))}).is_err());
+        });
+        let begin=w.layouts[0].begin as usize;
+        assert_eq!(&std::fs::read(&p).unwrap()[begin..begin+4], &7.0f32.to_be_bytes());
+        w.put_parallel(&jobs, |_| Ok(NcSlab::Owned(NcOwned::Floats(vec![0.;2])))).unwrap();
+        w.finish().unwrap();
+        assert!(std::fs::read(&p).unwrap()[begin..begin+16].iter().all(|&v|v==0));
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
@@ -1383,17 +2035,132 @@ mod tests {
         assert!(err.contains("not NC-safe"), "{err}");
     }
 
+    /// Read one big-endian unsigned field of `width` bytes at `*at`.
+    fn read_be(bytes: &[u8], at: &mut usize, width: usize) -> u64 {
+        let mut v = 0u64;
+        for &b in &bytes[*at..*at + width] {
+            v = (v << 8) | b as u64;
+        }
+        *at += width;
+        v
+    }
+
     #[test]
-    fn a_slab_past_the_32_bit_vsize_field_names_cdf5() {
-        // 2^30 floats = 4 GiB in one slab: fits CDF-5's 64-bit vsize, not
-        // CDF-2's 32-bit one. No file is created; the refusal is at layout.
-        let p = tmp_path("toobig.nc");
+    fn a_slab_past_the_32_bit_vsize_field_is_written_as_cdf5_and_reads_back() {
+        // The schema of the defect, shrunk only in the dimensions that do not
+        // matter: weightsOnEdge(nEdges, maxEdges2) as doubles, 2^29 + 8
+        // elements = 4 GiB + 64 bytes in one slab, past CDF-2's 32-bit vsize.
+        // A CDF-2 request is written as CDF-5; the header names the 64-bit
+        // vsize and begin, and the data reads back at that begin.
+        let p = tmp_path("cdf5-large.nc");
+        let max_edges2 = 8usize;
+        let n_edges = (1usize << 26) + 1;
+        let elems = n_edges * max_edges2;
+        let want_vsize = (elems * 8) as u64;
+        assert!(want_vsize > u32::MAX as u64);
+        let dims = vec![
+            NcDim::fixed("nEdges", n_edges),
+            NcDim::fixed("maxEdges2", max_edges2),
+        ];
+        let vars = vec![
+            NcVarDef::new("indexToEdgeID", NcType::Int, vec![0]),
+            NcVarDef::new("weightsOnEdge", NcType::Double, vec![0, 1]),
+        ];
+        let mut w =
+            NcClassicWriter::create(&p, NcFormat::Offset64, dims, Vec::new(), vars, 0).unwrap();
+        assert_eq!(w.format(), NcFormat::Data64, "a CDF-2 request past 4 GiB of vsize widens");
+        let ids: Vec<i32> = (1..=n_edges as i32).collect();
+        w.put("indexToEdgeID", NcData::Ints(&ids)).unwrap();
+        drop(ids);
+        // A pattern that differs in every word, so an offset or stride slip shows.
+        let weights: Vec<f64> = (0..elems).map(|i| i as f64 * 0.25 - 7.0).collect();
+        w.put("weightsOnEdge", NcData::Doubles(&weights)).unwrap();
+        w.finish().unwrap();
+
+        let file = File::open(&p).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut head = vec![0u8; 4096];
+        read_exact_at(&file, &mut head, 0).unwrap();
+        assert_eq!(&head[0..4], b"CDF\x05", "magic carries CDF-5");
+        // Walk the CDF-5 header: numrecs, dim_list, gatt_list (absent), var_list.
+        let mut at = 4;
+        assert_eq!(read_be(&head, &mut at, 8), 0, "numrecs");
+        assert_eq!(read_be(&head, &mut at, 4), NC_DIMENSION as u64);
+        let ndims = read_be(&head, &mut at, 8);
+        assert_eq!(ndims, 2);
+        let mut dim_lens = Vec::new();
+        for _ in 0..ndims {
+            let nlen = read_be(&head, &mut at, 8) as usize;
+            at += pad4(nlen as u64) as usize;
+            dim_lens.push(read_be(&head, &mut at, 8));
+        }
+        assert_eq!(dim_lens, vec![n_edges as u64, max_edges2 as u64]);
+        assert_eq!(read_be(&head, &mut at, 4), ABSENT_TAG as u64, "no global attributes");
+        assert_eq!(read_be(&head, &mut at, 8), 0);
+        assert_eq!(read_be(&head, &mut at, 4), NC_VARIABLE as u64);
+        let nvars = read_be(&head, &mut at, 8);
+        assert_eq!(nvars, 2);
+        let mut found = Vec::new();
+        for _ in 0..nvars {
+            let nlen = read_be(&head, &mut at, 8) as usize;
+            let name = String::from_utf8(head[at..at + nlen].to_vec()).unwrap();
+            at += pad4(nlen as u64) as usize;
+            let nd = read_be(&head, &mut at, 8);
+            for _ in 0..nd {
+                read_be(&head, &mut at, 8);
+            }
+            assert_eq!(read_be(&head, &mut at, 4), ABSENT_TAG as u64);
+            assert_eq!(read_be(&head, &mut at, 8), 0);
+            let _ty = read_be(&head, &mut at, 4);
+            let vsize = read_be(&head, &mut at, 8);
+            let begin = read_be(&head, &mut at, 8);
+            found.push((name, vsize, begin));
+        }
+        let (ref name, vsize, begin) = found[1];
+        assert_eq!(name, "weightsOnEdge");
+        assert_eq!(vsize, want_vsize, "the 64-bit vsize carries the whole slab");
+        assert_eq!(begin + vsize, len, "the slab ends the file");
+        assert_eq!(found[0].1, (n_edges as u64 * 4 + 3) / 4 * 4);
+        // Read the slab back at its begin and compare every word.
+        let mut back = vec![0u8; want_vsize as usize];
+        read_exact_at(&file, &mut back, begin).unwrap();
+        for (i, chunk) in back.chunks_exact(8).enumerate() {
+            let got = f64::from_be_bytes(chunk.try_into().unwrap());
+            assert!(got.to_bits() == weights[i].to_bits(), "weightsOnEdge[{i}]: {got} != {}", weights[i]);
+        }
+        let mut first_id = [0u8; 4];
+        read_exact_at(&file, &mut first_id, found[0].2).unwrap();
+        assert_eq!(i32::from_be_bytes(first_id), 1);
+        drop(file);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_classic_request_past_the_32_bit_vsize_field_also_widens_to_cdf5() {
+        let p = tmp_path("cdf1-large.nc");
         let dims = vec![NcDim::fixed("n", 1 << 30)];
         let vars = vec![NcVarDef::new("v", NcType::Float, vec![0])];
-        let err = NcClassicWriter::create(&p, NcFormat::Offset64, dims, Vec::new(), vars, 0)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("write CDF-5 instead"), "{err}");
+        let w = NcClassicWriter::create(&p, NcFormat::Classic, dims, Vec::new(), vars, 0).unwrap();
+        assert_eq!(w.format(), NcFormat::Data64);
+        drop(w);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_schema_that_fits_cdf2_keeps_cdf2_byte_for_byte() {
+        // The widening only acts past 4 GiB of vsize: a slab of exactly the
+        // largest CDF-2 vsize stays CDF-2, and the netCDF-C golden is unchanged.
+        let p = tmp_path("cdf2-edge.nc");
+        let dims = vec![NcDim::fixed("n", (u32::MAX as usize) / 4)];
+        let vars = vec![NcVarDef::new("v", NcType::Float, vec![0])];
+        let w = NcClassicWriter::create(&p, NcFormat::Offset64, dims, Vec::new(), vars, 0).unwrap();
+        assert_eq!(w.format(), NcFormat::Offset64);
+        drop(w);
+        let _ = std::fs::remove_file(&p);
+        let p = tmp_path("cdf2-small.nc");
+        write_golden(&p, NcFormat::Offset64);
+        assert_bytes_eq(&std::fs::read(&p).unwrap(), GOLDEN_CDF2, "cdf2 after widening fix");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
@@ -1430,5 +2197,84 @@ mod tests {
         assert_eq!(&bytes[n - 4..n - 2], &7i16.to_be_bytes());
         assert_eq!(&bytes[n - 2..], &(-9i16).to_be_bytes());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn slabs_written_in_pieces_are_the_whole_slab_bytes() {
+        // Values crossing many pieces, a zero run spanning whole pieces, and odd lengths whose
+        // padding the writer must leave (or write) as zeros: every route gives the same file.
+        let n = 1001usize;
+        let floats: Vec<f32> =
+            (0..n).map(|i| if (200..600).contains(&i) { 0.0 } else { i as f32 * 0.37 - 50.0 }).collect();
+        let doubles: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
+        let shorts: Vec<i16> = (0..n).map(|i| (i as i16).wrapping_mul(-7)).collect();
+        let chars: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let data = [
+            ("f", NcData::Floats(&floats)),
+            ("d", NcData::Doubles(&doubles)),
+            ("s", NcData::Shorts(&shorts)),
+            ("c", NcData::Chars(&chars)),
+        ];
+        let create = |p: &std::path::Path| {
+            NcClassicWriter::create(
+                p,
+                NcFormat::Data64,
+                vec![NcDim::fixed("n", n)],
+                Vec::new(),
+                vec![
+                    NcVarDef::new("f", NcType::Float, vec![0]),
+                    NcVarDef::new("d", NcType::Double, vec![0]),
+                    NcVarDef::new("s", NcType::Short, vec![0]),
+                    NcVarDef::new("c", NcType::Char, vec![0]),
+                ],
+                0,
+            )
+            .unwrap()
+        };
+        let by_put = tmp_path("pieces-put.nc");
+        let mut w = create(&by_put);
+        for (name, d) in data {
+            w.put(name, d).unwrap();
+        }
+        w.finish().unwrap();
+        let by_parallel = tmp_path("pieces-par.nc");
+        let mut w = create(&by_parallel);
+        let keys: Vec<(&str, Option<u64>)> = data.iter().map(|(name, _)| (*name, None)).collect();
+        w.put_parallel(&keys, |i| Ok(NcSlab::Borrowed(data[i].1))).unwrap();
+        w.finish().unwrap();
+        let reference = std::fs::read(&by_put).unwrap();
+        assert_bytes_eq(&std::fs::read(&by_parallel).unwrap(), &reference, "put_parallel against put");
+        // Each slab region is exactly encode_into's bytes, then zero padding.
+        let w = create(&tmp_path("pieces-layout.nc"));
+        for (i, (name, d)) in data.iter().enumerate() {
+            let layout = &w.layouts[i];
+            assert_eq!(layout.name, *name);
+            let mut expected = Vec::new();
+            d.encode_into(&mut expected);
+            expected.resize(layout.slab_stride as usize, 0);
+            let at = layout.begin as usize;
+            assert_eq!(&reference[at..at + expected.len()], &expected[..], "{name} region");
+        }
+        // Tiny pieces (12 bytes: a value straddles no piece, many pieces are all zero), with and
+        // without leaving zero pieces unwritten, over a file whose bytes start as garbage where the
+        // non-sparse route must overwrite them.
+        for skip_zero in [true, false] {
+            let p = tmp_path("pieces-small.nc");
+            let mut w = create(&p);
+            if !skip_zero {
+                let garbage = vec![0xA5u8; w.file_len() as usize - w.layouts[0].begin as usize];
+                write_all_at(&w.file, &garbage, w.layouts[0].begin).unwrap();
+            }
+            for (i, (_, d)) in data.iter().enumerate() {
+                let layout = w.layouts[i].clone();
+                write_encoded_pieces(&w.file, &layout, d, layout.begin, skip_zero, 12, &std::sync::Mutex::new(())).unwrap();
+                w.written[i][0] = true;
+            }
+            w.finish().unwrap();
+            assert_bytes_eq(&std::fs::read(&p).unwrap(), &reference, "12-byte pieces");
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_file(&by_put);
+        let _ = std::fs::remove_file(&by_parallel);
     }
 }

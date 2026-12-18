@@ -19,12 +19,18 @@ from gpuwm.physics_compat import WSM6_PROFILE_ID, MYNN_RUC_PROFILE_ID, single_do
 from tools import hrrr_single_domain_benchmark as benchmark
 
 
-def _case(tmp_path, changes=None):
+def _native_tables():
+    """Build a fresh native configuration for each route scenario."""
     vertical = VerticalConfig(eta_levels=tuple(float(x) for x in np.linspace(1, 0, 13)),
                               p_top=5000., hybrid_opt=2, etac=.2)
     target = replace(HrrrTargetDomain.legacy_500x500(), nx=50, ny=50, nz=12)
     raw, _ = benchmark._experiment_tables(vertical, run_seconds=3600, target=target,
                                           physics_profile=WSM6_PROFILE_ID)
+    return raw, target
+
+
+def _case(tmp_path, changes=None):
+    raw, target = _native_tables()
     if changes:
         raw["shared"].update(changes)
     exp = build_experiment(copy.deepcopy(raw), source="configured native control")
@@ -86,11 +92,7 @@ def test_the_root_of_a_mixed_sase_tree_prepares_with_a_shared_sase_selector(
     whole-tree load succeeds stopped at prepare.  The root now prepares
     with the values it runs in the tree; a SASE root keeps the selector.
     """
-    vertical = VerticalConfig(eta_levels=tuple(float(x) for x in np.linspace(1, 0, 13)),
-                              p_top=5000., hybrid_opt=2, etac=.2)
-    target = replace(HrrrTargetDomain.legacy_500x500(), nx=50, ny=50, nz=12)
-    raw, _ = benchmark._experiment_tables(vertical, run_seconds=3600, target=target,
-                                          physics_profile=WSM6_PROFILE_ID)
+    raw, target = _native_tables()
     raw["shared"]["sase_moist_n2"] = False
     raw["domain"][0].update(bl_pbl_physics=root_pbl, km_opt=0 if root_pbl == 900 else 4)
     raw["domain"].append({
@@ -113,11 +115,7 @@ def test_the_root_of_a_mixed_sase_tree_prepares_with_a_shared_sase_selector(
 def _grell_tree_tables(*, root_cu, child_cu, shared=None, root=None,
                        child=None):
     """A route tree whose root and nest run the given cumulus schemes."""
-    vertical = VerticalConfig(eta_levels=tuple(float(x) for x in np.linspace(1, 0, 13)),
-                              p_top=5000., hybrid_opt=2, etac=.2)
-    target = replace(HrrrTargetDomain.legacy_500x500(), nx=50, ny=50, nz=12)
-    raw, _ = benchmark._experiment_tables(vertical, run_seconds=3600, target=target,
-                                          physics_profile=WSM6_PROFILE_ID)
+    raw, target = _native_tables()
     raw["shared"].update(cu_physics=0, cudt_minutes=0.0, **(shared or {}))
     raw["domain"][0].update(cu_physics=root_cu, **(root or {}))
     raw["domain"].append({
@@ -219,11 +217,7 @@ def _storm_following_tables(mover_source):
     grandchild whose parent slides to keep it contained
     (``containment``).
     """
-    vertical = VerticalConfig(eta_levels=tuple(float(x) for x in np.linspace(1, 0, 13)),
-                              p_top=5000., hybrid_opt=2, etac=.2)
-    target = replace(HrrrTargetDomain.legacy_500x500(), nx=50, ny=50, nz=12)
-    raw, _ = benchmark._experiment_tables(vertical, run_seconds=3600, target=target,
-                                          physics_profile=WSM6_PROFILE_ID)
+    raw, target = _native_tables()
     root = raw["domain"][0]
     raw["domain"].append({
         "grid_id": 2, "parent_id": 1, "i_parent_start": 14, "j_parent_start": 14,
@@ -503,12 +497,14 @@ def test_full_native_emission_and_prepared_guard_keep_configured_physics(tmp_pat
 
 
 @pytest.mark.parametrize("changes,match", [
-    ({"mp_physics": 16, "wdm6_ccn_conc": 1.e7}, "outside WDM6"),
+    ({"mp_physics": 16, "wdm6_ccn_conc": 1.e7}, "outside the WDM family"),
     ({"mp_physics": 16, "wdm6_hail_opt": 2}, "wdm6_hail_opt"),
     ({"sf_surface_physics": 3, "num_soil_layers": 5}, "soil"),
-    ({"mp_physics": 14}, "not ported"),
-    ({"mp_physics": 26}, "not ported"),
-    ({"mp_physics": 51}, "not ported"),
+    # 15, 51, 95 (old Eta Ferrier) and 27 (WRF v4.7 UDM) are ported now;
+    # 12 (Milbrandt-Yau three-moment) and 32 (full Khain-Lynn bin) are
+    # WRF selectors with no gpuwm package (config._MP_UNPORTED_SCHEMES).
+    ({"mp_physics": 12}, "not ported"),
+    ({"mp_physics": 32}, "not ported"),
     # THERE IS NO mp=28 ROW HERE, and the absence is the measurement.
     # This route used to subtract 28 on its own feet, naming aerosol
     # boundary species absent from the native analyzed stream; that
@@ -672,11 +668,7 @@ _NOISE_BUBBLE = {"bubbles": [{
 
 def _perturbed_config(tmp_path, *, tree):
     """A route configuration carrying a 0.01 K [perturbation] block."""
-    vertical = VerticalConfig(eta_levels=tuple(float(x) for x in np.linspace(1, 0, 13)),
-                              p_top=5000., hybrid_opt=2, etac=.2)
-    target = replace(HrrrTargetDomain.legacy_500x500(), nx=50, ny=50, nz=12)
-    raw, _ = benchmark._experiment_tables(vertical, run_seconds=3600, target=target,
-                                          physics_profile=WSM6_PROFILE_ID)
+    raw, target = _native_tables()
     raw["experiment"]["name"] = target.name
     if tree:
         raw["domain"].append({
@@ -722,22 +714,25 @@ def test_a_native_root_of_a_perturbed_tree_prepares_and_records_the_deferral(
     assert deferred == deferred_initial_perturbation(
         exp, "any route", announce=False)
     assert deferred["config"] == exp.perturbation.receipt()
-    assert "deferred to prepared-tree forecast initialization" in (
+    assert "deferred to prepared forecast initialization" in (
         capsys.readouterr().err)
     assert root_perturbation_deferral(None) is None
 
 
-def test_a_native_single_domain_perturbation_is_refused_before_the_decode(tmp_path):
-    """The prepared single-domain runner applies no bubble, so the root
-    preparer refuses the block by name where it first reads the
-    configuration, instead of publishing a bundle its forecast refuses."""
+def test_a_native_single_domain_perturbation_is_deferred_to_its_runner(tmp_path):
+    """The prepared single-domain runner applies the bubbles to its restored
+    state (fix/single-domain-perturbation), so the root preparer defers the
+    block, naming that runner, instead of refusing it."""
+    from gpuwm.hrrr_configuration import root_perturbation_deferral
+
     exp, target, config = _perturbed_config(tmp_path, tree=False)
-    with pytest.raises(ValueError, match=(
-            r"single-domain native HRRR root preparation route does not "
-            r"apply \[perturbation\]")):
-        resolve_root_experiment(target=target, vertical=exp.vertical,
-            namelist_input=tmp_path / "namelist.input", start_time=exp.start_time,
-            run_seconds=exp.run_seconds, experiment_config=config)
+    actual, _raw = resolve_root_experiment(target=target, vertical=exp.vertical,
+        namelist_input=tmp_path / "namelist.input", start_time=exp.start_time,
+        run_seconds=exp.run_seconds, experiment_config=config)
+    assert actual.perturbation == exp.perturbation
+    deferred = root_perturbation_deferral(config, announce=False)
+    assert deferred["application_route"] == (
+        "gpuwm.prepared_single_domain_forecast")
 
 
 @pytest.mark.parametrize("source", ["hrrr", "rap-native"])
@@ -793,3 +788,24 @@ def test_the_root_preparation_keeps_a_written_generation_and_the_generic_default
         namelist_input=namelist, start_time=exp.start_time, run_seconds=exp.run_seconds,
         experiment_config=config, wps_namelist=wps)
     assert asdict(actual.root.run) == asdict(exp.root.run)
+
+
+@pytest.mark.parametrize("domains,kept", [([2], None), ([1, 2], [1]), (None, None)])
+def test_root_preparation_projects_split_domains(tmp_path, domains, kept):
+    raw, target = _grell_tree_tables(root_cu=0, child_cu=0)
+    devices = {"count": 2, "ids": [0, 0]}
+    if domains is not None:
+        devices["domains"] = domains
+    raw["devices"] = devices
+    tree = build_experiment(copy.deepcopy(raw), source="split tree")
+    config = tmp_path / "experiment.toml"
+    config.write_text(render_experiment_document(raw), encoding="utf-8")
+    actual, tables = resolve_root_experiment(
+        target=target, vertical=tree.vertical, namelist_input=tmp_path / "namelist.input",
+        start_time=tree.start_time, run_seconds=tree.run_seconds, experiment_config=config)
+    if domains == [2]:
+        assert "devices" not in tables
+        assert not actual.devices.enabled
+    else:
+        assert tables["devices"] == (dict(devices, domains=kept) if kept else devices)
+        assert actual.devices.enabled

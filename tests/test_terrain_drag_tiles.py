@@ -7,16 +7,19 @@ import numpy as np
 import pytest
 
 from gpuwm.core.terrain_drag import TerrainDrag
-from gpuwm.static.orographic import GWD_FIELDS, required_static_fields
+from gpuwm.static.orographic import (GWD_FIELDS, drag_static_fields,
+                                    gwd_fields, required_static_fields)
 
 
 def _drag(topo, gwd, shape=(3, 4)):
+    # The default gwd_opt = 1 generation is WRF v4.8.0's, which also
+    # carries ELVMAX through the tile gather.
     return TerrainDrag(
         topo_wind=topo, gwd_opt=gwd,
         ctopo=np.zeros(shape, np.float32) if topo else None,
         ctopo2=np.zeros(shape, np.float32) if topo else None,
         gwd={name: np.zeros(shape, np.float32)
-             for name in GWD_FIELDS[gwd]} if gwd else None,
+             for name in gwd_fields(gwd)} if gwd else None,
         kpblmax=7 if gwd == 3 else None)
 
 
@@ -56,7 +59,7 @@ def test_prepared_factory_builds_matching_neutral_statics(monkeypatch, topo, gwd
 
     def build(tile_cfg, *_args, **kwargs):
         observed.update(kwargs)
-        return SimpleNamespace(), None
+        return SimpleNamespace(existing_scratch=lambda *_: None), None
 
     monkeypatch.setattr(streaming, "_domain_start_time", lambda *_: None)
     monkeypatch.setattr(streaming, "domain_vertical_coord", lambda *_: object())
@@ -67,11 +70,12 @@ def test_prepared_factory_builds_matching_neutral_statics(monkeypatch, topo, gwd
         lat=np.zeros((cfg.ny, cfg.nx)), lon=np.zeros((cfg.ny, cfg.nx))))
     monkeypatch.setattr(harness, "make_physics_state", build)
     factory = streaming.prepared_tile_state_factory(
-        SimpleNamespace(physics=driver), cfg)
+        SimpleNamespace(physics=driver, existing_scratch=lambda *_: None), cfg)
     tile = factory(cfg)
     assert tile._tile_buffer
     statics = observed["terrain_drag_static"]
-    assert set(statics) == {"HGT_M", *required_static_fields(topo, gwd)}
+    # The default gwd_opt = 1 generation (WRF v4.8.0) also carries ELVMAX.
+    assert set(statics) == {"HGT_M", *drag_static_fields(topo, gwd)}
     for values in statics.values():
         assert values.shape == (cfg.ny, cfg.nx)
         assert values.dtype == np.float32
@@ -150,7 +154,8 @@ def test_gwd_runs_on_a_tile_with_the_gathered_columns(monkeypatch, option):
         called.append(True)
 
     drag = SimpleNamespace(gwd_opt=option, apply_gwd=apply)
-    driver._apply_gwd(drag, SimpleNamespace(dx=3000.0), rates, atmosphere)
+    driver._apply_gwd(drag, SimpleNamespace(dx=3000.0, spp_pbl=0), rates,
+                      atmosphere)
     assert called == [True]
     assert np.all(rates["du"] == 2.0) and np.all(rates["dv"] == -3.0)
 
@@ -165,6 +170,7 @@ def test_topo_wind_reaches_ysu_on_a_tile(monkeypatch):
     driver.fields = defaultdict(lambda: plane)
     driver.terrain_drag = _drag(1, 0, plane.shape)
     driver.bldt_seconds = 24.0
+    driver._wrf_rthraten = None
     driver.rthratenlw = driver.rthratensw = np.zeros((4, 3, 5), np.float32)
     driver.urban = None
     atmosphere = defaultdict(lambda: np.ones((4, 3, 5), np.float32))
@@ -180,4 +186,5 @@ def test_topo_wind_reaches_ysu_on_a_tile(monkeypatch):
 
     monkeypatch.setattr(physics, "launch_ysu", launch)
     with pytest.raises(ReachedKernel):
-        driver._run_ysu(atmosphere, SimpleNamespace(ysu_topdown_pblmix=0))
+        driver._run_ysu(atmosphere, SimpleNamespace(
+            ysu_topdown_pblmix=0, ysu_version="wrf_480"))

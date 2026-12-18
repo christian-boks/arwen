@@ -1,6 +1,7 @@
 """One ensemble option shared by the ordinary configuration front doors."""
 from __future__ import annotations
 
+import argparse
 from contextlib import contextmanager
 from pathlib import Path
 import tomllib
@@ -10,15 +11,41 @@ from gpuwm.ensemble.runtime_context import current_session, ensemble_scope
 
 
 def request_for_config(path, *, override=None, members=None, keep_member_files=None,
-                       recipe=None, trajectories=None):
+                       recipe=None, trajectories=None, family_weights=None, stochastic=None):
     from gpuwm.config_authority import read_config_authority
     return request_for_payload(read_config_authority(path).payload,
         override=override, members=members, keep_member_files=keep_member_files,
-        recipe=recipe, trajectories=trajectories)
+        recipe=recipe, trajectories=trajectories, family_weights=family_weights,
+        stochastic=stochastic)
+
+
+def stochastic_switches(args) -> dict | None:
+    """``--sppt/--no-sppt`` and ``--skeb/--no-skeb`` as ``[ensemble.stochastic]`` keys.
+
+    SPPT (Buizza et al. 1999; Palmer et al. 2009) and SKEBS (Shutts 2005;
+    Berner et al. 2009, 2011) run WRF's own published scheme
+    (``gpuwm.ensemble.stochastic``, WRF v4.6.1 lineage, public domain).
+    """
+    switches = {}
+    if getattr(args, "sppt", None) is not None:
+        switches["sppt"] = bool(args.sppt)
+    if getattr(args, "skeb", None) is not None:
+        switches["skebs"] = bool(args.skeb)
+    return switches or None
+
+
+def add_stochastic_arguments(parser):
+    """``gpuwm go`` / ``gpuwm ensemble`` only: the doors whose request carries them (go_cli)."""
+    parser.add_argument("--sppt", action=argparse.BooleanOptionalAction, default=None,
+                        help="stochastically perturbed parameterization tendencies in every member "
+                             "(WRF's SPPT; overrides [ensemble.stochastic] sppt; default: the config's)")
+    parser.add_argument("--skeb", action=argparse.BooleanOptionalAction, default=None,
+                        help="stochastic kinetic-energy backscatter in every member "
+                             "(WRF's SKEBS; overrides [ensemble.stochastic] skebs; default: the config's)")
 
 
 def request_for_payload(payload, *, override=None, members=None, keep_member_files=None,
-                        recipe=None, trajectories=None):
+                        recipe=None, trajectories=None, family_weights=None, stochastic=None):
     """Use the captured configuration bytes in a fresh forecast worker.
 
     ``recipe`` and ``trajectories`` are the ``--recipe`` and
@@ -42,7 +69,7 @@ def request_for_payload(payload, *, override=None, members=None, keep_member_fil
             value["trajectories"] = list(trajectories)
         if value.get("trajectories") and value.get("recipe") is None:
             value["recipe"] = "multi-model"
-        if value.get("recipe") != "multi-model":
+        if value.get("recipe") not in ("multi-model", "member-roster"):
             if recipe is not None and trajectories is None:
                 # --recipe time-lagged over a table that listed trajectories.
                 value.pop("trajectories", None)
@@ -63,12 +90,20 @@ def request_for_payload(payload, *, override=None, members=None, keep_member_fil
     if value is None and members is None:
         if keep_member_files is not None:
             raise ValueError("keep member files requires an ensemble member count")
+        if stochastic:
+            raise ValueError("--sppt/--skeb need an ensemble: --members N or [ensemble] members")
         return None
     request = {} if value is None else EnsembleRequest.from_mapping(value).receipt()
+    if stochastic:
+        # The flags override the same keys of [ensemble.stochastic]; the rest
+        # of a configured stochastic table is kept.
+        request["stochastic"] = {**(request.get("stochastic") or {}), **stochastic}
     if members is not None:
         request["members"] = members
     if keep_member_files is not None:
         request["keep_member_files"] = keep_member_files
+    if family_weights is not None:
+        request["family_weights"] = family_weights
     return EnsembleRequest.from_mapping(request)
 
 
@@ -89,13 +124,21 @@ def request_for_inputs(*, override=None, members=None, keep_member_files=None):
 
 @contextmanager
 def production_run_scope(request, *, output_directory, session_factory=None, input_provider=None,
-                         restart_roster=None):
+                         restart_roster=None, render_products=None):
     if request is None:
         if restart_roster is not None:
             raise ValueError("--restart-roster requires an ensemble request")
         yield None
         return
     request = EnsembleRequest.from_mapping(request)
+    # The door's --products: `none` draws no map, the ensemble's own included (production.ensemble_maps_off).
+    maps_off = str(render_products or "").strip().lower() == "none"
+    # `experimental` among them adds the ensemble's experimental winter types (production.products_experimental).
+    from gpuwm.ensemble.production import products_experimental
+    experimental = products_experimental(render_products)
+    # `percentile` among them adds the ensemble percentile maps (production.products_percentile).
+    from gpuwm.ensemble.production import products_percentile
+    percentile = products_percentile(render_products)
     existing = current_session()
     if existing is not None:
         if restart_roster is not None and existing.restart_roster != Path(restart_roster):
@@ -107,6 +150,10 @@ def production_run_scope(request, *, output_directory, session_factory=None, inp
                     or (existing.input_provider is not None and existing.input_provider is not input_provider)):
                 raise ValueError("nested recipe forecast already has another member input owner; replacing it would run a different prepared trajectory")
             existing.input_provider = input_provider
+        if maps_off:
+            existing.render_products = "none"
+        elif experimental or percentile:
+            existing.render_products = render_products
         yield existing
         return
     if session_factory is None:
@@ -114,7 +161,9 @@ def production_run_scope(request, *, output_directory, session_factory=None, inp
         session_factory = PreparedEnsembleSession
     session = session_factory(request, output_directory=output_directory,
         **({} if input_provider is None else {"input_provider": input_provider}),
-        **({} if restart_roster is None else {"restart_roster": restart_roster}))
+        **({} if restart_roster is None else {"restart_roster": restart_roster}),
+        **({"render_products": "none"} if maps_off
+           else {"render_products": render_products} if experimental or percentile else {}))
     with ensemble_scope(session):
         yield session
 
@@ -122,6 +171,8 @@ def production_run_scope(request, *, output_directory, session_factory=None, inp
 def add_recipe_arguments(parser):
     """The member-source recipe flags, for the doors that fetch their sources."""
     from gpuwm.ensemble.recipe_door import RECIPES
+    parser.add_argument("--family-weights", default=None, metavar="ai=0.5,physics=0.5",
+                        help="family probability masses, must sum to 1; defaults to member shares")
     parser.add_argument("--recipe", choices=RECIPES, default=None,
                         help="take each ensemble member from a real source trajectory: "
                              "time-lagged runs earlier cycles of the config's own source "

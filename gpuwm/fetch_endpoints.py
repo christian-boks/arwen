@@ -54,7 +54,7 @@ beats a refusal that never asked.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 import functools
@@ -63,6 +63,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import socket
 from types import MappingProxyType
 from typing import Mapping, Sequence
@@ -162,6 +163,18 @@ def document() -> Mapping[str, object]:
     return json.loads(_table_path().read_text(encoding="utf-8"))
 
 
+@functools.lru_cache(maxsize=1)
+def archive_document() -> Mapping[str, object]:
+    """Dated archive object grammars, shared with the Rust downloader."""
+    path = _table_path().with_name("rw-wps-archive-layouts.v1.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def archive_rows(source_id: str):
+    return tuple(row for row in archive_document()["layouts"]
+                 if row["source_id"] == source_id)
+
+
 # --------------------------------------------------------------------------
 # Rows
 # --------------------------------------------------------------------------
@@ -186,6 +199,20 @@ class Endpoint:
     retention_hours: float | None
     why: str
     transfer_rank: int = 0
+    layouts: tuple = field(default=(), hash=False)
+    #: An archive that takes a cycle some hours after it runs (its layout row's ``available_after_hours``): it does
+    #: not cover a younger cycle.  THE BREAKAGE THIS PREVENTS (a recorded run, 2026-10-26):
+    #: GFS 06Z asked for at 07:29Z, before it posted, ended on NCAR GDEX's 404, an archive about two days behind.
+    available_after_hours: float | None = None
+    key_rewrite: tuple[str, str] | None = None
+    #: The cycles this host holds, ``(first, end)`` as ``YYYY-MM-DDTHH``,
+    #: end exclusive, ``None`` for a host that holds every later one (a host
+    #: row's ``cycle_window``).  A cycle outside it
+    #: is not asked of this host.  THE BREAKAGE THIS PREVENTS: the public
+    #: RRFS retrospectives sit in three season folders (summer 2023, winter
+    #: 2023-24, spring 2024) of one bucket, and a cycle asked of the wrong
+    #: folder is a 404 that reads as a missing cycle.
+    cycle_window: tuple[str, str | None] | None = None
 
     @property
     def host(self) -> str:
@@ -200,6 +227,8 @@ class Endpoint:
     def covers(self, age_hours: float) -> bool:
         """Does this endpoint still serve a cycle ``age_hours`` old?"""
 
+        if self.available_after_hours is not None and age_hours < self.available_after_hours:
+            return False
         if self.retention_hours is None:
             return True
         return age_hours <= float(self.retention_hours)
@@ -207,17 +236,70 @@ class Endpoint:
     def url(self, key: str) -> str:
         """The absolute URL for one rendered object key."""
 
+        if self.key_rewrite is not None:
+            pattern, template = self.key_rewrite
+            match = re.fullmatch(pattern, key)
+            if match is None:
+                raise ValueError(f"{self.name}: object key does not match the declared path grammar: {key}")
+            key = template.format(**match.groupdict())
+        if self.layouts:
+            match = re.fullmatch(self.layouts[0]["key_pattern"], key)
+            if match is None:
+                raise ValueError(f"{self.name}: object key does not match its declared archive grammar: {key}")
+            tokens = {k: v or "" for k, v in match.groupdict().items()}
+            stamp = f'{tokens["YYYY"]}-{tokens["MM"]}-{tokens["DD"]}T{tokens["HH"]}'
+            for row in self.layouts:
+                if (stamp >= row["record_start"]
+                        and (not row.get("cycle_until") or stamp < row["cycle_until"])):
+                    lead = int(tokens["FFF"])
+                    segments = row.get("lead_segments", ())
+                    if segments and not any(
+                            lead <= seg["through"] and lead % seg["step"] == 0
+                            and (i == 0 or lead > segments[i-1]["through"])
+                            for i, seg in enumerate(segments)):
+                        raise ValueError(f"{self.name}: lead {lead} is outside the archive's declared forecast ladder")
+                    return row["base"] + "/" + row["path_template"].format(**tokens) + tokens.get("SUFFIX", "")
+            raise ValueError(f"{self.name}: no declared archive layout for {stamp}")
         return f"{self.base}/{key.lstrip('/')}"
+
+    def supports_cycle(self, cycle: datetime) -> bool:
+        stamp = cycle.strftime("%Y-%m-%dT%H")
+        if self.cycle_window is not None:
+            first, end = self.cycle_window
+            if stamp < first or (end is not None and stamp >= end):
+                return False
+        return not self.layouts or any(
+            stamp >= row["record_start"] and
+            (not row.get("cycle_until") or stamp < row["cycle_until"])
+            for row in self.layouts)
+
+    @property
+    def rust_source(self) -> str:
+        return self.layouts[0]["rust_source"] if self.layouts else {"s3": "aws"}.get(self.name, self.name)
+
+    @property
+    def product(self) -> str:
+        return self.layouts[0]["product"] if self.layouts else "pgrb2.0p25"
+
+    @property
+    def idx_available(self) -> bool:
+        return not self.layouts or bool(self.layouts[0]["idx_available"])
 
 
 def _endpoint(raw: Mapping[str, object], position: int) -> Endpoint:
     retention = raw.get("retention_hours")
     rank = raw.get("transfer_rank")
+    after = [float(row["available_after_hours"]) for row in raw.get("layouts", ())
+             if row.get("available_after_hours") is not None]
     return Endpoint(
+        available_after_hours=max(after) if after else None,
         name=str(raw["name"]),
         base=str(raw["base"]),
         retention_hours=(None if retention is None else float(retention)),
         why=str(raw.get("why", "")),
+        layouts=tuple(raw.get("layouts", ())),
+        key_rewrite=(tuple(raw["key_rewrite"]) if raw.get("key_rewrite") else None),
+        cycle_window=(tuple(raw["cycle_window"]) if raw.get("cycle_window") else None),
         # No declared rank means "transfer in ladder order", which is
         # what every source outside the NCEP family does: the ladder
         # and the transfer order are then the same tuple, and nothing
@@ -228,13 +310,19 @@ def _endpoint(raw: Mapping[str, object], position: int) -> Endpoint:
 
 def _rows(source_id: str) -> tuple[Mapping[str, object], ...]:
     routes = dict(document().get("routes", {}))
-    if source_id in routes:
-        return tuple(dict(routes[source_id])["hosts"])
     legacy = dict(document().get("legacy_ladders", {}))
-    raw = legacy.get(source_id)
-    if isinstance(raw, list):
-        return tuple(raw)
-    return ()
+    raw = (dict(routes[source_id])["hosts"] if source_id in routes
+           else legacy.get(source_id, ()))
+    hosts = [dict(row) for row in raw] if isinstance(raw, (list, tuple)) else []
+    for row in archive_rows(source_id):
+        if row.get("append_host", True) and not any(h["name"] == row["transport"] for h in hosts):
+            hosts.append({"name": row["transport"], "base": row["base"],
+                          "retention_hours": None, "transfer_rank": row["transfer_rank"],
+                          "why": row["why"]})
+    for host in hosts:
+        host["layouts"] = tuple(row for row in archive_rows(source_id)
+                                if row["transport"] == host["name"])
+    return tuple(hosts)
 
 
 @functools.lru_cache(maxsize=None)
@@ -288,7 +376,8 @@ def cycle_age_hours(cycle: datetime, now: datetime | None = None) -> float:
 
 def serving_ladder(source_id: str, *, cycle: datetime,
                    now: datetime | None = None,
-                   pinned: str | None = None) -> tuple[Endpoint, ...]:
+                   pinned: str | None = None,
+                   throttle_fallthrough: bool = False) -> tuple[Endpoint, ...]:
     """The endpoints this cycle will actually be asked for, in order.
 
     A typed ``--transport`` is a DECISION, not a preference: it yields
@@ -297,17 +386,91 @@ def serving_ladder(source_id: str, *, cycle: datetime,
     to the endpoints whose retention covers the cycle's age -- and, when
     that filter would empty it, kept whole (see the module note:
     retention is an optimisation, never a bar).
+
+    ``throttle_fallthrough`` is the TRANSFER ladder's question (asked by
+    :func:`gpuwm.fetch_routes.endpoint_ladder`): under the hosted AWS
+    policy, a pinned mirror whose ``host_policy`` row declares a
+    ``throttle`` keeps the cycle's other rungs behind it, so a file it
+    answers "slow down" for is moved from the next rung.  Cycle and
+    readiness questions leave it off and stay on the pinned mirror.
     """
 
     pinned = policy_transport(source_id, pinned)
     rungs = ladder(source_id)
     if not rungs:
         return ()
-    if pinned is not None:
-        return (endpoint_named(source_id, pinned),)
     age = cycle_age_hours(cycle, now)
-    covering = tuple(entry for entry in rungs if entry.covers(age))
-    return covering or rungs
+    dated = tuple(entry for entry in rungs if entry.supports_cycle(cycle))
+    covering = tuple(entry for entry in dated if entry.covers(age))
+    if pinned is not None:
+        head = endpoint_named(source_id, pinned)
+        if (throttle_fallthrough and policy_uses_aws(source_id)
+                and throttle_policy(head.host) is not None):
+            # The hosted policy's AWS pin is kept at the head, but a mirror
+            # whose host_policy row says it answers "slow down" keeps the
+            # cycle's other rungs behind it.  Named breakage: ECMWF's AWS
+            # mirror answered HEAD 200 and GET 503 SlowDown to ~90% of asks
+            # on 2026-10-29 while Google and data.ecmwf.int served the same
+            # keys, and the AWS-only ladder ended every IFS 9 km run on WOOF
+            # at fetch (exit 75).  NOAA's AWS buckets declare no throttle
+            # row, so they stay pinned alone and never fall through to NOMADS.
+            return (head,) + tuple(
+                entry for entry in (covering or dated) if entry is not head)
+        return (head,)
+    return covering or dated
+
+
+def layout_refusal(source_id: str, cycle: datetime, *,
+                   now: datetime | None = None,
+                   pinned: str | None = None) -> str | None:
+    """Why no declared object layout serves ``cycle``, or None.
+
+    Among the hosts that keep a cycle this old (the pinned one alone),
+    a host with dated rows in ``rw-wps-archive-layouts.v1.json`` serves
+    only the cycles a row declares.  When none of them declares this
+    cycle, no request for it can succeed and none will by waiting; the
+    answer names each host's declared span and the row that explains
+    the boundary.  None when any keeping host declares the cycle, or has
+    no dated rows (it serves every date it keeps), or when no host keeps
+    the cycle at all (that is the retention refusal's to say).
+
+    THE BREAKAGE THIS PREVENTS (an outside runner on gpuwm 2.9.13,
+    2026-11-11; door item 11): ``gpuwm fetch --source gdas --cycle
+    2021-01-15T00 --readiness`` answered "readiness waiting; expected
+    ready at 2021-01-15T06:48:00Z", exit 75, and the plain fetch waited
+    out its late budget and stopped with exit 75 ("launch the same
+    command again once f000 posts"), for a cycle the archive keeps under
+    a layout the engine does not read.
+    """
+
+    pinned = policy_transport(source_id, pinned)
+    rungs = ladder(source_id)
+    if pinned is not None:
+        rungs = tuple(rung for rung in rungs if rung.name == pinned)
+    if not rungs:
+        return None
+    age = cycle_age_hours(cycle, now)
+    keeping = [rung for rung in rungs if rung.retention_hours is None
+               or age <= float(rung.retention_hours)]
+    if not keeping or any(rung.supports_cycle(cycle) for rung in keeping):
+        return None
+    stamp = cycle.strftime("%Y-%m-%dT%H")
+    spans = []
+    for rung in keeping:
+        for row in rung.layouts:
+            span = f"{rung.name} from {row['record_start']}Z"
+            if row.get("cycle_until"):
+                span += f" until {row['cycle_until']}Z"
+            spans.append(span)
+    rows = [row for rung in keeping for row in rung.layouts]
+    later = [row for row in rows if row["record_start"] > stamp]
+    nearest = (min(later, key=lambda row: row["record_start"]) if later
+               else max(rows, key=lambda row: row["record_start"]))
+    return (f"{source_id.upper()} cycle {stamp}Z is outside every object "
+            f"layout declared for the hosts that keep a cycle this old "
+            f"({'; '.join(spans)}; gpuwm/authorities/"
+            "rw-wps-archive-layouts.v1.json), so it will not appear by "
+            f"waiting. {nearest.get('why', '')}").rstrip()
 
 
 # --------------------------------------------------------------------------
@@ -496,6 +659,101 @@ def _confirms_by_get(host: str, status: int) -> bool:
     return policy is None or status not in policy.statuses
 
 
+#: The last thing each probed URL answered: an HTTP status (int), or
+#: the name of what went wrong before any status (a timeout, a refused
+#: connection).  Read by :func:`last_answer` so a stopped fetch can say
+#: WHAT the host said (HTTP 503 is an outage, 404 a missing object)
+#: instead of guessing from the clock.
+_LAST_ANSWERS: dict[str, int | str] = {}
+_LAST_ANSWERS_LOCK = threading.Lock()
+
+
+def _note_answer(url: str, answer: int | str) -> None:
+    with _LAST_ANSWERS_LOCK:
+        if len(_LAST_ANSWERS) > 4096:
+            _LAST_ANSWERS.clear()
+        _LAST_ANSWERS[url] = answer
+
+
+def alternatives_for(source: str, cycle: datetime, *,
+                     exclude_host: str | None = None,
+                     limit: int = 6) -> tuple[str, ...]:
+    """Other doors that hold ``cycle``, as the flags a user types.
+
+    This source's other archives first (its dated layout rows and its
+    archive windows), then other runnable sources whose archive record
+    reaches back to ``cycle``.  Read from the tables only; nothing is
+    asked of any host.  A door on ``exclude_host`` (the one that just
+    failed) is left out.
+    """
+
+    from gpuwm import source_adapters
+    from gpuwm.source_availability import parse_cycle
+
+    stamp = f"{cycle:%Y-%m-%dT%H}"
+    cycle_naive = cycle.replace(tzinfo=None)
+    found: list[str] = []
+
+    def add(text: str) -> None:
+        if text not in found:
+            found.append(text)
+
+    def held(window) -> bool:
+        if not window.start:
+            return False
+        try:
+            return parse_cycle(window.start).replace(tzinfo=None) <= cycle_naive
+        except ValueError:
+            return False
+
+    excluded = (exclude_host or "").lower()
+    # A transport served from the host that just failed is the same door.
+    gone = {str(row["transport"]) for row in archive_rows(source)
+            if excluded and urlsplit(str(row.get("base", ""))).netloc.lower() == excluded}
+    for row in archive_rows(source):
+        if str(row["transport"]) in gone:
+            continue
+        if stamp >= str(row["record_start"]) and (
+                not row.get("cycle_until") or stamp < str(row["cycle_until"])):
+            add(f"--source {source} --transport {row['transport']}")
+    try:
+        own = source_adapters.get_source_adapter(source)
+    except (KeyError, ValueError):
+        own = None
+    own_id = own.source_id if own is not None else source
+    if own is not None:
+        for window in own.archive_windows:
+            if held(window) and window.transport not in gone and not any(
+                    f"--transport {window.transport}" in text for text in found):
+                add(f"--source {own_id} --transport {window.transport}")
+    # Keyless reanalyses first (they reach furthest back), then the rest
+    # in registry order.
+    ordered = sorted(source_adapters.source_adapters(),
+                     key=lambda row: row.record_kind != "reanalysis")
+    for adapter in ordered:
+        if adapter.source_id == own_id or not adapter.runnable:
+            continue
+        if adapter.credentials and not any(
+                window.transport == "arco" for window in adapter.archive_windows):
+            continue
+        for window in adapter.archive_windows:
+            if held(window):
+                add(f"--source {adapter.source_id}"
+                    + (" --era5-provider arco" if window.transport == "arco"
+                       else f" --transport {window.transport}"))
+                break
+    return tuple(found[:limit])
+
+
+def last_answer(url: str | None) -> int | str | None:
+    """What ``url`` last answered a probe: an HTTP status, an error name, or None."""
+
+    if not url:
+        return None
+    with _LAST_ANSWERS_LOCK:
+        return _LAST_ANSWERS.get(url)
+
+
 def object_answer(url: str, *, timeout: float, max_wait_s: float | None = None,
                   opener=None, missing_path: bool = False) -> bool | str | None:
     """:func:`object_available`'s question with a third answer: no answer.
@@ -531,6 +789,7 @@ def object_answer(url: str, *, timeout: float, max_wait_s: float | None = None,
                     request, timeout=timeout, max_wait_s=max_wait_s,
                     **({"opener": opener} if opener is not None else {})
             ) as response:
+                _note_answer(url, int(response.status))
                 return 200 <= int(response.status) < 300
         except (KeyboardInterrupt, SystemExit, MemoryError):
             raise
@@ -538,6 +797,7 @@ def object_answer(url: str, *, timeout: float, max_wait_s: float | None = None,
             return None
         except HTTPError as error:
             status = int(error.code)
+            _note_answer(url, status)
             if status in (404, 410):
                 return False
             if missing_path and status in missing_path_statuses(host):
@@ -547,7 +807,9 @@ def object_answer(url: str, *, timeout: float, max_wait_s: float | None = None,
                     "User-Agent": PROBE_USER_AGENT, "Range": CONFIRM_RANGE}))
                 continue
             return None
-        except BaseException:                 # noqa: BLE001 - see docstring
+        except BaseException as error:        # noqa: BLE001 - see docstring
+            reason = getattr(error, "reason", None)
+            _note_answer(url, str(reason or error.__class__.__name__))
             return None
     return None
 
@@ -676,6 +938,78 @@ def throttle_policy(host: str) -> Throttle | None:
     return policy
 
 
+@dataclass(frozen=True)
+class TransferWatch:
+    """How one host's file transfers are watched and widened: a table row.
+
+    The ``transfer`` object of a ``host_policy`` row.  Two rules, both
+    about a host that is serving slowly rather than refusing:
+
+    * **A slow connection is asked again on a fresh one.**  A read that
+      waits ``idle_s`` for its next byte, or a connection that after
+      ``slow_after_s`` has averaged below ``slow_below_bytes_per_s`` (and
+      would not finish within another ``slow_after_s`` at that rate), is
+      closed and the rest of the file is asked for by byte range on a new
+      connection, up to ``fresh_connections`` times per file.  The bytes
+      already received are kept, so the host is sent one more request and
+      no byte twice.  The last connection is only held to ``idle_s``.
+    * **More files at once only while each one is slow.**  Once ``sample``
+      files of at least ``sample_min_bytes`` from the host have landed, if
+      those last ``sample`` files averaged below ``wide_below_bytes_per_s``
+      (bytes over seconds, summed), up to ``wide_files_in_flight`` files of
+      this host move at
+      once for the rest of the request, never more than this process's
+      share of the box's connection slots.  A fast night keeps the
+      pool's own width.  Smaller files are left out of the sample: their
+      seconds are mostly the connection's set-up, not the host's pace
+      (a normal-night ICON start widened on its first ten files, which
+      include 0.2-0.4 MB invariants, at 1.19 MB/s).
+    """
+
+    host: str
+    idle_s: float
+    slow_after_s: float
+    slow_below_bytes_per_s: float
+    fresh_connections: int
+    wide_files_in_flight: int
+    wide_below_bytes_per_s: float
+    sample: int
+    sample_min_bytes: int
+    why: str
+
+
+@functools.lru_cache(maxsize=None)
+def transfer_watch(host: str | None) -> TransferWatch | None:
+    """The ``transfer`` row ``host`` declares in ``host_policy``, or None."""
+
+    if not host:
+        return None
+    raw = _policy().get(str(host).lower(), {}).get("transfer")
+    if not raw:
+        return None
+    watch = TransferWatch(
+        host=str(host).lower(),
+        idle_s=float(raw["idle_s"]),
+        slow_after_s=float(raw["slow_after_s"]),
+        slow_below_bytes_per_s=float(raw["slow_below_bytes_per_s"]),
+        fresh_connections=int(raw["fresh_connections"]),
+        wide_files_in_flight=int(raw["wide_files_in_flight"]),
+        wide_below_bytes_per_s=float(raw["wide_below_bytes_per_s"]),
+        sample=int(raw["sample"]),
+        sample_min_bytes=int(raw.get("sample_min_bytes", 0)),
+        why=str(_policy().get(str(host).lower(), {}).get("why", "")))
+    # Named breakage: a zero idle wait closes every connection before its
+    # first byte, and a zero sample widens on no evidence at all.
+    if not (watch.idle_s > 0 and watch.slow_after_s > 0 and watch.sample >= 1
+            and watch.fresh_connections >= 0 and watch.wide_files_in_flight >= 1
+            and watch.slow_below_bytes_per_s >= 0 and watch.wide_below_bytes_per_s >= 0):
+        raise ValueError(
+            f"{TABLE_NAME}: host_policy {host} transfer needs idle_s > 0, "
+            "slow_after_s > 0, sample >= 1, fresh_connections >= 0 and "
+            "wide_files_in_flight >= 1")
+    return watch
+
+
 _ERROR_CODE = re.compile(rb"<Code>\s*([A-Za-z0-9_.-]+)\s*</Code>")
 
 
@@ -704,15 +1038,45 @@ def answer_code(error: BaseException) -> str | None:
     return code
 
 
-def throttled(endpoint: Endpoint, error: BaseException) -> Throttle | None:
-    """The throttle row this answer from ``endpoint`` falls under, or None."""
+_BACKBONE_STATUS = re.compile(r"\bhttp status:?\s*(\d{3})\b", re.IGNORECASE)
 
-    if not isinstance(error, HTTPError):
+
+def answer_status(error: BaseException) -> int | None:
+    """The HTTP status a failed transfer answered with, or None.
+
+    Python's own transfers raise :class:`HTTPError`; the Rust backbone's
+    raise a transient error whose reason ends ``http status: NNN`` and
+    carries no answer body.
+    """
+
+    if isinstance(error, HTTPError):
+        return int(error.code)
+    if getattr(error, "transient", False) is True:
+        match = _BACKBONE_STATUS.search(str(getattr(error, "reason", error)))
+        if match is not None:
+            return int(match.group(1))
+    return None
+
+
+def throttled(endpoint: Endpoint, error: BaseException) -> Throttle | None:
+    """The throttle row this answer from ``endpoint`` falls under, or None.
+
+    The Rust backbone's answer has no body, so a row's ``codes`` cannot be
+    read from it and its status alone counts.  The breakage this prevents
+    (WOOF 2026-10-29, the recorded run): every IFS 0.1-degree file
+    moves through the backbone, so ECMWF's AWS mirror's 503 SlowDown was
+    asked 5 times in 30 s and refused instead of being waited out on the
+    host's own row.
+    """
+
+    status = answer_status(error)
+    if status is None:
         return None
     policy = throttle_policy(endpoint.host)
-    if policy is None or int(error.code) not in policy.statuses:
+    if policy is None or status not in policy.statuses:
         return None
-    if policy.codes and answer_code(error) not in policy.codes:
+    if (isinstance(error, HTTPError) and policy.codes
+            and answer_code(error) not in policy.codes):
         return None
     return policy
 
@@ -994,7 +1358,7 @@ def ask_along_ladder(ladder: Sequence[Endpoint], transfer, *, label: str,
                     raise
                 if policy is not None:
                     code = answer_code(error)
-                    reason = (f"HTTP {error.code}{f' {code}' if code else ''} -- "
+                    reason = (f"HTTP {answer_status(error)}{f' {code}' if code else ''} -- "
                               "the host is throttling this client")
                 last_error = error
                 tried.append((endpoint, reason))
@@ -1061,7 +1425,8 @@ __all__ = [
     "serving_ladder",
     "SETTLE_BACKOFF_S", "SETTLE_PACE_BUDGET_S", "settled_object_answer",
     "TRANSIENT_ATTEMPTS", "TRANSIENT_WAIT_LIMIT_S", "Throttle", "TransferRefusal",
-    "answer_code", "throttle_policy", "throttled",
+    "answer_code", "answer_status", "throttle_policy", "throttled",
+    "TransferWatch", "transfer_watch",
     "ask_along_ladder", "transfer_ladder", "transfer_order",
     "transfer_probes", "transfer_reason",
 ]

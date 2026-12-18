@@ -1,0 +1,187 @@
+{
+  "schema": "measured-legacy-source-extension-v1",
+  "baseline": "cd336e62d6e6b6312c9636e0fdfff84801909b6a",
+  "measured_tip": "af085969d8ede2574060c921b5e2d1a38fae33ba",
+  "sources": {
+    "gpuwm/core/acoustic.py": {
+      "before": {
+        "bytes": 34602,
+        "sha256": "2552a40bdf24715e611f5500786a4636a7fb77daac45a6e2bc4b04d6f6ca3384"
+      },
+      "after": {
+        "bytes": 51559,
+        "sha256": "0eaf726eb90889df477c57b6cd4e5f524c1ec500baac3fdaf627e0a5ba179c01"
+      }
+    },
+    "gpuwm/core/constants.py": {
+      "before": {
+        "bytes": 2979,
+        "sha256": "76c8c11d1a75d17fd54d0a80646cec9dde04f649247ec2347d3d32e6c0500e9e"
+      },
+      "after": {
+        "bytes": 5308,
+        "sha256": "5f1878bc3bb2b13f458814d7dc43a0062ac7e6c16363397ebda29169481d2c35"
+      }
+    },
+    "gpuwm/core/dycore.py": {
+      "before": {
+        "bytes": 247314,
+        "sha256": "d4cc20c6a23c94f169228d19937724bb678b51b4e597495af09a1672ce8c263b"
+      },
+      "after": {
+        "bytes": 313461,
+        "sha256": "77e946efbe94e17720e377c73ffabd692b0cb9865bcc289f09919d9b8cb5b204"
+      }
+    },
+    "gpuwm/core/kernels/__init__.py": {
+      "before": {
+        "bytes": 28570,
+        "sha256": "e44a76e72880e6cbacee4a3cf299ab7e1a0b418e737355b3b64bfd60358b67cc"
+      },
+      "after": {
+        "bytes": 113089,
+        "sha256": "ce577c7b51fb2459f3dff2ca713f30a3a807e343951d9fc75a29dc148013656e"
+      }
+    },
+    "gpuwm/wrf_exact.py": {
+      "before": {
+        "bytes": 5198,
+        "sha256": "46a2451b5ac0408d8c1fb63ea801debd99c05a66bf110cb509f372020b1c3c57"
+      },
+      "after": {
+        "bytes": 6714,
+        "sha256": "78d3a0c2e917e75923b565089466048a8b3f016f99b579305253438d1a2447dd"
+      }
+    },
+    "gpuwm/nvrtc_ptx_cache.py": {
+      "before": {
+        "bytes": 10626,
+        "sha256": "78c42865a01763a13d0349321699913de51ba2465508900bbfc4c64794e61134"
+      },
+      "after": {
+        "bytes": 14974,
+        "sha256": "149014ed7bb5bb0a371da4fa6f6812964aa09a4ae83f03422d8816498f89f2c9"
+      }
+    },
+    "gpuwm/verify/smallstep_vertical_oracle.py": {
+      "before": {
+        "sha256": "825964e10ab08632e9e89d13e6ed77edca0708a02accadce857ba47f18de61cc",
+        "bytes": 30394
+      },
+      "after": {
+        "bytes": 30530,
+        "sha256": "36deb62e91a610d358cb0e283e2b4820273eaf44e1ae0d0775dc42eb0d671b83"
+      }
+    },
+    "gpuwm/core/kernels/acoustic.cu": {
+      "before": {
+        "bytes": 107777,
+        "sha256": "89af01f989f6a61a697fba00f1effcfe393d74016a52a5cd100a184701adbc25"
+      },
+      "after": {
+        "bytes": 128809,
+        "sha256": "0b3db7972296e83963b0291f35b3b74e0633b16711a67267a4b2d826f2a5729a"
+      }
+    },
+    "gpuwm/core/kernels/smag2d.cu": {
+      "before": {
+        "bytes": 140826,
+        "sha256": "731d7f64e86af2d17344be7328fda2a3ecfd4f2e22371f6093128ca2f3192500"
+      },
+      "after": {
+        "bytes": 142041,
+        "sha256": "db91a5f9f8dd5def67cd7ae2fb1c8f8e887c20c1deb470cd8ab394ca4d01ede9"
+      }
+    },
+    "gpuwm/core/kernels/diff_opt1.cu": {
+      "before": {
+        "bytes": 7005,
+        "sha256": "bbe1360f8ea5249270a89a11f5f2cd77f3fdc573d66d57755a37852ddacaa161"
+      },
+      "after": {
+        "bytes": 14229,
+        "sha256": "496d0265ad3f56c960f5a50c67709a994f1e19f90105a313fdf83c38145e739b"
+      }
+    }
+  },
+  "measurements": {
+    "coordinate": {
+      "arrays": 272,
+      "words": 178128,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    },
+    "drivers": {
+      "arrays": 2618,
+      "words": 31686592,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    },
+    "acoustic": {
+      "arrays": 132,
+      "words": 305632,
+      "changed_arrays": 0,
+      "different_words": 0,
+      "changes": {}
+    }
+  },
+  "scope": "Fresh base versus tip output hashes on one card. Where the older frozen coordinate and driver captures differ at both trees, no equality with those outputs is claimed.",
+  "numerics": "strict",
+  "numerics_note": "Replayed with GPUWM_NUMERICS=strict so the modules' declared --fmad=false is honoured (fast numerics, the default since 421046140ee, drops it); the frozen word proofs are strict-numerics claims.",
+  "device": "b'NVIDIA GeForce RTX 5090'",
+  "nvrtc_version": [
+    13,
+    4
+  ],
+  "cupy_version": "14.2.0",
+  "fast_numerics_measured": {
+    "decision": "2.9.3 (lead-arwen, 2026-10-19): fast stays the default; WRF exactness is claimed in strict mode only; module_options() is the declared tuple and numerics.effective_options() is what compiles and what the image caches and receipts record.",
+    "effective_options_fast": "the declared DIFFUSION_OPTIONS tuple without the no-contraction option; every other declared option is kept",
+    "horizontal_driver_arrays_differing_tip_vs_base": [
+      120,
+      364
+    ],
+    "vertical_driver_arrays_differing_tip_vs_base": [
+      241,
+      1764
+    ],
+    "coordinate_words_off_native_wrf": [
+      1123,
+      178128
+    ],
+    "strict_differing_words": 0,
+    "source": "replays on an RTX 5090 at 3f3246aaa41 (fast and strict, base 2.8.9 vs tip)"
+  },
+  "loader_fold_replay": {
+    "receipt": "loader-fold-source-replay.json",
+    "sha256": "8e5d6a3a9b5f53d9f30542fc446e641c202d31a9bfcc4d4419cb251dc306af97",
+    "base": "89107bdeb2d0b74e4fd42c79a1cb72d1af67ac74",
+    "scope": "Maintained coordinate, driver and published acoustic captures only. Every measured candidate array equals the BASE array byte for byte; whole-forecast and NSSL-2 compiled-image identity were not measured."
+  },
+  "loader_slimming_replay": {
+    "receipt": "slimming-loader-source-replay.json",
+    "sha256": "37fbdc44dd4ccde87f685c47e403813fdc2f8583356b2fc682fdefc829f572cb"
+  },
+  "module_sources": {
+    "acoustic": {
+      "before": "22704608360351a64d84bbf90ed1574e8e62edb5b06f5deea85376d93fca5cf8",
+      "after": "d4c1442ae180397e26e7573c3e2405a9191b2f36f335f2c4bf3b0cd3714dbe85",
+      "source": "gpuwm/core/kernels/acoustic.cu",
+      "via": [
+        "ff7d292e278740afe3e0616f7e9bfe98610613ebc208bb1d2c36f0d6b9474ab5"
+      ]
+    },
+    "smag2d": {
+      "before": "e0ddc6075c1da84434eea66c55f39340e40a273c1080ae32578540a706b8e270",
+      "after": "7dec200c373ce4a01684df3dca4d3797b511bba4c50c0c71465f979a2fb380a2",
+      "source": "gpuwm/core/kernels/smag2d.cu"
+    },
+    "diff_opt1": {
+      "before": "9737655267fca7f30d0a4053008997de55a8e12f4fe552622a09f70ea994e271",
+      "after": "64d789c7a9be25abd81a0b1cdc0df84c11be5a61df2bfef92c50ea2d68162699",
+      "source": "gpuwm/core/kernels/diff_opt1.cu"
+    }
+  }
+}

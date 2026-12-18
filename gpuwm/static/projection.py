@@ -440,8 +440,30 @@ class ProjectedGrid:
             return None
         handle = self._rust_handle(bridge)
         ny, nx = self._stagger_shape(stagger)
+        if len(kinds) > 1:
+            return bridge.grid_arrays(handle, stagger, kinds, ny, nx)
         return tuple(bridge.grid_array(handle, stagger, kind, ny, nx)
                      for kind in kinds)
+
+    def native_static_geometry(self):
+        """Generate the static geometry using one mass-coordinate pass.
+
+        Respect subclasses overriding public fields. An unavailable native
+        seam retains the existing public-method fallback and its reporting.
+        """
+        methods = ("mapfac_m", "mapfac_u", "mapfac_v", "coriolis_m", "rotation_m")
+        if all(getattr(type(self), name) is getattr(ProjectedGrid, name)
+               and name not in self.__dict__ for name in methods):
+            mass = self._rust_arrays(0, (2, 3, 4, 5, 6))
+            if mass is not None:
+                return {"MAPFAC_M": mass[0], "MAPFAC_U": self.mapfac_u(),
+                        "MAPFAC_V": self.mapfac_v(), "F": mass[1], "E": mass[2],
+                        "SINALPHA": mass[3], "COSALPHA": mass[4]}
+        result = {"MAPFAC_M": self.mapfac_m(), "MAPFAC_U": self.mapfac_u(),
+                  "MAPFAC_V": self.mapfac_v()}
+        result["F"], result["E"] = self.coriolis_m()
+        result["SINALPHA"], result["COSALPHA"] = self.rotation_m()
+        return result
 
     # -- staggered coordinate arrays ----------------------------------------
 
@@ -846,11 +868,10 @@ def projection_class(map_proj: str) -> type[ProjectedGrid]:
     return classes[key]
 
 
-#: Cells of clearance between a root domain's footprint and the
-#: projection pole.  A footprint that contains (or touches within this
-#: margin) the pole is refused: lat-lon source interpolation and
-#: static-tile windowing are not pole-capable, which is a property of
-#: the pipeline rather than of any one projection.
+#: Clearance from the Lambert cone tip, where longitude is singular.
+#: Polar stereographic is regular through its hemisphere's pole; the
+#: forcing and static windows keep periodic and reflected pole donors.
+#: The geometric predicate below also identifies those valid polar caps.
 POLE_CLEARANCE_CELLS = 2.0
 
 
@@ -980,6 +1001,18 @@ def grids_from_wps_namelist(path) -> list[ProjectedGrid]:
     max_dom = int(v.get("max_dom", [1])[0])
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text
     domain_ids_from_wps_text(Path(path).read_text(encoding="utf-8-sig"), max_dom)
+    # Absent keys are a refusal that names them, not a KeyError traceback:
+    # every door that reads the WPS twin (gpuwm go --dry-run's geography
+    # check, fetch-geog --config) turns ValueError into a sentence and
+    # nothing else.
+    needed = ["e_we", "e_sn", "dx", "dy", "ref_lat", "ref_lon", "truelat1"]
+    if proj == "lambert":
+        needed += ["truelat2", "stand_lon"]
+    absent = [name for name in needed if name not in v]
+    if absent:
+        raise ValueError(
+            f"{path}: &geogrid names no {', '.join(absent)}; a WPS namelist "
+            f"declares {', '.join(needed)} for its grids.")
     e_we, e_sn = v["e_we"], v["e_sn"]
     # &share/max_dom and the &geogrid per-domain arrays are declared
     # independently in a namelist.wps, so nothing but this check stops

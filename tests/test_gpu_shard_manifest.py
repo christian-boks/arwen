@@ -28,6 +28,7 @@ why that file is deliberately on the list.  Shard 2 ran 765 passed in 31 s.
 from __future__ import annotations
 
 import pathlib
+import re
 
 import pytest
 from _dycore_oracle_routes import (
@@ -200,8 +201,26 @@ def test_the_file_is_lf_only() -> None:
 
 
 _TRANSITIVE_DEVICE_HELPERS = {
+    # The NSSL sedimentation route-equivalence files (the exact chain, 2.9.1) open
+    # the card through their shared helper, which imports cupy inside it.
+    "tests/test_nssl2_speed_fused_sediment.py": ("nssl2_sediment_paths", "device_or_skip"),
+    "tests/test_nssl2_speed_gamma.py": ("nssl2_sediment_paths", "device_or_skip"),
+    "tests/test_nssl2_speed_rain.py": ("nssl2_sediment_paths", "device_or_skip"),
+    "tests/test_nssl2_speed_small.py": ("nssl2_sediment_paths", "device_or_skip"),
     "tests/test_mynn_sfclay_wrf461_column_oracle_gpu.py": (
         "tools.mynn_sfclay_wrf461_column_oracle.compare", "run"),
+    # BEP+BEM regimes against WRF 4.6.1: measure() replays every call on the
+    # card through run_port (cupy imported inside it).
+    "tests/test_urban_bem_regime_wrf461.py": ("_urban_bem_regime", "measure"),
+    # Grell 3D across the seam transport (golden/ports-cu): run_fixture launches
+    # the G3 driver on the card with test_g3_cu5_parity's module-scope cupy.
+    "tests/test_g3_halo.py": ("test_g3_cu5_parity", "run_fixture"),
+    # gfs_v17 (3.0.8): the interstitials after TEMPO run on the card through the oracle
+    # check's gpu(), which imports cupy at module scope.
+    "tests/test_gfs_mp_post.py": ("tools.gfs_mp_post_oracle.check", "gpu"),
+    # gfs_v17 (3.0.8): SAMF deep and shallow convection on the card, strict and fast, through the
+    # shared case helper's _run (cupy imported inside it); requires_gpu skips them on the CPU leg.
+    "tests/test_samf_ccpp.py": ("samf_ccpp_case", "_run"),
     "tests/test_chem_dust_wrf471_parity.py": ("chem_emis_parity_support", "replay"),
     "tests/test_chem_afwa_wrf471_parity.py": ("chem_emis_parity_support", "replay"),
     "tests/test_chem_seasalt_wrf471_parity.py": ("chem_emis_parity_support", "replay"),
@@ -211,6 +230,11 @@ _TRANSITIVE_DEVICE_HELPERS = {
         "tools.sfire_coupled_ideal.moisture_driver.grade", "replay"),
     "tests/test_sfire_open_geopotential_wrf471_parity.py": (
         "tools.sfire_coupled_ideal.rhs_ph_open.grade", "grade"),
+    # The seven-regime receipt's twenty-step check replays the corrected WRF
+    # 4.7.1 regimes on the card (cupy imported inside regime_receipt.replay);
+    # the file's other cells are CPU and also run on stage 1.
+    "tests/test_sfire_regime_receipt.py": (
+        "tools.sfire_wrf471_oracle.regime_receipt", "replay"),
     # The ideal initializer graders replay their native words on the card
     # (cupy imported inside the replay helpers).
     "tests/test_sfire_ideal_geometry_wrf471_parity.py": (
@@ -278,6 +302,232 @@ def _module_fixture_calls_device_helper(entry, fixture_name, helper, name):
     assert _helper_opens_cuda(helper, name, REPOSITORY_ROOT / "tests"), entry
 
 
+def _declares_requires_gpu(path) -> bool:
+    """Whether a module decorates a test, or its module, with conftest's requires_gpu."""
+    import ast
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported = any(isinstance(node, ast.ImportFrom)
+                   and any(alias.name == "requires_gpu" for alias in node.names)
+                   for node in tree.body)
+    if not imported:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if any(isinstance(d, ast.Name) and d.id == "requires_gpu" for d in node.decorator_list):
+                return True
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark"
+                                                for t in node.targets):
+            if any(isinstance(n, ast.Name) and n.id == "requires_gpu" for n in ast.walk(node.value)):
+                return True
+        # a parametrized case marked by it: pytest.param(..., marks=requires_gpu)
+        if isinstance(node, ast.keyword) and node.arg == "marks":
+            if any(isinstance(n, ast.Name) and n.id == "requires_gpu" for n in ast.walk(node.value)):
+                return True
+    return False
+
+
+def test_extra_gpu_selection(tmp_path):
+    """The additional device gate must catch unlisted cases without repeating listed ones."""
+    import runpy
+    import subprocess
+    import sys
+
+    battery = REPOSITORY_ROOT / "tools" / "battery"
+    selection = runpy.run_path(str(battery / "extra_gpu.py"))["selection"]
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    for name in ("test_listed.py", "test_mixed.py"):
+        (tests / name).write_text(
+            "import pytest\n"
+            "def test_host(): pass\n"
+            "@pytest.mark.gpu\ndef test_device(): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.network\ndef test_separate(): pass\n",
+            encoding="utf-8")
+    manifest = tmp_path / "files.txt"
+    manifest.write_text("# excluded here because it already has a route\ntests/test_listed.py\n",
+                        encoding="utf-8")
+    found = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "--disable-warnings",
+         *selection(manifest)], cwd=tmp_path, text=True, capture_output=True, check=True)
+    assert [line for line in found.stdout.splitlines() if "::" in line] == [
+        "tests/test_mixed.py::test_device"]
+
+
+def test_requires_gpu_has_a_device_shard() -> None:
+    """A CPU list entry cannot exercise a requires_gpu case on its own."""
+    listed = set(_entries())
+    # Every case in these files needs live inputs. The normal release
+    # expression deselects the whole file, which fails no_silent_deselection.
+    live = {
+        "tests/test_ensemble_go_door_gpu.py",
+        "tests/test_ensemble_member_inputs_gpu.py",
+        "tests/test_ensemble_packing_launch_gpu.py",
+        "tests/test_ensemble_recipe_door_gpu.py",
+        "tests/test_icechunk_door_gpu.py",
+    }
+    manual = REPOSITORY_ROOT / "tools/battery/must_run_gates.txt"
+    declared = {line.split()[0] for line in manual.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.startswith("#")}
+    assert live <= declared
+    assert not live & listed
+    listed.update(live)
+    missing = []
+    for path in (REPOSITORY_ROOT / "tests").rglob("test_*.py"):
+        entry = path.relative_to(REPOSITORY_ROOT).as_posix()
+        if entry not in listed and b"requires_gpu" in path.read_bytes() and _declares_requires_gpu(path):
+            missing.append(entry)
+    assert not missing, f"requires_gpu without a device shard: {sorted(missing)}"
+
+
+
+#: Files whose every device case is marked slow: the release device leg's
+#: expression (gpu and not slow and not network) selects none of them, so a
+#: listed entry would contribute nothing and fail no_silent_deselection.
+#: python -m tools.battery.extra_gpu --run takes them with the other slow cases.
+SLOW_DEVICE_FILES = frozenset({
+    "tests/test_branch_from_checkpoint.py",
+    "tests/test_multigpu_forced_gpu.py",
+})
+
+
+def _marks_gpu(path) -> bool:
+    """Whether a module names ``pytest.mark.gpu`` on a test, class, module or param."""
+    import ast
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return any(isinstance(node, ast.Attribute) and node.attr == "gpu"
+               and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"
+               for node in ast.walk(tree))
+
+
+def _device_rules(path) -> list[str]:
+    """Which of conftest's gpu rules give this module device cases.
+
+    The three ways a collected case ends up marked ``gpu`` (conftest's
+    pytest_collection_modifyitems): a cupy import in its scope, an explicit
+    ``pytest.mark.gpu``, or ``requires_gpu``.
+    """
+    from conftest import _imports_cupy
+    rules = []
+    if _imports_cupy(str(path)):
+        rules.append("cupy")
+    if _marks_gpu(path):
+        rules.append("mark.gpu")
+    if b"requires_gpu" in path.read_bytes() and _declares_requires_gpu(path):
+        rules.append("requires_gpu")
+    if b"skipif" in path.read_bytes() and _skips_without_cuda(path):
+        rules.append("cuda-skipif")
+    return rules
+
+
+#: A ``skipif`` that names the device: its condition mentions CuPy or CUDA (``cp is None``,
+#: ``not cuda_available()``) or its reason does (``reason="needs a CUDA GPU"``). ``cp`` counts in the
+#: condition only: a reason's shell text (``cp -al``) is not the CuPy alias.
+_CUDA_CONDITION = re.compile(r"cupy|\bcp\b|\bcuda\b|\bgpu\b", re.IGNORECASE)
+_CUDA_REASON = re.compile(r"cupy|\bcuda\b|\bgpu\b", re.IGNORECASE)
+#: The guard walks both pytest trees. tilestream/ holds pytest suites beside its ``python -m`` script gates
+#: (tools/battery/tiles_gates.txt); a module there that defines no test is a script gate and is not counted.
+_DEVICE_TREES = ("tests", "tilestream")
+
+
+def _skips_without_cuda(path) -> bool:
+    """Whether a module carries a ``skipif`` whose condition or reason names CuPy or CUDA."""
+    import ast
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "skipif":
+            condition = [*node.args, *(k.value for k in node.keywords if k.arg == "condition")]
+            reason = [k.value for k in node.keywords if k.arg == "reason"]
+            if (any(_CUDA_CONDITION.search(ast.unparse(part)) for part in condition)
+                    or any(_CUDA_REASON.search(ast.unparse(part)) for part in reason)):
+                return True
+    return False
+
+
+def _defines_a_test(path) -> bool:
+    import ast
+    return any((isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"))
+               or (isinstance(node, ast.ClassDef) and node.name.startswith("Test"))
+               for node in ast.parse(path.read_text(encoding="utf-8")).body)
+
+
+def _skip_only_device_files(root) -> list[str]:
+    """Test modules whose only device signal is a CUDA skipif (no cupy scope, gpu mark or requires_gpu)."""
+    found = []
+    for tree in _DEVICE_TREES:
+        for path in sorted((root / tree).rglob("test_*.py")):
+            if tree == "tilestream" and not _defines_a_test(path):
+                continue
+            if b"skipif" in path.read_bytes() and _device_rules(path) == ["cuda-skipif"]:
+                found.append(path.relative_to(root).as_posix())
+    return found
+
+
+def _unsharded_device_files(root, listed) -> dict[str, list[str]]:
+    found = {}
+    for tree in _DEVICE_TREES:
+        for path in sorted((root / tree).rglob("test_*.py")):
+            entry = path.relative_to(root).as_posix()
+            if entry in listed or (tree == "tilestream" and not _defines_a_test(path)):
+                continue
+            rules = _device_rules(path)
+            if rules:
+                found[entry] = rules
+    return found
+
+
+def test_every_device_case_file_has_a_device_shard() -> None:
+    """No test file with a device case can sit outside every gate.
+
+    Breakage it prevents: the batched member nest edge dropped the coupler's
+    non-prognostic feedback (map factors among them) from 4 Nov, and 31 GPU
+    cases said so on any card; the 3.0.13 and 3.0.14 gates passed because
+    their files were on no device shard, and stage 1 deselects gpu cases.  At
+    1d4033b112 conftest's rules still gave 285 unlisted files device cases.
+    A file is accounted for by a shard entry, by must_run_gates.txt (live
+    inputs), or by SLOW_DEVICE_FILES.
+    """
+    listed = set(_entries())
+    manual = REPOSITORY_ROOT / "tools/battery/must_run_gates.txt"
+    listed.update(line.split()[0] for line in manual.read_text(encoding="utf-8").splitlines()
+                  if line.strip() and not line.startswith("#"))
+    for entry in SLOW_DEVICE_FILES:
+        text = (REPOSITORY_ROOT / entry).read_text(encoding="utf-8")
+        assert "mark.slow" in text, f"{entry} no longer marks its device cases slow"
+        assert entry not in _entries(), f"{entry} is on a shard; drop it from SLOW_DEVICE_FILES"
+    listed.update(SLOW_DEVICE_FILES)
+    unmarked = _skip_only_device_files(REPOSITORY_ROOT)
+    assert not unmarked, ("test files that skip without CUDA but carry no gpu mark: the device shard's -m gpu "
+                          "never selects them and every CPU leg skips them, so no gate runs them "
+                          "(mark each case pytest.mark.gpu): " + ", ".join(unmarked))
+    missing = _unsharded_device_files(REPOSITORY_ROOT, listed)
+    assert not missing, ("test files with device cases on no device shard "
+                         "(add each to tools/battery/gpu_shard_files.txt): "
+                         + ", ".join(f"{k} [{'+'.join(v)}]" for k, v in missing.items()))
+
+
+def test_the_device_shard_guard_sees_each_gpu_rule(tmp_path) -> None:
+    """Each of conftest's three gpu rules alone flags an unlisted file; host files pass."""
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    bodies = {
+        "test_cupy_module.py": "import cupy\ndef test_a(): pass\n",
+        "test_cupy_in_test.py": "def test_a():\n    import cupy\n",
+        "test_mark_gpu.py": "import pytest\n@pytest.mark.gpu\ndef test_a(): pass\n",
+        "test_module_mark.py": "import pytest\npytestmark = [pytest.mark.gpu]\ndef test_a(): pass\n",
+        "test_requires.py": "from conftest import requires_gpu\n@requires_gpu\ndef test_a(): pass\n",
+        "test_host.py": "import numpy\ndef test_a(): pass\n",
+        "test_listed.py": "import cupy\ndef test_a(): pass\n",
+    }
+    for name, body in bodies.items():
+        (tests / name).write_text(body, encoding="utf-8")
+    found = _unsharded_device_files(tmp_path, {"tests/test_listed.py"})
+    assert found == {
+        "tests/test_cupy_in_test.py": ["cupy"],
+        "tests/test_cupy_module.py": ["cupy"],
+        "tests/test_mark_gpu.py": ["mark.gpu"],
+        "tests/test_module_mark.py": ["mark.gpu"],
+        "tests/test_requires.py": ["requires_gpu"],
+    }
+
 @pytest.mark.parametrize("entry", _entries())
 def test_every_entry_is_actually_gpu_bound(entry: str) -> None:
     """The property that earns a place here, checked rather than asserted.
@@ -330,9 +580,21 @@ def test_every_entry_is_actually_gpu_bound(entry: str) -> None:
                 str(REPOSITORY_ROOT / (helper.replace(".", "/") + ".py")))
             assert helper_whole or name in helper_functions, entry
         else:
-            assert _helper_opens_cuda(helper, name, REPOSITORY_ROOT / "tests"), entry
+            # A sibling test module that holds the device at module scope
+            # (test_g3_cu5_parity's ``cp = pytest.importorskip("cupy")``)
+            # reaches the card for every function it lends, by conftest's own
+            # detector; otherwise the named function's chain must.
+            from conftest import _cupy_scope
+            helper_whole, _ = _cupy_scope(
+                str(REPOSITORY_ROOT / "tests" / f"{helper}.py"))
+            assert helper_whole or _helper_opens_cuda(
+                helper, name, REPOSITORY_ROOT / "tests"), entry
         return
     whole, functions = _cupy_scope(str(REPOSITORY_ROOT / entry))
+    if not (whole or functions) and _declares_requires_gpu(REPOSITORY_ROOT / entry):
+        # conftest marks every requires_gpu test ``gpu`` (3.0.11), so the file
+        # contributes card tests to this leg by conftest's own rule.
+        return
     if entry in DEVICE_ORACLE_IMPORTS:
         # The compiled-WRF suites call device adapters transitively. Keep
         # CPU provenance rows selectable and verify the imported adapter's
@@ -557,6 +819,55 @@ def test_every_entry_is_actually_gpu_bound(entry: str) -> None:
                                   REPOSITORY_ROOT / "tests"), (
             f"{entry}: {helper} no longer reaches a CuPy read of device words")
         return
+    if entry in INDIRECT_DEVICE_RUNNERS:
+        # The WRF 4.6.1 column-oracle suites of golden/parity keep their CPU
+        # provenance rows importable without CuPy and reach the card through
+        # a runner (a subprocess module or an oracle adapter imported inside
+        # the device rows).  The entry must still name its runner, and the
+        # runner must still open CUDA.
+        runner, needle = INDIRECT_DEVICE_RUNNERS[entry]
+        assert needle in (REPOSITORY_ROOT / entry).read_text(encoding="utf-8"), (
+            f"{entry} no longer names its device runner {needle}")
+        runner_whole, runner_functions = _cupy_scope(str(REPOSITORY_ROOT / runner))
+        assert runner_whole or runner_functions, (
+            f"{entry}: device runner {runner} no longer opens CUDA")
+        return
+    if entry == "tests/test_ncar_benchmark_door_gpu.py":
+        # The WRF-INPUTS.md benchmark leg runs the page's `gpuwm run
+        # --benchmark --restart-from ...` command in a `python -m gpuwm`
+        # subprocess.  Pin the route: the leg runs the package entry point
+        # on the page's `gpuwm run` command, the WRF-input door hands its
+        # worker to the prepared forecast runner, and that runner is
+        # device-bound by conftest's own detector.
+        import ast
+        tree = ast.parse((REPOSITORY_ROOT / entry).read_text(encoding="utf-8"))
+        assert any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "run" and node.args
+            and isinstance(node.args[0], ast.List)
+            and [item.value for item in node.args[0].elts
+                 if isinstance(item, ast.Constant)] == ["-m", "gpuwm"]
+            for node in ast.walk(tree)), (
+            f"{entry} no longer runs the `python -m gpuwm` entry point")
+        page = (REPOSITORY_ROOT / "docs/public/WRF-INPUTS.md").read_text(encoding="utf-8")
+        assert "gpuwm run --benchmark --restart-from " in page, (
+            "docs/public/WRF-INPUTS.md no longer prints the benchmark run command")
+        door = ast.parse((REPOSITORY_ROOT / "gpuwm/wrfinput_forecast.py")
+                         .read_text(encoding="utf-8"))
+        assert any(
+            isinstance(node, ast.ImportFrom) and node.module == "gpuwm"
+            and any(alias.name == "prepared_single_domain_forecast"
+                    for alias in node.names) for node in ast.walk(door)), (
+            "the WRF-input door no longer runs the prepared forecast runner")
+        runner_whole, runner_functions = _cupy_scope(
+            str(REPOSITORY_ROOT / "gpuwm/prepared_single_domain_forecast.py"))
+        assert runner_whole or runner_functions, (
+            "the prepared forecast runner no longer opens CUDA")
+        return
+    if _marks_gpu(REPOSITORY_ROOT / entry):
+        # An explicit pytest.mark.gpu: every CPU leg selects "not gpu", so this
+        # shard is the only leg that selects those cases.
+        return
     assert whole or functions, (
         f"{entry} opens no CUDA device by conftest's own detector, so it is "
         "already covered by a CPU leg and does not belong on the GPU shard.  "
@@ -670,6 +981,21 @@ def test_compiled_wrf_dycore_device_oracles_remain_on_the_per_cut_shard() -> Non
         "compiled WRF device comparisons")
 
 
+#: Column-oracle suites whose device rows run through a runner rather than
+#: a CuPy import of their own: entry -> (the runner file, the text by which
+#: the entry names it).
+INDIRECT_DEVICE_RUNNERS = {
+    "tests/test_wsm6_wrf461_column_exact.py": (
+        "tools/wsm6_wrf461_column_oracle/run_gpu.py",
+        "tools.wsm6_wrf461_column_oracle.run_gpu"),
+    "tests/test_kessler_wrf461_parity.py": (
+        "gpuwm/verify/kessler_oracle.py", "kessler_oracle"),
+    "tests/test_myjpbl_wrf461_parity.py": (
+        "gpuwm/verify/myjpbl_oracle.py", "myjpbl_oracle"),
+    "tests/test_wdm6_wrf461_oracle.py": (
+        "tools/wdm6_wrf461_oracle/run_woof.py", "run_woof"),
+}
+
 #: The filename prefixes of the cumulus leaf-port families the weekly shard
 #: admits, one per byte-frozen WRF v4.6.1 oracle corpus.  Grell-Freitas was
 #: the founding family; New Tiedtke joined with cu_physics = 16 (d0c23dad0,
@@ -738,3 +1064,39 @@ def test_sfire_device_controls_remain_on_per_cut_shard() -> None:
     }
     missing = sorted(required - set(_entries("shard1")))
     assert not missing, (f"{missing} have no required SFIRE battery leg")
+
+
+def test_the_device_shard_guard_walks_tilestream_and_cuda_skips(tmp_path) -> None:
+    """Seeded: a tilestream suite with a device case and a CUDA skipif are flagged; a tilestream script gate
+    (no test function), a host-only skipif and a shell ``cp`` in a reason are not."""
+    planted = {
+        "tilestream/test_planted_suite.py": "import pytest\n@pytest.mark.gpu\ndef test_device(): pass\n",
+        "tests/test_planted_skipif.py":
+            "import pytest\ntry:\n    import numpy as cp\nexcept ImportError:\n    cp = None\n"
+            "@pytest.mark.skipif(cp is None, reason='CuPy is not installed')\ndef test_device(): pass\n",
+        "tilestream/test_planted_reason.py":
+            "import pytest, shutil\n@pytest.mark.skipif(shutil.which('nvidia-smi') is None, reason='needs a CUDA GPU')\n"
+            "def test_device(): pass\n",
+    }
+    quiet = {
+        "tilestream/test_planted_gate.py": "import pytest\nGATE = pytest.mark.gpu\nif __name__ == '__main__':\n    pass\n",
+        "tests/test_planted_host.py":
+            "import pytest, sys\n@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX paths')\ndef test_host(): pass\n",
+        "tests/test_planted_shell.py":
+            "import os, pytest\n@pytest.mark.skipif(os.name != 'posix', reason='clones use cp -al')\ndef test_host(): pass\n",
+    }
+    for name, text in {**planted, **quiet}.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    found = _unsharded_device_files(tmp_path, set())
+    assert set(found) == set(planted), found
+    assert found["tilestream/test_planted_suite.py"] == ["mark.gpu"]
+    assert found["tests/test_planted_skipif.py"] == ["cuda-skipif"]
+    assert found["tilestream/test_planted_reason.py"] == ["cuda-skipif"]
+    assert _unsharded_device_files(tmp_path, set(planted)) == {}
+    # a CUDA skip with no gpu mark is refused even when listed: -m gpu would never select it
+    assert _skip_only_device_files(tmp_path) == ["tests/test_planted_skipif.py", "tilestream/test_planted_reason.py"]
+    marked = tmp_path / "tests/test_planted_skipif.py"
+    marked.write_text(marked.read_text(encoding="utf-8").replace("@pytest.mark.skipif", "@pytest.mark.gpu\n@pytest.mark.skipif"),
+                      encoding="utf-8")
+    assert _skip_only_device_files(tmp_path) == ["tilestream/test_planted_reason.py"]

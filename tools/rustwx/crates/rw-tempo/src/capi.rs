@@ -56,6 +56,23 @@ pub extern "C" fn gpuwm_tempo_abi_version() -> u32 {
     TEMPO_ABI_VERSION
 }
 
+/// The source revision this library was built from, as a NUL-terminated
+/// `GPUWM_BRIDGE_SOURCE_REV=<40-hex commit>` literal (`build.rs` injects it).
+/// The release cut reads the literal out of the file's bytes to prove a
+/// staged library matches the commit being released; exporting it keeps it
+/// in the cdylib under LTO.  2.9.0: this library joined the bridge bundle,
+/// because no wheel carried it and TEMPO could not initialize from a pip
+/// install.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpuwm_tempo_source_rev() -> *const std::os::raw::c_char {
+    static SOURCE_REV_STAMP: &str = concat!(
+        "GPUWM_BRIDGE_SOURCE_REV=",
+        env!("GPUWM_BRIDGE_SOURCE_REV"),
+        "\0"
+    );
+    SOURCE_REV_STAMP.as_ptr().cast()
+}
+
 /// Contract marker: TEMPO 9adf9ef tempo_init, blob layout v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpuwm_tempo_init_v1() -> u32 {
@@ -179,5 +196,33 @@ pub unsafe extern "C" fn gpuwm_tempo_last_error(buf: *mut u8, cap: usize) -> usi
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) };
         }
         bytes.len()
+    })
+}
+
+/// Contract marker for WRF big-endian f32 sequential table records.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpuwm_wrf_table_f32_v1() -> u32 { 1 }
+
+/// Read, hash, validate and decode one pinned WRF table during setup.
+/// Safety: path addresses path_len UTF-8 bytes, sha256 addresses 64 ASCII
+/// bytes, and out addresses out_len writable, aligned floats, disjoint from
+/// both input buffers. No pointers are retained after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_wrf_table_read_f32(
+    path: *const u8, path_len: usize, sha256: *const u8,
+    records: usize, values: usize, out: *mut f32, out_len: usize,
+) -> i32 {
+    guard(ERR, || {
+        let (Some(path), Some(hash)) =
+            (unsafe { utf8(path, path_len) }, unsafe { utf8(sha256, 64) })
+        else { return set_error("path or hash is not UTF-8"); };
+        if out.is_null() || out_len == 0 || out_len > isize::MAX as usize / 4 {
+            return set_error("invalid table output buffer");
+        }
+        let output = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+        match crate::wrf_tables::read_f32(Path::new(path), hash, records, values, output) {
+            Ok(()) => OK,
+            Err(e) => set_error(e),
+        }
     })
 }

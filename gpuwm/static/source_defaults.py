@@ -12,6 +12,25 @@ def source_static_defaults(source_id):
     return {} if selected is None else {"source": selected}
 
 
+def source_recipe_table(row_id):
+    """``[static]`` for a defaulted row set aside for its cone, or ``None``.
+
+    The file itself is not taken, but the source's soil state was made on
+    the file's soil texture, so the statics build from WPS_GEOG with the
+    datasets the row names for another cone (``off_cone_geog_data_res``).
+    The breakage this prevents: every domain on a cone of its own (each
+    ``gpuwm domain --point`` or ``--polygon`` with an HRRR source) ran
+    HRRR's analysed soil moisture on SoilGrids texture, whose category
+    differed from HRRR's on 58% of the land of the 18 Dec 2025 Midwest
+    front case (2.5 km, 480 x 480); with the row's datasets 12% differ,
+    the sampling of one 30 arc-second map onto two grids.
+    """
+    from .external_source import RECIPE_GROUP, static_source_row
+    if not static_source_row(row_id).off_cone_geog_data_res:
+        return None
+    return {"source": row_id, "source_fields": [RECIPE_GROUP]}
+
+
 #: What a static receipt says when a source the configuration did not name
 #: was set aside for its projection.  Ruled 2026-10-05 (2.8.6 gate, round 3).
 DEFAULTED_FALLBACK_REASON = "defaulted source did not match; WPS_GEOG used"
@@ -37,6 +56,8 @@ def defaulted_source_fallback(row_id, projection):
         return None
     return {"id": row.id, "selected_by": "source metadata default",
             "used": "WPS_GEOG", "reason": DEFAULTED_FALLBACK_REASON,
+            **({"geog_data_res": row.off_cone_geog_data_res}
+               if row.off_cone_geog_data_res else {}),
             "projection_mismatch": {key: list(pair)
                                     for key, pair in sorted(mismatch.items())}}
 
@@ -44,8 +65,9 @@ def defaulted_source_fallback(row_id, projection):
 def with_source_static_defaults(raw, source_id):
     """Apply the metadata default without replacing an explicit selection.
 
-    A configuration whose ``[projection]`` is not the row's cone keeps
-    what it always built (:func:`defaulted_source_fallback`).
+    A configuration whose ``[projection]`` is not the row's cone builds
+    from WPS_GEOG (:func:`defaulted_source_fallback`), with the datasets
+    the row names there (:func:`source_recipe_table`).
     """
     defaults = source_static_defaults(source_id)
     if not defaults:
@@ -59,7 +81,9 @@ def with_source_static_defaults(raw, source_id):
     projection = raw.get("projection")
     if (isinstance(projection, Mapping)
             and defaulted_source_fallback(defaults["source"], projection)):
-        return raw
+        defaults = source_recipe_table(defaults["source"])
+        if defaults is None:
+            return raw
     result = copy.deepcopy(raw)
     result["static"] = {**defaults, **(table or {})}
     return result
@@ -82,14 +106,28 @@ def with_declared_source_static_defaults(raw):
 
 
 def with_source_static_defaults_text(text, source_id):
-    """Emit a declared default; every undeclared source returns the same bytes."""
+    """Emit a declared default; every undeclared source returns the same bytes.
+
+    A configuration whose ``[projection]`` is not the row's cone gets no
+    ``[static] source`` line, exactly as :func:`with_source_static_defaults`
+    keeps it: writing the default out would turn it into a DECLARED source,
+    which refuses an off-cone nest by name instead of taking the defaulted
+    WPS_GEOG fallback (``gpuwm domain --source hrrr --ladder 12-3``: the
+    12 km root keeps the generic cone, its 3 km nest lands at the row's
+    spacing on another cone, and ``go`` refused it).
+    """
     defaults = source_static_defaults(source_id)
     if not defaults:
         return text
     import tomllib
+    from collections.abc import Mapping
     raw = tomllib.loads(text)
     table = raw.get("static")
     if table is not None and "source" in table:
+        return text
+    projection = raw.get("projection")
+    if (isinstance(projection, Mapping)
+            and defaulted_source_fallback(defaults["source"], projection)):
         return text
     # Config emitters currently write no [static] table. A source-only table
     # is appended without changing any physics, domain or fetch setting.

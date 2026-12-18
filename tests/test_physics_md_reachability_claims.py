@@ -170,9 +170,9 @@ def _refusal(**kwargs) -> str:
 #: page label -> registry component/option, for the one table on the page
 #: that prints the reachability column.
 _SURFACE_LAYER_ROWS = {
-    "MM5 (classic)": "classic-mm5",
+    "Old MM5": "classic-mm5",
     "MYNN": "mynn",
-    "MM5 (revised)": "revised-mm5",
+    "Revised MM5 (Jimenez)": "revised-mm5",
 }
 
 
@@ -544,7 +544,9 @@ def test_the_page_lists_the_whole_mynn_option_identity():
 def test_the_quoted_mynn_identity_refusal_is_the_one_the_loader_emits():
     """A user compares a quoted error against their terminal, character
     for character, so this one is executed rather than transcribed."""
-    message = _refusal(extra="bl_mynn_mixlength = 0")
+    # 0 is WRF 4.7.1's local mixing length since the 4.7.1 MYNN port
+    # (81a0328007c); 3 is a branch no generation implements.
+    message = _refusal(extra="bl_mynn_mixlength = 3")
     assert _squash(message) in _squash(_page()), (
         "docs/public/PHYSICS.md quotes a MYNN option-identity refusal that "
         f"the loader does not emit. Measured:\n{message}")
@@ -777,6 +779,30 @@ def test_every_cumulus_option_in_the_registry_is_on_the_page():
         assert label in enumeration, (
             f"the implemented-unverified census does not name {label!r}; "
             f"it reads: {enumeration}")
+
+
+def test_the_measured_composition_numbers_are_the_receipt_s():
+    """The two claims of the "As measured" list nothing else pinned.
+
+    MEASURED DRIFT (3.0.2): the RCON speed guard was retired and the
+    receipt regenerated, and the page still said mp_physics = 29 was
+    refused at the forecast door.  The attempt count in the paragraph
+    above the list read 524371 beside a list that said 582653.  The
+    totals inside the list are held by
+    test_composition_overview_and_revised_mm5_counts_match_the_receipt;
+    this holds the attempt count and the hold sentence to the receipt.
+    """
+    walk = _walk()
+    claim = f"makes {walk['totals']['tried']} physics admission attempts"
+    prose = _prose(_page()).replace("**", "")
+    assert claim in prose, (
+        f"docs/public/PHYSICS.md does not say {claim!r}; its attempt count "
+        "has drifted from physics-composition-walk.json")
+    # RCON is the one value the page ever named as held.  The walk now
+    # accepts it, so the page may not say the run refuses it.
+    assert walk["per_axis"]["mp_physics"]["29"]["accepted"] > 0
+    assert "refused at the forecast door" not in prose
+    assert "one named hold" not in prose
 
 
 def test_mynn_is_still_implemented_unverified_in_the_registry():

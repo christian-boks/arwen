@@ -62,15 +62,15 @@ const STATE_FILE: &str = ".woof-grib2-state.json";
 const MANIFEST: &str = "manifest.json";
 
 /// One frame's computed planes and their provenance.
-struct Planes {
-    surface: BTreeMap<&'static str, Vec<f32>>,
+pub(crate) struct Planes {
+    pub(crate) surface: BTreeMap<&'static str, Vec<f32>>,
     /// `[level][field]` planes of the pressure block.
-    plev: Vec<Vec<Vec<f32>>>,
-    omitted: Vec<(String, String)>,
-    devices: BTreeMap<&'static str, String>,
-    timings: BTreeMap<&'static str, f64>,
-    pressure_source: String,
-    vertical_source: String,
+    pub(crate) plev: Vec<Vec<Vec<f32>>>,
+    pub(crate) omitted: Vec<(String, String)>,
+    pub(crate) devices: BTreeMap<&'static str, String>,
+    pub(crate) timings: BTreeMap<&'static str, f64>,
+    pub(crate) pressure_source: String,
+    pub(crate) vertical_source: String,
     /// The gust method that ran and, for the TKE gust, its carrier.
     gust_source: String,
     /// Group D inputs as used: cloud-fraction source and aerosol carriers.
@@ -79,9 +79,12 @@ struct Planes {
     /// manifest method, and the rows it could not, with the reason.
     renderer_rows: BTreeMap<&'static str, String>,
     renderer_kept: Vec<(String, String)>,
+    /// The shared column state (Group A), kept for profiles that derive
+    /// more from it (the RRFS field set, `crate::rrfs_upp`).
+    pub(crate) state: Option<rw_post::state::ColumnState>,
 }
 
-fn utc(seconds: i64) -> Result<NaiveDateTime> {
+pub(crate) fn utc(seconds: i64) -> Result<NaiveDateTime> {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|d| d.naive_utc())
         .ok_or_else(|| refuse(format!("time {seconds} s is outside the GRIB2 calendar range")))
@@ -130,10 +133,15 @@ fn attr_text(file: &netcrust::File, name: &str) -> Option<String> {
 }
 
 fn read_first(file: &netcrust::File, name: &str) -> Result<Option<Vec<f64>>> {
-    if file.variable(name).is_none() {
-        return Ok(None);
-    }
-    file.read_f64_first_record_or_all(name).map(Some).map_err(|e| fail(format!("read {name}: {e}")))
+    let Some(var) = file.variable(name) else { return Ok(None) };
+    // A declared fill is missing, not data (MPASSIT writes -9999 off the mesh,
+    // which reached APCP as -9999 mm).
+    let fill = var.attribute("_FillValue").or_else(|| var.attribute("missing_value")).and_then(|a| a.as_f64());
+    let v = file.read_f64_first_record_or_all(name).map_err(|e| fail(format!("read {name}: {e}")))?;
+    Ok(Some(match fill {
+        Some(f) if f.is_finite() => v.into_iter().map(|x| if x == f { f64::NAN } else { x }).collect(),
+        _ => v,
+    }))
 }
 
 fn all_missing(v: &[f32]) -> bool {
@@ -141,17 +149,17 @@ fn all_missing(v: &[f32]) -> bool {
 }
 
 /// Frame identity read from the history before any computation.
-struct FrameMeta {
-    domain: String,
-    valid: i64,
-    start: i64,
-    projection: Projection,
-    nx: usize,
-    ny: usize,
-    lat: Vec<f64>,
-    lon: Vec<f64>,
-    apcp: Option<Vec<f32>>,
-    apcp_reason: String,
+pub(crate) struct FrameMeta {
+    pub(crate) domain: String,
+    pub(crate) valid: i64,
+    pub(crate) start: i64,
+    pub(crate) projection: Projection,
+    pub(crate) nx: usize,
+    pub(crate) ny: usize,
+    pub(crate) lat: Vec<f64>,
+    pub(crate) lon: Vec<f64>,
+    pub(crate) apcp: Option<Vec<f32>>,
+    pub(crate) apcp_reason: String,
 }
 
 /// RULINGS 7: no standard exists, so the candidates were scored against
@@ -171,7 +179,7 @@ pub fn gust_method(requested: &str, has_tke: bool) -> GustMethod {
     }
 }
 
-fn frame_meta(path: &Path, hint: Option<&(String, i64)>) -> Result<FrameMeta> {
+pub(crate) fn frame_meta(path: &Path, hint: Option<&(String, i64)>) -> Result<FrameMeta> {
     let file = netcrust::File::open(path).map_err(|e| fail(format!("open {}: {e}", path.display())))?;
     let times_text = rw_post::history::read_times(&file).map_err(|e| refuse(format!("{} has no readable Times ({e})", path.display())))?;
     if times_text.len() != 1 {
@@ -250,6 +258,8 @@ pub struct Devices {
     choice: PostDevice,
     #[cfg(any(windows, target_os = "linux"))]
     opened: Option<std::result::Result<rw_post::gpu::GpuPost, String>>,
+    /// The one line `auto` owes the user when the card did not open.
+    notice: Option<String>,
 }
 
 impl Devices {
@@ -258,7 +268,16 @@ impl Devices {
             choice,
             #[cfg(any(windows, target_os = "linux"))]
             opened: None,
+            notice: None,
         }
+    }
+
+    /// The pending CPU-fallback notice, once per process.  Breakage this
+    /// prevents: through 2.9.0 a card whose driver refused the post kernels
+    /// (CUDA_ERROR_UNSUPPORTED_PTX_VERSION on a CUDA 13.2 driver) silently
+    /// computed every GRIB2 product on the CPU; only manifest.json said cpu.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// The card for a frame of `shape`, or `None` for the CPU.  `gpu`
@@ -270,7 +289,14 @@ impl Devices {
             return Ok(None);
         }
         if self.opened.is_none() {
-            self.opened = Some(rw_post::gpu::GpuPost::open(0).map_err(|e| e.to_string()));
+            let opened = rw_post::gpu::GpuPost::open(0).map_err(|e| e.to_string());
+            if let (Err(e), PostDevice::Auto) = (&opened, self.choice) {
+                self.notice = Some(format!(
+                    "post_device auto: the GRIB2 products are computed on the CPU (the same bytes, slower) \
+                     because the GPU post kernels did not open: {e}"
+                ));
+            }
+            self.opened = Some(opened);
         }
         match self.opened.as_ref().unwrap() {
             Ok(g) => {
@@ -311,10 +337,36 @@ fn rotate_pair(u: &mut [f32], v: &mut [f32], sina: &[f32], cosa: &[f32]) {
 }
 
 /// Compute every catalog plane of one frame.
-fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) -> Result<Planes> {
+pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) -> Result<Planes> {
     let t_read = Instant::now();
+    let heights: std::collections::BTreeSet<u32> = catalog::ROWS.iter().filter_map(|r| {
+        if let Source::WindHeight(height, _) = r.source { Some(height) } else { None }
+    }).collect();
+    let extra = if req.skip_vertical_extras && !req.writes_pressure() {
+        crate::vertical::Output {
+            pressure: Vec::new(),
+            wind: heights.iter().map(|&h| (h, vec![f32::NAN; meta.nx * meta.ny], vec![f32::NAN; meta.nx * meta.ny])).collect(),
+        }
+    } else {
+        crate::vertical::compute(path, &req.levels_hpa(), &heights.into_iter().collect::<Vec<_>>(), req.writes_pressure())?
+    };
     let mut frame = history::Frame::read(path, 0).map_err(|e| refuse(format!("{}: {e}", path.display())))?;
-    let owned = group_e::history::OwnedCarriers::read(path).map_err(|e| refuse(format!("{}: {e}", path.display())))?;
+    let mut owned = group_e::history::OwnedCarriers::read(path).map_err(|e| refuse(format!("{}: {e}", path.display())))?;
+    // A height-coordinate frame (MPAS on a WRF-shaped grid) is one whose
+    // ground IS its vertical coordinate's lowest level: MPAS's init sets
+    // ter = zgrid(1).  Every group takes that ground as the terrain.
+    // Breakage prevented: the hex RRFS history writes ter = 0 (mv3km
+    // 2023-03-31, rrfs/c3-lam), so MPASSIT-shaped and converter frames carried
+    // HGT = 0 and MSLP, below-ground heights and the 1 km AGL reflectivity were
+    // computed over flat terrain (1000 hPa heights of -1462 m).
+    let terrain: Option<Vec<f32>> = (frame.coefficients == rw_post::hybrid::CoefficientSource::HeightCoordinate).then(|| {
+        let n = frame.shape.ncell();
+        (0..n).into_par_iter().map(|c| (frame.state.ph[c] + frame.state.phb[c]) / rw_post::consts::G).collect()
+    });
+    if let Some(t) = &terrain {
+        frame.surface.set(rw_post::surface::SurfaceInput::Hgt, t);
+        owned.vars.insert("HGT", t.clone());
+    }
     let mut timings = BTreeMap::new();
     timings.insert("read", t_read.elapsed().as_secs_f64());
     let shape = frame.shape;
@@ -353,6 +405,12 @@ fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) 
     devices_used.insert("a", a.device.clone());
     let st = &a.state;
     let mut surface: BTreeMap<&'static str, Vec<f32>> = BTreeMap::new();
+    for r in catalog::ROWS {
+        if let Source::WindHeight(height, u) = r.source {
+            let (_, up, vp) = extra.wind.iter().find(|(h, _, _)| *h == height).unwrap();
+            surface.insert(r.id, if u { up.clone() } else { vp.clone() });
+        }
+    }
     for spec in SurfaceField::PRODUCTS.iter() {
         surface.insert(spec.id, a.plane(spec.field).to_vec());
     }
@@ -401,8 +459,7 @@ fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) 
     let psfc = get("PSFC").ok_or_else(|| refuse("PSFC is absent"))?;
     let hgt = get("HGT").ok_or_else(|| refuse("HGT is absent"))?;
     let bf = plev::frame::Frame::new(st, psfc, hgt, dx, pressure_source, &vertical_source);
-    let levels_hpa = req.levels_hpa();
-    let levels_pa: Vec<f64> = levels_hpa.iter().map(|&p| f64::from(p) * 100.0).collect();
+    let levels_pa: Vec<f64> = req.levels_pa();
     let t = Instant::now();
     let breq = plev::Request { levels_pa: levels_pa.clone(), device: device_for_groups, ordinal: 0 };
     #[cfg(any(windows, target_os = "linux"))]
@@ -411,12 +468,18 @@ fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) 
     let b = plev::compute(&bf, &breq).map_err(fail)?;
     timings.insert("group_b", t.elapsed().as_secs_f64());
     devices_used.insert("b", b.device.clone());
+    surface.insert("shelter_pressure", a.plane(SurfaceField::ShelterPressure).to_vec());
     surface.insert("pwat", b.pwat.clone());
     surface.insert("mslp", b.mslp.clone());
     surface.insert("maps_mslp", b.maps_mslp.clone());
     let mut plev_planes: Vec<Vec<Vec<f32>>> = (0..levels_pa.len())
         .map(|l| (0..6).map(|f| b.plev_plane(l, f).to_vec()).collect())
         .collect();
+    if req.writes_pressure() {
+        for (l, planes) in plev_planes.iter_mut().enumerate() {
+            for field in &extra.pressure { planes.push(field[l*n..(l+1)*n].to_vec()); }
+        }
+    }
     if earth {
         let (s, c) = sin_cos.as_ref().unwrap();
         for level in plev_planes.iter_mut() {
@@ -498,28 +561,16 @@ fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) 
     // ---- Group D.
     let t = Instant::now();
     #[cfg(any(windows, target_os = "linux"))]
-    let d = group_d::compute(path, st, &frame.state, gpu, device_for_groups).map_err(fail)?;
+    let d = group_d::compute(path, st, &frame.state, gpu, device_for_groups, terrain.as_deref()).map_err(fail)?;
     #[cfg(not(any(windows, target_os = "linux")))]
-    let d = group_d::compute(path, st, &frame.state, device_for_groups).map_err(fail)?;
-    let mut group_d_sources = Value::Null;
-    match d {
-        Some(d) => {
-            devices_used.insert("d", d.device);
-            group_d_sources = json!({"cloud_fraction": d.cloud_fraction_source, "aerosol": d.aerosol_source, "simulated_ir": d.ir_source});
-            for (k, p) in d.planes {
-                surface.insert(k, p);
-            }
-            for (k, why) in d.omitted {
-                omitted.push((k.into(), why));
-            }
-        }
-        None => {
-            for r in catalog::ROWS {
-                if let Source::D(_) = r.source {
-                    omitted.push((r.id.into(), group_d::PENDING.into()));
-                }
-            }
-        }
+    let d = group_d::compute(path, st, &frame.state, device_for_groups, terrain.as_deref()).map_err(fail)?;
+    devices_used.insert("d", d.device);
+    let group_d_sources = json!({"cloud_fraction": d.cloud_fraction_source, "aerosol": d.aerosol_source, "simulated_ir": d.ir_source});
+    for (k, p) in d.planes {
+        surface.insert(k, p);
+    }
+    for (k, why) in d.omitted {
+        omitted.push((k.into(), why));
     }
     timings.insert("group_d", t.elapsed().as_secs_f64());
 
@@ -553,6 +604,7 @@ fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) 
         group_d_sources,
         renderer_rows,
         renderer_kept,
+        state: Some(a.state),
     })
 }
 
@@ -613,7 +665,7 @@ fn message(
     };
     // Bit 5 of the resolution and component flags (code table 3.3): vector
     // components resolved relative to the grid (0x08) or to east/north.
-    let flags = if req.winds == "grid" { 0x38 } else { 0x30 };
+    let flags = if req.winds == "grid" && !matches!(row.source, Source::WindHeight(..)) { 0x38 } else { 0x30 };
     let mut m = MessageBuilder::new(row.discipline, values)
         .center(centre_for(row), 0)
         .generating_process_identifier(GENERATING_PROCESS_ID)
@@ -634,7 +686,7 @@ fn message(
     m
 }
 
-fn encode(messages: Vec<MessageBuilder>) -> Result<Vec<u8>> {
+pub(crate) fn encode(messages: Vec<MessageBuilder>) -> Result<Vec<u8>> {
     let parts: Vec<std::result::Result<Vec<u8>, String>> =
         messages.into_par_iter().map(|m| Grib2Writer::new().add_message(m).to_bytes()).collect();
     let mut out = Vec::new();
@@ -644,7 +696,7 @@ fn encode(messages: Vec<MessageBuilder>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("grib2.part");
     std::fs::write(&tmp, bytes).map_err(|e| fail(format!("write {}: {e}", tmp.display())))?;
     std::fs::rename(&tmp, path).map_err(|e| fail(format!("rename {}: {e}", path.display())))?;
@@ -652,7 +704,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn row_json(r: &Row, level: Option<f64>) -> Value {
-    let mut level_text = catalog::level_text(r);
+    let mut level_text = if matches!(r.source, Source::Plev(_)) {
+        "100/pressure_Pa".to_owned()
+    } else {
+        catalog::level_text(r)
+    };
     if let Some(p) = level {
         level_text = format!("{}/{}", r.level.0, p);
     }
@@ -946,7 +1002,12 @@ pub fn run(req: &Request, emit: &mut dyn FnMut(Value)) -> Result<Value> {
             {
                 continue;
             }
-            let (record, b) = export_frame(&on_disk.path, candidate, req, &mut devices, meta, ext.as_mut(), emit)?;
+            let exported = export_frame(&on_disk.path, candidate, req, &mut devices, meta, ext.as_mut(), emit);
+            if let Some(message) = devices.take_notice() {
+                eprintln!("rw_grib2export: {message}");
+                emit(json!({"event": "warning", "code": "post_device_cpu", "message": message}));
+            }
+            let (record, b) = exported?;
             state.insert(key, record);
             frames += 1;
             bytes += b;
@@ -968,6 +1029,35 @@ pub fn run(req: &Request, emit: &mut dyn FnMut(Value)) -> Result<Value> {
     Ok(done)
 }
 
+/// `--probe-post-device`: does the first card open with the post kernels?
+/// `gpuwm doctor` reads it for its "GPU post kernels" line, so a card whose
+/// driver refuses the kernels is named before a run falls back to the CPU.
+pub fn probe_post_device() -> Value {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let floor = rw_post::gpu::PTX_DRIVER_FLOOR;
+        if !rw_post::gpu::driver_present() {
+            return json!({"ok": false, "driver": false, "error": "no NVIDIA driver library could be loaded", "ptx_driver_floor": floor});
+        }
+        match rw_post::gpu::GpuPost::open(0) {
+            Ok(g) => json!({"ok": true, "driver": true, "device": g.device.describe(), "ptx_driver_floor": floor}),
+            Err(e) => {
+                // Which step failed: a card that opens but refuses the kernel
+                // images ("load post kernels") is the driver-floor case.
+                let operation = match &e {
+                    rw_post::gpu::GpuError::Driver { operation, .. } => *operation,
+                    rw_post::gpu::GpuError::Input(_) => "input",
+                };
+                json!({"ok": false, "driver": true, "operation": operation, "error": e.to_string(), "ptx_driver_floor": floor})
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        json!({"ok": false, "driver": false, "error": "this platform has no CUDA post path"})
+    }
+}
+
 /// `--list`: the catalog and options as JSON.
 pub fn list() -> Value {
     let surface: Vec<Value> = catalog::surface_rows()
@@ -980,7 +1070,7 @@ pub fn list() -> Value {
                 Source::C(_) => "C",
                 Source::D(_) => "D",
                 Source::E(_) => "E",
-                Source::U10 | Source::V10 | Source::Apcp => "history",
+                Source::U10 | Source::V10 | Source::Apcp | Source::WindHeight(..) => "history",
                 Source::Extreme(_) => "extrema",
             });
             v
@@ -1044,6 +1134,35 @@ mod tests {
             assert!(ids.insert(r.id), "duplicate {}", r.id);
         }
         assert_eq!(catalog::default_levels_hpa().len(), 37);
+    }
+
+    #[test]
+    fn added_rows_roundtrip_wmo_identity_template_units_and_wind_flags() {
+        let (grid, n) = small_grid();
+        let reference = utc(1_759_449_600).unwrap();
+        let req = request("complex"); // Default grid winds must not mislabel earth-relative 100 m winds.
+        for (id, code, units, level) in [
+            ("specific_humidity", (0,1,0), "kg kg-1", (100,75000.)),
+            ("omega", (0,2,8), "Pa s-1", (100,75000.)),
+            ("vertical_velocity", (0,2,9), "m s-1", (100,75000.)),
+            ("u100", (0,2,2), "m s-1", (103,100.)),
+            ("v100", (0,2,3), "m s-1", (103,100.)),
+        ] {
+            let row = catalog::PLEV_ROWS.iter().chain(catalog::ROWS).find(|r| r.id==id).unwrap();
+            assert_eq!(row.units, units);
+            assert!(!row.method.is_empty());
+            let bytes = encode(vec![message(row, (level.0==100).then_some(75000.), &vec![0.25;n], &grid, reference, (1,0), reference, &req, None)]).unwrap();
+            let file = wx_core::grib2::Grib2File::from_bytes(&bytes).unwrap();
+            let msg = &file.messages[0];
+            assert_eq!((msg.discipline,msg.product.parameter_category,msg.product.parameter_number), code);
+            assert_eq!((msg.product.level_type,msg.product.level_value), level);
+            assert_eq!(&section4(&bytes)[7..9], &[0,0]); // product template 4.0
+            if level.0==103 {
+                let mut at=16;
+                while bytes[at+4]!=3 { at+=u32::from_be_bytes(bytes[at..at+4].try_into().unwrap()) as usize; }
+                assert_eq!(bytes[at+46]&0x08, 0, "{id} must be earth-relative");
+            }
+        }
     }
 
     fn request(packing: &str) -> Request {

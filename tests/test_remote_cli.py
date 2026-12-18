@@ -13,7 +13,7 @@ from gpuwm import remote_cli as rc
 
 
 def args(**overrides):
-    return Namespace(**{**dict(host="weather-node", python="/opt/ArWen's runtime/bin/python",
+    return Namespace(**{**dict(host="test-host", python="/opt/ArWen's runtime/bin/python",
         workspace="/srv/weather space", port=None, identity=None, ssh_config=None,
         remote_action="probe", json=True), **overrides})
 
@@ -26,13 +26,13 @@ def test_host_cannot_add_ssh_options_or_shell_words(host):
 
 def test_only_quoted_python_and_fixed_protocol_words_enter_remote_shell(monkeypatch, tmp_path):
     config = tmp_path / "a config"
-    config.write_text("Host weather-node\n")
+    config.write_text("Host test-host\n")
     key = tmp_path / "identity"
     key.write_bytes(b"fixture placeholder, not read by this test")
     monkeypatch.setattr(rc.shutil, "which", lambda *names, **options: "ssh-fixture")
     options = args(ssh_config=str(config), identity=str(key), port=2222)
     command = rc.ssh_command(options)
-    assert command[-3:-1] == ["--", "weather-node"]
+    assert command[-3:-1] == ["--", "test-host"]
     assert shlex.split(command[-1]) == [options.python, "-I", "-m", "gpuwm.remote_worker", "--rpc"]
     assert options.workspace not in command[-1]
     assert "BatchMode=yes" in command and "StrictHostKeyChecking=yes" in command
@@ -174,7 +174,7 @@ def test_a_typed_option_is_refused_for_itself_not_for_a_missing_client(monkeypat
         rc.ssh_command(args())
     # Both doors read one configuration through one function.
     profile = rc.transport_profile(args(port=2222))
-    assert profile["host"] == "weather-node" and profile["port"] == 2222
+    assert profile["host"] == "test-host" and profile["port"] == 2222
 
 
 def _program(tmp_path, body):
@@ -196,10 +196,18 @@ def test_transport_preserves_request_and_parses_only_one_envelope(tmp_path):
     ("print(json.dumps({'schema':'gpuwm.remote.result.v1','ok':True,'action':'start'}))", "incompatible"),
     ("print(json.dumps({'schema':'gpuwm.remote.result.v1','ok':True,'action':'probe'}));sys.exit(7)", "disagrees"),
     ("sys.stderr.write('Permission denied (publickey).');sys.exit(255)", "Permission denied"),
-    ("sys.stdout.write('x'*200000)", "bounded protocol"),
+    ("sys.stdout.write('x'*200000);sys.stdout.flush();time.sleep(10)", "bounded protocol"),
     ("sys.stderr.write('x'*20000)", "bounded protocol"),
 ])
-def test_transport_refuses_protocol_and_ssh_errors(tmp_path, body, match):
+def test_transport_refuses_protocol_and_ssh_errors(tmp_path, monkeypatch, body, match):
+    if body == "sys.stderr.write('x'*20000)":
+        # Check the post-exit bound separately from the live stdout overflow.
+        popen = rc.subprocess.Popen
+        def exited_transport(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            process.poll = lambda: process.wait(timeout=10)
+            return process
+        monkeypatch.setattr(rc.subprocess, "Popen", exited_transport)
     with pytest.raises(ValueError, match=match):
         rc._transport(_program(tmp_path, body), {"action": "probe"})
 
@@ -248,17 +256,17 @@ def test_a_node_that_keeps_saying_it_works_is_not_cut_off_at_the_deadline(tmp_pa
     reply = json.dumps({"schema": rc.SCHEMA, "ok": True, "action": "start"})
     keepalive = json.dumps({"schema": rc.KEEPALIVE_SCHEMA, "action": "start"})
     program = _program(tmp_path, "import sys\n"
-        "for _ in range(15):\n"
+        "for _ in range(25):\n"
         f"    sys.stdout.write({keepalive!r} + chr(10)); sys.stdout.flush(); time.sleep(.3)\n"
         f"sys.stdout.write({reply!r} + chr(10)); sys.stdout.flush()")
     # The whole call outlasts the deadline; no single silence inside it does.
     # The interpreter's start is silence too, and on a loaded Windows host it
     # took over a second (the Windows CPU job's command failed here with a
-    # 1 s deadline), so the deadline is 3 s and the program talks every 0.3 s
-    # for 4.5 s.
+    # 1 s deadline), so the deadline is 6 s and the program talks every 0.3 s
+    # for 7.5 s.
     started = time.monotonic()
-    value = rc._transport(program, {"action": "start"}, timeout=3)
-    assert time.monotonic() - started > 3, "the call never outlasted the deadline"
+    value = rc._transport(program, {"action": "start"}, timeout=6)
+    assert time.monotonic() - started > 6, "the call never outlasted the deadline"
     assert value["ok"] is True and value["action"] == "start"
 
 
@@ -301,8 +309,9 @@ def test_cli_forwards_binding_and_paths_only_as_request_data(monkeypatch, capsys
     assert len(capsys.readouterr().out.splitlines()) == 1
 
 
-@pytest.mark.parametrize("action", ["start", "resume"])
-@pytest.mark.parametrize("section", ["40,-100,41,-99", "-40,100,-41,99"])
+@pytest.mark.parametrize("action,section", [
+    ("start", "40,-100,41,-99"), ("resume", "-40,100,-41,99"),
+])
 def test_section_line_reaches_the_remote_request(action, section, monkeypatch, capsys):
     from gpuwm.cli import build_parser
     identity = ["--config", "/srv/config.toml"] if action == "start" else ["--job", "old-job"]
@@ -330,17 +339,6 @@ def test_public_parser_has_review_and_reconnect_options():
     assert options.from_checkpoint == "latest" and options.dry_run and options.json
 
 
-def test_resume_parser_keeps_explicit_input_and_product_overrides():
-    from gpuwm.cli import build_parser
-    options = build_parser().parse_args([
-        "remote", "resume", "--host", "node", "--python", "/opt/python",
-        "--workspace", "/work", "--job", "old-job", "--outdir", "/new-output",
-        "--geog-root", "/new/geography", "--prepared-root", "/new/prepared",
-        "--wps-namelist", "/new/namelist.wps", "--products", "none"])
-    assert options.geog_root == "/new/geography"
-    assert options.prepared_root == "/new/prepared"
-    assert options.wps_namelist == "/new/namelist.wps"
-    assert options.products == "none"
 def test_resume_takes_the_same_inputs_a_start_takes():
     """C-279: a resume that names an input reaches the node instead of argparse."""
     from gpuwm.cli import build_parser

@@ -112,9 +112,12 @@ def verify_geog_source_evidence(receipt: dict[str, object]) -> None:
             ci0, cj0 = math.floor(window[0]), math.floor(window[1])
             cni = math.ceil(window[0] + target.nx - 1) - ci0 + 1
             cnj = math.ceil(window[1] + target.ny - 1) - cj0 + 1
+            methods = {name: row.sampling_map[value] for name, value in fields.items()}
             expected_sampling = {
                 "mode": "fractional-same-spacing",
-                "methods": {name: row.sampling_map[value] for name, value in fields.items()},
+                "methods": methods,
+                **({"mask": row.sampling_mask}
+                   if "bilinear-masked" in methods.values() else {}),
                 "source_coordinate_window": {"i0": ci0, "j0": cj0, "ni": cni, "nj": cnj},
             }
             if applied.get("sampling") != expected_sampling:
@@ -125,7 +128,13 @@ def verify_geog_source_evidence(receipt: dict[str, object]) -> None:
     geog_fields = tuple(name for name in (*_GEOG_FIELDS, *(
         ("lake_depth",) if "LAKE_DEPTH" in receipt.get("array_sha256", {}) else ()))
         if not _SOURCE_OUTPUTS[name] <= taken)
-    if set(coverage) - {"static_source"} != set(geog_fields):
+    # Terrain-drag statistics (gwd_opt, topo_wind) carry one coverage record
+    # each, keyed "orographic:<geo_em name>" by gpuwm.static.orographic.
+    from gpuwm.static.orographic import OROGRAPHIC_ROWS
+    geog_fields += tuple(
+        f"orographic:{name}" for name in OROGRAPHIC_ROWS
+        if name in receipt.get("array_sha256", {}) and name not in taken)
+    if set(coverage) - {"static_source", "static_source_recipe"} != set(geog_fields):
         raise ValueError(
             "root static GEOG source-coverage fields mismatch: expected "
             f"{sorted(geog_fields)}, got {sorted(coverage)}")
@@ -138,7 +147,7 @@ def verify_geog_source_evidence(receipt: dict[str, object]) -> None:
                 f"root static GEOG coverage for {field!r} is not a mapping")
         if (evidence.get("schema") != "gpuwm-geog-source-coverage-v1"
                 or evidence.get("status") != "PASS"
-                or evidence.get("field") != field):
+                or evidence.get("field") != field.removeprefix("orographic:")):
             raise ValueError(
                 f"root static GEOG coverage for {field!r} is not PASS")
         required = evidence.get("required_cells")
@@ -363,6 +372,27 @@ def verify_hrrr_native_static(
     return fields, receipt
 
 
+def require_root_selection(catalog_receipt, static_receipt) -> None:
+    """Refuse a nested tree whose d01 names other GEOG than its sealed root.
+
+    The catalog holds the namelist's datasets.  A root whose spacing is not
+    its static source's was built from the datasets the source's row names
+    (``static_source_recipe``), and its receipt says those; each child
+    resolves the same row at its own spacing.
+    """
+    expected = catalog_receipt["selections"]["d01"]
+    recipe = (static_receipt.get("geog_source_coverage") or {}).get(
+        "static_source_recipe") or {}
+    if recipe.get("fields"):
+        root = Path(catalog_receipt["geog_root"])
+        expected = {**expected, **{role: str((root / directory).resolve())
+                                   for role, directory in recipe["fields"].items()}}
+    if expected != static_receipt.get("geog_selection"):
+        raise ValueError(
+            "WPS d01 GEOG selection differs from the sealed root static "
+            "selection")
+
+
 def verified_static_catalog(
         wps_namelist: Path, geog_root: Path, domain_ids, *, static_highres=None,
 ) -> tuple[object, dict[str, object]]:
@@ -400,7 +430,7 @@ def verified_static_catalog(
                 observed.add(index)
                 files.append(SimpleNamespace(role="geog_index", path=index))
         selections[f"d{int(grid_id):02d}"] = selected
-    catalog = SimpleNamespace(files=tuple(files))
+    catalog = SimpleNamespace(files=tuple(files), geog_root=geog_root)
     receipt = {
         "schema": "gpuwm-native-hrrr-static-catalog-v1",
         "status": "PASS",
@@ -424,6 +454,6 @@ def verified_static_catalog(
 
 
 __all__ = [
-    "sha256_file", "verified_static_catalog", "verify_geog_source_evidence",
+    "require_root_selection", "sha256_file", "verified_static_catalog", "verify_geog_source_evidence",
     "verify_hrrr_native_static",
 ]

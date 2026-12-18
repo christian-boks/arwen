@@ -525,6 +525,10 @@ def refusal(door: str, requirement: Requirement, *,
     action = (f"{door}: this command needs "
               f"{requirement.label}, which this install does not have.\n"
               f"  What needs it: {requirement.unlocks}.\n")
+    if requirement == GPU_RUNTIME:
+        from gpuwm.forecast_gpu import ForecastGPURequired
+
+        action += f"  {ForecastGPURequired('CuPy is not installed')}\n"
     if before:
         action += f"  {before}\n"
     action += requirement.remedy
@@ -649,6 +653,16 @@ def require_for_command(command: str) -> None:
     if not requirements:
         return
     require(f"gpuwm {command}", *requirements, before=_BEFORE.get(command))
+    # The opt-out preserves host orchestration and declared-runtime checks;
+    # it is not evidence that an installed CuPy is absent or broken. Device
+    # allocation and step still refuse before any CUDA contact under it.
+    from gpuwm.local_gpu import no_local_gpu
+
+    if (not no_local_gpu()
+            and command in ("run", "go", "sim", "resume", "ensemble", "fire-ideal")):
+        from gpuwm.forecast_gpu import require_forecast_gpu
+
+        require_forecast_gpu()
 
 
 def unmet_run_requirements() -> tuple[Requirement, ...]:
@@ -665,7 +679,16 @@ def unmet_run_requirements() -> tuple[Requirement, ...]:
     return unmet
 
 
-__all__ = ["CapabilityMissing", "COMMAND_REQUIREMENTS", "COMPANION_DATA",
+def features() -> tuple[str, ...]:
+    """Stable feature words supported by this engine build.
+
+    Workers use these words to admit settings before launching a forecast.
+    Runtime dependency and configuration checks still apply at each door.
+    """
+    return ("wrf-settings-v1",)
+
+
+__all__ = ["features", "CapabilityMissing", "COMMAND_REQUIREMENTS", "COMPANION_DATA",
            "GPU_RUNTIME", "GPU_RUNTIME_MINIMUM",
            "GPU_RUNTIME_REMEDY", "gpu_runtime_floor_refusal",
            "installed_cupy_version", "outdated_gpu_runtime", "PILLOW", "PYPROJ", "RASTERIO",

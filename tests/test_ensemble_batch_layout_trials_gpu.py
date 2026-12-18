@@ -11,11 +11,20 @@ from conftest import requires_gpu
 MEMBERS = (1, 4, 10, 20, 40)
 
 
+def _require_cuda_factories():
+    # The batched flux sources read the dycore's own CuPy ElementwiseKernel
+    # factories; without a loadable CuPy (fix/ds-cpu, 2.9.11) there are none.
+    from gpuwm.core.state import cp
+    if cp is None:
+        pytest.skip("the dycore's CuPy kernel factories need CuPy")
+
+
 def _words(cp, actual, expected):
     assert cp.asnumpy(actual).view(np.uint32).tobytes() == cp.asnumpy(expected).view(np.uint32).tobytes()
 
 
 def test_source_n1_is_exact_and_all_candidate_abis_audit():
+    _require_cuda_factories()
     from gpuwm.core.kernels import module_source
     from gpuwm.ensemble.batch_kernel import _entry_parts, generate_batch_source
     from gpuwm.ensemble.batch_operators import _FLUX_SPECS
@@ -43,6 +52,7 @@ def test_source_n1_is_exact_and_all_candidate_abis_audit():
 
 
 def test_source_preserves_omega_float_intrinsics_and_fold_order():
+    _require_cuda_factories()
     from gpuwm.ensemble.batch_fluxes import _checked_operation
     from gpuwm.ensemble.batch_layout_trials import _local_divergence_operation
     for has_msf in (False, True):
@@ -63,6 +73,20 @@ def test_source_rejects_field_pointer_escape():
     source = module_source("advection").replace("xface_cell_open(q,", "xface_cell_open(q + 1,", 1)
     with pytest.raises(BatchKernelUnsupported, match="direct member argument"):
         flux_trial_source(source, FLUX_DIV_SCALAR_SPEC, 4, layout="innermost")
+
+
+def test_zero_fusion_tracks_nested_advection_order_directives():
+    from gpuwm.ensemble.batch_layout_trials import _stencil_cpp_arms
+    from gpuwm.ensemble.batch_kernel import BatchKernelUnsupported
+    body = "\n#if GPUWM_WRF_EXACT_C_ADVECTION || GPUWM_HORDER == 2\nA\n#if GPUWM_NO_HADV\nB\n#else\nC\n#endif\n#else\nD\n#endif\n"
+    arms = _stencil_cpp_arms(body)
+    assert "A\n#if" in arms[2] and "C\n#endif" in arms[2]
+    assert arms[4] == "\nD\n"
+    assert "".join(arms) == body
+    with pytest.raises(BatchKernelUnsupported, match="topology"):
+        _stencil_cpp_arms(body.replace("\n#else\nD", "\n#elif OTHER\nD"))
+    with pytest.raises(BatchKernelUnsupported, match="unbalanced|topology"):
+        _stencil_cpp_arms(body + "#endif\n")
 
 
 @pytest.mark.gpu

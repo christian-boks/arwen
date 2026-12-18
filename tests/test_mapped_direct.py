@@ -111,11 +111,14 @@ def _experiment(domain_count: int, *, nz: int = 49, run_seconds: int = 3600,
     ("mapping", "exp", "interval", "hierarchy", "message"),
     [
         (
+            # A mapping's max_dom is the layout its certification covered,
+            # not a ceiling (a recorded run); what fails closed
+            # is more than WRF's 21 max_domains.
             _target_mapping(max_dom=1),
-            _experiment(2),
+            _experiment(22),
             3600,
             True,
-            "max_dom",
+            "at most 21 domains",
         ),
         (
             # A count with NO explicit ladder is what an imported WRF
@@ -171,6 +174,24 @@ def test_mapped_target_contract_returns_bound_receipt():
         == "mapping-reference-count"
     assert receipt["boundary_interval_seconds"] == 3600
     assert receipt["require_lateral_boundaries"] is True
+
+
+def test_mapped_target_contract_adopts_more_domains_than_the_reference():
+    """A mapping's max_dom is its certified layout, recorded, not a ceiling.
+
+    WOOF 2026-11-10, the recorded run: a five-domain 9 km -> 40 m ladder
+    from IFS 0.1 deg was refused by "mapped target allows max_dom=4" after
+    its box was rented.  Every child is built by the shared native hierarchy
+    the HRRR door runs for max_dom = 1..21, so five domains are adopted and
+    the receipt keeps the mapping's 4 beside the count it ran.
+    """
+
+    receipt = mapped_direct._validate_target_contract(
+        _target_mapping(), _experiment(5), 3600, hierarchy=True,
+    )
+    assert receipt["domain_count"] == 5
+    assert receipt["mapping_max_dom"] == 4
+    assert receipt["domain_ids"] == [1, 2, 3, 4, 5]
 
 
 def test_mapped_target_contract_adopts_an_explicit_experiment_ladder():
@@ -868,6 +889,7 @@ def test_separate_analysis_starts_the_boundary_from_itself_and_uses_donor_aeroso
     args, calls, expected = _install_prepare_fakes(
         monkeypatch, tmp_path, domain_count=1, backend="cpu")
     expected.exp.root.run.use_rap_aero_icbc = True
+    expected.mets[0].fields.update(QNWFA=None, QNIFA=None)
     args["initial_inputs"] = tmp_path / "initial.json"
     monkeypatch.setattr(initial_source, "read_initial_inputs", lambda _: {})
     donor_result = SimpleNamespace(state=_State())
@@ -877,7 +899,7 @@ def test_separate_analysis_starts_the_boundary_from_itself_and_uses_donor_aeroso
     def initialize(met, *positional, **kwargs):
         calls_to_initializer.append(kwargs)
         if "aerosol_snapshot" in kwargs:
-            assert kwargs["aerosol_snapshot"] is expected.mets[0]
+            assert _is_donor_cut_of(kwargs["aerosol_snapshot"], expected.mets[0])
             return donor_result
         return original(met, *positional, **kwargs)
 
@@ -899,8 +921,23 @@ def test_separate_analysis_starts_the_boundary_from_itself_and_uses_donor_aeroso
     assert calls["cache_stream"]["head"]["initial_result"] is donor_result
     assert proof["initial_source"]["source"] == "distinct-analysis"
     assert proof["initial_source"]["aerosol_source"] == "boundary-analysis"
-    assert calls_to_initializer[1]["aerosol_snapshot"] is expected.mets[0]
+    assert _is_donor_cut_of(calls_to_initializer[1]["aerosol_snapshot"], expected.mets[0])
     assert (args["output_root"] / "source-evidence" / "initial" / "request.json").read_bytes() == b"bound donor"
+
+
+def _is_donor_cut_of(donor, boundary_analysis):
+    """The donor is the boundary analysis cut to the fields a donor is read for.
+
+    The rest of the boundary analysis is released before the initial
+    analysis is built (gpuwm.ingest.real.aerosol_donor_snapshot); the kept
+    fields are the boundary analysis' own arrays, not copies.
+    """
+    from gpuwm.ingest.real import AEROSOL_DONOR_COORDINATE_FIELDS
+    keep = {*AEROSOL_DONOR_COORDINATE_FIELDS, "QNWFA", "QNIFA", "QNWFA_SFC", "QNIFA_SFC"}
+    return (donor is not boundary_analysis
+            and set(donor.fields) == keep & set(boundary_analysis.fields)
+            and all(donor.fields[name] is boundary_analysis.fields[name]
+                    for name in donor.fields))
 
 
 def test_the_chained_admission_is_priced_with_the_mapping_it_prepares_from(
@@ -1292,7 +1329,7 @@ def test_a_mapped_tree_defers_the_perturbation_block_the_gfs_tree_defers(
     assert all(operands.get("initial_perturbation") is None
                for operands in calls["initialize_operands"])
     assert "initial_perturbation" not in routed["source_identity"]
-    assert "deferred to prepared-tree forecast initialization" in (
+    assert "deferred to prepared forecast initialization" in (
         capsys.readouterr().err)
 
 
@@ -1304,22 +1341,19 @@ def test_a_mapped_tree_without_the_block_writes_the_proof_it_always_did(
     assert "initial_perturbation" not in proof
 
 
-def test_a_single_mapped_domain_still_refuses_the_perturbation_block(
+def test_a_single_mapped_domain_defers_the_perturbation_block(
         monkeypatch, tmp_path):
-    """The prepared single-domain runner applies no bubble, so a
-    single-domain preparation is refused by name before any work."""
+    """The prepared single-domain runner applies the bubbles to its restored
+    state (fix/single-domain-perturbation), so a single-domain preparation
+    is no longer refused: it prepares unperturbed arrays, and the runner
+    writes the treatment receipt when it applies them."""
     args, calls, expected = _install_prepare_fakes(
         monkeypatch, tmp_path, domain_count=1, backend="cpu")
     expected.exp.perturbation = _noise_bubble()
 
-    with pytest.raises(
-            ValueError,
-            match=r"single-domain mapped-adapter prepared-cache route does "
-                  r"not apply \[perturbation\]"):
-        mapped_direct.prepare_mapped_wrf(**args)
-    assert calls["build_static"] == 0
-    assert calls["interpolate"] == 0
-    assert not args["output_root"].exists()
+    proof = mapped_direct.prepare_mapped_wrf(**args)
+    assert proof is not None
+    assert args["output_root"].is_dir()
 
 
 def test_mapped_hierarchy_preserves_five_minute_offsets_end_to_end(
@@ -1340,7 +1374,7 @@ def test_mapped_hierarchy_preserves_five_minute_offsets_end_to_end(
 @pytest.mark.parametrize(
     ("domain_count", "cadence", "nz", "mapping_updates", "message"),
     [
-        (2, 3600, 49, {"max_dom": 1}, "max_dom"),
+        (22, 3600, 49, {"max_dom": 1}, "at most 21 domains"),
         # nz differing from the mapping's reference count is ADOPTED
         # when the experiment carries an explicit ladder, so the
         # ladder-less imported-config shape is what still fails closed
@@ -2546,7 +2580,10 @@ def test_mapped_export_intent_preserves_requested_native_physics(
             assert selectors[name] == changes[name]
 
 
-@pytest.mark.parametrize("surface", [1, 5])
+# The compatibility export represents sf_sfclay_physics 1/5 and MYNN since
+# 3f8833f0643; what it still cannot write is RUC's soil (it demands Noah, 2),
+# so the MYNN/RUC tree is the one that must refuse before decoding.
+@pytest.mark.parametrize("surface", [5])
 def test_required_hierarchy_export_refuses_before_decode_or_output(
         monkeypatch, tmp_path, surface):
     from gpuwm.config import RunConfig
@@ -2567,7 +2604,7 @@ def test_required_hierarchy_export_refuses_before_decode_or_output(
     monkeypatch.setattr(mapped_direct, "decode_composed_source", forbidden)
     with pytest.raises(StockWrfExportUnsupported) as caught:
         mapped_direct.prepare_mapped_wrf(**args, stock_wrf_export="required")
-    assert caught.value.unsupported["sf_sfclay_physics"] == (surface, 91)
+    assert caught.value.unsupported == {"sf_surface_physics": (3, 2)}
     assert calls["build_static"] == calls["initialize"] == 0
     assert not args["output_root"].exists()
 
@@ -2743,16 +2780,17 @@ def test_only_the_start_time_builds_the_receipts_its_result_carries(
 def _deep_mapped_root(tmp_path):
     """A 92-character output name in a 125-character folder: 277 deep."""
     if len(str(tmp_path)) >= 124:
-        pytest.skip("temporary root already exceeds the 125-character parent")
+        pytest.skip("cannot fit a 125-character child path here, use a shorter --basetemp")
     parent = tmp_path / ("p" * (125 - len(str(tmp_path)) - 1))
     return parent / ("mapped-tree-domain-z" + "x" * 72)
 
 
 def test_a_mapped_domain_tree_too_deep_for_windows_is_refused_before_decode(
-        monkeypatch, tmp_path):
+        monkeypatch, path_budget_root):
     """The mapped door publishes the same domain tree the HRRR stage does;
     under a root that puts its header at 277 characters it is refused
     before any source is decoded or any static field built."""
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
 
     args, calls, _expected = _install_prepare_fakes(
@@ -2777,8 +2815,9 @@ def test_a_mapped_domain_tree_too_deep_for_windows_is_refused_before_decode(
 
 
 def test_a_single_mapped_domain_prepares_where_a_tree_is_refused(
-        monkeypatch, tmp_path):
+        monkeypatch, path_budget_root):
     """A single domain publishes no tree, so the same root prepares."""
+    tmp_path = path_budget_root
     from gpuwm import fetch_guard
 
     args, calls, _expected = _install_prepare_fakes(

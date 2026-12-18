@@ -149,7 +149,8 @@ boundary interval at its seam. This holds for `mode = "on"` and for
 `auto` when the planner streams the root. A
 time step derived from the terrain reads the root's boundary winds over
 the whole run, so a later interval can move it; the forecast so far is
-then kept in `streamed-attempt/` and the forecast runs again on the
+then kept in `.quarantine/streamed-attempt/`, out of the run's history,
+and the forecast runs again on the
 sealed tree in the same process, so its output is the sealed tree's.
 
 Chained preparation is on by default. A chained forecast writes the same
@@ -304,7 +305,9 @@ directory remains protected from output mixing.
 `gpuwm go CONFIG.toml --prepared-root PREPARED_ROOT --restart CHECKPOINT`
 reaches the same runners without fetching or preparing again; add
 `--wps-namelist` for a single-domain bundle and `--dry-run` to review the
-plan first. Ordinary `gpuwm run --restart` and `gpuwm resume` keep their own
+plan first. A checkpoint `gpuwm go` wrote needs neither: `gpuwm go
+CONFIG.toml --restart CHECKPOINT` with the configuration the run was
+launched with finds its bundle and WPS namelist (PREPARED-RESTART.md). Ordinary `gpuwm run --restart` and `gpuwm resume` keep their own
 direct-run checkpoint path.
 
 ### Output contract
@@ -348,12 +351,21 @@ fetches no forcing data.
   the matplotlib workaround by name. `auto` refuses when the renderer is
   unusable rather than degrading to matplotlib weather fields.
 - `--source-label TEXT` -- set this when rendering frames this model did
-  not produce, so the sheet does not claim them.
+  not produce, so the sheet does not claim them. Without it, a frame
+  that carries `GPUWM_MODEL_LABEL` (and `GPUWM_MODEL_VERSION`) is
+  labelled with them, and any other frame of this engine with `WOOF`
+  and the version that ran. `gpuwm sim` writes the attributes into
+  every history frame when they are set in its environment (the label
+  at most 32 printable characters, neither holding `|`, no version
+  without a label); `gpuwm-hex
+  add-nest` sets them, so a nest's maps name the hex run that drove it.
 - `--streamlines` / `--barbs` -- how the wind is drawn on every product
   that carries a wind layer. Without either flag the engine keeps its
   automatic choice (streamlines on curvilinear and projected grids,
   barbs on plain lat/lon); `RUSTWX_WIND_STREAMLINES` still works and
-  these two outrank it.
+  these two outrank it. A barb is drawn only where its whole glyph lies
+  over the wind data, so on a region whose wind stops inside the frame
+  no shaft or feather crosses the unshaded ground past its rim.
 
 ### Your own variables
 

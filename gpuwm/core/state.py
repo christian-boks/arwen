@@ -13,6 +13,9 @@ Array layout is ``(nz, ny, nx)`` with x fastest.  Staggering (WRF-ARW):
 """
 
 from __future__ import annotations
+from gpuwm.core.ad_seams import seam as _ad_seam
+
+from gpuwm.core.column_schemes import COLUMN_SCHEMES
 
 import math
 from collections.abc import Iterable, Mapping
@@ -46,16 +49,22 @@ except Exception as _error:  # pragma: no cover - isolated subprocess
     cp = None
     _CUPY_UNAVAILABLE = _error
 
+from gpuwm.config import p3_variant, radiation_scheme_ids
+from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY
 from gpuwm.config import (
-    CUMULUS_ADVECTIVE_FORCING_SCHEMES, SASE_PBL_SCHEME, RunConfig)
+    consumes_advective_forcing, SASE_PBL_SCHEME, RunConfig, is_p3,
+    p3_predicts_nc)
 from gpuwm.core import constants as c
 from gpuwm.core.grid import BaseState, VerticalCoord, rebalance_hydrostatic
 # Single source for the SASE realizability floor (the e_sgs cold-start
 # fill).  From gpuwm.core, not gpuwm.verify: the standalone CPU
 # preprocessing distribution omits the verification tree.
 from gpuwm.core.sase_limits import E_MIN as SASE_E_MIN
-from gpuwm.core.wdm6_constants import WDM6_NUMBER_SPECIES
+from gpuwm.core.wdm6_constants import WDM6_NUMBER_SPECIES, WDM_SCHEMES, wdm_scheme
 from gpuwm.microphysics_schemes import scheme as _named_scheme
+from gpuwm.wrf_exact import DIAGNOSTICS_ENABLED
+from gpuwm.core.mp_column_schemes import (SIX_MASS_TABLE_SCHEMES,
+                                         TABLE_SCHEMES)
 
 #: Model-field dtype.  FP64 only in setup code and test references.  Keeping
 #: the scalar type available without CuPy lets the Rust/NumPy native-input
@@ -64,30 +73,48 @@ from gpuwm.microphysics_schemes import scheme as _named_scheme
 DTYPE = np.float32 if cp is None else cp.float32
 
 
-def _require_cupy():
-    """Return CuPy or fail with the exact missing optional dependency."""
+def _wrf_initial_radii(cfg: RunConfig) -> bool:
+    """Whether legacy RRTMG sees background radii before the first MP call.
 
+    WRF 4.6.1 module_physics_init.F:988-1033 sets the flags, then
+    :1266-1293 fills each declared radius from module_model_constants.F:62-64.
+    The default negative NSSL switch enables two moments at startup
+    (module_check_a_mundo.F:3437-3438).
+    """
+    return (cfg.ra_rrtmg_variant == RRTMG_VARIANT_LEGACY
+            and cfg.rrtmg_cloud_optics_form == "wrf_461"
+            and cfg.use_mp_re == 1
+            and (cfg.mp_physics != 18 or cfg.nssl_2moment_on != 0)
+            and radiation_scheme_ids(cfg) == (4, 4))
+
+
+def _require_cupy():
+    """Return the array backend without contacting a CUDA device.
+
+    Backend selection also serves host setup, restart inspection and declared
+    workspace sizing. Local-device opt-out forbids device contact, not these
+    operations. Admission belongs at a CUDA allocation or forecast step.
+    """
     if cp is None:
-        message = (
-            "CuPy is required for CUDA forecast state; install "
-            "gpuwm[gpu-cu12] on a CUDA 12.x box or gpuwm[gpu-cu13] on a "
-            "CUDA-13-only one (`gpuwm doctor` reads the major off the "
-            "driver and names it), or select the RW-WPS CPU "
-            "preprocessing backend")
-        if _CUPY_UNAVAILABLE is not None and not isinstance(
-                _CUPY_UNAVAILABLE, ImportError):
-            # Installed and unloadable is a different problem from
-            # absent, with a different fix, so it does not get the
-            # "install it" sentence on its own.  `gpuwm doctor` checks
-            # the wheel against the box's CUDA major.
-            message += (
-                f".  CuPy IS installed here but failed to load: "
-                f"{type(_CUPY_UNAVAILABLE).__name__}: "
-                f"{_CUPY_UNAVAILABLE}.  That is usually a wheel built "
-                "for a different CUDA major than this box serves; "
-                "`gpuwm doctor` names the right extra")
-        raise RuntimeError(message)
+        from gpuwm.forecast_gpu import ForecastGPURequired
+
+        detected = "CuPy is required for CUDA forecast state"
+        if _CUPY_UNAVAILABLE is not None:
+            if not isinstance(_CUPY_UNAVAILABLE, ImportError):
+                detected += "; CuPy IS installed here but failed to load"
+            detected += f": {type(_CUPY_UNAVAILABLE).__name__}: {_CUPY_UNAVAILABLE}"
+        raise ForecastGPURequired(detected) from None
     return cp
+
+
+def _forecast_array_module():
+    """Admit device allocations, retaining host-backed workspace inspection."""
+    cuda = _require_cupy()
+    if getattr(cuda, 'ndarray', None) is not np.ndarray:
+        from gpuwm.forecast_gpu import require_forecast_gpu
+
+        require_forecast_gpu()
+    return cuda
 
 
 class SharedDycoreStateWorkspace:
@@ -101,7 +128,7 @@ class SharedDycoreStateWorkspace:
     """
 
     def __init__(self, symbol_shapes: Mapping[str, tuple[int, ...]]):
-        cuda = _require_cupy()
+        cuda = _forecast_array_module()
         self._symbol_shapes: dict[str, tuple[int, ...]] = {}
         self._buffers: dict[str, cp.ndarray] = {}
         for symbol in sorted(symbol_shapes):
@@ -191,7 +218,7 @@ class ScratchArena:
 
     def __init__(self, slot_shapes: Mapping[str, tuple[int, ...]], *,
                  slot_aliases: Mapping[str, str] | None = None):
-        cuda = _require_cupy()
+        cuda = _forecast_array_module()
         self._slot_shapes: dict[str, tuple[int, ...]] = {}
         self._buffers: dict[str, cp.ndarray] = {}
         aliases = dict(slot_aliases or {})
@@ -341,7 +368,10 @@ def refresh_model_time(state, clock, *, kernel_launch: bool = False,
     # with the run; for one that activates later it names some arbitrary
     # step in the middle of a cadence, which is how a newborn nest
     # skipped the radiation call its land surface then needed.
-    state.domain_start_offset = clock.spec.start_ticks / clock.tick_den
+    state.domain_start_offset = getattr(state, '_dfi_physics_epoch',
+                                       clock.spec.start_ticks / clock.tick_den)
+    if "nwp_rho" in getattr(state, "_scratch", {}):
+        state._nwp_itimestep = clock.step_count + 1
 
 
 def _height_half_from_phb(phb: np.ndarray) -> np.ndarray:
@@ -419,6 +449,14 @@ def _mass_faces_device(mu, *, yface):
     return out
 
 
+def _column_kernel_row(mp_physics):
+    """The registry ``column_kernel`` row for ``mp_physics``, or None."""
+    from gpuwm.physics_registry import consumer_row_for_selector
+    row = consumer_row_for_selector("microphysics", "column_kernel",
+                                    int(mp_physics))
+    return row if isinstance(row, dict) else None
+
+
 class DomainState:
     """All prognostic, diagnostic, and reference arrays for one domain.
 
@@ -426,12 +464,31 @@ class DomainState:
     CuPy; NumPy states are not valid inputs to the CUDA forecast integrator.
     """
 
+    _tslist_output = None
+    _tslist_resume = None
+
     def __init__(self, cfg: RunConfig,
                  scratch_arena: ScratchArena | None = None,
                  dycore_state_workspace: SharedDycoreStateWorkspace | None =
                  None, *, array_module=None):
         nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
-        xp = _require_cupy() if array_module is None else array_module
+        self.use_theta_m = int(cfg.use_theta_m)
+        # Stock WRF 4.6.1 keeps flux_upwind at vertical order five
+        # (module_advect_em.F:7462-7543). Only the NOAA source replaces
+        # it with its semi-Lagrangian flux. The namelist importer marks
+        # that source by the fork-only second coefficient, including
+        # zero, or by the explicit pair of NOAA dynamics selectors.
+        from gpuwm.wrf_exact import ENABLED as strict
+        self.stock_pd_vertical = strict and not (
+            getattr(cfg, "diff_6th_factor2", None) is not None
+            or (getattr(cfg, "diff_6th_form", None) == "noaa_wrf39"
+                and getattr(cfg, "upper_wind_limiter_form", None) == "noaa_wrf39"))
+        if getattr(cfg, "umove", 0.0) or getattr(cfg, "vmove", 0.0):
+            from gpuwm.moving_frame import frame_velocity, validate_moving_frame
+            validate_moving_frame(cfg)
+            self._moving_frame_velocity = frame_velocity(cfg)
+        xp = (_forecast_array_module() if array_module is None
+              or (cp is not None and array_module is cp) else array_module)
         if xp is not np and xp is not cp:
             raise TypeError("array_module must be numpy or cupy")
         self._host_setup_state = array_module is np
@@ -456,6 +513,13 @@ class DomainState:
                 return zeros(*shape)
             return dycore_state_workspace.view(symbol, shape, DTYPE)
 
+        # Registry/registry.les stress history is an optional persistent
+        # inventory. Allocate it here, as for other prognostic/history
+        # fields; a default run retains its established allocation order.
+        if getattr(cfg, "m_opt", 0) or getattr(cfg, "sfs_opt", 0):
+            for name in ("m11", "m22", "m33", "m12", "m13", "m23"):
+                setattr(self, name, zeros(nz, ny, nx))
+
         # Prognostic fields (perturbation form).
         self.u = zeros(nz, ny, nx + 1)
         self.v = zeros(nz, ny + 1, nx)
@@ -468,6 +532,9 @@ class DomainState:
         self.p = zeros(nz, ny, nx)          # full pressure
         self.al = zeros(nz, ny, nx)         # alpha'_d
         self.alt = zeros(nz, ny, nx)        # total alpha_d
+        # Allocate before restart restoration so its exact carrier is in
+        # the expected inventory, including before the first diagnostic.
+        self.p_perturbation = zeros(nz, ny, nx) if DIAGNOSTICS_ENABLED or cfg.polar else None
 
         # Moisture mixing ratios (per unit dry mass) plus RK time-t copies.
         # The Phase-2 qv/qc/qr allocation is unchanged.  WSM6's ice mass
@@ -517,15 +584,65 @@ class DomainState:
             # re-zeroed resume would hand the scheme one step of hard zeros
             # in the middle of a trajectory.  That is the h_diabatic
             # argument verbatim.
-            if cfg.cu_physics in CUMULUS_ADVECTIVE_FORCING_SCHEMES:
+            if consumes_advective_forcing(cfg):
                 self.rthften = zeros(nz, ny, nx)
                 self.rqvften = zeros(nz, ny, nx)
             else:
                 self.rthften = self.rqvften = None
-            if cfg.mp_physics == 50:
-                # P3 one-category (Registry.EM_COMMON:3038).  Deliberately
-                # NOT folded into the tuple below: P3 has ONE ice category
-                # and therefore no qs/qg/effs at all -- allocating them
+            from gpuwm.core.fer_hires import package_for
+            ferrier_package = package_for(cfg.mp_physics)
+            _p3 = p3_variant(cfg.mp_physics)
+            from gpuwm.physics_registry import consumer_row_for_selector
+            native = consumer_row_for_selector("microphysics", "native_column", cfg.mp_physics)
+            self._registered_transport_species = tuple(native["transport"]) if native else ()
+            self._registered_mass_slots = tuple(native["mass_slots"]) if native else ()
+            from gpuwm.physics_registry import column_microphysics_binding
+            column_binding = column_microphysics_binding(cfg.mp_physics)
+            if native:
+                for name in native["state_fields"]:
+                    setattr(self, name, zeros(nz, ny, nx))
+                for name in native["transport"]:
+                    if name not in ("qv", "qc", "qr"):
+                        setattr(self, name+"0", rebuilt(name+"0", nz, ny, nx))
+                for name, value in native["initial_radii_um"].items():
+                    getattr(self, name)[...] = DTYPE(value)
+            elif cfg.mp_physics == 96:
+                self._scheme_transport_fields = ("qi", "qs")
+                self._scheme_base_fields = ("qv", "qc")
+                for name in self._scheme_transport_fields:
+                    setattr(self, name, zeros(nz, ny, nx))
+                    setattr(self, name+"0", rebuilt(name+"0", nz, ny, nx))
+            elif column_binding is not None:
+                for name in column_binding['volume_fields']:
+                    setattr(self, name, zeros(nz, ny, nx))
+                for name in column_binding['transported_extras']:
+                    setattr(self, name + '0', rebuilt(name + '0', nz, ny, nx))
+                for name, value in column_binding.get('initial_values', {}).items():
+                    getattr(self, name)[...] = DTYPE(value)
+            elif ferrier_package:
+                # Ferrier-Aligo (Registry.EM_COMMON:3019): package
+                # fer_mp_hires is moist:qv,qc,qr,qi (qi is the TOTAL ice,
+                # cloud ice and precipitating ice together) + scalar:qt +
+                # state:f_ice_phy,f_rain_phy,f_rimef_phy.  Like P3 it has
+                # one ice mass and no qs/qg, and allocating those would hand
+                # the model two frozen species the scheme never writes.
+                # qt is rebuilt from qc+qr+qi on every FER_HIRES entry
+                # (module_mp_fer_hires.F:388), so it is carried, never
+                # transported (gpuwm/core/fer_hires.py).  The three f_*
+                # fields are WRF state arrays: not advected, carried from
+                # step to step, and set by fer_hires_init on a non-restart
+                # start to F_ICE = F_RAIN = 0 and F_RIMEF = 1 (:2912-2923).
+                for name in ferrier_package["state_fields"]:
+                    setattr(self, name, zeros(nz, ny, nx))
+                for name, value in ferrier_package["initial_values"].items():
+                    getattr(self, name)[...] = DTYPE(value)
+                self._scheme_transport_fields = tuple(ferrier_package["transported"])
+                for name in self._scheme_transport_fields:
+                    setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+            elif _p3 is not None:
+                # P3 category inventory (Registry.EM_COMMON:3038-3041). Deliberately
+                # NOT folded into the tuple below: P3 names its ice categories
+                # and has no qs/qg/effs at all -- allocating them
                 # would hand the rest of the model (advection, output,
                 # nest transition, health) three frozen species P3 never
                 # writes, which is the silent-zero-field failure mode the
@@ -534,7 +651,7 @@ class DomainState:
                 # state:re_cloud,re_ice,th_old,qv_old; vmi3d/di3d/rhopo3d
                 # are diagnostic-only and live in the adapter's scratch.
                 for name in ("qi", "ni", "nr", "qir", "qib",
-                             "effc", "effi"):
+                             "effc", "effi") + _p3.extra_species:
                     setattr(self, name, zeros(nz, ny, nx))
                 # P3 needs the PREVIOUS step's theta and vapour to build its
                 # supersaturation tendency ('A' term, module_mp_p3.F:3171).
@@ -557,10 +674,59 @@ class DomainState:
                 # module_mp_p3.F, and the driver's P3 call binds
                 # diag_effc_3d=re_cloud and diag_effi_3d=re_ice with no snow
                 # argument at all (module_microphysics_driver.F:1596-1597).
-                self.effc[...] = DTYPE(10.0)
-                self.effi[...] = DTYPE(25.0)
-                for name in ("qi0", "ni0", "nr0", "qir0", "qib0"):
+                # Before P3 runs, legacy RRTMG sees the initial pair.
+                c_bg, i_bg = (2.49, 4.99) if _wrf_initial_radii(cfg) else (10., 25.)
+                self.effc[...] = DTYPE(c_bg)
+                self.effi[...] = DTYPE(i_bg)
+                # The RK time-t copy of every transported member, mp=53's
+                # nc and qzi included (gpuwm/core/moist.py transports them).
+                for name in (("qi0", "ni0", "nr0", "qir0", "qib0")
+                             + tuple(n + "0" for n in _p3.extra_species)):
                     setattr(self, name, rebuilt(name, nz, ny, nx))
+            elif cfg.mp_physics == 56:
+                # NTU multi-moment (Registry.EM_COMMON:3044): moist
+                # qi,qs,qg,qh and the 21-field scalar package -- six
+                # number moments, five aerosol tracers and the ice
+                # shape, volume, second and third moments
+                # (gpuwm/core/ntu.py NTU_SCALARS).  Deliberately its own
+                # arm: no other scheme allocates these moments, and the
+                # six-species ladder below carries other schemes'
+                # background radii.  NTU is absent from WRF's use_mp_re
+                # disjunction (module_physics_init.F:1004-1023), so
+                # radiation computes its own radii exactly as for
+                # mp=9/10; the trio exists for the state machinery and
+                # carries the same 2.5/5/10 micron background.
+                from gpuwm.core.ntu import NTU_MASS_SPECIES, NTU_SCALAR_ATTRS
+                for name in (NTU_MASS_SPECIES + NTU_SCALAR_ATTRS
+                             + ("effc", "effi", "effs")):
+                    setattr(self, name, zeros(nz, ny, nx))
+                self.effc[...] = DTYPE(2.5)
+                self.effi[...] = DTYPE(5.0)
+                self.effs[...] = DTYPE(10.0)
+                for name in NTU_MASS_SPECIES + NTU_SCALAR_ATTRS:
+                    setattr(self, f"{name}0",
+                            rebuilt(f"{name}0", nz, ny, nx))
+            elif _column_kernel_row(cfg.mp_physics) is not None:
+                # A table-admitted column scheme
+                # (gpuwm/core/column_microphysics.py).  Its registry row
+                # names the moist species and the scheme-declared state
+                # fields, so the inventory is read off the row: every
+                # species beyond qv/qc/qr is a transported mass with its
+                # RK time-t copy. State-field transport comes from its IO
+                # metadata; transported state also receives a time-t copy.
+                # No radii: these schemes hand
+                # radiation none (has_req = 0).
+                row = _column_kernel_row(cfg.mp_physics)
+                extra = [name for name in row["species"]
+                         if name not in ("qv", "qc", "qr")]
+                for name in extra + list(row["state_fields"]):
+                    setattr(self, name, zeros(nz, ny, nx))
+                transported = extra + [
+                    name for name in row["state_fields"]
+                    if row.get("state_field_io", {}).get(name, {}).get("advected")]
+                for name in transported:
+                    setattr(self, f"{name}0",
+                            rebuilt(f"{name}0", nz, ny, nx))
             elif cfg.mp_physics == 30:
                 from gpuwm.core.fast_sbm_contract import (BIN_SPECIES,EXTRA_SPECIES,
                                                          NUMBER_SPECIES)
@@ -573,8 +739,65 @@ class DomainState:
                 for name in EXTRA_SPECIES:
                     setattr(self,name+"0",rebuilt(name+"0",nz,ny,nx))
                 self.effc.fill(DTYPE(10.)); self.effi.fill(DTYPE(25.)); self.effs.fill(DTYPE(50.))
-            elif cfg.mp_physics in (6, 8, 9, 10, 16, 18, 28):
-                common = ("qi", "qs", "qg", "effc", "effi", "effs")
+            elif cfg.mp_physics == 2:
+                # Registry.EM_COMMON:3016 has six masses and no radius fields.
+                for name in ("qi", "qs", "qg"):
+                    setattr(self, name, zeros(nz, ny, nx))
+                    setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+            elif cfg.mp_physics == 3:
+                # WSM3 (Registry.EM_COMMON:3017, wsm3scheme): moist:qv,qc,qr
+                # and state:re_cloud,re_ice,re_snow.  Its cloud ice lives in
+                # qc and its snow in qr below 0 C, so it allocates no
+                # qi/qs/qg -- a zero ice field beside a live one would be
+                # the silent-zero-field failure the mp=28 comment above
+                # warns about -- but it does register the radius trio, and
+                # module_physics_init.F:1004-1024 asks WSM3 for all three
+                # under RRTMG.  Background radii are module_model_constants.F
+                # RE_QC_BG/RE_QI_BG/RE_QS_BG (:62-64), the values
+                # module_mp_wsm3.F:166-168 seeds before effectRad_wsm3, in
+                # gpuwm's radiation-facing micron convention.
+                for name in ("effc", "effi", "effs"):
+                    setattr(self, name, zeros(nz, ny, nx))
+                self.effc[...] = DTYPE(2.49)
+                self.effi[...] = DTYPE(4.99)
+                self.effs[...] = DTYPE(9.99)
+            elif cfg.mp_physics in COLUMN_SCHEMES:
+                row = COLUMN_SCHEMES[cfg.mp_physics]
+                for name in row.species:
+                    if name not in ("qv", "qc", "qr"):
+                        setattr(self, name, zeros(nz, ny, nx))
+                        setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+                for name, value in zip(("effc", "effi", "effs"), row.background_radii):
+                    setattr(self, name, zeros(nz, ny, nx))
+                    getattr(self, name)[...] = DTYPE(value)
+            elif cfg.mp_physics == 95:
+                # Eta Ferrier (Registry.EM_COMMON:3045): package etampnew,
+                # moist:qv,qc,qr,qs; scalar:qt;
+                # state:f_ice_phy,f_rain_phy,f_rimef_phy, plus the restart
+                # vectors mp_restart_state, tbpvs_state and tbpvs0_state
+                # (:1915-1917, IO string ``r``).  ONE ice mass, qs, which
+                # the scheme calls total ice; no qi, no qg, no radii (WRF's
+                # use_mp_re disjunction does not name ETAMPNEW, so
+                # radiation computes its own).  qt is the transported
+                # total condensate the column physics reads; qc/qr/qs are
+                # rebuilt from it on every call.
+                for name in ("qs", "qt", "f_ice_phy", "f_rain_phy",
+                             "f_rimef_phy"):
+                    setattr(self, name, zeros(nz, ny, nx))
+                # ETANEWinit(restart=.false.) (module_mp_etanew.F:2213-2223)
+                self.f_rimef_phy[...] = DTYPE(1.0)
+                self.etanew_restart_state = zeros(43)
+                self.etanew_tbpvs = zeros(7501)
+                self.etanew_tbpvs0 = zeros(7501)
+                self.etanew_restart_dt = zeros(1)
+                for name in ("qs0", "qt0"):
+                    setattr(self, name, rebuilt(name, nz, ny, nx))
+            elif cfg.mp_physics in (6, 8, 9, 10, 14, 16, 18, 24, 26, 27, 28, 29, 38, 40, 106) + SIX_MASS_TABLE_SCHEMES:
+                family = wdm_scheme(cfg.mp_physics)
+                common = ((tuple(x for x in family.mass_species
+                                 if x not in ("qv", "qc", "qr"))
+                           + ("effc", "effi", "effs")) if family else
+                          ("qi", "qs", "qg", "effc", "effi", "effs"))
                 number_and_radius = (
                     ("nr", "ni") if cfg.mp_physics == 8 else
                     # Milbrandt-Yau (mp=9): hail mass beside graupel plus a
@@ -585,13 +808,15 @@ class DomainState:
                     (("qh", "nc", "nr", "ni", "ns", "ng", "nh")
                      if cfg.mp_physics == 9 else
                     (("nc", "nr", "ni", "ns", "ng", "effr")
-                     if cfg.mp_physics == 10 else
+                     if cfg.mp_physics in (10, 40) else
                     # mp=16 (WDM6, Registry.EM_COMMON:3031) transports CCN,
                     # cloud droplet number and rain number as
-                    # scalar:qnn,qnc,qnr beside WSM6's six masses.  The set
-                    # is spelled in gpuwm/core/wdm6.py so the allocator, the
+                    # scalar:qnn,qnc,qnr beside WSM6's six masses; mp=26
+                    # (WDM7, :3035) adds one hail mass to that and no hail
+                    # number.  The sets are spelled in
+                    # gpuwm/core/wdm6_constants.py so the allocator, the
                     # ring guard and the nest transition cannot drift apart.
-                    (WDM6_NUMBER_SPECIES if cfg.mp_physics == 16 else
+                    (family.number_species if family else
                     (("qh", "qndrop", "qnr", "qni", "qns", "qng",
                       "qnh", "qnn", "qvolg", "qvolh")
                      if cfg.mp_physics == 18 else
@@ -601,11 +826,22 @@ class DomainState:
                     # above is deliberately NOT shared: a shared tuple is the
                     # regression risk that would let a future mp=28 field
                     # silently appear on an mp=8 state.
-                    (("nc", "nr", "ni", "nwfa", "nifa")
-                     if cfg.mp_physics == 28 else ()))))))
+                    (("nc", "nr", "ni", "nwfa", "nifa") + THOMPSON_AEROSOL_FAMILY[cfg.mp_physics].graupel_species
+                     if cfg.mp_physics in THOMPSON_AEROSOL_FAMILY else ()))))))
+                if cfg.mp_physics == 27:
+                    number_and_radius = ("qh", "nn", "nc", "nr")
+                if cfg.mp_physics == 24:
+                    # mp=24 (WSM7, Registry.EM_COMMON:3034
+                    # moist:qv,qc,qr,qi,qs,qg,qh): WSM6's six masses plus
+                    # the hail mass, and no number moment.
+                    number_and_radius = ("qh",)
                 for name in common + number_and_radius:
                     setattr(self, name, zeros(nz, ny, nx))
-                if cfg.mp_physics == 16:
+                if cfg.mp_physics == 40:
+                    from gpuwm.core.morrison_aero import AERO_DIAGNOSTIC_FIELDS
+                    for name in AERO_DIAGNOSTIC_FIELDS:
+                        setattr(self,name,zeros(nz,ny,nx))
+                if family or cfg.mp_physics == 27:
                     # module_mp_wdm6.F:220-227: WRF fills the WHOLE CCN
                     # memory window with the namelist ccn_conc on the first
                     # time step and never refills it, and ccn0 reaches
@@ -619,7 +855,8 @@ class DomainState:
                     # nssl_cccn / 1.225 when no input field is present.
                     # Registry default nssl_cccn=0.5e9 m-3; the resulting
                     # dry-mass mixing ratio is exactly this FP32 value.
-                    self.qnn[...] = DTYPE(408163264.0)
+                    from gpuwm.core.nssl2_contract import nssl2_background_ccn_per_kg
+                    self.qnn[...] = nssl2_background_ccn_per_kg(cfg.nssl_cccn)
                 # THE THREE ARMS BELOW ARE A PARTITION OF SIX-SPECIES STATES,
                 # and mp=50 is deliberately in none of them.  What they decide
                 # is not "which schemes declare radii" -- P3 declares two --
@@ -649,11 +886,10 @@ class DomainState:
                 # is the same invented number ``validate_p3_radiation``
                 # (gpuwm/config.py) already refuses to hand RRTMGP, decided
                 # there with its WRF authority.  P3's own background pair is
-                # seeded above from module_mp_p3.F, not from
-                # module_model_constants.F.
+                # seeded above according to the first radiation call.
                 # Gate: tests/test_p3_port.py::
                 # test_the_background_radius_rows_are_a_six_species_partition
-                if cfg.mp_physics in (6, 8, 16, 28):
+                if cfg.mp_physics in (6, 8, 14, 16, 24, 26, 28, 29, 38, 106):
                     # module_model_constants.F WSM6/Thompson background radii,
                     # stored in gpuwm's radiation-facing micron convention.
                     # (RE_QC_BG/RE_QI_BG/RE_QS_BG = 2.49E-6/4.99E-6/9.99E-6
@@ -670,14 +906,22 @@ class DomainState:
                     # optics.  Micron carriers, not meter inputs.  Chosen by
                     # value so this chain stays a membership ladder (gate
                     # named above).
-                    noaa_wrf39 = (cfg.mp_physics == 28 and getattr(
+                    noaa_wrf39 = (cfg.mp_physics in THOMPSON_AEROSOL_FAMILY and getattr(
                         cfg, "rrtmg_cloud_optics_form", "wrf_461") == "noaa_wrf39")
                     c_bg, i_bg, s_bg = ((2.51, 5.01, 10.01) if noaa_wrf39
                                         else (2.49, 4.99, 9.99))
                     self.effc[...] = DTYPE(c_bg)
                     self.effi[...] = DTYPE(i_bg)
                     self.effs[...] = DTYPE(s_bg)
-                elif cfg.mp_physics in (9, 10):
+                elif cfg.mp_physics == 27:
+                    # Native UDM radius flags stay zero; the slots remain held.
+                    pass
+                elif cfg.mp_physics in (9, 10, 40) + TABLE_SCHEMES:
+                    # Table rows join for the same WRF reason: their
+                    # column ABI has no radius output, and GSFCGCESCHEME
+                    # (mp=97) is absent from the use_mp_re disjunction
+                    # (module_physics_init.F:1004-1023), so WRF's
+                    # radiation computes its own radii.
                     self.effc[...] = DTYPE(2.5)
                     self.effi[...] = DTYPE(5.0)
                     self.effs[...] = DTYPE(10.0)
@@ -698,33 +942,42 @@ class DomainState:
                     # refuses these fields by name (gpuwm/core/rrtmgp.py
                     # hydrometeor_paths).
                 else:
-                    # NSSL's native driver bounds are 2.51/10.01/25 um.
-                    # State radii use gpuwm's radiation-facing micron
-                    # convention; the official-source CUDA diagnostic itself
-                    # retains WRF's metre convention at its narrow boundary.
-                    self.effc[...] = DTYPE(2.51)
-                    self.effi[...] = DTYPE(10.01)
-                    self.effs[...] = DTYPE(25.0)
-                time_copies = ("qi0", "qs0", "qg0")
+                    # The NSSL driver bounds exceed the legacy cloudy
+                    # layer thresholds. Only diagnosed radii use them.
+                    initial = cfg.mp_physics == 18 and _wrf_initial_radii(cfg)
+                    c_bg, i_bg, s_bg = ((2.49, 4.99, 9.99) if initial
+                                        else (2.51, 10.01, 25.0))
+                    self.effc[...] = DTYPE(c_bg)
+                    self.effi[...] = DTYPE(i_bg)
+                    self.effs[...] = DTYPE(s_bg)
+                time_copies = (tuple(f"{x}0" for x in family.mass_species
+                                     if x not in ("qv", "qc", "qr"))
+                               if family else ("qi0", "qs0", "qg0"))
                 if cfg.mp_physics == 8:
                     time_copies += ("nr0", "ni0")
                 elif cfg.mp_physics == 9:
                     time_copies += (
                         "qh0", "nc0", "nr0", "ni0", "ns0", "ng0", "nh0")
-                elif cfg.mp_physics == 10:
+                elif cfg.mp_physics in (10, 40):
+                    if cfg.mp_physics == 40:
+                        time_copies += ("nc0",)
                     time_copies += ("nr0", "ni0", "ns0", "ng0")
-                elif cfg.mp_physics == 16:
-                    time_copies += tuple(
-                        f"{name}0" for name in WDM6_NUMBER_SPECIES)
+                elif cfg.mp_physics == 27:
+                    time_copies += ("qh0", "nn0", "nc0", "nr0")
+                elif cfg.mp_physics == 24:
+                    time_copies += ("qh0",)
+                elif family:
+                    time_copies += tuple(f"{name}0" for name in family.number_species)
                 elif cfg.mp_physics == 18:
                     time_copies += (
                         "qh0", "qndrop0", "qnr0", "qni0", "qns0",
                         "qng0", "qnh0", "qnn0", "qvolg0", "qvolh0")
-                elif cfg.mp_physics == 28:
-                    time_copies += ("nc0", "nr0", "ni0", "nwfa0", "nifa0")
+                elif cfg.mp_physics in THOMPSON_AEROSOL_FAMILY:
+                    time_copies += ("nc0", "nr0", "ni0", "nwfa0", "nifa0") + tuple(
+                        name + "0" for name in THOMPSON_AEROSOL_FAMILY[cfg.mp_physics].graupel_species)
                 for name in time_copies:
                     setattr(self, name, rebuilt(name, nz, ny, nx))
-                if cfg.mp_physics == 28:
+                if cfg.mp_physics in THOMPSON_AEROSOL_FAMILY:
                     # QNWFA2D / QNIFA2D: WRF's surface aerosol emission
                     # TENDENCIES in # kg-1 s-1 (Registry.EM_COMMON; the
                     # field was redefined from a concentration to a
@@ -753,17 +1006,29 @@ class DomainState:
                 # background; surface
                 # emission fields are cross-step constants like mp=28's.
                 named = _named_scheme(cfg.mp_physics)
-                for name in (named.ice_mass_species + named.moment_species
-                             + named.aerosol_species + ("effc", "effi", "effs")):
+                moment, aerosol, surface = (named.moment_species, named.aerosol_species,
+                                            named.surface_fields)
+                if named.name == "tempo":
+                    # RunConfig tempo_profile = "gfs_v17" (gpuwm.core.tempo_profile): GFS v17 carries
+                    # TEMPO's eight scalars only; nc, nwfa, nifa, ng, volg and nwfa2d are not allocated,
+                    # so nothing transports, writes or restarts them.
+                    from gpuwm.core.tempo_profile import GFS_V17_ABSENT, is_gfs_v17
+                    if is_gfs_v17(cfg):
+                        moment = tuple(n for n in moment if n not in GFS_V17_ABSENT)
+                        aerosol, surface = (), ()
+                for name in (named.ice_mass_species + moment
+                             + aerosol + ("effc", "effi", "effs")):
                     setattr(self, name, zeros(nz, ny, nx))
                 self.effc[...] = DTYPE(2.49)
                 self.effi[...] = DTYPE(4.99)
                 self.effs[...] = DTYPE(9.99)
-                for name in (named.ice_mass_species + named.moment_species
-                             + named.aerosol_species):
+                for name in (named.ice_mass_species + moment
+                             + aerosol):
                     setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
-                for name in named.surface_fields:
+                for name in surface:
                     setattr(self, name, zeros(ny, nx))
+                for name in named.diagnostic_species:
+                    setattr(self, name, zeros(nz, ny, nx))
         else:
             self.qv = self.qc = self.qr = None
             self.qv0 = self.qc0 = self.qr0 = None
@@ -773,6 +1038,42 @@ class DomainState:
             # has no consumer here either.
             self.rthften = self.rqvften = None
 
+        from gpuwm.core.passive_tracer_contract import active_tracers
+        from gpuwm.core.trajectory_contract import enabled as trajectory_enabled
+        if trajectory_enabled(cfg):
+            self.traj_coordinates = zeros(5, cfg.num_traj)
+            # Native allocation starts at initial_data_value=0; the
+            # active initializer writes missing values only with valid points.
+            # Count and cold/warm marker are read only during attachment.
+            self.traj_status = zeros(2)
+            self.traj_status[0] = DTYPE(-1 if cfg.dm_has_traj else 0)
+        for name in active_tracers(cfg):
+            setattr(self, name, zeros(nz, ny, nx))
+            setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+        if getattr(cfg, "dyn_lightning_option", 0):
+            # WRF v4.8.0 registry.dyn_light: three advected scalar-array
+            # energies (zero initial state, as real.exe writes them).
+            from gpuwm.core.dyn_lightning import DYN_LIGHTNING_SCALARS, allocate
+            for name in DYN_LIGHTNING_SCALARS:
+                setattr(self, name, zeros(nz, ny, nx))
+                setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+            allocate(self, cfg, zeros)
+
+        if getattr(cfg, "oz_phys_2015", False):
+            # GFS v17 prognostic ozone (gpuwm.core.gfs_photochem): one advected
+            # mixing-ratio scalar outside the water loading.  Zero here; the
+            # caller starts it from the analysis.
+            from gpuwm.core.gfs_photochem import GFS_PHOTOCHEM_SCALARS
+            for name in GFS_PHOTOCHEM_SCALARS:
+                setattr(self, name, zeros(nz, ny, nx))
+                setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+
+        from gpuwm.core.physics_inventory import PBL_ADVECTED_SCALARS
+        for name, floor in PBL_ADVECTED_SCALARS.get(cfg.bl_pbl_physics, ()):
+            setattr(self, name, zeros(nz, ny, nx))
+            getattr(self, name).fill(DTYPE(floor))
+            setattr(self, name + "0", rebuilt(name + "0", nz, ny, nx))
+
         # WRF two-time-level prognostic TKE (Registry.EM_COMMON:312,
         # ``state real tke ikj dyn_em 2 - r``), the km_opt=2 carrier.
         # Initial value is the allocated zero state exactly as WRF's ideal
@@ -781,11 +1082,22 @@ class DomainState:
         # (the ``r`` IO flag) and so does gpuwm -- ``tke`` is SERIALIZED and
         # ``tke0`` is REBUILT (written from tke at every dycore.step entry),
         # both classified in gpuwm/io/restart.py.
-        if cfg.km_opt == 2:
+        if cfg.bl_pbl_physics == 5 and cfg.bl_mynn_tkeadvect:
+            # Registry.EM_COMMON:1118,3168: scalar qke_adv, not water mass.
+            self.qke_adv = zeros(nz, ny, nx)
+            self.qke_adv0 = rebuilt("qke_adv0", nz, ny, nx)
+        if cfg.km_opt in (2, 5):
             self.tke = zeros(nz, ny, nx)
             self.tke0 = rebuilt("tke0", nz, ny, nx)
         else:
             self.tke = self.tke0 = None
+        if cfg.km_opt == 5:
+            # Registry sms_3dtke: GAMU/GAMV persist in stable conditions.
+            self.gamu = zeros(ny, nx)
+            self.gamv = zeros(ny, nx)
+            self.nlflux = rebuilt("nlflux", nz + 1, ny, nx)
+            for name in ("dlk", "l_diss", "elmin", "xkmv_meso"):
+                setattr(self, name, rebuilt(name, nz, ny, nx))
         # Prognostic/published subgrid turbulence energy.  The attribute
         # is ``e_sgs`` because ``self.e`` is already the WRF Coriolis
         # cosine parameter 2*Omega*cos(lat); the owning scheme's symbol
@@ -825,7 +1137,10 @@ class DomainState:
         self.u0 = rebuilt("u0", nz, ny, nx + 1)
         self.v0 = rebuilt("v0", nz, ny + 1, nx)
         self.w0 = rebuilt("w0", nz + 1, ny, nx)
-        self.thp0 = rebuilt("thp0", nz, ny, nx)
+        # Moist-theta physics reads the previous step's t_1 before the
+        # RK save. It must remain private across sequential domain turns.
+        self.thp0 = (zeros(nz, ny, nx) if cfg.use_theta_m
+                     else rebuilt("thp0", nz, ny, nx))
         self.php0 = rebuilt("php0", nz + 1, ny, nx)
         self.mup0 = rebuilt("mup0", ny, nx)
 
@@ -862,7 +1177,7 @@ class DomainState:
         # Base-state profiles (filled by load_base).  Flat terrain
         # (cfg.terrain_opt == 0, Phase 1) keeps 1-D columns; with terrain the
         # base state is per-column, so the device fields are full 3-D.
-        if cfg.terrain_opt == 0:
+        if cfg.terrain_opt == 0 and not cfg.polar:
             self.thb = zeros(nz)
             self.pb = zeros(nz)
             self.alb = zeros(nz)
@@ -919,6 +1234,7 @@ class DomainState:
         self.msft = xp.ones((ny, nx), dtype=np.float32)
         self.msfu = xp.ones((ny, nx + 1), dtype=np.float32)
         self.msfv = xp.ones((ny + 1, nx), dtype=np.float32)
+        self.msfv_inv = xp.ones((ny + 1, nx), dtype=np.float32)
         self.f = zeros(ny, nx)
         self.e = zeros(ny, nx)
         self.sina = zeros(ny, nx)
@@ -969,15 +1285,23 @@ class DomainState:
         # Task-14's multi-domain builder injects this optional infrastructure.
         if scratch_arena is not None:
             self._scratch_arena = scratch_arena
+        if cfg.mp_physics in (50, 52):
+            # Registry.EM_COMMON:1600-1606, hdu. The first frame precedes P3.
+            slots = ("p3_vmi", "p3_di", "p3_rhopo")
+            if cfg.mp_physics == 52:
+                slots += ("p3_vmi2", "p3_di2", "p3_rhopo2")
+            for slot in slots:
+                self.scratch((nz, ny, nx), slot)
         self._phb_host: np.ndarray | None = None
         self._dz_min: float | None = None
 
-        if cfg.nwp_diagnostics == 1:
+        if cfg.nwp_diagnostics == 1 or cfg.gsd_diagnostics == 1:
             # WRF UP_HELI_MAX (Registry.EM_COMMON:2083, IO "rh02"): allocate
             # the serialized running-max accumulator eagerly so restart
             # manifests and wrfout frame schemas are deterministic from the
             # first step (gpuwm/core/uh_diag.py owns the update/reset).
             self.scratch((ny, nx), "up_heli_max")
+        if cfg.nwp_diagnostics == 1:
             # The two consumer-owned tracking windows, allocated on the
             # same gate and for the same reason: deterministic manifests
             # from the first step.  They never reach a wrfout frame;
@@ -990,6 +1314,16 @@ class DomainState:
             self.scratch((ny, nx), "uh_follow_window")
             self.scratch((ny, nx), "uh_spawn_window")
 
+        from gpuwm.core.avgflx import initialize as initialize_avgflx
+        initialize_avgflx(self, cfg)
+        from gpuwm.core.output_diagnostics import initialize as initialize_output
+        initialize_output(self, cfg)
+        from gpuwm.core.level_output import initialize as initialize_levels
+        initialize_levels(self, cfg)
+
+        from gpuwm.core.hail import initialize as initialize_hail
+        initialize_hail(self, cfg)
+
         # Chem species (gpuwm/core/chem_state.py): the ``chem_<row>`` /
         # ``chem0_<row>`` arena views and ``self.chem``, allocated ONLY when
         # the run names chem sets.  A chem-off state gains no attribute, so
@@ -1000,6 +1334,8 @@ class DomainState:
 
     def load_base(self, coord: VerticalCoord, base: BaseState, *, native_host=False) -> None:
         """Copy the float64 setup-time coordinate/base arrays to device FP32."""
+        if getattr(self, "_moving_frame_velocity", None) and base.terrain_z is not None:
+            raise ValueError("umove/vmove with terrain needs ground heights translated each step")
         xp = _state_array_module(self)
         for name in ("dnw", "rdnw", "dn", "rdn", "fnp", "fnm", "znu", "znw",
                      "c1h", "c2h", "c1f", "c2f", "c3h", "c4h", "c3f", "c4f"):
@@ -1116,7 +1452,7 @@ class DomainState:
                         if z_half.shape[0] > 1 else None)
 
     def set_map_coriolis(self, msft=None, msfu=None, msfv=None,
-                         f=None, e=None, sina=None, cosa=None) -> None:
+                         f=None, e=None, sina=None, cosa=None, *, msfv_inv=None) -> None:
         """Fill the map factors / Coriolis parameters (float64 host inputs).
 
         The sanctioned setter: it refreshes the ``has_msf`` (any msf != 1)
@@ -1130,6 +1466,11 @@ class DomainState:
         as in WRF.  Direct assignment to the arrays bypasses the flags —
         don't.
         """
+        if getattr(self, "_moving_frame_velocity", None):
+            for name, val, identity in (("msft", msft, 1), ("msfu", msfu, 1),
+                                        ("msfv", msfv, 1), ("f", f, 0), ("e", e, 0)):
+                if val is not None and bool((np.asarray(val) != identity).any()):
+                    raise ValueError("umove/vmove with Coriolis or map curvature would change acceleration without a shifted geostrophic balance")
         xp = _state_array_module(self)
         for name, val in (("msft", msft), ("msfu", msfu), ("msfv", msfv),
                           ("f", f), ("e", e), ("sina", sina), ("cosa", cosa)):
@@ -1141,12 +1482,35 @@ class DomainState:
                 raise ValueError(f"{name} must have shape {dev.shape}, "
                                  f"got {host.shape}")
             dev[...] = xp.asarray(host, dtype=np.float32)
+        # WRF reads MF_VX_INV from wrfinput. It is an independent stored
+        # word, not necessarily fl(1 / MAPFAC_VX): an input writer may have
+        # formed its inverse before rounding the map factor to float32.
+        if msfv_inv is not None:
+            inverse = np.asarray(msfv_inv, dtype=np.float32)
+            if inverse.shape != self.msfv.shape:
+                raise ValueError(f"msfv_inv must have shape {self.msfv.shape}, got {inverse.shape}")
+            self.msfv_inv[...] = xp.asarray(inverse)
+        elif msfv is not None:
+            self.msfv_inv[...] = np.float32(1.0) / self.msfv
         self.has_msf = bool((self.msft != 1.0).any()
                             or (self.msfu != 1.0).any()
-                            or (self.msfv != 1.0).any())
+                            or (self.msfv != 1.0).any()
+                            or (self.msfv_inv != 1.0).any())
         self.rotational = bool(self.has_msf or (self.f != 0.0).any()
                                or (self.e != 0.0).any())
 
+    def transient_block(self):
+        """The device bytes scheme-local workspaces of disjoint lifetimes
+        borrow in turn (:mod:`gpuwm.core.transient_block`): MYNN's declared
+        workspace and the legacy RRTMG engines' per-call workspace."""
+        block = getattr(self, "_transient_block", None)
+        if block is None:
+            from gpuwm.core.transient_block import TransientBlock
+            block = TransientBlock(_state_array_module(self))
+            self._transient_block = block
+        return block
+
+    @_ad_seam('state.DomainState.scratch')
     def scratch(self, shape, slot: str, dtype=None) -> cp.ndarray:
         """Persistent named scratch buffer; the only sanctioned extra device
         allocation.  A slot keeps the shape it was first requested with.
@@ -1156,7 +1520,10 @@ class DomainState:
         draw a view; carrying/unproven slots still allocate per state.
         """
         shape = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
-        requested_dtype = np.dtype(np.float32 if dtype is None else dtype)
+        if dtype is None:
+            from gpuwm.core.misc_buckets import COUNTERS
+            dtype = np.int32 if slot in COUNTERS else np.float32
+        requested_dtype = np.dtype(dtype)
         buf = self._scratch.get(slot)
         if buf is None:
             arena = getattr(self, "_scratch_arena", None)
@@ -1184,11 +1551,20 @@ class DomainState:
         """
         return self._scratch.get(slot)
 
-    def total_theta(self) -> cp.ndarray:
-        """Full potential temperature thb + theta' as a device array."""
+    def prognostic_theta(self) -> cp.ndarray:
+        """Full selected thermal variable: dry theta at 0, moist theta at 1."""
         thb = self.thb
         return (thb if thb.ndim == 3 else thb[:, None, None]) + self.thp
 
+    @_ad_seam('state.DomainState.total_theta')
+    def total_theta(self) -> cp.ndarray:
+        """Dry potential temperature for physics and weather diagnostics."""
+        theta = self.prognostic_theta()
+        if self.use_theta_m and self.qv is not None:
+            theta = theta / (np.float32(1.0) + np.float32(c.RVOVRD) * self.qv)
+        return theta
+
+    @_ad_seam('state.DomainState.total_mu')
     def total_mu(self) -> cp.ndarray:
         """Total dry column mass mub + mu' as a ``(ny, nx)`` device array
         (``mub2d`` is the scalar broadcast for flat terrain)."""
@@ -1211,7 +1587,7 @@ class DomainState:
         is bit-identical to the unweighted one.
         """
         xp = _state_array_module(self)
-        msft2 = self.msft * self.msft
+        msft2 = getattr(self, "global_tx", self.msft) * self.msft
         return 1.0 / msft2.astype(xp.float64)
 
     def height_half(self) -> np.ndarray:
@@ -1241,6 +1617,44 @@ class DomainState:
                 "height_half() called before load_base(): the base-state "
                 "geopotential has not been loaded")
         return self._dz_min
+
+
+def adopt_wrf_theta_carrier(state) -> None:
+    """Strict mode: hold theta as WRF's ``t = theta - 300`` (``thb == 300``).
+
+    Every strict kernel reads ``thp`` as WRF's ``t_2``: the EOS diagnosis
+    (kernels/diagnostics.cu, ``theta = 300 + thp``), the specified/relaxed
+    boundary coupling under GPUWM_WRF_EXACT_C_BIGSTEP (kernels/lbc_state.cu
+    takes the coupled table as ``thp`` with no ``thb`` term) and the strict
+    diffusion storage (kernels/smag2d.cu).  The wrfinput door supplies that
+    carrier (gpuwm/ingest/wrfinput.py sets ``thb = 300``); the prepared door
+    loaded the preparation's base profile into ``thb`` (290 to 464 K on a
+    12 km GFS case), so strict mode read theta up to 164 K low and the first
+    steps went non-finite (``p`` after the first strict diagnosis, then
+    microphysics RAINNC).  This re-expresses the loaded state in WRF's
+    carrier: ``thp = (thb + thp) - 300`` in FP32, the word a default run
+    writes as history ``T``, and ``thb = 300``.
+
+    Outside strict mode, or when ``thb`` already is 300 everywhere (the
+    wrfinput door), nothing changes.  The preparation's ``thb`` is kept on
+    the host as ``_setup_thb`` so the setup fingerprint
+    (gpuwm/state_serialization_contract.py) still binds the prepared base
+    the cache recorded, not the mode's re-expression of it.
+    """
+    from gpuwm.wrf_exact import ENABLED
+    if not ENABLED:
+        return
+    t0 = np.float32(c.T0)
+    thb = state.thb
+    if bool((thb == t0).all()):
+        return
+    state._setup_thb = np.array(thb.get() if hasattr(thb, "get") else thb,
+                                dtype=np.float32, copy=True)
+    full = thb if thb.ndim == 3 else thb[:, None, None]
+    state.thp[...] = (full + state.thp) - t0
+    if getattr(state, "use_theta_m", 0) and hasattr(state, "thp0"):
+        state.thp0[...] = (full + state.thp0) - t0
+    thb[...] = t0
 
 
 def _check_terrain_z(base: BaseState, terrain_z) -> None:
@@ -1277,6 +1691,7 @@ def init_at_rest(cfg: RunConfig, coord: VerticalCoord, base: BaseState,
     # out-of-memory inside it.
     from gpuwm.core.resident_admission import admit_construction
 
+    _require_cupy()
     admit_construction("building this idealized state on the card", cfg)
     s = DomainState(cfg)
     s.load_base(coord, base)
@@ -1341,4 +1756,8 @@ def init_theta_perturbation(cfg: RunConfig, coord: VerticalCoord,
 
     s.thp[...] = cp.asarray(thp, dtype=DTYPE)
     s.php[...] = cp.asarray(php, dtype=DTYPE)
+    if cfg.use_theta_m:
+        s.thp0[...] = s.thp
     return s
+
+from gpuwm.config import THOMPSON_AEROSOL_FAMILY

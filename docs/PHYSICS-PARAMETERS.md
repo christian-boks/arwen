@@ -47,7 +47,75 @@ member's environment. Members use separate output and checkpoint roots.
 The set digest binds the experiment identity used by checkpoints. Outputs
 carry `GPUWM_PHYSICS_PARAMS` and `GPUWM_PHYSICS_PARAMS_SHA256`; edited RUC
 bundles retain pinned input-table hashes and record each changed cell.
-CUDA source edits preserve every byte outside the named literal spans.
+For the regional family, fixed scalar names and float32 dtypes determine CUDA
+source and compilation; values bind once to per-module device constant memory.
+Changing values while retaining those names reuses the executable cache.
+The setup copy precedes every forecast stream; no per-step copy, lookup or
+synchronization is added. An inactive family preserves the original CUDA bytes.
 RUC table arithmetic runs on the GPU after pinned-table validation. One
 process cannot switch to a different set after compiling kernels or
 issuing tables; a new member requires a new process.
+
+
+The regional fractional interface is also available from a stock WRF case:
+
+```sh
+GPUWM_PHYSICS_PARAMS=/absolute/path/coefficients.toml gpuwm go \
+  --wrfinput /absolute/path/wrf-case --outdir /absolute/path/forecast
+```
+
+For example, `coefficients.toml` may contain:
+
+```toml
+[physics_params.knobs]
+"physics.mynn.b1" = 0.01
+"physics.thompson.auto_amplitude" = 0.01
+```
+
+The native namelist still selects the schemes and required pairings. MYNN
+EDMF and GF shallow convection cannot both be enabled, as in native WRF.
+The seven `mynn.length2` controls select the `gsd_41` generation with
+mixing length 2; they are refused on `wrf_461`, whose equations differ.
+Rain and graupel fall-speed controls remain held until their native
+initialization and collision tables can be regenerated together.
+
+One process uses the same immutable coefficients for every participating
+domain and ensemble member. Distinct member wind perturbations work with
+an imported native case through `--ensemble-request`; an unperturbed
+request that would produce duplicate members still refuses. Independent
+per-member coefficient sets use separate forecast processes. Per-domain
+and per-cell coefficient fields are not implemented by this interface.
+
+The 2026-11-01 lane evidence includes a three-hour native-input forecast,
+both nest feedback modes, checkpoint continuation, two distinct ensemble
+members, and an all-zero run whose four hourly history files are
+byte-identical to the unselected baseline. Component replay coverage and
+its limits are recorded in `docs/public/PHYSICS.md`; this does not qualify
+all 33 controls or establish forecast skill.
+
+## Experimental: `thompson.ice_entry_blend` (off by default, a departure from WRF)
+
+WRF's Thompson gives cloud ice that arrives with mass but no number
+(`ni*rho <= R2 = 1e-6 m^-3`) 5-micron crystals (v4.6.1 `module_mp_thompson.F`
+:1855-1858; 25 microns in the WRF 3.9 NOAA fork, :1814-1817), and ice with any
+number above R2 the 300-micron clamp (:1865-1869). Advection leaves the ice number
+as a rounding residue (0 or 1e-6 to 1e-2 per kg), so any change to the state, one
+flipped bit included, decides in some cells which side of R2 they land on, and the
+crystal count, the rain frozen by collecting ice and the graupel made from it jump
+by a fixed amount. On the 21 May 2024 Iowa 3 km case the response of the forecast
+to a perturbation stops shrinking below a relative size of about 1e-4 because of it.
+
+```toml
+[physics_params]
+name = "thompson-smooth-ice-entry"
+values = { "thompson.ice_entry_blend" = 1.0 }
+```
+
+makes the entry number continuous in the tracked number: linear from the scheme's
+own no-number value at no number to the 300-micron number at that number, WRF's
+above it. Values between 0 and 1 mix the two (and keep that part of the jump). It
+is a source transformation applied only while the set is active (registry kind
+`kernel-transform`); with no set every kernel source is today's, byte for byte. It
+covers the default kernels of mp_physics 8 and 28 (both generations of 28).
+Strict mode, the WRF 4.4 classic column generation and mp_physics 38 refuse it.
+Test: `tests/test_thompson_ice_entry_blend.py`.

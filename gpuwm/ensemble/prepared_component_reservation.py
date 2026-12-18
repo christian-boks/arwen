@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from datetime import date, datetime
 from fractions import Fraction
-from operator import index
 from types import SimpleNamespace
 from collections.abc import Mapping
 import hashlib
@@ -21,15 +20,7 @@ import numpy as np
 from gpuwm.ensemble.batch_state import _exact_key, state_array_specs
 from gpuwm.ensemble.batch_storage import BatchArraySpec, BatchMemoryPlan
 from gpuwm.ensemble.prepared_route_wave import RouteWaveReservation
-
-
-def _positive(value, name):
-    if isinstance(value, (bool, np.bool_)):
-        raise TypeError(f"{name} must be an integer")
-    value = index(value)
-    if value < 1:
-        raise ValueError(f"{name} must be positive")
-    return value
+from gpuwm.ensemble.batch_storage import _positive_count as _positive
 
 
 def _identity(value):
@@ -338,8 +329,8 @@ def plan_prepared_component_reservation(member_inputs, *, domain_metadata=None,
             return decline(f"domain {gid}: selected solar/aerosol policy needs its current packed carriers and ABI qualification")
         if getattr(cfg, "inflow_perturbation", 0):
             return decline(f"domain {gid}: active nest inflow retains its original post-interpolation perturbation binding")
-        if cfg.cu_physics:
-            return decline(f"domain {gid}: packed production has no original cumulus leaf binding")
+        if cfg.cu_physics not in (0, 99):
+            return decline(f"domain {gid}: packed production cumulus binds cu_physics=99; the selected scheme needs its own original column leaf")
         if cfg.mosaic_lu or cfg.mosaic_soil or any(getattr(cfg, f"spp_{name}", 0) for name in ("conv", "pbl", "lsm")):
             return decline(f"domain {gid}: mosaic or stochastic leaf patterns lack their private packed bindings")
         try:
@@ -361,6 +352,10 @@ def plan_prepared_component_reservation(member_inputs, *, domain_metadata=None,
                               ("ruc_snow", ("wrf_45", "wrf_461"))):
             if type(getattr(cfg, name)) is not str or getattr(cfg, name) not in allowed:
                 return decline(f"domain {gid}: {name} does not name an original RUC numerical branch")
+        if cfg.ruc_snow_closure:
+            return decline(f"domain {gid}: the RUC snow energy closure (ruc_snow_closure) has no packed binding")
+        if getattr(cfg, "relax_theta_inflow_only", False):
+            return decline(f"domain {gid}: theta relaxed on inflow cells only (relax_theta_inflow_only) has no packed binding")
         if soil_layer_count(cfg) != 6:
             return decline(f"domain {gid}: production cohort currently requires the original six-layer RUC allocation inventory")
     if domain_metadata is None:

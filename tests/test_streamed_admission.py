@@ -40,6 +40,10 @@ GIB = 1024 ** 3
 #: which is what made the old gate refuse against this exact number.
 CARD_FREE_BYTES = int(15.24 * GIB)
 
+#: The host beside that card, free RAM included: room for the ~6 GiB
+#: preparation these domains need, so only the card decides them.
+CARD_HOST_BYTES = int(64 * GIB)
+
 _TILES = """\
 [tiles]
 mode = "on"
@@ -180,6 +184,20 @@ def card(monkeypatch):
                 "name": "test card", "local_memory_bytes_per_thread": 0}
 
     monkeypatch.setattr(preflight, "device_memory_probe_subprocess", _probe)
+    # The host's RAM too.  Since 2.8.6 go also budgets the preparation
+    # against MemAvailable, so these card statements read the runner's
+    # live free RAM: 2.9.12 pass be38e676 R5 refused the 600^2 streamed
+    # control for "3.21 GiB available of 114.00 GiB" of host RAM (a shared host
+    # under twenty Stage-1 parts and outside lanes), not for the card.
+    # The host-RAM admission has its own tests (the A44 worker below).
+    from gpuwm.core import streaming
+    from gpuwm.ingest import host_decode_window
+    monkeypatch.setattr(streaming, "_host_total_bytes",
+                        lambda: CARD_HOST_BYTES)
+    monkeypatch.setattr(host_decode_window, "available_host_bytes",
+                        lambda: CARD_HOST_BYTES)
+    monkeypatch.setattr(preflight, "host_available_bytes",
+                        lambda: CARD_HOST_BYTES)
     return _probe
 
 
@@ -547,15 +565,101 @@ def test_check_on_a_config_that_does_not_stream_is_byte_identical(
     # words = 12,288 B per domain, 13,885 B of estimate and of envelope with
     # the 1.13 pool margin.  With only that slot removed from
     # scratch_slot_registry this config reproduces every previous pin.
-    assert payload["peak_envelope_bytes"] == 15298339398
-    assert payload["observed_peak_envelope_bytes"] == 15298339398
-    assert payload["alloc_estimate_bytes"] == 12132074054
+    # The WRF exact chain's history rows (2.9.1) add P_HYD and RTHRATEN, two
+    # 4*49*550*550 = 59,290,000 B planes, eight 550x550 surface planes (the
+    # ACHFX/ACLHF/ACGRDFLX accumulators, SST, SSTSK, SWNORM, XICEM, REFD_MAX)
+    # and six 0-d SCM forcing scalars: 128,260,024 B, 144,934,935 B with the
+    # 1.13 pool margin (15,417,758,278 before).  Its 3-D PBL and cumulus
+    # tendency rows are strict-only (physics_inventory.history_tendency_rows).
+    # The retention residual carries 3 % of that addition (4,348,048 B), and the
+    # history frame grows by the chain rows written (1,447,476,780 B before).
+    # The WRF 4.6.1 Kain-Fritsch port (golden/parity, development branch)
+    # keeps 66 column arrays in its workspace where the kernel it replaced
+    # kept 52: 14 * 49 levels * (170 SMs * 256 columns) * 4 B = 119,418,880 B
+    # more reserve on this configuration, which runs KF on its root.  The
+    # allocation estimate does not move.
+    # The six 0-d SCM forcing scalars (24 B) are strict-only too (scm_forcing_fields).
+    # 2.9.2 RRTMGP boundary flux history (830a31ec155) adds 33 surface
+    # carriers, 39,930,000 B, plus a 19,360,000 B boundary-flux stack
+    # and 14,875,000 B of chunk-local clear-sky transients. The 74,165,000 B
+    # subtotal adds 83,806,450 B after the unchanged 1.13 pool margin.
+    # This mp=10 fixture has no WSM6 workspace contribution.
+    # Shared tendency backings (c563a6f8860, 2.9.3): radiation's logical
+    # zero ru/rv/rqv/rqc share one contiguous backing and held KF's ru/rv
+    # another, so each backing is priced once at its largest shape.  The
+    # radiation rv, rqv and rqc planes and the KF rv plane leave the
+    # subtotal: 59,397,800 + 2 x 59,290,000 + 59,397,800 = 237,375,600 B,
+    # or 268,234,428 B of estimate and of envelope with the unchanged
+    # 1.13 pool margin (15,646,499,635 before).
+    # 04e65faa5ff (cap-solar): default SWDDIR/SWDDNI/SWDDIF history, three
+    # 550x550 FP32 planes, 3,630,000 B.  97e9a3ca061 (cap-hail): HAILCAST is
+    # automatic at this 3-km spacing; its persistent and rebuilt diagnostic
+    # slots are 17 550x550 planes (20,570,000 B) and four 49x550x550 volumes
+    # (hail_density/height/temperature/zero, 237,160,000 B).  The 261,360,000
+    # B subtotal is 295,336,800 B with the 1.13 pool margin (12,092,580,983
+    # before).  The hail kernel's 7,392-B frame is now the widest (Morrison
+    # 5,120 B): (7,392 - 5,120) * 170 SMs * 1,536 threads = 593,264,640 B more
+    # local-memory reservation, so the envelope moves by 888,601,440 B
+    # (15,378,265,207 before).
+    # 2.9.7 HN1 (F22, dac8d35028): the specified ring forces a Morrison
+    # number back with its mass, so the boundary tables now carry nr/ni/ns/ng
+    # beside the five masses: 4 x 2 x (2 x 49 x 550 x 5 + 2 x 49 x 5 x 550)
+    # FP32 = 17,248,000 B for the retained interval, 19,490,240 B with the
+    # 1.13 pool margin (16,266,866,647 before).
+    # paper/conus-suite-exact (2.9.11): the stored MF_VX_INV plane msfv_inv,
+    # 4 x 551 x 550 = 1,212,200 B, 1,369,786 B with the 1.13 pool margin
+    # (16,286,356,887 before).
+    # 9ebcd8d0ac6 (WRF 4.7.1 NWP interval diagnostics; this fixture sets
+    # nwp_diagnostics = 1), as made to fit in seal4: the time-t density
+    # nwp_rho, 4 x 49 x 550 x 550 = 59,290,000 B; the windows' 400 hPa bits,
+    # 2 x 550 x 550 words = 2,420,000 B; and twelve 550x550 planes, the seven
+    # native windows' plus UP_HELI_MAX, its two work planes, the two tracker
+    # windows and the zero stand-in, 14,520,000 B.  76,230,000 B is
+    # 86,139,900 B with the 1.13 pool margin (16,287,726,673 before; the port
+    # as first landed priced 289,867,600 B with its 3D pressure, base
+    # geopotential and zero copies).
+    # 939ab982e6 (3.0.8 sweep): the five eclipse planes are priced only when
+    # the run window meets a table eclipse; this case's does not, so
+    # 5 x 550 x 550 x 4 = 6,050,000 B leave the subtotal, 6,836,500 B with
+    # the 1.13 pool margin (16,373,866,573 before).
+    # fix/308-memory-leftovers: HAILCAST's seven level arrays moved from its
+    # 7,392 B per-thread frame into one (7, 49, 32,768) FP32 workspace slot,
+    # so Morrison's 5,120 B is again the widest frame (-593,264,640 B of
+    # reservation) and the workspace is 44,957,696 B, 50,802,197 B with the
+    # 1.13 pool margin (16,367,030,073 before).
+    assert payload["peak_envelope_bytes"] == 15824567630
+    assert payload["observed_peak_envelope_bytes"] == 15824567630
+    # HN1's four Morrison number tables (above) move the estimate by the
+    # same 19,490,240 B (12,387,917,783 before).
+    # paper/conus-suite-exact (2.9.11): msfv_inv moves it by the same 1,369,786 B.
+    # The NWP diagnostics (above) move it by the same 86,139,900 B.
+    # The eclipse planes (above) move it by the same -6,836,500 B.
+    # HAILCAST's workspace (above) moves it by the same 50,802,197 B.
+    assert payload["alloc_estimate_bytes"] == 12538883406
     # The reserve's 0.03 retention term follows the estimate: A163 moved
     # it by 0.03 x -212,355,128 = -6,370,653 B.
     # The density addition raises its retention reserve by 2,009,931 B, and
     # the CLDFRA buffer by the same 2,009,931 B again; the rim table by
     # 416 B.
-    assert payload["reserve_bytes"] == 3530227566
+    # The SCM scalars leaving the default estimate move the 0.03 retention term by 1 B.
+    # The RRTMGP addition raises its 0.03 retention reserve by 2,514,194 B.
+    # The shared tendency backings lower it by 0.03 x 268,234,428 =
+    # 8,047,033 B.
+    # The cap-solar + cap-hail allocations raise it by 0.03 x 295,336,800 =
+    # 8,860,104 B and the hail frame's local memory by 593,264,640 B
+    # (3,648,461,654 before).
+    # HN1's number tables raise it by 0.03 x 19,490,240 = 584,707 B
+    # (4,250,586,398 before).
+    # msfv_inv (paper/conus-suite-exact, 2.9.11) raises it by 0.03 x 1,369,786
+    # = 41,094 B (4,251,171,105 before).
+    # The NWP diagnostics raise it by 0.03 x 86,139,900 = 2,584,197 B
+    # (4,251,212,199 before).
+    # The eclipse planes leaving the estimate lower it by 0.03 x 6,836,500 =
+    # 205,095 B (4,253,796,396 before).
+    # HAILCAST's frame leaving the stack lowers it by 593,264,640 B and its
+    # workspace raises it by 0.03 x 50,802,197 = 1,524,066 B (4,253,591,301
+    # before).
+    assert payload["reserve_bytes"] == 3661850727
     assert payload["budget_bytes"] == _FITS_STREAMED_GIB * GIB
     assert payload["gates"]["alloc_estimate_le_wddm_budget"] is False
     assert rc == 1
@@ -572,7 +676,9 @@ def test_check_on_a_config_that_does_not_stream_is_byte_identical(
     assert (estimate.domains[0].category_bytes("lbc")
             - preflight.estimate_experiment(
                 exp, vram_gib=None).domains[0].category_bytes("lbc")
-            == 21_560_000)
+            # five masses, plus HN1's four Morrison numbers forced back with
+            # them (17,248,000 B, 2.9.7)
+            == 21_560_000 + 17_248_000)
     assert payload["alloc_estimate_bytes"] == estimate.alloc_estimate_bytes
 
     # Attribution control. Before 267900003, domain_kernel_modules checked
@@ -589,6 +695,9 @@ def test_check_on_a_config_that_does_not_stream_is_byte_identical(
             == radiation_modules)
     assert radiation_modules <= set(frames)
     assert frames["rrtmgp_rte"] == 3600
+    # cap-hail (97e9a3ca061) made the automatic HAILCAST frame the widest
+    # (7,392 B) until its column arrays left the stack (fix/308-memory-leftovers).
+    assert frames["hail"] == 112
     assert frames["morrison"] == max(frames.values()) == 5120
     with monkeypatch.context() as old_accounting:
         # Remove only the newly reachable module accounting, preserving all
@@ -609,10 +718,10 @@ def test_check_on_a_config_that_does_not_stream_is_byte_identical(
     # change nothing this configuration is charged. The density allocation
     # and its unchanged pool and retention margins remain present in both,
     # as does the priced CLDFRA buffer, and the strict-rim health table.
-    assert old_payload["peak_envelope_bytes"] == 15298339398
-    assert old_payload["observed_peak_envelope_bytes"] == 15298339398
-    assert old_payload["alloc_estimate_bytes"] == 12132074054
-    assert old_payload["reserve_bytes"] == 3530227566
+    assert old_payload["peak_envelope_bytes"] == 15824567630
+    assert old_payload["observed_peak_envelope_bytes"] == 15824567630
+    assert old_payload["alloc_estimate_bytes"] == 12538883406
+    assert old_payload["reserve_bytes"] == 3661850727
     assert old_rc == rc == 1
     assert old_estimate == estimate
     for key in ("peak_envelope_bytes", "observed_peak_envelope_bytes",
@@ -677,7 +786,12 @@ def test_an_unconfigured_run_is_priced_exactly_as_it_always_was(tmp_path):
 #: the omission admits and the run dies on, and the FORECAST is what has
 #: to bind here or the leg is measuring the ingest term instead.  The
 #: tests do not pin either figure: they re-add both from the terms.
-_FITS_STEADY_NOT_PEAK_BYTES = int(9.0 * GIB)
+#: 9.0 GiB until 97e9a3ca061 (cap-hail): automatic HAILCAST at 3 km adds
+#: its diagnostic slots and the widest (7,392-B) kernel frame to the hold
+#: between radiation calls, 8.54 -> 9.24 GB (9,237,835,900 B), past the
+#: 9.13-GB sizing budget 9.0 GiB gives; the peak is 13.45 GB.  9.5 GiB
+#: (9.66-GB budget) straddles them again.
+_FITS_STEADY_NOT_PEAK_BYTES = int(9.5 * GIB)
 
 #: ``--budget-gib`` whose 8.80 GiB envelope budget straddles the same
 #: pair: the hold without radiation storage fits it and the priced peak
@@ -974,6 +1088,13 @@ _A44_HOST_BYTES = int(30.06 * GIB)
 #: What the 32 GiB card measured free, as ``gpuwm domain --card 32gb``
 #: declares it.
 _A44_FREE_BYTES = int(30.08 * GIB)
+#: The frame that straddles today. A44's own 1158x928 measured 14.20 GiB
+#: against 14.13; since the NWP diagnostics port priced its output windows
+#: (fix/seal4-fit) that frame's planner store alone is over the budget, so
+#: it is refused before the boundary series is counted. 1148x920 is the
+#: frame with the same straddle (measured: store and arena 14.11 GiB, with
+#: the boundary series 14.19 GiB; 1144x917 and 1152x923 fit outright).
+_A44_STRADDLE = (1148, 920)
 
 _A44_FRAME = """\
 [experiment]
@@ -1080,19 +1201,19 @@ def _a44_phases(path):
 
 def test_the_host_admission_counts_the_boundary_series_the_planner_leaves_out(
         tmp_path, a44_worker):
-    """The A44 frame, at its measured figures: 14.20 GiB against 14.13."""
-    _exp, phases = _a44_phases(_a44_config(tmp_path, 1158, 928))
+    """The A44 straddle, at today's priced figures: 14.19 GiB against 14.13."""
+    _exp, phases = _a44_phases(_a44_config(tmp_path, *_A44_STRADDLE))
     env = phases.streamed
     assert env is not None, "the A44 frame no longer streams"
     # The straddle: the planner's store and arena fit the budget, the
     # whole claim with the boundary series does not.
     assert env.pinned_bytes <= env.host_budget_bytes < env.host_bytes
-    assert f"{env.host_bytes / GIB:.2f}" == "14.20"
+    assert f"{env.host_bytes / GIB:.2f}" == "14.19"
     assert f"{env.host_budget_bytes / GIB:.2f}" == "14.13"
 
     refusal = phases.streamed_host_refusal()
     assert refusal is not None
-    assert "14.20 GiB of host RAM" in refusal
+    assert "14.19 GiB of host RAM" in refusal
     assert "14.13 GiB host budget" in refusal
     assert "lateral-boundary tables" in refusal
 
@@ -1103,7 +1224,7 @@ def test_go_check_and_domain_refuse_the_a44_frame_on_one_admission(
     from gpuwm import domain_wizard as dw
     from gpuwm.cli import main as cli_main
 
-    path = _a44_config(tmp_path, 1158, 928)
+    path = _a44_config(tmp_path, *_A44_STRADDLE)
     exp, phases = _a44_phases(path)
     refusal = phases.streamed_host_refusal()
 

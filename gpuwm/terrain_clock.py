@@ -162,7 +162,7 @@ from __future__ import annotations
 import functools
 import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, ClassVar, Iterable, Mapping, Sequence
@@ -176,10 +176,6 @@ TERRAIN_CLOCK_SCHEMA = "gpuwm-terrain-clock-adaptation-v1"
 
 #: The measured map this rule reads.
 MAP_PATH = Path(__file__).with_name("terrain_clock_map.json")
-
-#: The two substep counts the map measured.  A configured count of six or
-#: more reads the six-substep rows; any smaller count the four-substep rows.
-MAPPED_SOUND_STEPS = (4, 6)
 
 #: How far a domain's crest may sit above a mapped crest and still read
 #: that row, as a share of the crest.  The mapped heights are the ridges'
@@ -693,16 +689,6 @@ def _strongest(speed, heights, crest_height):
     return value, float(heights.flat[index])
 
 
-def mass_speed(u, v) -> np.ndarray:
-    """Horizontal wind speed at mass points from C-grid ``u``/``v``."""
-
-    u = np.asarray(u, dtype=np.float64)
-    v = np.asarray(v, dtype=np.float64)
-    ua = 0.5 * (u[..., :-1] + u[..., 1:])
-    va = 0.5 * (v[..., :-1, :] + v[..., 1:, :])
-    return np.hypot(ua, va)
-
-
 def mass_heights(geopotential_full) -> np.ndarray:
     """Heights of the mass levels from full-level geopotential."""
 
@@ -1023,6 +1009,75 @@ class BoundaryWinds:
         return speed, heights[..., cells], jj, ii
 
 
+@dataclass(frozen=True)
+class MemoStartWinds(StartWinds):
+    """A :class:`StartWinds` that reads its crest band once per crest height.
+
+    For a reader asked the same question again and again: the streamed
+    clock guard re-derives the clock at every boundary interval, and a
+    start state does not change while the forecast runs.  Breakage this
+    prevents: every hourly interval of a head-bound HRRR run re-read the
+    four whole 3-D start fields (u, v, php, phb, each hashed on read) on the
+    stepping thread, part of a 6.5-15.4 s stall per forecast hour on
+    8 x RTX 5090 (test host, 2026-10-21).  The answer is the same call's answer.
+    """
+
+    memo: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @classmethod
+    def wrap(cls, start):
+        return None if start is None else cls(start.source, start.fields)
+
+    def strongest(self, crest_height):
+        key = float(crest_height)
+        if key not in self.memo:
+            self.memo[key] = StartWinds.strongest(self, crest_height)
+        return self.memo[key]
+
+
+_UNREAD = object()
+
+
+@dataclass(frozen=True)
+class MemoBoundaryWinds(BoundaryWinds):
+    """A :class:`BoundaryWinds` that reads each boundary instant once.
+
+    ``memo`` is shared across the readings of one run, so a reading over
+    intervals 0..k reads only interval k's slabs when 0..k-1 were read
+    before.  Same instants, same sides, same order and the same
+    strictly-greater rule as :meth:`BoundaryWinds.strongest`, so the
+    strongest wind, its height and its "when" are the ones the full
+    reading gives.  Breakage this prevents: the streamed clock guard read
+    every interval so far at every new interval, so its cost grew with the
+    forecast hour on the stepping thread (the stall grew from 7.3 s to
+    15.4 s over 14 h on test host, 2026-10-21).
+    """
+
+    memo: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def strongest(self, crest_height):
+        best = None
+        for interval, offset, at in self.instants():
+            fields = interval.fields
+            if not {"u", "v", "mu"} <= set(fields):
+                continue
+            key = (float(interval.start_seconds), float(interval.end_seconds),
+                   float(offset), float(crest_height))
+            found = self.memo.get(key, _UNREAD)
+            if found is _UNREAD:
+                self._refuse_another_grid(fields)
+                found = None
+                for side in ("west", "east", "south", "north"):
+                    side_found = self._side(fields, side, offset, crest_height)
+                    if side_found is not None and (
+                            found is None or side_found[0] > found[0]):
+                        found = side_found
+                self.memo[key] = found
+            if found is not None and (best is None or found[0] > best[0]):
+                best = (found[0], found[1], _boundary_when(at))
+        return best
+
+
 def _boundary_when(seconds: float) -> str:
     if float(seconds) <= 0.0:
         return "boundary at the start"
@@ -1047,6 +1102,19 @@ def strongest_crest_wind(label: str, crest_height: float,
     return CrestWind(label=label, crest_height_m=float(crest_height),
                      wind_m_s=best[0], when=best[2], source=best[3],
                      height_m=best[1])
+
+
+def _unread_start(what: str, asked: Iterable[str], present) -> str:
+    """Why a start state gave no wind reading: the names asked of it that
+    it does not carry.
+
+    Breakage it prevents: a start whose winds stood under other names gave
+    no reading, the domain ran with no terrain limit, and its run said no
+    more than "no wind reading" (the ERA5 forcing door, through 3.0.15).
+    """
+
+    missing = [name for name in asked if name not in present]
+    return f"its {what} carries no {', '.join(missing)}"
 
 
 def _cache_array(reader, key):
@@ -1128,11 +1196,15 @@ def cache_boundaries(reader):
         int(lbc.get("spec_zone", 1)), int(lbc.get("relax_zone", 4)))
 
 
+#: A wrfinput file's own names for the start winds and their heights.
+_WRFINPUT_KEYS = {"u": "U", "v": "V", "php": "PH", "phb": "PHB"}
+
+
 def start_winds_from_wrfinput(restored, source: str) -> StartWinds | None:
     """Start winds from a wrfinput file's own arrays (U, V, PH, PHB)."""
 
     raw = getattr(restored, "raw", None)
-    names = {"u": "U", "v": "V", "php": "PH", "phb": "PHB"}
+    names = _WRFINPUT_KEYS
     if raw is None or not set(names.values()) <= set(raw):
         return None
     return StartWinds(source,
@@ -1178,6 +1250,13 @@ class ClockAdaptation:
     held_per_km: float | None
     reading: MapReading | None
     adaptive: bool = False
+    #: On the adaptive clock, the interval it runs as configured:
+    #: ``(start, min, max)`` in seconds, with WRF's ``-1`` fill-ins for
+    #: min and max and the configured step for an unset start
+    #: (:mod:`gpuwm.core.adaptive_clock`).  ``None`` on a fixed clock.
+    #: A pinned domain names it, since that clock (not a fixed
+    #: configured step) is what it runs.
+    adaptive_span: tuple | None = None
     ceiling: Fraction | None = None
     #: The longest step the reading lets the domain run, s/km, where a
     #: cell read saw a longer step stop: ``held_per_km`` or, where the
@@ -1217,6 +1296,10 @@ class ClockAdaptation:
     #: (a following nest's corridor, faces not readable with the substep
     #: rule's map factors, no wind over any face); ``None`` otherwise.
     local_note: str | None = None
+    #: Why no crest-level wind was read (``crest`` is ``None``): the names
+    #: asked of the domain's inputs that they do not carry.  ``None`` where
+    #: a wind was read.
+    wind_note: str | None = None
     #: Under ``local_face``, the never-worse comparison with the shipped
     #: measured clock (:class:`gpuwm.terrain_clock_local.NeverWorse`):
     #: where it is applied this adaptation IS the shipped clock's decision
@@ -1302,22 +1385,50 @@ class ClockAdaptation:
                          f"{_seconds(Fraction(ceiling))}")
         return " and ".join(parts)
 
+    def _pinned_runs(self) -> str:
+        """What a pinned domain runs as configured.  On the adaptive clock
+        that is the clock itself, not a fixed step: it starts at its
+        configured step and follows its Courant number between its min
+        and max, with the substep count from its live step.  Breakage it
+        prevents: the HRRR route's pinned line said "runs 15 s steps on 4
+        acoustic substeps" while the run took 1028 adaptive steps from
+        11.85 s to 24 s (2.9.3 doors, okc3-hrrr on G12)."""
+        if self.adaptive and self.adaptive_span is not None:
+            start, low, high = self.adaptive_span
+            return (f"its adaptive clock as configured, starting at "
+                    f"{_seconds(start)} and following its Courant number "
+                    f"between {_seconds(low)} and {_seconds(high)} on at "
+                    f"least {self.configured_sound} acoustic substeps")
+        return (f"{_seconds(self.configured_dt)} steps on "
+                f"{self.configured_sound} acoustic substeps as configured")
+
     def pinned_sentence(self) -> str:
         """The line a pinned domain prints: what runs, and what the
         measured rule would have done instead (not applied)."""
 
-        what = ("no wind reading" if self.crest is None else self._what())
+        what = (self._no_wind() if self.crest is None else self._what())
         if self.advice_differs:
             return (f"time step: {self.label}'s clock is pinned, so it runs "
-                    f"{_seconds(self.configured_dt)} steps on "
-                    f"{self.configured_sound} acoustic substeps as "
-                    f"configured; {what}, and the measured terrain clock "
-                    f"would have run {self._advice_runs()} (advice only, "
-                    "recorded in the receipt and not applied)")
+                    f"{self._pinned_runs()}; {what}, and the measured "
+                    f"terrain clock would have run {self._advice_runs()} "
+                    "(advice only, recorded in the receipt and not applied)")
         return (f"time step: {self.label}'s clock is pinned and runs "
-                f"{_seconds(self.configured_dt)} steps on "
-                f"{self.configured_sound} acoustic substeps as configured; "
-                f"{what}, and the measured terrain clock holds that clock")
+                f"{self._pinned_runs()}; {what}, and the measured terrain "
+                "clock holds that clock")
+
+    def _no_wind(self) -> str:
+        why = self.wind_note or "none of its inputs gave one"
+        return f"no crest-level wind was read ({why})"
+
+    def unread_sentence(self) -> str:
+        """The line for a domain whose inputs gave no crest-level wind: it
+        runs as configured, with no limit for its ground, and the run says
+        which wind was not found instead of passing in silence."""
+
+        return (f"time step: {self.label} runs its configured clock with no "
+                f"terrain limit: {self._no_wind()}, so nothing shortens its "
+                f"step over ground of slope {self.slope:.2f}, and a strong "
+                "wind over steep ground may stop it")
 
     def _what(self) -> str:
         crest = self.crest
@@ -1521,6 +1632,8 @@ class ClockAdaptation:
             }
         if self.crest is not None:
             row.update(self.crest.receipt())
+        elif self.wind_note is not None:
+            row["wind_not_read"] = self.wind_note
         never_worse = self.never_worse
         faces_from = (never_worse.local if never_worse is not None
                       and never_worse.applied else self)
@@ -1678,9 +1791,26 @@ def _derive_measured(grid_id: int, run, dt: Fraction, slope: float,
     dx = float(run.dx)
     configured_sound = least_sound_steps(run)
     adaptive = bool(getattr(run, "use_adaptive_time_step", False))
+    span = None
+    if adaptive:
+        from gpuwm.core.adaptive_clock import wrf_default_clamps
+
+        # The interval the live clock runs (the adaptive clock's own
+        # resolution): an explicit starting_time_step, else the configured
+        # step; min and max as set, else WRF's 3 and 8 s per km.
+        _start, wrf_max, wrf_min = wrf_default_clamps(run.dx, run.dy)
+        whole = int(getattr(run, "starting_time_step", -1))
+        den = int(getattr(run, "starting_time_step_den", 0))
+        start = (None if whole == -1 and den == 0 else
+                 Fraction(whole) if den == 0 else Fraction(whole, den))
+        low, high = _adaptive_lower(run), _adaptive_upper(run)
+        span = (dt if start is None else start,
+                Fraction(wrf_min) if low is None else low,
+                Fraction(wrf_max) if high is None else high)
     base = dict(grid_id=int(grid_id), label=label, slope=float(slope),
                 crest=crest, dx=dx, configured_dt=dt,
                 configured_sound=configured_sound, adaptive=adaptive,
+                adaptive_span=span,
                 adaptive_nest_lattice=bool(getattr(
                     run, "adaptive_nest_lattice", False)),
                 implicit_vertical=int(getattr(
@@ -1699,14 +1829,12 @@ def _derive_measured(grid_id: int, run, dt: Fraction, slope: float,
         if upper is None:
             upper = Fraction(wrf_default_clamps(run.dx, run.dy)[1])
         configured_per_km = max(configured_per_km, float(upper) / km)
-    counts = [configured_sound]
-    if configured_sound < 6:
-        counts.append(6)
-    readings = {count: (read(count) if read is not None else
-                        read_map(dx, crest.crest_height_m, slope,
-                                 crest.wind_m_s, count, table))
-                for count in counts}
-    own = readings[configured_sound]
+    def reading_for(count):
+        return (read(count) if read is not None else
+                read_map(dx, crest.crest_height_m, slope,
+                         crest.wind_m_s, count, table))
+
+    own = reading_for(configured_sound)
     if _holds(own, configured_per_km) and not own.beyond:
         ceiling, cap, source = (_adaptive_ceiling(own, _held_step(own), run,
                                                   table, dx, upper)
@@ -1715,6 +1843,12 @@ def _derive_measured(grid_id: int, run, dt: Fraction, slope: float,
                                held_per_km=own.per_km, reading=own,
                                ceiling=ceiling, cap_per_km=cap,
                                cap_source=source, **base)
+    # The configured clock already returned if it holds. Reading an unused
+    # alternative here would sort every terrain face a second time at startup.
+    # Keep every candidate when choosing a replacement clock.
+    readings = {configured_sound: own}
+    if configured_sound < 6:
+        readings[6] = reading_for(6)
     choices = []
     for count, reading in readings.items():
         if reading.per_km is None:
@@ -1732,7 +1866,7 @@ def _derive_measured(grid_id: int, run, dt: Fraction, slope: float,
         held = reading.per_km
     else:
         # Past every stable measurement: the most stable pair measured.
-        count = max(counts)
+        count = max(readings)
         reading = readings[count]
         held = limit = reading.most_stable_per_km
         division = (1 if held is None else
@@ -1945,7 +2079,8 @@ def adapt_experiment_clock(
         *, announce: Callable[[str], None] | None = None,
         caution: Callable[[str], None] | None = None,
         table: StableStepMap | None = None,
-        local: Mapping[int, object] | None = None):
+        local: Mapping[int, object] | None = None,
+        unread: Mapping[int, str] | None = None):
     """Return ``(experiment, adaptations)`` with each read domain's clock.
 
     ``slopes`` maps ``grid_id`` to the steepest slope the substep rule read
@@ -1953,7 +2088,8 @@ def adapt_experiment_clock(
     either runs as configured.  ``announce`` receives one line per changed
     domain, ``caution`` the line for a changed domain past the map's edge
     and, changed or not, for one over ground the map holds no step for or
-    where the adaptive clock held no longest step tried.
+    where the adaptive clock held no longest step tried, and for one whose
+    inputs gave no crest-level wind (``unread`` maps ``grid_id`` to why).
     """
 
     adaptations = []
@@ -1966,9 +2102,12 @@ def adapt_experiment_clock(
         # recorded, so an experiment without the rational clock still reads.
         dt = (exp.dt_exact(gid) if wind is not None else
               Fraction(float(getattr(dc.run, "dt", 0.0))))
-        adaptations.append(derive_clock(
+        adaptation = derive_clock(
             gid, dc.run, dt, float(slopes[gid]), wind, table=table,
-            local=(local or {}).get(gid)))
+            local=(local or {}).get(gid))
+        if wind is None and gid in (unread or {}):
+            adaptation = replace(adaptation, wind_note=str(unread[gid]))
+        adaptations.append(adaptation)
     changed = [a for a in adaptations if a.adapted]
     adapted, final = exp, list(adaptations)
     if changed:
@@ -1989,7 +2128,10 @@ def adapt_experiment_clock(
     # clock stays as configured.
     changed_ids = {a.grid_id for a in changed}
     for adaptation in final:
-        if adaptation.local_note is not None and announce is not None:
+        if adaptation.crest is None and not adaptation.pinned:
+            if caution is not None:
+                caution(adaptation.unread_sentence())
+        elif adaptation.local_note is not None and announce is not None:
             announce(f"time step: {adaptation.label} keeps the shipped "
                      "domain-wide terrain clock: " + adaptation.local_note)
         if adaptation.pinned:
@@ -2037,13 +2179,14 @@ _WHY = (
     "that the map holds.")
 
 
-def adapt_experiment_clock_to_terrain(exp, slopes, winds, *, local=None):
+def adapt_experiment_clock_to_terrain(exp, slopes, winds, *, local=None,
+                                      unread=None):
     """:func:`adapt_experiment_clock` in the run's own voice."""
 
     from gpuwm.explain import warn
 
     return adapt_experiment_clock(
-        exp, slopes, winds, local=local,
+        exp, slopes, winds, local=local, unread=unread,
         announce=lambda sentence: warn(sentence, _WHY),
         caution=lambda sentence: warn(sentence, _WHY))
 
@@ -2144,13 +2287,16 @@ def clock_for_domains(exp, acoustic, *, statics: Mapping[int, object],
                       starts: Mapping[int, object],
                       boundary: BoundaryWinds | None = None,
                       corridors: Mapping[int, object] | None = None,
-                      announce: bool = True, local_cache=None):
+                      announce: bool = True, local_cache=None,
+                      unread: Mapping[int, str] | None = None):
     """Every prepared door's derivation: ``(experiment, adaptations)``.
 
     ``statics`` maps ``grid_id`` to the static fields each domain runs on
     (``HGT_M`` gives its crest), ``starts`` to its :class:`StartWinds`,
     ``boundary`` is the root's :class:`BoundaryWinds` and ``corridors``
     maps a following nest to the terrain of the corridor it can reach.
+    ``unread`` maps a domain whose start state gave no winds to the names
+    it lacks; a domain no input gives a crest-level wind says so by name.
     """
 
     slopes = slopes_from_acoustics(acoustic)
@@ -2169,6 +2315,10 @@ def clock_for_domains(exp, acoustic, *, statics: Mapping[int, object],
                if start is not None}
     winds = tree_crest_winds(exp, crests, sources,
                              [] if boundary is None else [boundary])
+    unread = {gid: ("its static fields carry no terrain" if gid not in crests
+                    else (unread or {}).get(
+                        gid, "none of its inputs holds a wind over it"))
+              for gid in slopes if gid not in winds}
     local = None
     if any(str(getattr(dc.run, "terrain_clock", "measured")) == "local_face"
            for dc in exp.domains):
@@ -2180,8 +2330,9 @@ def clock_for_domains(exp, acoustic, *, statics: Mapping[int, object],
                                boundary=boundary, corridors=corridors)
     if announce:
         return adapt_experiment_clock_to_terrain(exp, slopes, winds,
-                                                 local=local)
-    return adapt_experiment_clock(exp, slopes, winds, local=local)
+                                                 local=local, unread=unread)
+    return adapt_experiment_clock(exp, slopes, winds, local=local,
+                                  unread=unread)
 
 
 def clock_for_prepared_cache(exp, acoustic, *, readers, statics,
@@ -2197,6 +2348,9 @@ def clock_for_prepared_cache(exp, acoustic, *, readers, statics,
     root = int(exp.domains[0].grid_id)
     starts = {int(gid): start_winds_from_cache(reader, f"d{int(gid):02d}")
               for gid, reader in readers.items()}
+    unread = {gid: _unread_start("prepared start state",
+                                 _START_KEYS.values(), readers[gid].arrays)
+              for gid, start in starts.items() if start is None}
     reader = readers.get(root)
     if boundaries is None and reader is not None:
         boundaries = cache_boundaries(reader)
@@ -2207,7 +2361,8 @@ def clock_for_prepared_cache(exp, acoustic, *, readers, statics,
             boundary = BoundaryWinds(f"d{root:02d}", boundaries, geometry,
                                      float(exp.run_seconds))
     return clock_for_domains(exp, acoustic, statics=statics, starts=starts,
-                             boundary=boundary, corridors=corridors)
+                             boundary=boundary, corridors=corridors,
+                             unread=unread)
 
 
 def clock_for_wrfinput(exp, acoustic, *, restored, statics, boundaries,
@@ -2217,6 +2372,9 @@ def clock_for_wrfinput(exp, acoustic, *, restored, statics, boundaries,
     root = int(exp.domains[0].grid_id)
     starts = {int(gid): start_winds_from_wrfinput(item, f"d{int(gid):02d}")
               for gid, item in restored.items()}
+    unread = {gid: _unread_start("wrfinput", _WRFINPUT_KEYS.values(),
+                                 getattr(restored[gid], "raw", None) or ())
+              for gid, start in starts.items() if start is None}
     boundary = None
     if boundaries is not None and root in restored:
         geometry = boundary_geometry_from_wrfinput(restored[root],
@@ -2225,7 +2383,52 @@ def clock_for_wrfinput(exp, acoustic, *, restored, statics, boundaries,
             boundary = BoundaryWinds(f"d{root:02d}", boundaries, geometry,
                                      float(exp.run_seconds))
     return clock_for_domains(exp, acoustic, statics=statics, starts=starts,
-                             boundary=boundary, corridors=corridors)
+                             boundary=boundary, corridors=corridors,
+                             unread=unread)
+
+
+def _snapshot_wind_fields(snapshot):
+    """``(u, v, heights_m, ground_m)`` of one decoded forcing snapshot, by
+    the decoder's own canonical names.
+
+    Both decoders of the forcing door (:mod:`gpuwm.ingest.grib`'s GRIB1
+    table and :mod:`gpuwm.ingest.regular_netcdf`'s schema) publish the
+    pressure-level wind as ``U``/``V`` and its height as ``Z``, geopotential
+    in m2 s-2 (``HGT``, metres, where a GRIB source carries height instead),
+    and the source ground as ``SOILGEO`` (m2 s-2) or ``SOILHGT`` (m).  The
+    WPS names ``UU``/``VV``/``GHT`` exist only after the horizontal pass.
+
+    THE BREAKAGE THIS PREVENTS (through 3.0.15): the reader asked these
+    snapshots for ``UU``/``VV``/``GHT``, found them on none, and so read no
+    crest wind for any domain started from ERA5 forcing; every such domain
+    ran WRF's uncapped adaptive clock.  A 12/3 km pair over the Andes
+    (crests 5550 and 6402 m, 46 and 56 m/s) that the measured map holds at
+    30 s and 9 s stretched to 93 s and 24 s and went non-finite at its
+    twelfth step.  A snapshot without a wind or a height is refused here by
+    name instead of read as no wind, since no wind reading is what lets the
+    clock run uncapped.
+    """
+
+    fields = snapshot.fields
+    missing = [name for name in ("U", "V") if name not in fields]
+    if "Z" not in fields and "HGT" not in fields:
+        missing.append("Z (or HGT)")
+    if missing:
+        raise ValueError(
+            "terrain clock: the decoded forcing at "
+            f"{getattr(snapshot, 'valid_time', '?')} carries no "
+            f"{', '.join(missing)} on its pressure levels, so the crest-level "
+            "wind that caps the step over steep ground cannot be read")
+    if "Z" in fields:
+        heights = np.asarray(fields["Z"], dtype=np.float64) / _G
+    else:
+        heights = np.asarray(fields["HGT"], dtype=np.float64)
+    ground = None
+    if "SOILGEO" in fields:
+        ground = np.asarray(fields["SOILGEO"], dtype=np.float64) / _G
+    elif "SOILHGT" in fields:
+        ground = np.asarray(fields["SOILHGT"], dtype=np.float64)
+    return fields["U"], fields["V"], heights, ground
 
 
 @dataclass(frozen=True)
@@ -2235,7 +2438,8 @@ class SnapshotWinds:
     The ``gpuwm run`` door reads the forcing before it prepares anything,
     because the prepared state already carries the step its physics was
     built for.  The footprint is every source column inside the domain's
-    extent, one source spacing wider.
+    extent, one source spacing wider.  Fields are read by the decoder's
+    canonical names (:func:`_snapshot_wind_fields`).
     """
 
     source: str
@@ -2260,9 +2464,7 @@ class SnapshotWinds:
         tops = np.asarray(tops, dtype=np.float64)
         best = np.full(tops.shape, -np.inf)
         for snapshot in self.snapshots:
-            fields = snapshot.fields
-            if not {"UU", "VV", "GHT"} <= set(fields):
-                continue
+            u, v, z, soil = _snapshot_wind_fields(snapshot)
             transform, projected = source_coordinate_transform(snapshot)
             y, x = transform(np.asarray(self.latitude, dtype=np.float64),
                              np.asarray(self.longitude, dtype=np.float64))
@@ -2280,14 +2482,13 @@ class SnapshotWinds:
             order = np.argsort(-np.asarray(snapshot.levels_hpa,
                                            dtype=np.float64))
 
-            def cut(name):
-                field = np.asarray(fields[name], dtype=np.float64)
+            def cut(field):
+                field = np.asarray(field, dtype=np.float64)
                 return field[order][:, rows][:, :, cols]
-            speed = np.hypot(cut("UU"), cut("VV"))
-            heights = cut("GHT")
-            ground = fields.get("SOILHGT")
-            if ground is not None:
-                ground = np.asarray(ground, dtype=np.float64)[rows][:, cols]
+            speed = np.hypot(cut(u), cut(v))
+            heights = cut(z)
+            if soil is not None:
+                ground = soil[rows][:, cols]
                 speed = np.where(heights >= ground[None], speed, np.nan)
             source_top = np.full(speed.shape[1:], -np.inf)
             for a in jy:
@@ -2310,9 +2511,7 @@ class SnapshotWinds:
 
         best = None
         for snapshot in self.snapshots:
-            fields = snapshot.fields
-            if not {"UU", "VV", "GHT"} <= set(fields):
-                continue
+            u, v, z, soil = _snapshot_wind_fields(snapshot)
             transform, projected = source_coordinate_transform(snapshot)
             y, x = transform(np.asarray(self.latitude, dtype=np.float64),
                              np.asarray(self.longitude, dtype=np.float64))
@@ -2328,14 +2527,13 @@ class SnapshotWinds:
             order = np.argsort(-np.asarray(snapshot.levels_hpa,
                                            dtype=np.float64))
 
-            def cut(name):
-                field = np.asarray(fields[name], dtype=np.float64)
+            def cut(field):
+                field = np.asarray(field, dtype=np.float64)
                 return field[order][:, rows][:, :, cols]
-            speed = np.hypot(cut("UU"), cut("VV"))
-            heights = cut("GHT")
-            ground = fields.get("SOILHGT")
-            if ground is not None:
-                ground = np.asarray(ground, dtype=np.float64)[rows][:, cols]
+            speed = np.hypot(cut(u), cut(v))
+            heights = cut(z)
+            if soil is not None:
+                ground = soil[rows][:, cols]
                 speed = np.where(heights >= ground[None], speed, np.nan)
             found = _strongest(speed, heights, crest_height)
             if found is None:

@@ -29,10 +29,15 @@ def assert_fork(run):
 def test_generic_namelist_keeps_current_staging_bytes_and_legacy_defaults(tmp_path):
     from test_namelist_import import _pair
     text, _ = import_namelists(*_pair(tmp_path), name="dycore-control")
-    baseline = json.loads((FIXTURE / "identity-e62a72e48-dycore.json").read_text())
+    baseline = json.loads((FIXTURE / "identity-34951539d98-namelist.json").read_text())
     from wrf_clock_lines import WRF_CLOCK_BLOCK, without_wrf_clock_lines
     assert WRF_CLOCK_BLOCK in text
-    assert hashlib.sha256(without_wrf_clock_lines(text).encode()
+    # Re-recorded by running the base 34951539d98 importer: the earlier
+    # e62a72e48 fixture already failed on that base. Keep the same clock
+    # and retired-selector normalization used by the earlier assertion.
+    from ishmael_retirement import with_retired_line
+    assert hashlib.sha256(with_retired_line(
+        without_wrf_clock_lines(text)).encode()
                           ).hexdigest() == baseline["namelist"]
     raw = tomllib.loads(text)
     emitted = set(raw["shared"]) | {key for row in raw["domain"] for key in row}

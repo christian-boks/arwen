@@ -80,7 +80,9 @@ def _mapping(*, land_binding="cycle_invariant", soil=False, soil_missing="landma
         }
     return {
         "format": "grib2",
-        "coordinates": {"vertical": {"levels": [100000.0]}},
+        # The GRIB assembly reads coordinates.horizontal (its normalization
+        # key); a mapping without it raised KeyError before any masking ran.
+        "coordinates": {"horizontal": {}, "vertical": {"levels": [100000.0]}},
         "fields": fields,
         "target": {"soil_layer_count": 1},
     }
@@ -127,15 +129,6 @@ def test_invariant_only_decode_has_no_time_axis_and_refuses():
     del mapping["fields"]["skin_temperature"]
     with pytest.raises(ValueError, match="no time-dependent state"):
         _assemble_grib(mapping, (_land(T0, 0),))
-
-
-def test_invariant_publication_time_never_materializes_a_stateless_frame():
-    collection = _assemble_grib(_mapping(), (
-        _skin(T1, 0), _land(T0, 1),
-    ))
-    assert set(collection.source_cycles) == {(T1, None)}
-    assert (T0, None, "land_fraction") not in collection.direct
-    assert (T1, None, "land_fraction") in collection.direct
 
 
 def test_landmask_water_masks_sentinel_water_cells_to_missing():

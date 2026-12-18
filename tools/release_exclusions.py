@@ -5,9 +5,9 @@ first matching rule so a refusal names the same exclusion the builder applied.
 This module needs only the supplied repository's RELEASE-EXCLUDE.txt; publisher
 scaffolding under work/ is deliberately absent from a public source snapshot.
 
-It also carries the private-machine rule both release scans apply to the data
-files a wheel carries: the snapshot and export scan over the public tree
-(``work/build_release_snapshot.py``, which the cut's battery and export run)
+It also carries the private-machine rule both release scans apply to every
+file a wheel carries, code and data: the snapshot and export scan over the
+public tree (``work/build_release_snapshot.py``, which the cut's battery and export run)
 and the artifact verifier over the built wheel
 (``tools/verify_release_artifacts.py``).
 """
@@ -35,33 +35,66 @@ def matches(rel: str, rules: list[str]) -> str | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Private machine names in shipped data files
-# ---------------------------------------------------------------------------
-# The breakage: a private machine's name published in a wheel.  A data file
-# ships every byte it holds, and 2.8.1's fetch route table carried "posting
-# watch" plus the lab host that watched in 20 measured rows (A154); the
-# repository configs and the MPAS sizing table carried the same kind of name,
-# and one NetCDF terrain file a LAN address.  Measurement records name the
-# measurement, never the machine.
-#
-# Code is out of this rule's scope on purpose: a provenance comment in a .py or
-# .cu file is read by a developer, and the path scan beside this still reads
-# those files for machine paths.
-#
-# The patterns are assembled so this file carries no host name itself.
+# The private patterns (the DA system's names, the lab hosts' names) live in
+# work/release_private_markers.py, which never ships: a shipped guard that
+# spells what it guards against publishes it.  A public checkout has no work/
+# folder and nothing private to find, so it runs the public rules only.
+def _private_markers():
+    import importlib.util
 
-#: ``(pattern, kind)``: the lab hosts' names (node-1 to node-4 and their
-#: weather-node-N spellings) and a private IPv4 address.  "node-wide" and
-#: ``node_4`` are not host names and do not match.
-PRIVATE_HOST_MARKERS = (
-    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(?:weather" + "-)?node" + r"-[0-9]+(?![A-Za-z0-9])"),
-     "private machine name"),
+    path = Path(__file__).resolve().parents[1] / "work" / "release_private_markers.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_gpuwm_release_private_markers", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_PRIVATE = _private_markers()
+
+
+def private_test_controls() -> dict:
+    """The planted private names the release-guard tests feed their scans.
+
+    Empty in a published snapshot, where the tests that use them skip
+    (they need work/'s snapshot builder too).
+    """
+    return dict(getattr(_PRIVATE, "TEST_CONTROLS", {}))
+
+# ---------------------------------------------------------------------------
+# Private machine names and internal folder names in shipped files
+# ---------------------------------------------------------------------------
+# The breakage: a private machine's name, or the name of an internal working
+# folder, published in a wheel.  A wheel ships every byte it holds, and 2.8.1's
+# fetch route table carried "posting watch" plus the lab host that watched in
+# 20 measured rows (A154); the repository configs and the MPAS sizing table
+# carried the same kind of name, and one NetCDF terrain file a LAN address.
+# Measurement records name the measurement, never the machine.
+#
+# Code is in scope.  Through 2.9.0 it was left out on the reasoning that a
+# provenance comment is read only by a developer, and the 2.9.0 wheel shipped
+# 158 lines in 61 members, nearly all code, naming lab hosts and internal
+# report folders (comments, docstrings and recording ``box`` fields): an
+# installed package is published text, and an agency's supply-chain review
+# reads it.  Comments name the card and the date of a measurement ("test host
+# A, RTX 5070 Ti"), never the machine's own name.
+#
+# The host-name patterns live in the private markers file (below).
+
+#: ``(pattern, kind)``: a private IPv4 address and an internal working folder
+#: (a capitalised ``Downloads`` followed by a path separator; the engine's own
+#: lower-case ``downloads/`` cache folder does not match), plus the lab hosts'
+#: names from the private markers file when it is present.
+PRIVATE_HOST_MARKERS = tuple(getattr(_PRIVATE, "PRIVATE_HOST_MARKERS", ())) + (
     (re.compile(r"(?<![0-9.])192" + r"\.168\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])"),
      "private network address"),
+    (re.compile(r"(?<![A-Za-z0-9_])Down" + r"loads(?:/|\\{1,2})"),
+     "internal folder name"),
 )
 
-#: Suffixes of code, which the rule does not read (see above).
+#: Suffixes of code.  The private-machine rule reads code a wheel carries
+#: (see above); these decide which wheel members are code for the tree scope.
 CODE_SUFFIXES = frozenset({
     ".bat", ".c", ".cc", ".cmd", ".cpp", ".cu", ".cuh", ".f", ".f90", ".h",
     ".hpp", ".ps1", ".py", ".pyi", ".rs", ".sh",
@@ -71,13 +104,29 @@ CODE_SUFFIXES = frozenset({
 #: package's package-data (tests/test_package_data_coverage.py holds every
 #: data file under gpuwm/ declared), the data companion's ``data/**/*`` and
 #: the repository configs (``configs = ["**/*"]``).
-WHEEL_DATA_SUBTREES = ("gpuwm/", "gpuwm-data/gpuwm_data/", "configs/")
+WHEEL_DATA_SUBTREES = ("gpuwm/", "gpuwm-data/gpuwm_data/", "gpuwm-kernels/gpuwm_kernels/", "gpuwm-kernels-startup/gpuwm_kernels_startup/", "configs/")
 
 #: The other package-data declarations, as tree patterns: the tools package's
-#: ``release/*.json``, tilestream's one table and the seam document the
-#: ``docs`` namespace package carries.
-WHEEL_DATA_PATTERNS = ("tools/release/*.json", "tilestream/output-scaling.json",
-                       "docs/mpas-seam.md")
+#: ``release/*.json``, the default-on hydro door's three source tables
+#: (declared by e81d769e735, 2.9.3 improve-1), tilestream's one table and the
+#: seam document the ``docs`` namespace package carries.
+WHEEL_DATA_PATTERNS = ("tools/release/*.json",
+                       "tools/hydro_world/data/sources.v1.json",
+                       "tools/hydro_world/data/recipes.v1.json",
+                       "tools/hydro_world_params/data/params.v1.json",
+                       "tilestream/output-scaling.json", "docs/mpas-seam.md")
+
+#: Tree subtrees whose code a wheel carries: the packages the root
+#: pyproject's ``packages.find`` includes recursively (``gpuwm.*``,
+#: ``tilestream*``, ``configs*``, ``mpas_cycle_bridge*``) and the data
+#: companion's package.  Read whole: a development module the build leaves
+#: out (tilestream's ``test_*``) is still in the public tree.
+WHEEL_CODE_SUBTREES = ("gpuwm/", "gpuwm-data/gpuwm_data/", "gpuwm-kernels/gpuwm_kernels/", "gpuwm-kernels-startup/gpuwm_kernels_startup/", "configs/",
+                       "tilestream/", "mpas_cycle_bridge/")
+
+#: The top-level-only packages the root pyproject includes (``tools`` and
+#: ``docs``, not their subpackages), as tree patterns of their modules.
+WHEEL_CODE_PATTERNS = ("tools/*.py", "docs/*.py")
 
 
 def _is_code(name: str) -> bool:
@@ -95,11 +144,26 @@ def ships_as_wheel_data(rel: str) -> bool:
                and path.match(pattern) for pattern in WHEEL_DATA_PATTERNS)
 
 
-def is_wheel_data_member(name: str) -> bool:
-    """Is this wheel member a data file (not code, not the wheel's metadata)?"""
+def ships_in_wheel(rel: str) -> bool:
+    """Is this tree path a file one of the wheels carries, code or data?"""
+    if ships_as_wheel_data(rel):
+        return True
+    if not _is_code(rel):
+        return False
+    if rel.startswith(WHEEL_CODE_SUBTREES):
+        return True
+    path = PurePosixPath(rel)
+    return any(len(path.parts) == len(PurePosixPath(pattern).parts)
+               and path.match(pattern) for pattern in WHEEL_CODE_PATTERNS)
+
+
+def is_wheel_member(name: str) -> bool:
+    """Is this wheel member a file the package installs, code or data?
+
+    Everything but a directory entry and the wheel's own metadata.
+    """
     top = name.split("/", 1)[0]
-    return not (top.endswith((".dist-info", ".data")) or name.endswith("/")
-                or _is_code(name))
+    return not (top.endswith(".dist-info") or name.endswith("/"))
 
 
 #: The rule's one allowance.  A shipped file whose exact bytes a committed
@@ -129,5 +193,89 @@ def pinned_record_digests(repo_root: str | Path) -> frozenset[str]:
     return frozenset(digests)
 
 
+#: The rule's second allowance, also by digest: CUDA kernel sources whose
+#: exact bytes the kernel source freeze gate pins
+#: (tests/test_kernel_source_freeze_per_module.py, tests/test_mp8_frozen.py)
+#: and whose module identity keys the measured frame recordings
+#: (gpuwm/core/kernel_frame_recordings.py) and the rounding baseline.  Each
+#: still carries one or two comment lines naming a lab host.  Rewording a
+#: comment changes the module's bytes, so it would re-pin a frozen physics
+#: kernel and stale the measured frames the launch budget reads, which is a
+#: physics-tree change, not a notes fix.  The allowance ends the moment a file
+#: is edited for any reason: its digest no longer matches, the scan refuses the
+#: host name, and the edit that re-pins the kernel drops it in the same commit.
+#: tests/test_release_snapshot_machine_paths.py fails on an entry whose file no
+#: longer has these bytes, so a spent entry cannot linger.
+PINNED_KERNEL_SOURCES: dict[str, str] = {
+    # flt32_expf_fma.cuh, kf.cu, lin_support.cuh and p3.cu were re-pinned by
+    # their own edits in the 3.0.0 fix batch and their entries were dropped.
+    # noah.cu's comment naming a lab host was reworded on
+    # fix/305-f31-private-names, which re-pinned it and dropped its entry.
+}
+
+
+def pinned_kernel_source_digests() -> frozenset[str]:
+    """The sha256 of every frozen kernel source the rule allows as it is."""
+    return frozenset(PINNED_KERNEL_SOURCES.values())
+
+
 def private_host_kinds() -> frozenset[str]:
     return frozenset(kind for _pattern, kind in PRIVATE_HOST_MARKERS)
+
+
+# ---------------------------------------------------------------------------
+# The private data-assimilation system in public files
+# ---------------------------------------------------------------------------
+# The breakage: the private data-assimilation system published in an ArWen
+# release.  Owner rulings 2026-10-14 and 2026-10-16: the JCSDA-framework DA
+# (our CUDA port of it, its observation-data writers, its LETKF orchestration),
+# the DA rows and cases, the observation pipelines that feed it and the box
+# tooling stay in the private DA repository; plain observation readers and
+# decoders, and the engine's own local DA (gpuwm.da, ``gpuwm local-da``), are
+# public.  2.9.2's compose merged observation lanes whose GLM door carried the
+# DA side's zero-lightning observations and observation errors and whose
+# comments named the private DA repository, its converter and its radar
+# crates, and the 2.9.0 export already carried a stock JCSDA build recipe and
+# three rented-box DA kits; no scan read for any of it.
+#
+# The markers read every in-scope file of the export, code included (a
+# comment is published text).  They name the private system, not the
+# engine's public DA vocabulary: LETKF, EnKF, superob, RTPS and the like are
+# the engine's own local DA and are never matched, which is the allowance for
+# the public local-DA names.  Every pattern is assembled from fragments so
+# this file carries none of them.
+#: A source whose licence we may not ship under, its case and the folders it was studied in, and a setting
+#: attributed to its configuration (the breakage: a gfs_v17 setting cited that source's case file in shipped
+#: data, 1 Dec 2026).  The patterns live in the private markers file; every public file is read for them.
+RESTRICTED_SOURCE_MARKERS = tuple(getattr(_PRIVATE, "RESTRICTED_SOURCE_MARKERS", ()))
+
+DA_TOOLING_MARKERS = tuple(getattr(_PRIVATE, "DA_TOOLING_MARKERS", ()))
+DA_TOOLING_ALLOWED_PHRASES = tuple(getattr(_PRIVATE, "DA_TOOLING_ALLOWED_PHRASES", ()))
+DA_TOOLING_ALLOWED_FILES = dict(getattr(_PRIVATE, "DA_TOOLING_ALLOWED_FILES", {}))
+
+
+def da_tooling_kind(line: str) -> str | None:
+    """The DA-tooling kind one line (or printable run) matches, if any."""
+    for pattern in DA_TOOLING_ALLOWED_PHRASES:
+        line = pattern.sub(" ", line)
+    for pattern, kind in DA_TOOLING_MARKERS:
+        if pattern.search(line):
+            return kind
+    return None
+
+
+def da_tooling_violations(rel: str, text: str) -> list[tuple[int, str, str]]:
+    """``[(lineno, kind, line)]`` for one public file's text, allowance applied."""
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        kind = da_tooling_kind(line)
+        if kind is not None:
+            found.append((number, kind, line.strip()[:120]))
+    allowed = DA_TOOLING_ALLOWED_FILES.get(rel)
+    if found and allowed is not None and len(found) == allowed[0]:
+        return []
+    return found
+
+
+def da_tooling_kinds() -> frozenset[str]:
+    return frozenset(kind for _pattern, kind in DA_TOOLING_MARKERS)

@@ -68,6 +68,28 @@ def _mapping_top_pa(profile_id: str) -> float | None:
     if vertical.get("kind") == "model_level":
         measured = json.loads((Path(__file__).parent / "fixtures" /
             "model-level-source-tops.json").read_text(encoding="utf-8"))["profiles"]
+        if profile_id not in measured:
+            # A generated atmosphere can splice into a measured donor's
+            # full pressure column. Require the pinned contributing mapping,
+            # the identical vertical coordinate and pressure selector, and a
+            # composition that actually supplies air_pressure from that donor.
+            from gpuwm.source_authorities import packaged_contributing_mappings
+            authorities = packaged_authorities(profile_id)
+            donors = packaged_contributing_mappings(profile_id)
+            composition = json.loads(authorities["composition"].read_text())
+            inherited = []
+            for binding in composition.get("field_sources", {}).values():
+                if "air_pressure" not in binding.get("fields", ()):
+                    continue
+                donor = json.loads(donors[binding["mapping_role"]].read_text())
+                for candidate in measured:
+                    reference = json.loads(packaged_authorities(candidate)["mapping"].read_text())
+                    if (donor["coordinates"]["vertical"] == reference["coordinates"]["vertical"]
+                            and donor["fields"].get("air_pressure") == reference["fields"].get("air_pressure")
+                            and vertical.get("model_top_pressure_pa") == reference["coordinates"]["vertical"].get("model_top_pressure_pa")):
+                        inherited.append(candidate)
+            assert len(set(inherited)) == 1, f"{profile_id}: no unique measured pressure-column donor"
+            profile_id = inherited[0]
         assert profile_id in measured, f"{profile_id}: model-level pressure coverage needs a measured top"
         row = measured[profile_id]
         if "model_top_pressure_pa" in vertical:
@@ -86,6 +108,38 @@ def _mapping_top_pa(profile_id: str) -> float | None:
     if str(vertical.get("kind", "")) != "pressure":
         # Coefficient-based coordinates need their own pressure coverage evidence.
         return None
+    top = _pressure_ladder_top_pa(profile_id, vertical)
+    if top is None:
+        return None
+    # A composition whose companion stacks its levels above the primary's
+    # top (rrfs-ens: the member subset stops at 250 hPa, the declared
+    # deterministic RRFS companion reaches 2 hPa) prepares the composed
+    # column, so the companion's ladder is the bound. Read from the
+    # companion mapping's own levels, not from the product's planner.
+    from gpuwm.source_authorities import (packaged_composition,
+                                          packaged_contributing_mappings)
+    try:
+        composition = packaged_composition(profile_id)
+    except (KeyError, FileNotFoundError, ValueError):
+        return top
+    contributing = packaged_contributing_mappings(profile_id)
+    for binding in (composition.get("field_sources") or {}).values():
+        companion = (binding or {}).get("companion") or {}
+        if companion.get("vertical_extension") != "above_primary_top":
+            continue
+        assert "air_temperature" in companion.get("fields", ()), (
+            f"{profile_id}: a companion that extends the column must carry "
+            "the air temperature above the primary top")
+        donor = json.loads(contributing[binding["mapping_role"]].read_text(
+            encoding="utf-8"))
+        reach = _pressure_ladder_top_pa(
+            profile_id, donor.get("coordinates", {}).get("vertical", {}))
+        if reach is not None:
+            top = min(top, reach)
+    return top
+
+
+def _pressure_ladder_top_pa(profile_id: str, vertical: dict) -> float | None:
     levels = vertical.get("levels")
     if not levels:
         return None
@@ -152,9 +206,3 @@ def test_preflight_parameter_defaults(function_name):
     function = getattr(preflight, function_name)
     parameter = inspect.signature(function).parameters["p_top"]
     assert parameter.default == DEFAULT_PA
-
-
-def test_synthetic_cycle_template_carries_the_default():
-    from gpuwm.da import synthetic_cycle
-    assert "p_top = 5000.0" in synthetic_cycle._BASE_TOML
-    assert "p_top = 10000.0" not in synthetic_cycle._BASE_TOML

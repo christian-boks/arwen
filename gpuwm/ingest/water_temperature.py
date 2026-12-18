@@ -451,7 +451,7 @@ def assemble_water_temperature(
         target_lat=None, target_lon=None,
         policy=DEFAULT_WATER_TEMPERATURE_POLICY,
         diagnostic_context=None, diagnostic_latlon=None,
-        mapped_lake_water=None, workers=None):
+        mapped_lake_water=None, lake_ice=None, workers=None):
     """Return ``(water_temperature, water_temperature_source, receipt)``.
 
     ``water_temperature`` is finished: every water cell carries a physical
@@ -462,6 +462,13 @@ def assemble_water_temperature(
     cell its provider left without an admissible temperature is filled by
     :func:`_fill_missing_water_temperature` and counted in the receipt's
     ``water_fill``.
+
+    ``lake_ice`` is the mask of lake cells the source lake model covers
+    with ice (:func:`gpuwm.ingest.lake_temperature.map_lake_ice`).  It
+    changes no value here: an ice cell's skin is the ice's, set by the
+    caller, and the soil route never reads an ice cell's water
+    temperature.  It only keeps those cells out of the receipt's fallback
+    count, because they did not fall back to anything.
 
     The optional diagnostic context and geographic latitude/longitude pair
     are used only to explain a refusal; they never enter interpolation.
@@ -583,6 +590,29 @@ def assemble_water_temperature(
             "donors": donor_count, "coverage": float(coverages[label]),
             "provider": provider_names[provider]})
     lake_fallback_cells.extend([int(j), int(i)] for j, i in listed)
+    ice_cells = None
+    if lake_ice is not None and lake_water is not None:
+        ice = np.asarray(lake_ice, dtype=bool)
+        if ice.shape != shape:
+            raise ValueError("lake_ice and target_land shapes differ")
+        # The cells the assembly counted as declined: every cell of a lake
+        # body that did not take the analysis and that the lake-water
+        # provider left without a value (water_blend_oracle's rule).
+        counted = [row["label"] for row in component_rows
+                   if row["class"] == "lake"
+                   and row["provider"] != SOURCE_NAMES[SOURCE_ANALYSIS]]
+        declined = np.isin(labels, counted) & ~np.isfinite(lake_water)
+        if int(declined.sum()) != lake_fallback:
+            raise ValueError(
+                "the lake fallback count disagrees with the declined lake "
+                f"cells ({lake_fallback} against {int(declined.sum())})")
+        ice &= lake
+        ice_cells = int(ice.sum())
+        still_open = declined & ~ice
+        lake_fallback = int(still_open.sum())
+        lake_fallback_cells = [
+            [int(j), int(i)] for j, i in
+            np.argwhere(still_open)[:MAX_LISTED_DECLINED_CELLS]]
 
     values, source, fill_counts, filled = _fill_missing_water_temperature(
         values, source, water, labels, workers=workers)
@@ -617,6 +647,8 @@ def assemble_water_temperature(
         receipt["components_on_lake_water"] = on_lake_water
         receipt["lake_fallback_cells"] = lake_fallback
         receipt["lake_fallback_cell_indices"] = lake_fallback_cells
+    if ice_cells is not None:
+        receipt["lake_ice_cells"] = ice_cells
     if np.any(filled):
         receipt["water_fill"] = {
             "cells": int(filled.sum()),
@@ -752,7 +784,7 @@ def assemble_for_route(statics, *, mapped_sst, mapped_skin, source_sst=None,
                        source_lat=None, source_lon=None,
                        target_lat=None, target_lon=None,
                        diagnostic_context=None, diagnostic_latlon=None,
-                       mapped_lake_water=None, workers=None):
+                       mapped_lake_water=None, lake_ice=None, workers=None):
     """THE assembly entry point.  Every forcing route reaches it here.
 
     Closing this route by route is what produced the quilt in the first
@@ -771,7 +803,8 @@ def assemble_for_route(statics, *, mapped_sst, mapped_skin, source_sst=None,
         diagnostic_context=(statics.route if diagnostic_context is None
                             else f"{statics.route}; {diagnostic_context}"),
         diagnostic_latlon=diagnostic_latlon,
-        mapped_lake_water=mapped_lake_water, workers=workers)
+        mapped_lake_water=mapped_lake_water, lake_ice=lake_ice,
+        workers=workers)
     receipt = dict(receipt)
     receipt["route"] = statics.route
     receipt["lake_class"] = (
@@ -837,9 +870,18 @@ def water_temperature_advisory(receipt):
                   "inland water is classed with the ocean here and a lake "
                   "joined to the sea by a coarse coastline can share its "
                   "provider.")
+    # NAMED: the lake cells that start as ice from the source lake model.
+    ice_cells = int(receipt.get("lake_ice_cells") or 0)
+    if ice_cells:
+        caveat += (
+            f" {ice_cells} lake cell(s) start as lake ice from the source "
+            "lake model (ice depth above zero over at least half the cell's "
+            "interpolation weight), at its ice-surface temperature (see "
+            "lake_ice_mapping in the receipt).")
     # NAMED, never silent: every lake cell the lake-model provider declined
-    # (frozen or unknown ice depth, inadmissible temperature) and that kept
-    # the component skin temperature the pre-lake-model route used (ENG-008).
+    # (frozen or unknown ice depth, inadmissible temperature), that the lake
+    # model does not cover with ice, and that kept the component skin
+    # temperature the pre-lake-model route used (ENG-008).
     fallback = int(receipt.get("lake_fallback_cells") or 0)
     if fallback:
         listed = receipt.get("lake_fallback_cell_indices") or []
@@ -848,8 +890,9 @@ def water_temperature_advisory(receipt):
                 else f" and {fallback - len(listed)} more")
         caveat += (
             f" {fallback} lake cell(s) had no ice-free lake-model water "
-            "(frozen or unknown ice depth, or an out-of-range temperature; "
-            "see lake_water_mapping in the receipt) and kept the component "
+            "(partly frozen or unknown ice depth, or an out-of-range "
+            "temperature; see lake_water_mapping in the receipt) and kept "
+            "the component "
             f"skin temperature the pre-lake-model route used: cells (j, i) "
             f"{cells}{more}.")
     # NAMED, never silent: every water cell no provider could give an
@@ -895,6 +938,65 @@ def announce_water_temperature(receipt, *, seen=None, scope=None):
     print(advisory, file=sys.stderr)
     return advisory
 
+def model_sst_with_skin_fill(raw_sst, *, skin, landmask):
+    """The model's SST carrier: the source SST, with TSK where water has none.
+
+    Returns ``(sst, receipt)``.  Every forcing route's real-case
+    initialization (:func:`gpuwm.runtime._initialize_real_case_physics`)
+    calls this once, so the rule is one rule for every source, not a
+    per-source branch.
+
+    The mapped SST is an analysis that is undefined over the source's land,
+    and the horizontal stencil leaves ``fill_missing = 0`` within a source
+    cell or two of every coastline.  The finished water TEMPERATURE
+    (:func:`assemble_water_temperature`, carried in TSK) already fills
+    those cells; the raw SST handed to the model as its ``sst`` carrier did
+    not, so it reached the physics as 0 K.  real.exe's rule where a water
+    column has no SST is ``sst = tsk`` (WRF 4.6.1 module_initialize_real.F
+    :2815-2823, a water cell whose SST is outside 150..400 K, and
+    :3655-3656, the ``flag_sst /= 1`` arm), and that is what is done here: a water cell (``landmask < 0.5``) whose SST is non-finite or
+    outside 170..400 K takes this cell's TSK.  Land cells and every water
+    cell with an admissible SST keep their bytes; with nothing to fill the
+    input array itself is returned, so a case with no such cell is
+    byte-identical to before.
+
+    THE BREAKAGE THIS PREVENTS (WOOF 2026-11-06, Pickens ERA5 WoFS
+    ensemble, ERA5 2011-04-27T16Z, 12 km d01 reaching the Gulf coast): 44
+    of 210 open-water cells carried sst = 0 K while TSK was valid on all
+    210, so every member's SST-offset draw was refused ("offset ocean
+    temperature is outside 170..400 K") after member 0.
+    """
+    def host(value):
+        return value.get() if hasattr(value, "get") else np.asarray(value)
+
+    skin_host = host(skin)
+    if raw_sst is None:
+        return skin, {"source_cells": 0, "filled_from_tsk": 0,
+                      "rule": "no source SST: sst = tsk"}
+    sst = host(raw_sst)
+    water = host(landmask) < 0.5
+    if sst.shape != water.shape or skin_host.shape != water.shape:
+        raise ValueError(
+            f"SST {sst.shape}, TSK {skin_host.shape} and landmask "
+            f"{water.shape} shapes differ")
+    fill = water & ~_admissible(sst)
+    filled = int(np.count_nonzero(fill))
+    receipt = {"source_cells": int(np.count_nonzero(water)) - filled,
+               "filled_from_tsk": filled,
+               "rule": "water cell with no admissible SST: sst = tsk"}
+    if not filled:
+        return raw_sst, receipt
+    bad_skin = fill & ~_admissible(skin_host)
+    if np.any(bad_skin):
+        raise ValueError(
+            f"{int(np.count_nonzero(bad_skin))} water cell(s) have neither an "
+            "admissible SST nor an admissible TSK (170..400 K) to fill it from")
+    out = np.array(sst, copy=True)
+    out[fill] = skin_host[fill].astype(out.dtype, copy=False)
+    receipt["filled_cells"] = [
+        [int(j), int(i)] for j, i in np.argwhere(fill)[:MAX_LISTED_DECLINED_CELLS]]
+    return out, receipt
+
 
 __all__ = [
     "MODIS_LAKE_CATEGORY",
@@ -912,6 +1014,7 @@ __all__ = [
     "normalized_masked_bilinear",
     "assemble_water_temperature",
     "assemble_for_route",
+    "model_sst_with_skin_fill",
     "require_assembled_water_temperature",
     "water_temperature_advisory",
     "announce_water_temperature",

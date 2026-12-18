@@ -83,16 +83,28 @@ def test_a_sealed_inventory_names_the_masses_its_tables_hold():
 def test_the_cold_start_closure_and_the_ring_seed_the_same_numbers():
     assert COLD_START_SEEDED_NUMBERS == {
         8: (("qr", "nr"), ("qi", "ni")),
-        28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni"))}
+        28: (("qc", "nc"), ("qr", "nr"), ("qi", "ni")),
+        # RCON: real.exe's own third row (module_initialize_real.F:4801-4804).
+        29: (("qc", "nc"), ("qr", "nr"), ("qi", "ni"))}
 
 
 @pytest.mark.parametrize("mp, expected", [
     (1, ("qc", "qr")),
     (6, FIVE),
     (8, (*FIVE, "nr", "ni")),
-    (10, FIVE),
+    # Morrison: the handover closure's numbers ride with the masses
+    # (gpuwm/ingest/handover_numbers.py); a flow-dependent Morrison ring
+    # brought the mass in at N = 0, sized at the slope limit.
+    (10, (*FIVE, "nr", "ni", "ns", "ng")),
     (28, (*FIVE, "nc", "nr", "ni")),
-    (50, ("qc", "qr", "qi")),
+    (29, (*FIVE, "nc", "nr", "ni")),
+    # P3 the same way: it held the mass at 48.8 mg ice and 5 mm rain.
+    (50, ("qc", "qr", "qi", "nr", "ni")),
+    # TEMPO takes the same three under correct-mode HN1, and its graupel
+    # number and volume (tests/test_tempo_start_numbers.py).
+    (900, (*FIVE, "nc", "nr", "ni", "ng", "volg")),
+    # Thompson graupel-hail the same (tests/test_graupel_hail_start_numbers.py).
+    (38, (*FIVE, "nc", "nr", "ni", "ng", "qvolg")),
 ])
 def test_the_ring_carries_what_the_scheme_holds_and_the_numbers_it_seeds(
         mp, expected):
@@ -189,10 +201,13 @@ def test_an_unknown_boundary_species_is_refused():
 
 # ------------------------------------------------------- end-of-step forcing
 
-def test_spec_bdy_final_forces_the_masses_back_and_leaves_the_numbers():
-    """Masses are WRF moist-array species (forced back, solve_em.F:4703);
-    the seeded numbers are scalar-array species, forced back only on a
-    nest, so a specified ring's number moves by its tendency."""
+def test_spec_bdy_final_forces_the_masses_back_with_their_numbers():
+    """Masses are WRF moist-array species (forced back, solve_em.F:4703).
+    The seeded numbers are scalar-array species, which WRF forces back only
+    on a nest; ArWen forces a number back WITH its mass on a specified ring
+    too, because left to its tendency it reached 0 on the outermost row
+    under a restored mass (gpuwm/ingest/handover_numbers.py).  A strict WRF
+    process keeps WRF's ring (test below)."""
     from gpuwm.ingest import lateral_bc
 
     fields = dict.fromkeys(
@@ -213,10 +228,82 @@ def test_spec_bdy_final_forces_the_masses_back_and_leaves_the_numbers():
                        lambda *a: None)
             mp.setattr(lateral_bc, "_launch_finalize_field",
                        lambda s, name, *a: calls.append(name))
+            mp.setattr(lateral_bc, "_ring_at_record_end", lambda *a: False)
             lateral_bc.apply_state_boundary_values(state, cfg)
         forced.append(calls)
-    assert forced[0] == ["u", "v", "theta", "phi", "qv", *FIVE]
+    assert forced[0] == ["u", "v", "theta", "phi", "qv", *FIVE, "nr", "ni"]
     assert forced[1] == ["u", "v", "theta", "phi", "qv", *FIVE, "nr", "ni"]
+
+
+def test_strict_specified_ring_leaves_the_numbers_to_their_tendency(monkeypatch):
+    from gpuwm import correct_mode
+    from gpuwm.ingest import lateral_bc
+
+    monkeypatch.setattr(correct_mode, "STRICT", True)
+    fields = dict.fromkeys(
+        ("u", "v", "theta", "phi", "mu", "qv", *FIVE, "nr", "ni"), 0)
+    cfg = SimpleNamespace(specified=True, nested=False, spec_zone=1)
+    state = SimpleNamespace(
+        qv=object(), lateral_boundaries=object(),
+        _lateral_boundary_device=SimpleNamespace(clock=object()))
+    calls = []
+    interval = SimpleNamespace(fields=fields)
+    monkeypatch.setattr(lateral_bc, "_active_device_interval",
+                        lambda *a: (interval, 0., None, None))
+    monkeypatch.setattr(lateral_bc, "_launch_mu_boundary_values", lambda *a: None)
+    monkeypatch.setattr(lateral_bc, "_launch_finalize_field",
+                        lambda s, name, *a: calls.append(name))
+    lateral_bc.apply_state_boundary_values(state, cfg)
+    assert calls == ["u", "v", "theta", "phi", "qv", *FIVE]
+
+
+def _ring_state(nz=4, ny=6, nx=6):
+    zeros = lambda: np.zeros((nz, ny, nx), np.float32)
+    state = SimpleNamespace(qr=zeros(), nr=zeros(), qs=zeros(), ns=zeros(),
+                            alt=np.full((nz, ny, nx), 1.0 / 1.1, np.float32),
+                            p=np.full((nz, ny, nx), 8.5e4, np.float32),
+                            thp=zeros(), thb=np.full(nz, 300.0, np.float32))
+    return state
+
+
+def test_a_record_end_ring_number_cancelled_to_zero_is_closed_from_its_mass():
+    """The step ending on a new forcing record serves the old interval at its
+    full length; value + tendency*dtbc cancelled a number falling 2.4e4 ->
+    6.6e-5 per kg to 0 beside 1.8e-9 kg/kg of rain on the 1 km downscale
+    ring (GFS 2024-05-06 case).  The ring pass closes it from the mass; the
+    interior is not the ring's to touch."""
+    from gpuwm.ingest import lateral_bc
+
+    state = _ring_state()
+    state.qr[2, 0, 3] = 1.8e-9          # south ring row, number cancelled
+    state.qr[2, 3, 5] = 4.0e-7          # east ring column
+    state.qr[2, 3, 3] = 5.0e-7          # interior
+    state.qs[1, 5, 2] = 2.0e-6          # north ring row, snow
+    state.nr[2, 1, 1] = 7.0             # an interior number is kept
+    cfg = SimpleNamespace(spec_zone=1, mp_physics=10, morr_rimed_ice=1)
+    written = lateral_bc.close_ring_numbers(state, cfg, (("qr", "nr"), ("qs", "ns")))
+    assert written == 3
+    assert state.nr[2, 0, 3] > 0 and state.nr[2, 3, 5] > 0 and state.ns[1, 5, 2] > 0
+    assert np.isfinite(state.nr).all() and np.isfinite(state.ns).all()
+    assert state.nr[2, 3, 3] == 0.0, "the interior is left to the scheme"
+    assert state.nr[2, 1, 1] == 7.0
+    assert np.count_nonzero(state.nr) == 3 and np.count_nonzero(state.ns) == 1
+
+
+def test_the_ring_pass_runs_only_on_the_step_that_ends_on_a_record():
+    from gpuwm.ingest import lateral_bc
+
+    interval = SimpleNamespace(start_seconds=900.0, end_seconds=1800.0)
+    cfg = SimpleNamespace(nested=False, dt=5.0)
+    def state_at(dtbc, clock=True):
+        resident = SimpleNamespace(clock=SimpleNamespace(
+            dtbc_launch_fp32=np.float32(dtbc), elapsed_seconds=900.0 + dtbc) if clock else None)
+        return SimpleNamespace(_lateral_boundary_device=resident,
+                               lateral_boundaries=SimpleNamespace(interval_at=lambda t: interval))
+    assert lateral_bc._ring_at_record_end(state_at(900.0), cfg)
+    assert not lateral_bc._ring_at_record_end(state_at(895.0), cfg)
+    assert not lateral_bc._ring_at_record_end(state_at(450.0), cfg)
+    assert not lateral_bc._ring_at_record_end(state_at(900.0, clock=False), cfg)
 
 
 # ----------------------------------------------------------- cache admission
@@ -235,6 +322,12 @@ def test_spec_bdy_final_forces_the_masses_back_and_leaves_the_numbers():
 ])
 def test_a_sealed_inventory_is_admitted_by_its_structure(scalars, admitted):
     assert admissible_boundary_inventory(_cfg(), scalars) is admitted
+
+
+def test_a_dry_sealed_inventory_has_no_scalars():
+    cfg = _cfg(moist=False, mp_physics=0)
+    assert admissible_boundary_inventory(cfg, ())
+    assert not admissible_boundary_inventory(cfg, ("qv",))
 
 
 def test_mp28_admits_the_aerosol_pair_beside_the_hydrometeors():
@@ -526,11 +619,20 @@ def test_the_resident_door_refuses_what_the_tables_push_over_the_card(
     from gpuwm.ingest.memory_refusal import ResidentMemoryRefused
 
     monkeypatch.delenv(MEMORY_GATE_OVERRIDE_ENV, raising=False)
+    # The tables at the width the run walks: narrowing the MYNN width to
+    # fit (A3c, test_rank_pool_residue) is a different question.
+    monkeypatch.setattr(pf, "mynn_width_adjustable", lambda exp: False)
     exp = _hrrr_demo()
     vapour = pf.admission_estimate(exp)
     carrying = pf.admission_estimate(exp, source="hrrr")
 
     def need(estimate):
+        # The history frame's device snapshot takes only the room the card
+        # leaves (pf.fit_history_snapshot, aea811fa8f), so it never refuses
+        # and a door shrinks it to nothing on a card the forecast fills:
+        # the two envelopes the card sits between are priced without it.
+        from dataclasses import replace
+        estimate = replace(estimate, history_snapshot_bytes=0)
         return sum(int(value) for value in
                    dict(resident_forecast_terms(estimate)).values())
 
@@ -602,9 +704,13 @@ def test_the_host_series_carries_the_tables_the_source_publishes(source):
 @pytest.mark.gpu
 @pytest.mark.parametrize("final", [False, True])
 def test_the_forecast_ring_takes_the_supplied_hydrometeors(final):
-    """Inflow on the west edge: the specified ring follows the table's mass
-    and number (not the zero a flow-dependent inflow gives it), and an
-    unsupplied number keeps the flow-dependent zero."""
+    """Inflow on the west edge: the specified ring serves the table's mass
+    and number (not the zero a flow-dependent inflow gives it), each frame
+    capped at the two frames' mean along the edge and linear between them
+    (lateral_bc.hold_hydrometeor_ring_envelope): the end frame holds 1.25
+    times the start's, so it is served at 1.125 and one second of the 60 s
+    interval is an eighth of a sixtieth above the start.  An unsupplied
+    number keeps the flow-dependent zero."""
     cp = pytest.importorskip("cupy")
     from gpuwm.core.grid import make_base_state, make_vertical_coord
     from gpuwm.core.moist import advance_scalars_stage
@@ -643,5 +749,404 @@ def test_the_forecast_ring_takes_the_supplied_hydrometeors(final):
     for name, value in (("qr", 2e-4), ("qs", 5e-4), ("nr", 3e3)):
         np.testing.assert_allclose(
             cp.asnumpy(getattr(state, name))[:, :, 0],
-            value * (1. + .25 / 60.), rtol=3e-6)
+            value * (1 + 0.125 / 60), rtol=3e-6)
     np.testing.assert_array_equal(cp.asnumpy(state.ni)[:, :, 0], 0.)
+
+
+# ------------------------------------------- what the ring serves of a frame
+
+def _ring_tables(start, end, *, numbers=None, duration=3600.0):
+    """West-side tables (others empty) of one linear interval, as served."""
+    nz, ny, width = next(iter(start.values())).shape
+    nx = ny
+
+    def side(v0, v1):
+        return SimpleNamespace(value=np.array(v0, np.float32),
+                               tendency=np.array((v1 - v0) / duration, np.float32),
+                               time_law=None)
+    fields = {}
+    for name in start:
+        sides = {"west": side(start[name], end[name]),
+                 "east": side(np.zeros((nz, ny, width)), np.zeros((nz, ny, width)))}
+        for other in ("south", "north"):
+            sides[other] = side(np.zeros((nz, width, nx)), np.zeros((nz, width, nx)))
+        fields[name] = SimpleNamespace(**sides)
+    return fields
+
+
+def _hold_west(start, end, *, radius=6, duration=3600.0):
+    """``hold_hydrometeor_ring_envelope`` on west tables; returns the served
+    ``{name: (frame at the start, frame at the end)}`` and the count held."""
+    from gpuwm.ingest.lateral_bc import hold_hydrometeor_ring_envelope
+    fields = _ring_tables(start, end, duration=duration)
+    held = hold_hydrometeor_ring_envelope(
+        lambda name, side, item: getattr(getattr(fields[name], side), item),
+        fields, duration, radius, np)
+    return {name: (f.west.value, f.west.value + f.west.tendency * np.float32(duration))
+            for name, f in fields.items()}, held
+
+
+def test_a_cell_in_one_frame_is_not_poured_in_for_the_whole_hour():
+    """The 29 Oct 12Z Toronto streaks (woof review): a HRRR cell at a west
+    ring point in one hourly frame and gone in the other was served as a
+    fixed source ramping over the whole hour, and its snow streamed east as
+    a 40-46 dBZ band from the edge.  Each frame is served at no more than
+    the median of the two frames' mean over a convective cell's width of
+    edge: a cell a few columns wide is not served, snow wider than half that
+    keeps its own value and its change over the hour, nothing is served
+    above the source, and a number keeps the mean particle mass of its own
+    frame."""
+    from gpuwm.ingest.lateral_bc import ring_cell_radius
+    nz, ny, width = 3, 80, 5
+    zeros = np.zeros((nz, ny, width))
+    qs0, qs1 = zeros.copy(), zeros.copy()
+    qs0[:, 2:30], qs1[:, 2:30] = 4e-4, 5e-4      # stratiform: wide, both frames
+    qs1[:, 45:48] = 2.2e-3                        # a cell in the end frame only
+    qs0[:, 66:69], qs1[:, 67:70] = 1.5e-3, 2e-3  # cells overlapping in both
+    qr0, qr1 = qs0 * 0.5, qs1 * 0.5
+    nr0, nr1 = qr0 * 1e7, qr1 * 3e7
+    radius = ring_cell_radius(SimpleNamespace(dx=2250.0))
+    assert radius == 6
+    served, held = _hold_west({"qs": qs0, "qr": qr0, "nr": nr0},
+                              {"qs": qs1, "qr": qr1, "nr": nr1}, radius=radius)
+    assert held == 2
+    first, last = served["qs"]
+    inside = slice(3, 29)
+    np.testing.assert_allclose(first[0, inside, 0], 4e-4, rtol=1e-5)
+    np.testing.assert_allclose(last[0, inside, 0], 4.5e-4, rtol=1e-5)
+    # A cell in one frame, and two that overlap in both: 3 or 4 of 13 columns.
+    for frame in (first, last):
+        assert frame[0, 30:, 0].max() == 0.0
+    for k, source in enumerate((qs0, qs1)):
+        assert (served["qs"][k] <= source.astype(np.float32) * (1 + 1e-6) + 1e-12).all()
+        assert (served["qs"][k] >= -1e-10).all()
+    for k, per_mass in ((0, 1e7), (1, 3e7)):
+        mass, number = served["qr"][k], served["nr"][k]
+        there = mass > 1e-8
+        assert there.any()
+        np.testing.assert_allclose(number[there] / mass[there], per_mass, rtol=1e-3)
+
+
+def test_a_broken_cloud_deck_comes_in():
+    """The winter defect: a stratus deck has clear columns and clear hours
+    nearly everywhere along an edge, and the rule that served the smaller
+    frame eroded over 25 km emptied it.  A 3 km Ohio Valley domain started
+    from HRRR at 14Z 10 Dec 2025 was fed 10% of its source's cloud water
+    over four hours.  Here a deck covers three columns in four and moves
+    three columns in the hour: it comes in, where the erosion serves nothing
+    at all."""
+    nz, ny, width = 2, 120, 5
+    column = np.arange(ny)
+    deck = lambda shift: np.broadcast_to(
+        (3e-4 * ((column + shift) % 4 != 0))[None, :, None], (nz, ny, width))
+    served, _ = _hold_west({"qc": deck(0)}, {"qc": deck(3)}, radius=5)
+    source = 0.5 * (deck(0) + deck(3)).sum()
+    assert 0.5 * sum(frame.sum() for frame in served["qc"]) > 0.7 * source
+
+
+@pytest.mark.parametrize("n", [1, 5, 12, 13, 14, 26, 61])
+@pytest.mark.parametrize("radius", [1, 6, 13])
+def test_the_edge_median_is_the_clipped_windows_own(n, radius):
+    """The threaded search gives, at every column, the median of the columns
+    its clipped window holds, on both edge layouts, for an edge shorter or
+    longer than the window and more rows than one thread's block."""
+    from gpuwm.ingest.lateral_bc import _median_along_edge
+    rng = np.random.default_rng(n * 100 + radius)
+    table = rng.random((40, n, 5)) * (rng.random((40, n, 5)) < 0.6)
+    table[3] = 0.0
+    want = np.stack([np.median(table[:, max(0, j - radius):j + radius + 1], axis=1)
+                     for j in range(n)], axis=1)
+    np.testing.assert_array_equal(_median_along_edge(table, "west", radius, np), want)
+    np.testing.assert_array_equal(
+        _median_along_edge(np.swapaxes(table, 1, 2), "south", radius, np),
+        np.swapaxes(want, 1, 2))
+
+
+def test_the_ring_cell_scale_is_physical():
+    """The window is a cell's half-width in columns of the domain's own
+    grid: one column at 13 km, six at 2.25 km, thirteen at 1 km."""
+    from gpuwm.ingest.lateral_bc import ring_cell_radius
+    assert [ring_cell_radius(SimpleNamespace(dx=dx))
+            for dx in (13000., 2250., 1000.)] == [1, 6, 13]
+    with pytest.raises(ValueError, match="grid spacing"):
+        ring_cell_radius(SimpleNamespace(dx=0.0))
+
+
+def test_a_tile_serves_its_slice_of_the_whole_edge_held(monkeypatch):
+    """A streamed tile or a split rank windows the domain's edge
+    (streaming.window_interval); its ring takes its slice of the edge held
+    WHOLE, so it serves the bytes the resident run serves.  Held on its own
+    window, a snow band cut by the window would be capped at the median of
+    the columns the window has, and the tiled run would stop matching the
+    resident one."""
+    from gpuwm.ingest import lateral_bc
+    nz, ny, width = 2, 60, 5
+    q0 = np.zeros((nz, ny, width))
+    q0[:, 31:36] = 6e-4                           # 11 km of snow at 2.25 km
+    domain = SimpleNamespace(start_seconds=0.0, end_seconds=3600.0,
+                             fields=_ring_tables({"qs": q0}, {"qs": q0}))
+    cfg = SimpleNamespace(dx=2250.0)
+    whole = lateral_bc._held_host_sides(domain, lateral_bc.ring_cell_radius(cfg))
+    served_whole = whole[("qs", "west", "value")][0, :, 0]
+    # Five of any 13 columns: not served.  The tile's own window of row 31
+    # (30..37) holds five of eight and would serve it.
+    assert served_whole.max() == 0
+    own = {("qs", side, item): np.array(getattr(getattr(domain.fields["qs"], side), item)[
+               (slice(None), slice(30, 60)) if side == "west" else ...], np.float32)
+           for side in ("west", "east", "south", "north") for item in ("value", "tendency")}
+    lateral_bc.hold_ring_tables(own, ("qs",), 3600.0, lateral_bc.ring_cell_radius(cfg))
+    assert own["qs", "west", "value"][0, :, 0].max() > 0
+    rows = (slice(None), slice(30, 60), slice(None))
+    tile = SimpleNamespace(start_seconds=0.0, end_seconds=3600.0,
+                           ring_window=(domain, {"west": rows}))
+    device = {name: SimpleNamespace(**{
+        side: SimpleNamespace(
+            value=np.array(getattr(field, side).value[rows if side == "west" else ...], np.float32),
+            tendency=np.array(getattr(field, side).tendency[rows if side == "west" else ...], np.float32),
+            time_law=None)
+        for side in ("west", "east", "south", "north")})
+        for name, field in domain.fields.items()}
+    resident = SimpleNamespace(ring_held=set(), external_reload_count=0,
+                               streaming_external=True)
+    state = SimpleNamespace(_lateral_boundary_device=resident, _host_setup_state=True)
+    monkeypatch.setattr(lateral_bc, "_resident_interval",
+                        lambda s, iv: SimpleNamespace(fields=device))
+    lateral_bc._held_resident_interval(state, cfg, tile)
+    np.testing.assert_array_equal(device["qs"].west.value,
+                                  whole[("qs", "west", "value")][rows])
+    assert not device["qs"].west.tendency.any()
+
+
+# ------------------------------- the envelope is a key (ARWEN door item 10)
+
+def _run_config(**overrides):
+    from gpuwm.config import RunConfig
+    return RunConfig(nx=20, ny=20, nz=4, dx=3000.0, dy=3000.0, ztop=20000.0,
+                     dt=15.0, run_seconds=3600.0, **overrides)
+
+
+def test_the_ring_envelope_is_a_documented_key_with_a_sound_default():
+    """Item 10 (an outside runner, gpuwm 2.9.13 and 3.0.1): the envelope
+    was the constant RING_CELL_SCALE_M with no configuration key, so a run
+    forced by 3-hourly parent frames could not ask the ring to serve the
+    parent's condensate (36 % of it reached the boundary row over 48 h).
+    It is RunConfig.lbc_hydrometeor_envelope_km: 25 km by default, the
+    scale the hourly HRRR band defect was fixed with, so a plain run serves
+    exactly what it served before; any stretch can be named; 0 serves the
+    linear table; a negative stretch is refused by name."""
+    from gpuwm.config import ConfigurationRefused, _validate_dynamics_coefficients
+    from gpuwm.ingest.lateral_bc import (RING_CELL_SCALE_M, ring_cell_radius,
+                                         ring_envelope_km)
+
+    plain = _run_config()
+    assert plain.lbc_hydrometeor_envelope_km == RING_CELL_SCALE_M / 1000.0 == 25.0
+    assert ring_cell_radius(plain) == 5                  # 12.5 km at 3 km
+    assert ring_cell_radius(_run_config(lbc_hydrometeor_envelope_km=50.0)) == 9
+    assert ring_cell_radius(_run_config(lbc_hydrometeor_envelope_km=0.0)) == 0
+    # A config object that predates the key keeps the 25 km it ran with.
+    assert ring_envelope_km(SimpleNamespace(dx=3000.0)) == 25.0
+    _validate_dynamics_coefficients(plain)
+    with pytest.raises(ConfigurationRefused, match="lbc_hydrometeor_envelope_km"):
+        _validate_dynamics_coefficients(
+            _run_config(lbc_hydrometeor_envelope_km=-1.0))
+
+
+def _served_west(envelope_km, monkeypatch):
+    """One 3-hourly interval through the forecast's own upload hold
+    (_held_resident_interval), at ``envelope_km``; returns the served west
+    tables, the domain's linear tables and the run record's statement."""
+    from gpuwm.ingest import lateral_bc
+    nz, ny, width = 2, 60, 5
+    q0, q1 = np.zeros((nz, ny, width)), np.zeros((nz, ny, width))
+    q0[:, 5:40], q1[:, 10:50] = 6e-4, 8e-4       # a moving band, 3 h apart
+    q1[:, 52:55] = 2e-3                           # a cell in one frame only
+    domain = SimpleNamespace(start_seconds=0.0, end_seconds=10800.0,
+                             fields=_ring_tables({"qs": q0}, {"qs": q1},
+                                                 duration=10800.0))
+    device = {name: SimpleNamespace(**{
+        side: SimpleNamespace(
+            value=np.array(getattr(field, side).value, np.float32),
+            tendency=np.array(getattr(field, side).tendency, np.float32),
+            time_law=None)
+        for side in ("west", "east", "south", "north")})
+        for name, field in domain.fields.items()}
+    resident = SimpleNamespace(ring_held=set(), external_reload_count=0,
+                               streaming_external=False)
+    state = SimpleNamespace(_lateral_boundary_device=resident, _host_setup_state=True)
+    monkeypatch.setattr(lateral_bc, "_resident_interval",
+                        lambda s, iv: SimpleNamespace(fields=device))
+    cfg = SimpleNamespace(dx=3000.0, lbc_hydrometeor_envelope_km=envelope_km)
+    lateral_bc.reset_hydrometeor_ring_ledger()
+    lateral_bc._HELD_HOST_CACHE.clear()
+    lateral_bc._held_resident_interval(state, cfg, domain)
+    record = lateral_bc.hydrometeor_ring_receipt(cfg, ("qv", "qs"))
+    return device["qs"].west, domain.fields["qs"].west, record
+
+
+def test_envelope_zero_serves_the_linear_table_and_the_record_says_so(monkeypatch):
+    """At 0 the ring is fed the prepared linear table byte for byte (the
+    cell in one frame comes in at its peak too, which is what 25 km
+    prevents); at the default the band comes in as the source moves it and
+    the cell does not.  The run record names
+    the key, the envelope, the rule and the fraction of the source's
+    condensate on the outermost row that was served."""
+    served, linear, record = _served_west(0.0, monkeypatch)
+    np.testing.assert_array_equal(served.value, np.asarray(linear.value, np.float32))
+    np.testing.assert_array_equal(served.tendency, np.asarray(linear.tendency, np.float32))
+    assert record["key"] == "lbc_hydrometeor_envelope_km"
+    assert record["envelope_km"] == 0.0 and record["radius_columns"] == 0
+    assert record["rule"].startswith("linear table")
+    assert record["served_fraction_of_source"]["qs"] == pytest.approx(1.0)
+
+    served, linear, record = _served_west(25.0, monkeypatch)
+    last = served.value + served.tendency * np.float32(10800.0)
+    assert last[0, 53:, 0].max() == 0.0                  # the one-frame cell
+    np.testing.assert_allclose(served.value[0, 20:30, 0], 6e-4, rtol=1e-5)
+    np.testing.assert_allclose(last[0, 20:30, 0], 7e-4, rtol=1e-5)   # the band
+    assert record["envelope_km"] == 25.0 and record["radius_columns"] == 5
+    fraction = record["served_fraction_of_source"]["qs"]
+    # The ledger's arithmetic, done here by hand on the outermost row.
+    v0 = np.asarray(linear.value, np.float32)[..., 0]
+    v1 = v0 + np.asarray(linear.tendency, np.float32)[..., 0] * np.float32(10800.0)
+    parent = 0.5 * (np.maximum(v0, 0).sum() + np.maximum(v1, 0).sum())
+    mine = 0.5 * (np.maximum(served.value, 0)[..., 0].sum() + np.maximum(last, 0)[..., 0].sum())
+    assert fraction == pytest.approx(mine / parent, rel=1e-6)
+    assert 0.0 < fraction < 1.0
+    assert record["served_fraction_of_source_all_masses"] == pytest.approx(fraction)
+
+
+def test_no_hydrometeor_boundary_has_no_ring_record():
+    from gpuwm.ingest import lateral_bc
+    # A forecast clears the ledger before it steps; a vapour-only boundary
+    # then holds nothing, so the record stays empty.
+    lateral_bc.reset_hydrometeor_ring_ledger()
+    assert lateral_bc.hydrometeor_ring_receipt(SimpleNamespace(dx=3000.0), ("qv",)) is None
+
+
+def test_a_prepared_state_listing_vapour_only_still_records_what_the_ring_held(monkeypatch):
+    """A prepared forecast restores its state with the scalar list
+    ('qv',) while its boundary intervals carry the hydrometeors (seen on a
+    real 3-hourly mapped run, 2026-11-12: the ring held 4 intervals and the
+    record was null).  The record takes the masses the ring held."""
+    from gpuwm.ingest import lateral_bc
+    _, _, expected = _served_west(25.0, monkeypatch)
+    record = lateral_bc.hydrometeor_ring_receipt(SimpleNamespace(dx=3000.0), ("qv",))
+    assert record is not None
+    assert record["masses"] == ["qs"]
+    assert record["intervals_served"] == 1
+    assert record["served_fraction_of_source"] == expected["served_fraction_of_source"]
+
+
+def test_both_forecast_records_carry_the_ring_statement(monkeypatch):
+    """The single-domain and the tree run records read the same statement
+    off the root's own boundary inventory; a nest's record has none."""
+    from gpuwm.prepared_domain_tree_forecast import _root_ring_hydrometeor_record
+    from gpuwm.prepared_single_domain_forecast import _ring_hydrometeor_record
+
+    _served_west(25.0, monkeypatch)
+    cfg = SimpleNamespace(dx=3000.0, lbc_hydrometeor_envelope_km=25.0,
+                          specified=True, nested=False)
+    state = SimpleNamespace(_external_scalar_boundary_fields=("qv", "qs"))
+    single = _ring_hydrometeor_record(state, cfg)
+    assert single["envelope_km"] == 25.0 and single["intervals_served"] == 1
+    assert 0.0 < single["served_fraction_of_source"]["qs"] < 1.0
+    tree = _root_ring_hydrometeor_record(
+        {1: SimpleNamespace(state=state, cfg=SimpleNamespace(run=cfg))})
+    assert tree == single
+    nest = SimpleNamespace(dx=1000.0, specified=False, nested=True)
+    assert _ring_hydrometeor_record(state, nest) is None
+
+
+def test_a_forecast_that_meets_the_interval_held_last_still_records_it(monkeypatch):
+    """The host hold keeps the last interval it held.  A second forecast in
+    the same process clears the ledger, meets that same interval through
+    the cache, and its run record still states what the ring served."""
+    from gpuwm.ingest import lateral_bc
+
+    nz, ny, width = 2, 30, 5
+    q0, q1 = np.zeros((nz, ny, width)), np.zeros((nz, ny, width))
+    q0[:, 5:20], q1[:, 8:25] = 6e-4, 8e-4
+    interval = SimpleNamespace(start_seconds=0.0, end_seconds=10800.0,
+                               fields=_ring_tables({"qs": q0}, {"qs": q1},
+                                                   duration=10800.0))
+    cfg = SimpleNamespace(dx=3000.0, lbc_hydrometeor_envelope_km=25.0)
+    lateral_bc._HELD_HOST_CACHE.clear()
+    lateral_bc.reset_hydrometeor_ring_ledger()
+    first = lateral_bc._held_host_sides(interval, lateral_bc.ring_cell_radius(cfg))
+    before = lateral_bc.hydrometeor_ring_receipt(cfg, ("qv", "qs"))
+    lateral_bc.reset_hydrometeor_ring_ledger()
+    again = lateral_bc._held_host_sides(interval, lateral_bc.ring_cell_radius(cfg))
+    after = lateral_bc.hydrometeor_ring_receipt(cfg, ("qv", "qs"))
+    assert again is first
+    assert after["intervals_served"] == 1
+    assert after == before
+
+
+def _member_interval(start_seconds, scale):
+    nz, ny, width = 2, 30, 5
+    q0, q1 = np.zeros((nz, ny, width)), np.zeros((nz, ny, width))
+    q0[:, 5:20], q1[:, 8:25] = 6e-4 * scale, 8e-4 * scale
+    return SimpleNamespace(start_seconds=start_seconds, end_seconds=start_seconds + 10800.0,
+                           fields=_ring_tables({"qs": q0}, {"qs": q1}, duration=10800.0))
+
+
+def test_the_ensemble_record_states_each_members_ring(monkeypatch):
+    """Item 10 follow-up: the single-domain and tree records carry
+    lateral_boundary_hydrometeors; the ensemble's native member batch held each
+    member's ring through the same function and said nothing.  The block is
+    the one-run block, with each member's own intervals and fractions, and an
+    interval held at pack build but never stepped into is not counted."""
+    from gpuwm.ensemble.batch_boundaries import MemberBoundaryTables
+    from gpuwm.ingest import lateral_bc
+
+    cfg = SimpleNamespace(dx=3000.0, lbc_hydrometeor_envelope_km=25.0,
+                          specified=True, nested=False)
+    radius = lateral_bc.ring_cell_radius(cfg)
+    ledgers, singles = {}, {}
+    for member, scale in ((3, 1.0), (7, 2.0)):
+        ledgers[member] = {}
+        lateral_bc._HELD_HOST_CACHE.clear()
+        lateral_bc.reset_hydrometeor_ring_ledger()
+        for start in (0.0, 10800.0):
+            interval = _member_interval(start, scale if start == 0.0 else 0.5)
+            tables, served = lateral_bc._held_host_sides_served(interval, radius)
+            assert tables and served is not None
+            ledgers[member][(start, start + 10800.0)] = served
+        singles[member] = lateral_bc.hydrometeor_ring_receipt(cfg, ("qv", "qs"))
+    block = lateral_bc.ensemble_hydrometeor_ring_receipt(cfg, ("qv", "qs"), ledgers)
+    assert block["key"] == "lbc_hydrometeor_envelope_km" and block["envelope_km"] == 25.0
+    assert block["masses"] == ["qs"] and block["radius_columns"] == radius
+    for member in (3, 7):
+        mine = block["members"][str(member)]
+        assert mine["intervals_served"] == 2
+        assert mine["served_fraction_of_source"] == singles[member]["served_fraction_of_source"]
+        assert 0.0 < mine["served_fraction_of_source_all_masses"] < 1.0
+    # Stopped inside the first interval: the second was held, never stepped.
+    early = lateral_bc.ensemble_hydrometeor_ring_receipt(cfg, ("qv", "qs"), ledgers,
+                                                         through_seconds=10800.0)
+    assert {m["intervals_served"] for m in early["members"].values()} == {1}
+    # The batch tables state it for their own members, in pack order.
+    tables = MemberBoundaryTables.__new__(MemberBoundaryTables)
+    tables.cfg, tables.fields, tables.members = cfg, ("qs", "qv"), 2
+    tables.ring_ledgers = (ledgers[3], ledgers[7])
+    assert tables.hydrometeor_receipt((3, 7)) == block
+    # Vapour only (the ring held nothing), and a nest, carry no block, as for one run.
+    assert lateral_bc.ensemble_hydrometeor_ring_receipt(cfg, ("qv",), {3: {}, 7: {}}) is None
+    nest = SimpleNamespace(**{**vars(cfg), "specified": False, "nested": True})
+    assert lateral_bc.ensemble_hydrometeor_ring_receipt(nest, ("qv", "qs"), ledgers) is None
+
+
+def test_both_ensemble_receipts_carry_the_block():
+    """The native member batch and the batch forecast state it beside their
+    other receipt keys, read from their boundary tables."""
+    import ast
+    import inspect
+    from gpuwm.ensemble import batch_boundaries, batch_forecast, native_forecast
+
+    for module in (native_forecast, batch_forecast):
+        tree = ast.parse(inspect.getsource(module))
+        keys = {node.value for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and node.value == "lateral_boundary_hydrometeors"}
+        assert keys, module.__name__
+    source = inspect.getsource(batch_boundaries.MemberBoundaryTables.from_prepared)
+    assert "_held_host_sides_served" in source and "ring_ledgers" in source

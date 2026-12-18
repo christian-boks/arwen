@@ -22,7 +22,12 @@ This is a DIAGNOSTIC: nothing here writes any model-evolution array, and
 tests pin that nothing in the package reads the accumulator back into the
 trajectory.
 
-Ratified divergences from WRF, recorded here and in the STEP17 handoff:
+The WRF 4.7.1 NWP driver in ``nwp_diagnostics.py`` samples the first RK
+state and resets in the native end-of-step routine. Its published window
+therefore follows native timing. Completed-step tracking windows retain
+their independent cadence and history resets. The historical STEP17
+sampling divergences below describe those tracking windows and the older
+direct epilogue API, rather than the current NWP history producer:
 
 1. Sampling instant.  WRF samples the START-of-step state (cal_helicity
    runs inside the first RK step) and resets on the FIRST step AFTER a
@@ -81,9 +86,6 @@ UH_LAYER_TOP_M = np.float32(5000.0)
 
 #: The serialized accumulator slot (restart-carried, wrfout-emitted).
 UP_HELI_MAX_SLOT = "up_heli_max"
-#: Per-step work planes, rebuilt every launch (never serialized).
-UH_WORK_COLUMN_SLOT = "uh_diag_col"
-UH_WORK_USE_SLOT = "uh_diag_use"
 
 #: HOW FAR THE DIAGNOSTIC REACHES HORIZONTALLY, in mass cells, and why a
 #: streamed run has to widen its halo by exactly this much.
@@ -203,7 +205,8 @@ def _phb3(phb, ny, nx):
 
 def cal_helicity_uh_columns_np(u, v, w, ph, phb, msfu, msfv, ht,
                                dn, dnw, fnm, fnp, cf1, cf2, cf3,
-                               rdx, rdy):
+                               rdx, rdy, *, bottom_m=UH_LAYER_BOTTOM_M,
+                               top_m=UH_LAYER_TOP_M):
     """WRF cal_helicity through the column integration (:7206-7511).
 
     Inputs are gpuwm-shaped float32 arrays -- u (nz,ny,nx+1), v (nz,ny+1,nx),
@@ -214,6 +217,10 @@ def cal_helicity_uh_columns_np(u, v, w, ph, phb, msfu, msfv, ht,
     Returns ``(uh, use_column)`` on the mass-indexed (ny, nx) grid; the
     corner values live at [1:, 1:] exactly as WRF stores corner-point uh
     into mass-indexed arrays, and the never-written row/column 0 is 0.
+
+    ``bottom_m``/``top_m`` default to WRF's fixed 2-5 km band; the low
+    bands of :mod:`gpuwm.core.uh_layers` pass their own (the HRRR fork's
+    cal_helicity is the same integration with other bounds).
     """
     nzf, ny, nx = w.shape
     nz = nzf - 1
@@ -342,7 +349,7 @@ def cal_helicity_uh_columns_np(u, v, w, ph, phb, msfu, msfv, ht,
     rv_k = None
     for km in range(nz):
         zu = agl(km + 1)
-        band = (zl >= UH_LAYER_BOTTOM_M) & (zu <= UH_LAYER_TOP_M)
+        band = (zl >= np.float32(bottom_m)) & (zu <= np.float32(top_m))
         if band.any():
             if wa_k is None:
                 wa_k = wavg(km)
@@ -431,9 +438,21 @@ def update_up_heli_max(state, cfg) -> None:
         raise ValueError(
             "the updraft-helicity stencil needs nx, ny >= 4 and nz >= 3; "
             f"got nx={nx} ny={ny} nz={nz}")
+    # The 0-1/0-2/0-3 km maxima (uh_layers = 1; off allocates and launches
+    # nothing).  Their own slots only, so the 2-5 km fold below is unchanged.
+    from gpuwm.core.uh_layers import update as update_uh_layers
+    update_uh_layers(state, cfg)
     # Literal slot names: the preflight completeness scanner classifies
     # every scratch(...) call site statically.
-    up_heli_max = state.scratch((ny, nx), "up_heli_max")
+    windows = _tracker_windows(state)
+    if cfg.gsd_diagnostics or getattr(state, "_native_nwp_prepared", False):
+        # The native driver or GSD owns the published start-of-step diagnostic. Keep tracker
+        # consumers on their existing completed-step sample and cadence.
+        if not windows:
+            return
+        up_heli_max, windows = windows[0], windows[1:]
+    else:
+        up_heli_max = state.scratch((ny, nx), "up_heli_max")
     uh = state.scratch((ny, nx), "uh_diag_col")
     use = state.scratch((ny, nx), "uh_diag_use")
     # WRF grid%rdx/rdy: 1/dx in FP32 (map factors are separate operands).
@@ -456,7 +475,7 @@ def update_up_heli_max(state, cfg) -> None:
         uh[...] = uh_np
         use[...] = use_np.astype(np.float32)
         apply_uh_smoother_max_np(uh_np, use_np, up_heli_max)
-        for window in _tracker_windows(state):
+        for window in windows:
             apply_uh_smoother_max_np(uh_np, use_np, window)
         return
 
@@ -466,7 +485,7 @@ def update_up_heli_max(state, cfg) -> None:
         state.dn, state.dnw, state.fnm, state.fnp,
         state.cf1, state.cf2, state.cf3, rdx, rdy,
         uh, use, up_heli_max)
-    for window in _tracker_windows(state):
+    for window in windows:
         device_fold_window(uh, use, window)
 
 
@@ -555,11 +574,38 @@ def _to_host(arr):
     return arr if isinstance(arr, np.ndarray) else arr.get()
 
 
+def native_nwp_owns_windows(state) -> bool:
+    """Whether the native NWP package resets the interval windows itself.
+
+    It does, on the first step of each history interval (nwp_windows.cu), so
+    the history writer's reset must leave UP_HELI_MAX and the PSD hail planes
+    to it.  The package marks each state it prepares.  On a streamed domain
+    that is every slab, and the domain's own state never steps, so the mark
+    is read from the domain's carrier scalars, which the sweep fills from its
+    slabs.  Read off the unstepped state, the mark was absent, the reset
+    zeroed both windows on the slabs after every frame, and a split run's
+    checkpoint held zeros where the one-card checkpoint held the window.
+    """
+    if getattr(state, "_native_nwp_prepared", False):
+        return True
+    streamed = getattr(state, "_streamed_domain", None)
+    scalars = getattr(streamed, "scalars", None) or {}
+    return bool(scalars.get("_native_nwp_prepared", False))
+
+
 def reset_up_heli_max(state) -> None:
     """Zero the accumulator after its history frame is written (the WRF
     history-interval reset, module_diag_nwp.F:246-269, moved to the write
     itself -- ratified divergence 1 in the module docstring)."""
-    _zero_domain_slot(state, UP_HELI_MAX_SLOT)
+    existing = getattr(state, "existing_scratch", lambda slot: None)
+    if existing("gsd_step_count") is None and not native_nwp_owns_windows(state):
+        _zero_domain_slot(state, UP_HELI_MAX_SLOT)
+    from gpuwm.core.uh_layers import reset as reset_uh_layers
+    reset_uh_layers(state)
+    from gpuwm.core.hail import reset_window
+    reset_window(state)
+    from gpuwm.core.avgflx import history_written
+    history_written(state)
 
 
 def _zero_domain_slot(state, slot: str) -> None:
@@ -582,9 +628,13 @@ def _zero_domain_slot(state, slot: str) -> None:
     streamed = getattr(state, "_streamed_domain", None)
     zero = getattr(streamed, "zero_scratch", None)
     if zero is not None and zero(slot):
-        # The ranked road zeroed its slabs (StreamedDomain.zero_scratch);
-        # the state's own copy follows, so a later re-attach cannot
-        # resurrect the stale one.
+        # The slabs already own the next window. A canonical nest borrows
+        # the pinned store, where the writer can still be reading this
+        # frame. Only RankedRun may mutate it, behind the store guard.
+        # An independent resident copy still needs clearing on reattach.
+        from gpuwm.core.streamed_state import CanonicalStoreState
+        if isinstance(state, CanonicalStoreState):
+            return
         existing = getattr(state, "existing_scratch", None)
         buf = existing(slot) if existing is not None else None
         if buf is not None:

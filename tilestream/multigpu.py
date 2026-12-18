@@ -273,8 +273,6 @@ __all__ = [
     "hash_host",
     "negative_controls",
     "plan_split",
-    "plan_split_x",
-    "plan_split_y",
     "seam_plan",
     "validate_forced_plan",
     "verify_geometry",
@@ -293,8 +291,12 @@ class MultiGPUError(RuntimeError):
 def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
                periodic: bool = True, *,
                periodic_x: bool | None = None,
-               periodic_y: bool | None = None) -> list[_spec.TileSpec]:
+               periodic_y: bool | None = None,
+               shares=None) -> list[_spec.TileSpec]:
     """One :class:`tilestream.spec.TileSpec` per sub-domain, on a ``gy x gx`` grid.
+
+    ``shares`` (experimental, opt-in): relative interior widths along the one
+    split axis, in rank order; ``None`` keeps the even cut byte for byte.
 
     Row-major order (``ty`` outer, ``tx`` inner), the same order
     ``spec.plan_tiles`` uses.
@@ -303,7 +305,11 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
     domain extent (``ci0 = 0``, ``cnx = nx``), so the sub-domain's own periodic
     wrap on that axis IS the domain's wrap and there is neither a halo nor a
     seam there.  An axis with several sub-domains gets interiors that partition
-    it as evenly as the division allows, each grown by ``halo`` on both sides.
+    it so every sub-domain computes the same width, halo included
+    (:func:`_balanced_bounds`: as evenly as the division allows on a periodic
+    axis or with two sub-domains; the end sub-domains, which have one halo, get
+    the wider interiors on a non-periodic axis), each grown by ``halo`` on both
+    sides.
     ``gx=ngpu, gy=1`` is the x split; ``gx=1, gy=ngpu`` the y split; both > 1
     is a 2-D decomposition, whose corners are filled by the two-phase exchange
     described in :func:`seam_plan`.
@@ -346,8 +352,26 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
     if halo < 0:
         raise ValueError(f"halo must be >= 0, got {halo}")
 
-    xb = [(t * nx) // gx for t in range(gx)] + [nx]
-    yb = [(t * ny) // gy for t in range(gy)] + [ny]
+    xb = _balanced_bounds(nx, gx, halo, px)
+    yb = _balanced_bounds(ny, gy, halo, py)
+    if shares is not None:
+        weights = [float(w) for w in shares]
+        if gx > 1 and gy > 1:
+            raise ValueError("shares cut one axis; a 2-D split has two")
+        count, extent = (gx, nx) if gx > 1 else (gy, ny)
+        if count == 1 or len(weights) != count or min(weights) <= 0.0:
+            raise ValueError(
+                f"shares {weights} must give one positive width per sub-domain "
+                f"of the split axis ({count})")
+        total, acc, bounds = sum(weights), 0.0, [0]
+        for w in weights[:-1]:
+            acc += w
+            bounds.append(int(round(extent * acc / total)))
+        bounds.append(extent)
+        if gx > 1:
+            xb = bounds
+        else:
+            yb = bounds
     for axis, bounds, count in (("x", xb, gx), ("y", yb, gy)):
         if count == 1:
             continue
@@ -394,7 +418,41 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
     return specs
 
 
-def forced_halo(cfg) -> int:
+def _balanced_bounds(extent: int, count: int, halo: int, wraps: bool) -> list[int]:
+    """Interior bounds along one axis, cut so every rank COMPUTES the same width.
+
+    A rank computes its interior plus its halos.  On a split NON-PERIODIC axis
+    the two end ranks have one halo and every inner rank two, so an even cut of
+    the interior gives the inner ranks ``halo`` more columns each to step, and
+    every step waits for the slowest rank.  Four ranks across 1129 columns at
+    halo 26 cut evenly compute windows of 308, 334, 334 and 309 columns; cut
+    here, 321, 321, 321 and 322.  The ends take the extra interior: each window
+    is ``(extent + 2 * (count - 1) * halo) // count`` wide, one more for the
+    last ``remainder`` ranks.
+
+    The even cut is kept where it is already balanced (one or two ranks, a
+    periodic axis, no halo) and where balancing would leave an inner interior
+    narrower than ``halo + 1`` (the seam rule :func:`plan_split` enforces).
+    Which cells each rank owns changes, never what any cell computes: a split
+    is the one-card answer for every cut.
+    """
+    even = [(t * extent) // count for t in range(count)] + [extent]
+    if count <= 2 or wraps or halo == 0:
+        return even
+    windows, remainder = divmod(extent + 2 * (count - 1) * halo, count)
+    bounds = [0]
+    for t in range(count):
+        window = windows + (1 if t >= count - remainder else 0)
+        interior = window - (halo if t in (0, count - 1) else 2 * halo)
+        if interior < halo + 1:
+            return even
+        bounds.append(bounds[-1] + interior)
+    if bounds[-1] != extent:
+        raise AssertionError(f"balanced bounds {bounds} do not end at {extent}")
+    return bounds
+
+
+def forced_halo(cfg, *, stage_exchange: bool = False) -> int:
     """The halo a SPECIFIED (boundary-forced) decomposition needs.
 
     :func:`tilestream.realcase.halo_for`'s quarantine arithmetic, reused
@@ -404,9 +462,16 @@ def forced_halo(cfg) -> int:
     window before the step starts to propagate (the relaxation band is
     masked there), and the halo is what keeps every owned cell out of its
     reach.  See realcase.py's module docstring for the proof shape.
+
+    ``stage_exchange``: the ranks refresh the halo between RK stages
+    (:mod:`tilestream.stage_exchange`), so the radius is one stage's
+    (:func:`tilestream.harness.stage_halo_radius`).  The specified zone is
+    written at every stage, so the fiction is still paid once per stage.
     """
     from tilestream import realcase as _realcase
 
+    if stage_exchange:
+        return int(_harness.stage_halo_radius(cfg)) + _realcase.seam_fiction_width(cfg)
     return int(_realcase.halo_for(cfg))
 
 
@@ -416,7 +481,8 @@ def _boundary_forced_cfg(cfg) -> bool:
 
 def validate_forced_plan(cfg, specs, halo: int, boundaries, *,
                          enforce_halo: bool = True,
-                         nest_forcing: bool = False) -> None:
+                         nest_forcing: bool = False,
+                         stage_exchange: bool = False) -> None:
     """Refuse a forced decomposition that cannot be right.  Pure host logic.
 
     Raises :class:`MultiGPUError` with the defect NAMED and the remedy in the
@@ -440,7 +506,7 @@ def validate_forced_plan(cfg, specs, halo: int, boundaries, *,
         # specified domain's does, from rolling tables that are zeros on a
         # seam side, and its relaxation band is masked there too, so the
         # halo covers spec_zone cells (ranked_halo adds them).
-        need = forced_halo(cfg)
+        need = forced_halo(cfg, stage_exchange=stage_exchange)
         if enforce_halo and int(halo) < need:
             raise MultiGPUError(
                 f"halo={int(halo)} is below the nested decomposition radius "
@@ -460,12 +526,14 @@ def validate_forced_plan(cfg, specs, halo: int, boundaries, *,
             "cfg.specified=True or drop boundaries.")
     if not forced:
         return
-    need = forced_halo(cfg)
+    need = forced_halo(cfg, stage_exchange=stage_exchange)
+    radius = int((_harness.stage_halo_radius if stage_exchange
+                  else _harness.halo_radius)(cfg))
     if enforce_halo and int(halo) < need:
         raise MultiGPUError(
             f"halo={int(halo)} is below the forced-decomposition radius "
-            f"{need} (= dependency radius {int(_harness.halo_radius(cfg))} + "
-            f"seam fiction {need - int(_harness.halo_radius(cfg))}, the "
+            f"{need} (= dependency radius {radius} + "
+            f"seam fiction {need - radius}, the "
             f"specified zone's spec_zone={int(cfg.spec_zone)} cells): a "
             "seam-side specified-zone write puts that many cells of fiction "
             "into the window before the step propagates it, so a narrower "
@@ -487,30 +555,6 @@ def validate_forced_plan(cfg, specs, halo: int, boundaries, *,
                 f"the specified/relaxation frame width {active} (needs both "
                 "extents > twice that): the boundary kernel would have no "
                 "unique interior.  Use fewer ranks or a wider domain.")
-
-
-def plan_split_x(nx: int, ny: int, halo: int, ngpu: int = 2,
-                 periodic: bool = True) -> list[_spec.TileSpec]:
-    """``ngpu`` sub-domains side by side in x; y is not split.  See :func:`plan_split`."""
-    if int(ngpu) < 2:
-        raise ValueError(f"ngpu must be >= 2, got {ngpu}")
-    return plan_split(nx, ny, halo, gx=int(ngpu), gy=1, periodic=periodic)
-
-
-def plan_split_y(nx: int, ny: int, halo: int, ngpu: int = 2,
-                 periodic: bool = True) -> list[_spec.TileSpec]:
-    """``ngpu`` sub-domains stacked in y; x is not split.
-
-    The transpose of :func:`plan_split_x`, and worth having as its own gate
-    row: the seam bands are contiguous runs of whole rows rather than strided
-    column strips, and the staggered variant at the seam is ``v``
-    (``ny+1`` rows) rather than ``u`` (``nx+1`` columns).  Different strides,
-    different alias slot, same arithmetic -- which is exactly the kind of pair
-    where a transposed index survives one orientation and not the other.
-    """
-    if int(ngpu) < 2:
-        raise ValueError(f"ngpu must be >= 2, got {ngpu}")
-    return plan_split(nx, ny, halo, gx=1, gy=int(ngpu), periodic=periodic)
 
 
 def _owner_x(specs, ty: int, logical: int, nx: int) -> int:
@@ -914,6 +958,59 @@ extern "C" __global__ void seam_band_copy(const long long* __restrict__ table) {
 _band_copy_kernel = None
 
 
+# Band extents are fixed when channels are built.  Common seams fit in
+# 31 bits even when counted in bytes; use 32-bit division for their row
+# indices, retaining 64-bit pointers/pitches and the original wide kernel
+# for larger bands.  The 31-bit bound leaves room for the final grid-stride
+# increment (at most 1024 * 256) without unsigned wraparound.
+# Quotient/remainder are computed once per thread, then advanced by the
+# fixed stride; w + stride_words is also bounded below 2**32.
+_BAND_COPY_U32_SOURCE = r"""
+extern "C" __global__ void seam_band_copy_u32(const long long* __restrict__ table) {
+    const long long* t = table + 7 * (long long)blockIdx.y;
+    const char* src = (const char*)t[0];
+    const long long src_pitch = t[1];
+    char* dst = (char*)t[2];
+    const long long dst_pitch = t[3];
+    const long long width = t[4];
+    const long long rows = t[5];
+    const long long word = t[6];
+    const unsigned int per_row = word == 4 ? (width >> 2) : width;
+    const unsigned int total = per_row * rows;
+    const unsigned int stride = (long long)gridDim.x * blockDim.x;
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    unsigned int r = i / per_row;
+    unsigned int w = i - r * per_row;
+    const unsigned int stride_rows = stride / per_row;
+    const unsigned int stride_words = stride - stride_rows * per_row;
+    for (; i < total; i += stride) {
+        if (word == 4) {
+            *(unsigned int*)(dst + r * dst_pitch + 4 * w) =
+                *(const unsigned int*)(src + r * src_pitch + 4 * w);
+        } else {
+            dst[r * dst_pitch + w] = src[r * src_pitch + w];
+        }
+        r += stride_rows;
+        w += stride_words;
+        if (w >= per_row) {
+            w -= per_row;
+            ++r;
+        }
+    }
+}
+"""
+_band_copy_u32_kernel = None
+
+
+def _band_copy_u32():
+    global _band_copy_u32_kernel
+    if _band_copy_u32_kernel is None:
+        import cupy as cp
+        _band_copy_u32_kernel = cp.RawKernel(_BAND_COPY_U32_SOURCE, "seam_band_copy_u32")
+    return _band_copy_u32_kernel
+
+
 def _band_copy():
     global _band_copy_kernel
     if _band_copy_kernel is None:
@@ -923,13 +1020,35 @@ def _band_copy():
 
 
 class _BandTable:
-    """A seam's band table on one card, rebuilt from live pointers each use.
+    """A seam's band table on one card, rebuilt when its live pointers move.
 
     Carriers can be re-bound between steps (see ``refresh_arrays``), so the
-    absolute pointers are taken fresh every exchange; only the offsets,
+    absolute pointers are read fresh every exchange; only the offsets,
     pitches, widths and row counts are fixed.  Two pinned host slots
     alternate, and a slot is rewritten only after the event recorded behind
     its last upload has completed.
+
+    The table on the card is a function of the carrier pointers and the
+    staging pointer alone, so a launch whose pointers equal those of the
+    table held in either device slot reuses that slot.  Most carriers never
+    move, and the six ``driver/pbl_tendencies/*`` the driver re-binds every
+    step mostly alternate between two pool blocks: on the 3 km HRRR-route
+    case 1142 of 1832 two-rank launches reused a slot.  WHAT THE REUSE
+    REMOVES, per table per exchange: the host table build, the pinned upload,
+    its event record and the host wait on the event of the slot's previous
+    upload, which blocks the stepping thread whenever the card is more than
+    one exchange behind the host.  A rebuild never goes to the slot the last
+    launch read, and slots are written on the stream the table's copies run
+    on, behind the copies already queued there, as before.
+
+    Reading the pointers is most of what a reuse still costs (one attribute
+    chain per carrier).  A launch handed the very inventory dict of the last
+    launch, with the same staging pointer and stream, skips even that: an
+    inventory handed to the seam is never edited in place -- every refresh
+    that sees a pointer move replaces the dict
+    (:meth:`MultiGPUDomain.refresh_rank`, :meth:`MultiGPUDomain.
+    refresh_arrays`) -- and the dict is held until the next launch, so its
+    identity cannot be reused by another.
     """
 
     def __init__(self, device, names, live_off, live_pitch, buf_off,
@@ -954,9 +1073,20 @@ class _BandTable:
         self.host = _gather.pinned_empty((2, max(n, 1), 7), np.int64)
         self.uploaded = [False, False]
         self.slot = 0
+        # Per device slot: the (stream, staging pointer, carrier pointers) its
+        # table was uploaded with (None before its first upload), and the
+        # slot's view.
+        self.slot_keys = [None, None]
+        self.slot_views = [self.device[0, :max(n, 1)], self.device[1, :max(n, 1)]]
+        # (inventory dict, staging pointer, stream pointer, slot) of the last
+        # launch; see the class docstring.
+        self._last = None
+        self.uploads = 0
         words = np.where(self.width % 4 == 0, self.width // 4, self.width) * self.rows
         most = int(words.max()) if n else 1
         self.grid_x = int(max(1, min(1024, -(-most // 2048))))
+        self.copy_kernel = (_band_copy_u32 if all(int(w) * int(r) <= 0x7fffffff
+                            for w, r in zip(self.width, self.rows)) else _band_copy)
 
     def launch(self, live_arrays, buf_ptr, stream):
         import cupy as cp
@@ -965,11 +1095,30 @@ class _BandTable:
         n = len(self.names)
         if not n:
             return
+        stream_ptr, buf_ptr = int(stream.ptr), int(buf_ptr)
+        last = self._last
+        if (last is not None and last[0] is live_arrays and last[1] == buf_ptr
+                and last[2] == stream_ptr):
+            self.copy_kernel()((self.grid_x, n), (256,),
+                               (self.slot_views[last[3]],), stream=stream)
+            return
+        pointers = tuple([live_arrays[name].data.ptr for name in self.names])
+        # The stream is in the key because a reused slot is ordered after its
+        # upload only on the stream that queued the upload.
+        key = (stream_ptr, buf_ptr, pointers)
+        for held in (self.slot ^ 1, self.slot):
+            if self.slot_keys[held] == key:
+                # ``self.slot`` is the slot a rebuild writes: never this one.
+                self.slot = held ^ 1
+                self._last = (live_arrays, buf_ptr, stream_ptr, held)
+                self.copy_kernel()((self.grid_x, n), (256,),
+                                   (self.slot_views[held],), stream=stream)
+                return
         slot, self.slot = self.slot, self.slot ^ 1
+        self._last = (live_arrays, buf_ptr, stream_ptr, slot)
         if self.uploaded[slot]:
             self.events[slot].synchronize()
-        base = np.fromiter((int(live_arrays[name].data.ptr) for name in self.names),
-                           dtype=np.int64, count=n)
+        base = np.fromiter(pointers, dtype=np.int64, count=n)
         live = base + self.live_off
         buf = np.int64(buf_ptr) + self.buf_off
         table = self.host[slot, :n]
@@ -988,7 +1137,31 @@ class _BandTable:
                        rt.memcpyHostToDevice, stream.ptr)
         self.events[slot].record(stream)
         self.uploaded[slot] = True
-        _band_copy()((self.grid_x, n), (256,), (device,), stream=stream)
+        self.uploads += 1
+        self.slot_keys[slot] = key
+        self.copy_kernel()((self.grid_x, n), (256,), (device,), stream=stream)
+
+
+def settle_new_buffers(devices) -> None:
+    """Let every card finish what it has queued before buffers just built are used.
+
+    THE BREAKAGE THIS PREVENTS.  CuPy hands a freed block out again at once,
+    because the next kernel on the SAME stream runs after the last one that
+    used it.  A seam's buffers and pointer tables are allocated on whatever
+    stream is current and used on the copy and unpack streams, which do not
+    wait for that one.  The exchange between RK stages and the radiation halo
+    build theirs inside a rank's step, so a table could lie in a block the
+    rank's queued Kain-Fritsch kernel still had to write: the halo copy then
+    followed pointers of 0 and 3600.0 (a convective time scale), and the run
+    stopped on an illegal memory access or took a few wrong halo cells.  Seen
+    with two slabs on one card, once an earlier run had left the pool full of
+    blocks to hand out.  Called once per build, while no rank is launching.
+    """
+    import cupy as cp
+
+    for dev in dict.fromkeys(int(dev) for dev in devices):
+        with cp.cuda.Device(dev):
+            cp.cuda.runtime.deviceSynchronize()
 
 
 class _SeamChannel:
@@ -1246,6 +1419,16 @@ class _ExchangeSchedule:
             {g: [k for k, ch in group if ch.seam.dst_gpu == g] for g in range(self.n)}
             for group in self.phases]
         self.finished = False
+        self.timing = None
+        # [devices] hosts: the seams to other hosts (tilestream.crosshost),
+        # issued round by round in finish(); a round closes on a card only
+        # when its halos from other hosts have also been unpacked.
+        self.remote = getattr(dom, "_crosshost", None)
+        self.remote_done = set()
+
+    def _remote_pending(self, p, g) -> bool:
+        return (self.remote is not None and p not in self.remote_done
+                and self.remote.inbound(p, g))
 
     def _gate(self, p, g):
         """The event a round-``p`` operation on device ``g`` waits behind."""
@@ -1270,6 +1453,7 @@ class _ExchangeSchedule:
         import cupy as cp
 
         dom, ev = self.dom, self.ev
+        timing = self.timing
         progress = True
         while progress:
             progress = False
@@ -1282,11 +1466,21 @@ class _ExchangeSchedule:
                             continue
                         with cp.cuda.Device(ch.src_dev):
                             dom.copy_streams[s].wait_event(gate)
+                            if timing is not None:
+                                pack_started = timing.mark(dom.copy_streams[s])
                             if dom.batched_seam_copies:
                                 ch.pack_batched(dom.arrays[s], dom.copy_streams[s])
                             else:
                                 ch.pack(dom.arrays[s], dom.copy_streams[s].ptr)
+                            if timing is not None:
+                                copy_started = timing.mark(dom.copy_streams[s])
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.src_dev, "pack", pack_started, copy_started))
                             ch.transfer(dom.copy_streams[s].ptr)
+                            if timing is not None:
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.src_dev, "send", copy_started,
+                                    timing.mark(dom.copy_streams[s])))
                             ev["arrived"][k].record(dom.copy_streams[s])
                         self.sent.add(k)
                         progress = True
@@ -1297,18 +1491,31 @@ class _ExchangeSchedule:
                         with cp.cuda.Device(ch.dst_dev):
                             dom.unpack_streams[d].wait_event(ev["arrived"][k])
                             dom.unpack_streams[d].wait_event(gate)
+                            trace_receive = timing is not None and ch.transport == "host"
+                            if trace_receive:
+                                copy_started = timing.mark(dom.unpack_streams[d])
                             ch.transfer_finish(dom.unpack_streams[d].ptr)
+                            if timing is not None:
+                                unpack_started = timing.mark(dom.unpack_streams[d])
+                                if trace_receive:
+                                    timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                        ch.dst_dev, "receive", copy_started, unpack_started))
                             if dom.batched_seam_copies:
                                 ch.unpack_batched(dom.arrays[d], dom.unpack_streams[d])
                             else:
                                 ch.unpack(dom.arrays[d], dom.unpack_streams[d].ptr)
+                            if timing is not None:
+                                timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                                    ch.dst_dev, "unpack", unpack_started,
+                                    timing.mark(dom.unpack_streams[d])))
                         self.received.add(k)
                         progress = True
                 if p < self.last:
                     for g in range(self.n):
                         if (p, g) in self.closed or self._gate(p, g) is None:
                             continue
-                        if all(k in self.received for k in self.inbound[p][g]):
+                        if (all(k in self.received for k in self.inbound[p][g])
+                                and not self._remote_pending(p, g)):
                             with cp.cuda.Device(dom.devices[g]):
                                 ev["round_done"][p][g].record(dom.unpack_streams[g])
                             self.closed.add((p, g))
@@ -1323,6 +1530,14 @@ class _ExchangeSchedule:
         if missing:
             raise MultiGPUError(f"exchange finished before sub-domains {missing} stepped")
         self._advance()
+        if self.remote is not None:
+            for p in range(len(self.phases)):
+                self._advance()
+                self.remote.issue(p, gate=lambda g, p=p: self._gate(p, g),
+                                  arrays=dom.arrays, copy_streams=dom.copy_streams,
+                                  unpack_streams=dom.unpack_streams)
+                self.remote_done.add(p)
+                self._advance()
         every = sum(len(group) for group in self.phases)
         if len(self.received) != every:
             raise MultiGPUError("exchange left seams unissued; the next step "
@@ -1339,6 +1554,8 @@ class _ExchangeSchedule:
                 dom.compute_streams[g].wait_event(ev["packed"][g])
                 for h in range(self.n):
                     dom.compute_streams[g].wait_event(ev["unpacked"][h])
+                if self.timing is not None:
+                    self.timing.ranks[g]["halo_ready"] = self.timing.mark(dom.compute_streams[g])
         self.finished = True
 
 
@@ -1578,29 +1795,141 @@ class MultiGPUDomain:
 
         Shapes and dtypes must not change -- asserted here, because a changed
         shape would quietly move the wrong bytes instead of failing.
+
+        This is always the full walk (it runs at drains, checkpoints and
+        frames, never per step), and it is where the per-step located reads
+        of :meth:`refresh_rank` are checked against the walk.
         """
         for g in range(len(self.states)):
-            self.refresh_rank(g)
+            self._refresh_by_walk(g)
+
+    #: Per-step refreshes of each sub-domain that also take the walk and
+    #: require the located reads to agree with it, before the reads serve
+    #: alone.  See :meth:`refresh_rank`.
+    LOCATED_REFRESH_CHECKS = 2
 
     def refresh_rank(self, g: int) -> None:
-        """:meth:`refresh_arrays` for one sub-domain (its step has issued)."""
-        if True:
-            fresh = self.inventory_fn(self.states[g])
-            old = self.arrays[g]
-            if list(fresh.keys()) != self.names:
+        """:meth:`refresh_arrays` for one sub-domain (its step has issued).
+
+        Called after every step of every sub-domain whose inventory moves.
+        The walk (:meth:`_refresh_by_walk`) classifies every attribute and
+        scratch slot again: 1.5 to 4.0 ms per rank per step on the 3 km
+        cases (two and four ranks on one card), on the stepping thread, so a
+        split run paid it once per rank per step.  A re-bind only ever replaces the array at the place the
+        walk reads it from, so each carrier is read from that place instead
+        (:func:`tilestream.physics_inventory.carrier_locators`).
+
+        Exact or not used: a sub-domain with any carrier no read reaches
+        keeps the walk on every step.  The reads serve alone only after
+        :attr:`LOCATED_REFRESH_CHECKS` steps on which the walk ran beside them
+        and agreed (a disagreement there returns the sub-domain to the walk
+        for the rest of the run), and every later walk (each drain,
+        checkpoint and frame) checks them again and refuses a disagreement.  A carrier that vanishes, or changes shape or
+        dtype, is refused as the walk refuses it.  What the reads cannot see
+        is a carrier that APPEARS mid-run; the next walk refuses that, as
+        before.
+        """
+        table = self.__dict__.setdefault("_carrier_reads", {})
+        checks = self.__dict__.setdefault("_carrier_read_checks", {})
+        reads = table.get(g)
+        if not reads or checks.get(g, 0) > 0:
+            # No reads yet (this walk builds them), a carrier out of every
+            # read's reach (False: the walk serves every step), or reads not
+            # yet checked enough (this walk checks them).
+            checking = bool(reads)
+            self._refresh_by_walk(g)
+            if checking:
+                checks[g] -= 1
+            return
+        state, old = self.states[g], self.arrays[g]
+        moved = None
+        for name, read in reads:
+            try:
+                arr = read(state)
+            except (AttributeError, KeyError, TypeError):
+                arr = None
+            ref = old[name]
+            if arr is ref:
+                continue
+            if arr is None:
                 raise MultiGPUError(
                     f"sub-domain {g}'s inventory changed identity mid-run: "
-                    f"{sorted(set(fresh) ^ set(old))} appeared or vanished.  "
-                    "The seam plan is built once and cannot follow that.")
-            for name, arr in fresh.items():
-                ref = old[name]
-                if arr.shape != ref.shape or arr.dtype != ref.dtype:
-                    raise MultiGPUError(
-                        f"sub-domain {g} carrier {name!r} changed from "
-                        f"{ref.shape}/{ref.dtype} to {arr.shape}/{arr.dtype} "
-                        "mid-run; the seam's pitches were computed from the "
-                        "old shape and would move the wrong bytes")
+                    f"[{name!r}] vanished.  The seam plan is built once and "
+                    "cannot follow that.")
+            if arr.shape != ref.shape or arr.dtype != ref.dtype:
+                raise MultiGPUError(
+                    f"sub-domain {g} carrier {name!r} changed from "
+                    f"{ref.shape}/{ref.dtype} to {arr.shape}/{arr.dtype} "
+                    "mid-run; the seam's pitches were computed from the "
+                    "old shape and would move the wrong bytes")
+            if moved is None:
+                moved = {}
+            moved[name] = arr
+        if moved:
+            fresh = dict(old)
+            fresh.update(moved)
             self.arrays[g] = fresh
+
+    def _refresh_by_walk(self, g: int) -> None:
+        """The full inventory walk for one sub-domain, checking the located reads."""
+        # Pointers only: the chem history buffers are evaluated where a
+        # frame reads them, not on every step's refresh.
+        from gpuwm.core.chem_history import pointer_inventory
+        with pointer_inventory():
+            fresh = self.inventory_fn(self.states[g])
+        old = self.arrays[g]
+        if list(fresh.keys()) != self.names:
+            raise MultiGPUError(
+                f"sub-domain {g}'s inventory changed identity mid-run: "
+                f"{sorted(set(fresh) ^ set(old))} appeared or vanished.  "
+                "The seam plan is built once and cannot follow that.")
+        for name, arr in fresh.items():
+            ref = old[name]
+            if arr.shape != ref.shape or arr.dtype != ref.dtype:
+                raise MultiGPUError(
+                    f"sub-domain {g} carrier {name!r} changed from "
+                    f"{ref.shape}/{ref.dtype} to {arr.shape}/{arr.dtype} "
+                    "mid-run; the seam's pitches were computed from the "
+                    "old shape and would move the wrong bytes")
+        self.arrays[g] = fresh
+        table = self.__dict__.setdefault("_carrier_reads", {})
+        reads = table.get(g)
+        if reads is None:
+            from tilestream.physics_inventory import carrier_locators
+            located, unlocated = carrier_locators(self.states[g], fresh)
+            # False: some carrier is out of every read's reach, so this
+            # sub-domain keeps the walk.
+            table[g] = False if unlocated else [(name, located[name]) for name in fresh]
+            self.__dict__.setdefault("_carrier_read_checks", {})[g] = \
+                self.LOCATED_REFRESH_CHECKS
+            return
+        state = self.states[g]
+        for name, read in reads or ():
+            try:
+                found = read(state)
+            except (AttributeError, KeyError, TypeError):
+                found = None
+            if found is not fresh[name]:
+                checks = self.__dict__.setdefault("_carrier_read_checks", {})
+                if checks.get(g, 0) > 0:
+                    # Still checked: no step has used the reads yet (each
+                    # was refreshed by this walk), so nothing went wrong;
+                    # the reads do not model this sub-domain and it keeps
+                    # the walk on every step, as the base did.
+                    table[g] = False
+                    print(f"multigpu: sub-domain {g} carrier {name!r} is not "
+                          "where the per-step read finds it; this sub-domain "
+                          "refreshes by the full walk every step", flush=True)
+                    return
+                # BREAKAGE PREVENTED: the reads have served alone since the
+                # last walk, and a per-step refresh that read this carrier
+                # from a place the walk no longer reads it from packed and
+                # unpacked halos of an array the carrier has left -- memory
+                # the pool may have given to another array.
+                raise MultiGPUError(
+                    f"sub-domain {g} carrier {name!r} is no longer where the "
+                    "per-step refresh reads it; its seam would copy a halo "
+                    "out of and into an array the carrier has left")
 
     @property
     def seam_bytes(self) -> int:

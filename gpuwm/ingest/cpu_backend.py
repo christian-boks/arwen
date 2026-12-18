@@ -79,11 +79,17 @@ _ERRORS = {
     9: "input file is not the declared intermediate format",
     10: "target point escapes the source grid",
     11: "unknown WPS interpolation operator",
+    12: "coastal matching support reaches an open source-window edge",
     30: "a lake target's search found no source water anywhere",
     31: "a bilinear corner lies outside the source grid",
     32: "a water-body label is negative or above the bodies declared",
     127: "native CPU backend panicked",
 }
+
+class OpenSourceWindowEdge(ValueError):
+    """Coastal matching support reached an edge of the decoded window that is
+    not an edge of the source grid (native code 12)."""
+
 
 #: The masked-chain entry, and the code of each WPS operator it runs.  A
 #: name this table does not hold travels as 255 and is refused by name
@@ -92,11 +98,19 @@ WPS_MASKED_CHAIN_ENTRY: Final[str] = "gpuwm_wps_masked_chain_f64"
 #: The same chain with the inland-water source reach (skin mode): every
 #: call goes through it, with no reach unless the caller gives one.
 WPS_MASKED_REACH_ENTRY: Final[str] = "gpuwm_wps_masked_chain_reach_f64"
-WPS_LAND_UNIT_SCAN_ENTRY: Final[str] = "gpuwm_wps_land_unit_scan_f64"
 WPS_MASKED_CHAIN_IMPLEMENTATION: Final[str] = "rust-wps-masked-chain-f64-v3"
+WPS_LAND_UNIT_SCAN_ENTRY: Final[str] = "gpuwm_wps_land_unit_scan_f64"
+#: Coastal surface matching, in its inland-water reach form: every call
+#: goes through it, with no reach unless the caller gives one.  A library
+#: that predates the reach is refused by name, because without it a lake
+#: the source does not resolve takes another basin's 2 m air.
+SURFACE_MATCH_ENTRY: Final[str] = "gpuwm_surface_match_reach_f32"
+SURFACE_MATCH_COUNT_KEYS: Final[tuple[str, ...]] = (
+    "mixed_surface", "matched_surface", "no_matching_surface",
+    "search", "search_past_unusable", "inactive_surface_fill",
+)
 #: The native HRRR route's soil stencil (build, then apply).
 MASKED_STENCIL_ENTRY: Final[str] = "gpuwm_masked_bilinear_stencil_f64"
-MASKED_STENCIL_APPLY_ENTRY: Final[str] = "gpuwm_masked_stencil_apply_f32"
 MASKED_STENCIL_IMPLEMENTATION: Final[str] = "rust-masked-bilinear-stencil-f64-v1"
 #: Count slots of the stencil entry's report.
 MASKED_STENCIL_COUNT_SLOTS: Final[int] = 10
@@ -124,7 +138,6 @@ WATER_ENTRIES: Final[tuple[str, ...]] = (
     LAKE_WATER_NEAREST_ENTRY, WATER_BLEND_ENTRY, COMPONENT_FILL_ENTRY,
     OVERLAY_SAMPLE_ENTRY, LABEL_COMPONENTS_ENTRY, WATER_REPAIR_ENTRY,
     WATER_BODIES_ENTRY, COMPONENT_OWNER_ENTRY)
-WATER_BLEND_IMPLEMENTATION: Final[str] = "rust-water-blend-f64-v3"
 #: ``surface`` codes of the surface-nearest entry.
 _NEAREST_SURFACES = {"match": 0, "land": 1, "water": 2}
 #: Count slots per body of the per-body assembly entry.
@@ -209,11 +222,6 @@ def resolve_cpu_bridge(path: Path | str | None = None) -> Path:
     raise FileNotFoundError(
         "GPUWM parallel CPU preprocessing bridge was not found; searched:\n  "
         + rendered + "\n" + cpu_bridge_remedy(filename))
-
-
-#: The reference width of the saved host-RAM calibration. Runtime uses
-#: the CPU and memory budget, with extra worker scratch priced in preflight.
-AUTOMATIC_PREPARATION_WORKERS: Final[int] = 8
 
 
 def available_cpu_count() -> int:
@@ -520,8 +528,10 @@ class CpuPreprocessBackend:
     arithmetic = "fp32-elementwise-v1"
 
     def __init__(self, bridge: Path | str | None = None):
+        from gpuwm.bridges import checked_library
+
         self.path = resolve_cpu_bridge(bridge)
-        self._library = ctypes.CDLL(str(self.path))
+        self._library, self.abi_version = checked_library("gpuwm_preprocess_cpu", self.path)
         self._configure_abi()
 
     def _chem_symbol(self, name, argtypes):
@@ -567,10 +577,41 @@ class CpuPreprocessBackend:
         fn = self._chem_symbol("gpuwm_hybrid_full_pressure_f32",
             [ptr, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t])
         code = fn(a.ctypes.data, b.ctypes.data, a.size, lev.ctypes.data, lev.size,
-                  ps.ctypes.data, ps.size, out.ctypes.data, 1)
+                  ps.ctypes.data, ps.size, out.ctypes.data, host_step_workers(self))
         if code:
             raise ValueError(f"gpuwm_hybrid_full_pressure_f32: {_ERRORS.get(code, str(code))}")
         return out
+
+    def aerosol_numbers(self, fields, terms, nifa, nwfa, *, scale,
+                        nifa_f64=None, nwfa_f64=None):
+        """Diagnose source aerosol numbers with the native GSL operator."""
+        if not terms:
+            return
+        shape = nifa.shape
+        arrays = [fields[t.name] for t in terms]
+        for value in [*arrays, nifa, nwfa]:
+            if value.dtype != np.float32 or value.shape != shape or not value.flags.c_contiguous:
+                raise ValueError("aerosol numbers require contiguous FP32 fields of one shape")
+        for value in (nifa_f64, nwfa_f64):
+            if value is not None and (value.dtype != np.float64 or value.shape != shape or not value.flags.c_contiguous):
+                raise ValueError("aerosol double outputs require contiguous FP64 fields of one shape")
+        pointers = np.array([v.ctypes.data for v in arrays], dtype=np.uintp)
+        conv = np.array([t.to_kg_per_kg for t in terms], dtype=np.float64)
+        den = np.array([t.denominator for t in terms], dtype=np.float64)
+        tgt = np.array([t.target for t in terms], dtype=np.int32)
+        grp = np.array([t.group for t in terms], dtype=np.int32)
+        fac = np.array([t.group_factor for t in terms], dtype=np.float64)
+        ptr = ctypes.c_void_p
+        fn = self._chem_symbol("gpuwm_aerosol_numbers_f32",
+            [ptr] * 6 + [ctypes.c_size_t] * 2 + [ctypes.c_double] + [ptr] * 4 + [ctypes.c_size_t])
+        code = fn(pointers.ctypes.data, conv.ctypes.data, den.ctypes.data,
+                  tgt.ctypes.data, grp.ctypes.data, fac.ctypes.data,
+                  len(terms), nifa.size, scale, nifa.ctypes.data, nwfa.ctypes.data,
+                  None if nifa_f64 is None else nifa_f64.ctypes.data,
+                  None if nwfa_f64 is None else nwfa_f64.ctypes.data,
+                  host_step_workers(self))
+        if code:
+            raise ValueError(f"gpuwm_aerosol_numbers_f32: {_ERRORS.get(code, str(code))}")
 
     def weighted_combination(self, fields, weights, *, scale=1.0, humidity=None):
         f = np.ascontiguousarray(fields, dtype=np.float32)
@@ -585,22 +626,13 @@ class CpuPreprocessBackend:
         fn = self._chem_symbol("gpuwm_weighted_combination_f32",
             [ptr, ptr, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_double, ptr, ptr, ctypes.c_size_t])
         code = fn(f.ctypes.data, w.ctypes.data, w.size, out.size, scale,
-                  None if q is None else q.ctypes.data, out.ctypes.data, 1)
+                  None if q is None else q.ctypes.data, out.ctypes.data, host_step_workers(self))
         if code:
             raise ValueError(f"gpuwm_weighted_combination_f32: {_ERRORS.get(code, str(code))}; humidity must be finite and in [0, 1)")
         return out
 
     def _configure_abi(self) -> None:
         library = self._library
-        library.gpuwm_preprocess_cpu_abi_version.argtypes = []
-        library.gpuwm_preprocess_cpu_abi_version.restype = ctypes.c_uint32
-        observed = int(library.gpuwm_preprocess_cpu_abi_version())
-        if observed != CPU_BACKEND_ABI:
-            raise RuntimeError(
-                f"CPU preprocessing bridge ABI {observed} != required "
-                f"{CPU_BACKEND_ABI}")
-        self.abi_version = observed
-
         pointer = ctypes.c_void_p
         size = ctypes.c_size_t
         library.gpuwm_regular_interp_f32.argtypes = [
@@ -675,6 +707,22 @@ class CpuPreprocessBackend:
             ]
             scan.restype = ctypes.c_int32
             self.wps_masked_chain_entry = True
+
+        self.surface_match_entry = False
+        try:
+            surface_match = library.gpuwm_surface_match_reach_f32
+        except AttributeError:
+            pass
+        else:
+            surface_match.argtypes = [
+                pointer, pointer, pointer, pointer, pointer,
+                pointer, pointer, pointer, pointer, pointer, pointer, size,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_uint32,
+                pointer, ctypes.c_double,
+                pointer, pointer, pointer, pointer, size, size, size, size, size,
+            ]
+            surface_match.restype = ctypes.c_int32
+            self.surface_match_entry = True
 
         # The native HRRR route's soil stencil: looked up the same way and
         # required the same way (require_masked_stencil).
@@ -823,12 +871,16 @@ class CpuPreprocessBackend:
             raise ValueError(reason or f"WRF eta generation failed with native code {code}")
         return out
 
-    def surface_pressure_from_sea_level(self, pressure, height, terrain, slp, *, workers=1):
+    def surface_pressure_from_sea_level(self, pressure, height, terrain, slp, *, workers=1,
+                                        level_order=None, row_offset=0):
         """WRF sfcprs3, parallel by column with strict REAL arithmetic.
 
         Accept setup's existing f64 storage. The native routine casts each
         scalar in place and follows an index permutation, avoiding two full
         f32 copies and a reordered copy of both atmospheric profiles.
+        ``level_order`` is that permutation read from the whole domain's
+        first column, for a caller handing in one row block of it, and
+        ``row_offset`` that block's first row, for the refusal's position.
         """
         pressure, height, terrain, slp = (
             np.require(value, dtype=np.float64, requirements=("C", "A"))
@@ -846,7 +898,8 @@ class CpuPreprocessBackend:
         pointer, size = ctypes.c_void_p, ctypes.c_size_t
         call.argtypes = [pointer] * 6 + [size] * 3 + [pointer]
         call.restype = ctypes.c_int32
-        order = np.argsort(-pressure[:, 0, 0]).astype(np.uint64)
+        order = (np.argsort(-pressure[:, 0, 0]) if level_order is None
+                 else np.asarray(level_order)).astype(np.uint64)
         out = np.empty(terrain.shape, dtype=np.float32)
         failed_column = size()
         code = int(call(height.ctypes.data, pressure.ctypes.data, terrain.ctypes.data,
@@ -856,7 +909,7 @@ class CpuPreprocessBackend:
         if code:
             if failed_column.value < terrain.size:
                 row, column = divmod(failed_column.value, terrain.shape[1])
-                position = f" at row {row}, column {column}"
+                position = f" at row {row + int(row_offset)}, column {column}"
             else:
                 position = ""
             reason = _ERRORS.get(code, f"native error {code}")
@@ -1182,6 +1235,114 @@ class CpuPreprocessBackend:
                 "unknown WPS interpolation operator "
                 f"{chain[int(position.value)]!r}")
         self._raise_native(code, "masked surface interpolation")
+        if reach is not None:
+            return output, counts, beyond
+        return output, counts
+
+    def surface_match(self, source, original, source_land,
+                      donor_y, donor_x, fraction_y, fraction_x, target_land,
+                      chain, *, method="parabolic", land_only=False,
+                      fill_value=0.0, closed_edges=15,
+                      nearest_y=None, nearest_x=None,
+                      workers: int | None = None, reach=None):
+        """Preserve the original FP32 result outside mixed surface support.
+
+        Exact integer donors and FP32 fractions are the original operator's
+        geometry. Mixed targets take the matching WPS masked chain; a surface
+        analysis with no reachable matching donor retains its original value.
+        Land-only fields take their declared fill on mixed water support or where
+        no matching answer exists. All selection and blending run in Rust.
+
+        ``reach`` is ``(limited, cells)``, the inland-water reach
+        (:data:`gpuwm.ingest.horiz.INLAND_WATER_SOURCE_REACH_M` in source
+        cells): a water target flagged in ``limited`` takes no source water
+        farther than ``cells`` and keeps its original value instead, the
+        air around it rather than another basin's.  With a reach the call
+        returns ``(output, counts, beyond)``, ``beyond`` counting those
+        targets per layer; without one, ``(output, counts)`` as before.
+        """
+        if not self.surface_match_entry:
+            from gpuwm.bridges import cpu_bridge_remedy
+            raise MaskedChainUnavailable(
+                f"the CPU preprocessing library at {self.path} predates "
+                f"{SURFACE_MATCH_ENTRY}, which prevents coastal surface "
+                "analyses from mixing land and water donors; rebuild or "
+                "re-fetch it\n" + cpu_bridge_remedy(self.path.name))
+        if method not in {"nearest", "bilinear", "parabolic"}:
+            raise ValueError("surface matching method must be nearest, bilinear or parabolic")
+        source = _host_f32(source)
+        original = _host_f32(original)
+        if source.ndim < 2 or min(source.shape[-2:]) < 1:
+            raise ValueError("surface matching source must end in (y, x)")
+        shape = source.shape[:-2]
+        nlayer = int(np.prod(shape, dtype=np.int64)) or 1
+        ny, nx = source.shape[-2:]
+        source = np.ascontiguousarray(source.reshape((nlayer, ny, nx)))
+        land = np.ascontiguousarray(source_land, dtype=np.bool_)
+        targets = np.ascontiguousarray(target_land, dtype=np.bool_)
+        if land.shape != (ny, nx):
+            raise ValueError("source land flag shape does not match source")
+        if original.shape != (*shape, *targets.shape) or targets.size == 0:
+            raise ValueError("original surface result shape does not match target")
+        arrays = []
+        for value, dtype in ((donor_y, np.int32), (donor_x, np.int32),
+                             (fraction_y, np.float32), (fraction_x, np.float32)):
+            array = np.asarray(value)
+            if array.shape != targets.shape:
+                raise ValueError("surface matching geometry shape does not match target")
+            arrays.append(np.ascontiguousarray(array, dtype=dtype))
+        nearest = [None, None]
+        if method == "nearest":
+            for slot, value in enumerate((nearest_y, nearest_x)):
+                array = np.asarray(value)
+                if array.shape != targets.shape:
+                    raise ValueError("exact nearest donor shape does not match target")
+                nearest[slot] = np.ascontiguousarray(array, dtype=np.int32)
+        chain = tuple(chain)
+        codes = np.ascontiguousarray([
+            _WPS_OPERATOR_CODES.get(op, _WPS_UNKNOWN_OPERATOR) for op in chain
+        ], dtype=np.uint8)
+        ntarget = targets.size
+        limited = None
+        reach_cells = float("inf")
+        if reach is not None:
+            limited, reach_cells = reach
+            limited = np.ascontiguousarray(limited, dtype=np.bool_)
+            if limited.shape != targets.shape:
+                raise ValueError("inland-water reach mask does not match the target")
+            reach_cells = float(reach_cells)
+        output = np.empty(original.shape, dtype=np.float32)
+        counts = np.zeros((nlayer, len(SURFACE_MATCH_COUNT_KEYS)), dtype=np.uint64)
+        beyond = np.zeros(nlayer, dtype=np.uint64)
+        unknown = ctypes.c_uint64(0)
+        count = available_cpu_count() if workers is None else int(workers)
+        if count < 1:
+            raise ValueError("workers must be positive")
+
+        def address(array):
+            return ctypes.c_void_p(None if array is None else array.ctypes.data)
+
+        code = int(self._library.gpuwm_surface_match_reach_f32(
+            address(source), address(original), address(land.view(np.uint8)),
+            *(address(array) for array in arrays),
+            *(address(array) for array in nearest), address(targets.view(np.uint8)),
+            address(codes if codes.size else None), codes.size,
+            {"nearest": 0, "bilinear": 1, "parabolic": 2}[method], int(bool(land_only)),
+            float(fill_value), int(closed_edges),
+            address(None if limited is None else limited.view(np.uint8)), reach_cells,
+            address(output), address(counts), address(beyond),
+            ctypes.byref(unknown), nlayer, ny, nx, ntarget, count,
+        ))
+        if code == 11:
+            raise ValueError(f"unknown WPS interpolation operator {chain[int(unknown.value)]!r}")
+        if code == 12:
+            target = np.unravel_index(int(unknown.value), targets.shape)
+            raise OpenSourceWindowEdge(
+                f"coastal matching support at target {target} reaches an "
+                "open source-window edge; expand the decoded source window "
+                "so the matching-surface search and interpolation halo "
+                "are fully covered")
+        self._raise_native(code, "coastal surface interpolation")
         if reach is not None:
             return output, counts, beyond
         return output, counts

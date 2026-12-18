@@ -557,7 +557,31 @@ pub fn artifact_identity_from_bytes(bytes: &[u8]) -> ArtifactContentIdentity {
 pub fn artifact_identity_from_path(
     path: &Path,
 ) -> Result<ArtifactContentIdentity, Box<dyn std::error::Error>> {
-    Ok(artifact_identity_from_bytes(&fs::read(path)?))
+    match fs::read(path) {
+        Ok(bytes) => Ok(artifact_identity_from_bytes(&bytes)),
+        // A product a second output took in place of its PNG (data tiles under `RW_OUTPUTS=tiles`) has no
+        // picture: it is published with an empty artifact. THE BREAKAGE THIS PREVENTS: the lanes read the PNG back
+        // for its identity, found none, and the batch reported every such product as failed (an earlier version kept
+        // the PNG on in every tile run for that reason alone).
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && rustwx_render::sink::taken_by_sink(path) => {
+            Ok(artifact_identity_from_bytes(&[]))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tiles_only_tests {
+    use super::*;
+
+    #[test]
+    fn a_product_a_sink_took_is_not_a_missing_file() {
+        let path = std::env::temp_dir().join(format!("tiles-only-{}.png", std::process::id()));
+        assert!(artifact_identity_from_path(&path).is_err(), "a missing picture nobody took is still an error");
+        rustwx_render::sink::note_taken(&path);
+        let id = artifact_identity_from_path(&path).expect("taken by the sink");
+        assert_eq!(id.bytes_len, 0);
+    }
 }
 
 pub fn fetch_key(planned_family: &str, request: &ModelRunRequest) -> String {
@@ -736,6 +760,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn fixture_root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("{name}_{}", process::id()))
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
     struct JsonFixture {
         name: String,
@@ -744,8 +772,7 @@ mod tests {
 
     #[test]
     fn atomic_write_json_publishes_readable_file() {
-        let root =
-            std::env::temp_dir().join(format!("rustwx_products_publication_{}", process::id()));
+        let root = fixture_root("rustwx_products_publication");
         let path = root.join("fixture.json");
         let fixture = JsonFixture {
             name: "demo".into(),
@@ -761,10 +788,7 @@ mod tests {
 
     #[test]
     fn atomic_write_json_replaces_existing_file_contents() {
-        let root = std::env::temp_dir().join(format!(
-            "rustwx_products_publication_replace_{}",
-            process::id()
-        ));
+        let root = fixture_root("rustwx_products_publication_replace");
         let path = root.join("fixture.json");
         let first = JsonFixture {
             name: "first".into(),
@@ -788,10 +812,7 @@ mod tests {
     /// destination ends up holding exactly the source's bytes.
     #[test]
     fn atomic_replace_is_a_single_step_on_this_platform() {
-        let root = std::env::temp_dir().join(format!(
-            "rustwx_products_publication_platform_{}",
-            process::id()
-        ));
+        let root = fixture_root("rustwx_products_publication_platform");
         fs::create_dir_all(&root).unwrap();
         let dst = root.join("manifest.json");
         let tmp = root.join("incoming");
@@ -813,10 +834,7 @@ mod tests {
     /// it moves nothing, which is what a failed rename/MoveFileEx does.
     #[test]
     fn a_failure_at_the_replace_leaves_the_previous_manifest_intact() {
-        let root = std::env::temp_dir().join(format!(
-            "rustwx_products_publication_crash_{}",
-            process::id()
-        ));
+        let root = fixture_root("rustwx_products_publication_crash");
         fs::create_dir_all(&root).unwrap();
         let path = root.join("manifest.json");
         fs::write(&path, b"previous good manifest").unwrap();
@@ -857,10 +875,7 @@ mod tests {
     /// destination held going in and coming out. Both are present.
     #[test]
     fn the_manifest_is_never_absent_across_a_successful_write() {
-        let root = std::env::temp_dir().join(format!(
-            "rustwx_products_publication_present_{}",
-            process::id()
-        ));
+        let root = fixture_root("rustwx_products_publication_present");
         fs::create_dir_all(&root).unwrap();
         let path = root.join("manifest.json");
         fs::write(&path, b"previous good manifest").unwrap();
@@ -1005,7 +1020,7 @@ mod tests {
 
     #[test]
     fn publish_with_attempt_writes_both_canonical_and_attempt_paths() {
-        let root = std::env::temp_dir().join(format!("rustwx_pub_attempt_{}", process::id()));
+        let root = fixture_root("rustwx_pub_attempt");
         fs::create_dir_all(&root).unwrap();
         let slug = "demo_run";
         let canonical = default_run_manifest_path(&root, slug);
@@ -1048,7 +1063,7 @@ mod tests {
 
     #[test]
     fn publish_failure_manifest_writes_canonical_and_attempt_paths() {
-        let root = std::env::temp_dir().join(format!("rustwx_pub_failure_{}", process::id()));
+        let root = fixture_root("rustwx_pub_failure");
         let _ = fs::remove_dir_all(&root);
         let slug = "rustwx_demo_failure";
         let (canonical, attempt) =
@@ -1085,10 +1100,7 @@ mod tests {
 
     #[test]
     fn artifact_identity_helper_hashes_bytes_and_files() {
-        let root = std::env::temp_dir().join(format!(
-            "rustwx_products_publication_hash_{}",
-            process::id()
-        ));
+        let root = fixture_root("rustwx_products_publication_hash");
         let path = root.join("artifact.bin");
         fs::create_dir_all(&root).unwrap();
 

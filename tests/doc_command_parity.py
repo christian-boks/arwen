@@ -157,6 +157,9 @@ def resolve_door(body: str, known: dict):
             if f"{door} {word}" not in known:
                 break
             door = f"{door} {word}"
+        if door == "gpuwm ensemble-products" and any(
+                word.partition("=")[0] == "--members" for word in rest.split()[1:]):
+            return door + " --members", body
         return door, body
     for name in known:
         if name.startswith("gpuwm ") or " " in name:
@@ -172,7 +175,10 @@ def user_facing_docs() -> list[Path]:
     README, the top level of ``docs/``, and ``docs/public/`` -- and
     deliberately NOT ``docs/superpowers/``, ``docs/ports/`` or
     ``docs/public/validation/``, which are working records and may
-    legitimately quote a command as it stood on the day.
+    legitimately quote a command as it stood on the day.  The release
+    development records (``docs/X.Y.Z-development-record.md``) are the same
+    kind of page, kept verbatim: 2.7.5's quotes ``gpuwm local-da``, which
+    3.0.3 removed.
     """
 
     import subprocess
@@ -188,5 +194,7 @@ def user_facing_docs() -> list[Path]:
         elif name.startswith("docs/public/") and name.count("/") == 2:
             found.append(REPO_ROOT / name)
         elif name.startswith("docs/") and name.count("/") == 1:
+            if name.endswith("-development-record.md"):
+                continue
             found.append(REPO_ROOT / name)
     return sorted(found)

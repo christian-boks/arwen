@@ -165,10 +165,39 @@ _PER_COLUMN_STRIDE_NAMES = frozenset((
 #: the no-``DomainState`` path used by the standalone harnesses, and the
 #: 256-byte validity words, built once per process.
 _PHYSICS_ALLOCATION_INVENTORY = {
+    # Fitch wind farms (labs/windfarm, 2.9.11), allocated once when farms
+    # attach: per-turbine tables (nt x 10 hub, nt x 7 wake, the turbine,
+    # curve, blade and polar rows, sized by the turbine count) and one
+    # (ny, nx) map-factor plane plus one zero tendency field of the domain
+    # shape; the attach entry points stage the turbine list once.
+    'gpuwm/core/wind_farm.py': {'__init__': 9, 'attach_wind_farm': 1,
+                                'attach_voronoi_wind_farm': 1},
+    # HRRR output windows use declared persistent scratch only.
+    'gpuwm/core/climate_diagnostics.py': {},
+    'gpuwm/core/output_diagnostics.py': {},
+    # Streamed history finalization owns one replacement LTG3 plane,
+    # 4*ny*nx bytes, beside the assembled history planes.
+    'gpuwm/core/gsd_diagnostics.py': {'finalize_history_fields': 1},
+    # Initial GSD radar: one float32, float64 and bool column arena.
+    # 87*(nz+1)*tile_threads bytes; bounded by SMs, once per initial frame,
+    # priced by preflight.gsd_initial_reflectivity_workspace_bytes and
+    # checked against the launcher's sizing in test_gsd_initial_reflectivity.
+    'gpuwm/core/gsd_initial_reflectivity.py': {'launch': 3},
+    "gpuwm/core/lin.py": {},  # Persistent DomainState scratch, no raw allocation sites.
     # Integer-define launchers are part of the same kernel family. Chem
     # vertical mixing and IEVA draw only declared caller/state buffers;
-    # their empty rows reject any future raw allocation.
-    'gpuwm/core/chem_vertmx.py': {},
+    # their empty rows reject any future raw allocation.  The one vertmx
+    # site is the HRRR-fork smoke dry-deposition velocity (aer_drydep_opt =
+    # 111 only): one (ny, nx) float32 surface plane per chemistry vertmx
+    # call, 4 bytes per column, owned by the caller for that call and back
+    # in the pool when it returns.  It is a surface plane, not a column
+    # working set, so it does not scale with the nest's levels.
+    'gpuwm/core/chem_vertmx.py': {'smoke_deposition_velocity': 1},
+    # development branch: one history-time copy per finalized GSD field
+    # (finalize_history_fields), never per step; the output-diagnostics
+    # launchers draw only state carriers.
+    'gpuwm/core/gsd_diagnostics.py': {'finalize_history_fields': 1},
+    'gpuwm/core/output_diagnostics.py': {},
     'gpuwm/core/ieva.py': {},
     # The WRF v4.4 Thompson column (thompson_version = "wrf_44") draws its
     # working fields from state.scratch slots and its coefficient tables
@@ -182,6 +211,14 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # slab per call for the global tier, bounded by GLOBAL_SCRATCH_BYTES
     # (or GLOBAL_MIN_IN_FLIGHT matrices) and freed on return.
     'gpuwm/core/jacobi_eigh.py': {'batched_eigh': 3, '_launch_global': 1},
+    # The live GSD/precipitation steps use DomainState.scratch; their
+    # scratch_shapes feed preflight.scratch_slot_registry (no raw sites).
+    'gpuwm/core/output_diagnostics.py': {},
+    # Standalone assembled-frame recomputation (not called by a forecast
+    # route) stages at most three float32 horizontal planes: two host
+    # carriers and one output, plus CuPy reduction scalars/workspace.
+    # The raw output allocation belongs to this helper, not a step arena.
+    'gpuwm/core/gsd_diagnostics.py': {'finalize_history_fields': 1},
     # SASE's pool-backed closure is priced by the two live-set phases in
     # preflight.sase_workspace_phases, including the driver-held fields.
     # The CPU allocation/lifetime witness executes its actual step with
@@ -212,7 +249,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # CLM lake columns (sf_lake_physics = 1): per-lake-column state and
     # refresh scratch, bounded by the lake-column count.
     "gpuwm/core/lake.py": {
-        "initialize_lake": 6,
+        # development branch (f9eb12244a9): one (7, ncolumns) float32 staging
+        # block for the table-driven lake analysis fields, filled once at
+        # initialization and bound by lake_bind_source_columns (28 B per
+        # lake column).
+        "initialize_lake": 7,
         "refresh_columns": 6,
         # c4ef64622 moved the CLM lake column storage out of the per-thread
         # local frame into one device arena per lake model: at most
@@ -232,7 +273,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         "thompson_cold_start_moment_closure": 2,
     },
     'gpuwm/core/acoustic.py': {},
-    # The chem program (lane/aq-core).  chem_bdy and chem_outputs allocate
+    # The chem program (development branch).  chem_bdy and chem_outputs allocate
     # nothing through a cupy allocator (their launch tables are cp.asarray
     # uploads of a handful of pointers).  chem_driver's three sites:
     # ``_context`` builds the (rows, ny, nx) float32 deposition-velocity
@@ -251,7 +292,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # the device inventory prices them as ``chemprep_<field>``
     # (gpuwm/core/device_inventory.py:chem_state_array_shapes).
     'gpuwm/core/chem_prep.py': {'refresh': 1},
-    # The smoke set (lane/aq-smoke).  The fire process and the large-scale
+    # The smoke set (development branch).  The fire process and the large-scale
     # washout allocate nothing through a cupy allocator: every array they
     # write is one of their ChemAllocations (DomainState allocates them and
     # device_inventory.chem_state_array_shapes prices them), and their host
@@ -268,8 +309,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # the trailing window's mass and FRP sums (float64) and burning-hour
     # count (int32) on the fire source's 2-D grid, 20 bytes per source cell,
     # cached on the chem state and never reallocated per step.
+    # Missing source archives take a mutually exclusive branch: one
+    # float32 zero plane shared by mass/FRP (4 B/cell), below the existing
+    # 20 B/cell bound; this adds a site without increasing the peak.
     'gpuwm/core/chem_fire.py': {
-        "trailing_planes": 3,
+        "trailing_planes": 4,
     },
     'gpuwm/core/chem_wetdep.py': {},
     # WRF's monotonic final stage.  The forecast route hands it the six
@@ -285,7 +329,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'launch_mono_fluxes': 3,
         'launch_mono_renorm_apply': 1,
     },
-    # GOCART-lite (lane/aq-gocart).  Every launcher below takes its outputs
+    # GOCART-lite (development branch).  Every launcher below takes its outputs
     # and workspaces from the caller and allocates only when handed None,
     # which the chem processes never do on the forecast path: their arrays
     # are the processes' ChemAllocations, which DomainState allocates and
@@ -331,7 +375,20 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'gocart_optics': 6,
         'opt_out': 2,
         'rrtmg_sw_bands': 2,
-        'step': 1,
+        # development branch (177a585dd32) moved the held four-wavelength
+        # tauaer work buffer (16 B per cell, once per domain) from step into
+        # update_diagnostics, which the live radiation call also runs.
+        'update_diagnostics': 1,
+    },
+    # development branch (177a585dd32): live chemistry aerosol optics into
+    # both radiation engines.  Per radiation call, sized by the radiation
+    # column batch: RRTMG SW three (nc, 14, nlay) band planes or one LW
+    # (nc, nlay, 16); RRTMGP three (nc, nlay, nbands); finalize one to three
+    # g-point arrays shaped like the gas optical depth it mixes into.
+    'gpuwm/core/chem_radiation.py': {
+        'legacy': 2,
+        'modern': 1,
+        'finalize': 1,
     },
     'gpuwm/core/chem_rrtmgp_aerosol.py': {
         '_outputs': 2,
@@ -346,7 +403,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'launch_solar_init': 2,
         'launch_solar_step': 1,
     },
-    # lane/aq-cams.  The Wesely process's arrays are ChemAllocations the
+    # development branch.  The Wesely process's arrays are ChemAllocations the
     # driver owns (the launch output, one (ny, nx) plane per Wesely row, and
     # a zero plane); the one site left is the launcher's own output when a
     # caller passes no buffer (the oracle test), (nrows, ny, nx) float32.
@@ -357,7 +414,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         '_launch': 1,
         'advect_scalar_rk3_periodic_test': 7,
     },
-    # lane/282-bw-glue (ad13a2f37): ``total_theta`` builds thb + thp, the
+    # development branch (ad13a2f37): ``total_theta`` builds thb + thp, the
     # theta each RK stage transports, in one four-word launch.  Its
     # ``cp.empty_like`` is the temporary the eager ``state.total_theta()``
     # (``thb + thp``, gpuwm/core/state.py) has always drawn from CuPy's pool
@@ -370,7 +427,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     'gpuwm/core/bandwidth_glue.py': {
         'total_theta': 1,
     },
-    # The opt-in WRF-exact diagnostics (270038669, lane/282-wrf-exact):
+    # The opt-in WRF-exact diagnostics (270038669, development branch):
     # ``update_diagnostics`` allocates ``state.p_perturbation``, one
     # (nz, ny, nx) float32 field, the first time it runs on a state that
     # has none, and reuses it after.  The line runs only when
@@ -476,8 +533,15 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # gf_workspace_floats(nz, tile) * 4 bytes, priced by
     # preflight.gf_column_workspace_bytes.  Bound: at most 132 B per cell
     # plus 108 B per column, freed when the call returns.
+    # With a per-column active mask (driver gf_active_column, development branch
+    # 2b923cb282) the packed inputs and outputs above hold only the n launched
+    # columns, and three more transients scatter them back to every column:
+    # full_lev (ncol, 16, nz) and full_sca (ncol, 9) float32, full_isc (ncol, 6)
+    # int32, zero where the scheme does not run.  Masked bound: at most 132 B
+    # per launched cell plus 108 B per launched column, plus 64 B per cell and
+    # 60 B per column, freed when the call returns; the unmasked call is unchanged.
     'gpuwm/core/gf.py': {
-        '__call__': 9,
+        '__call__': 12,
     },
     'gpuwm/core/health.py': {},
     # ``w0avg`` moved out of ``update_trigger_history`` and into
@@ -493,11 +557,13 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # half-level mean, which is not in ``_ALLOCATORS`` and never was.
     'gpuwm/core/kf.py': {
         'ensure_trigger_history': 1,
-        # The eleventh is the caller-sized column workspace the frame move
-        # added (48ff6b813): one cp.empty priced by the same commit's
-        # preflight row, replacing per-thread local frames the driver
-        # priced at full residency.
-        'launch_kf': 11,
+        # The WRF 4.6.1 port (2026-10-07): the 3-D outputs (one
+        # comprehension), the 2-D outputs (one loop), the optional cloud
+        # diagnostics (one loop) or their 1-word placeholder, and the
+        # caller-sized column workspace the frame move added (48ff6b813).
+        # Every array is (nz, ny, nx) or (ny, nx) float32 except the
+        # workspace, priced by preflight.kf_column_workspace_bytes.
+        'launch_kf': 5,
     },
     'gpuwm/core/microphysics.py': {},
     'gpuwm/core/microphysics_transition.py': {},
@@ -511,6 +577,10 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # the commit that adds the module, per the rule this file states,
     # rather than in a later sweep.
     'gpuwm/core/moist_n2_mutation.py': {},
+    # Classic Thompson (mp=8, development branch).  Zero: every working
+    # array of the unit is a named DomainState.scratch slot apply_classic
+    # draws (priced by preflight from thompson_classic's own slot lists).
+    'gpuwm/core/thompson_classic.py': {},
     # Milbrandt-Yau (mp_physics=9).  Zero, and deliberately so: every one of
     # the thirteen scratch volumes the six kernels pass to one another is a
     # named ``DomainState.scratch`` slot the adapter owns, so the allocation
@@ -522,6 +592,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # or per call; ``launch_milbrandt2`` reads it and never rebinds it.
     'gpuwm/core/milbrandt2.py': {},
     'gpuwm/core/morrison.py': {
+        # The two-moment launcher's standalone fallbacks: the four radii
+        # (one cp.empty_like comprehension), the WORK stack and the LTRUE
+        # column flag, each only when the caller hands none.  apply() hands
+        # the morr_work / morr_ltrue scratch slots, so a forecast step
+        # allocates nothing here.
         'launch_morrison': 3,
     },
     # MYJ (the 2/2 pair).  Entered here by the commit that closed the MYJ
@@ -555,12 +630,30 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # bl_mynn_mixscalars=1 lane only.  Recorded here in the sweep that
     # found the lane had not entered its own row; the bounds are the
     # shapes above, all ncol-scaled, none nest-persistent.
+    # GPUWM_REGIONAL_MYNN_SCRATCH (3.0.12) holds the same four buffers per
+    # (card, stream, ncol, nz, nup) in _DMP_AUX_SCRATCH instead: four more
+    # sites, the same shapes, made once per key rather than per call.
+    # One more under the experimental GPUWM_MYNN_W30=1 only (3.0.16): the
+    # plume ice flux s_awqi, (ncol, nz+1) float32 per DMP call.
     'gpuwm/core/mynn_pbl_gpu.py': {
-        'mynn_dmp_mf_cuda': 4,
+        'mynn_dmp_mf_cuda': 9,
+    },
+    # A kernel module of this scan since 3.0.16, when its mass conversion
+    # (post_run_mass) began to load a kernel of mynn_pbl.cu; the sites are
+    # those it had: `buffer` serves a caller that brings no scratch, and
+    # `driver` makes ktop_plume, (ncol,) int32.  Neither is nest-persistent.
+    'gpuwm/core/mynn471_gpu.py': {
+        'buffer': 1,
+        'driver': 1,
     },
     'gpuwm/core/mynn_pbl_runtime.py': {
         # One growable int32 status block per (device, stream), not per step.
         '_validity_flags': 1,
+        # Its deferred twin (33 int32 words per device and stream, held for
+        # the process): the per-step tendency verdicts folded into one status
+        # word the health ledger reads at the step drain
+        # (perf/308-hrrr-suite-memory).
+        '_deferred_validity_flags': 1,
         # One became three with the mixscalars landing (4a0bb3f69): the
         # qn-family output planes (five (nz, ny, nx) fields on the
         # bl_mynn_mixscalars=1 lane) and the qnbca zero column mp=28's
@@ -588,6 +681,9 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # The RUC soil-tier module allocates nothing; its columns come from
     # the caller's batch.
     'gpuwm/core/ruc_tier.py': {},
+    # ArWen+'s GSD 4.1 driver (experimental, opt-in) allocates nothing: its rows are the ordinary driver's
+    # workspace (mynn_pbl_scratch) and the domain's scratch planes (arwen_plus.scratch_slots).
+    'gpuwm/core/arwen_plus_mynn.py': {},
     'gpuwm/core/mynn_sfclay.py': {
         '_allocate_result': 1,
         '_surface_array': 1,
@@ -596,7 +692,13 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # bound to the urban pointer slots when no urban model ran) are gone: the
     # default path launches noah_column, which takes no urban argument, so
     # nothing is bound when no urban model runs.
-    'gpuwm/core/noah.py': {},
+    # launch_noah_seaice (development branch, WRF's seaice_noah): one int32
+    # word per launch for SFLX_SEAICE's fatal flag, read back after the
+    # kernel to refuse an impossible snowpack by WRF's words.  One element,
+    # never grid-scaled, never nest-persistent.
+    'gpuwm/core/noah.py': {
+        'launch_noah_seaice': 1,
+    },
     # ---- the four Noah-MP leaf batches -----------------------------------
     # Entered 2026-07-27, having been committed unlisted since at least
     # 92216d0.  They were checked against the question that decides whether a
@@ -653,6 +755,11 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     'gpuwm/core/noahmp_flux_slab.py': {
         'evaluate_bare_flux_slab': 2,
         'evaluate_vege_flux_slab': 2,
+        # b3dd58fc9f3 (2.9.3): the fixed-width masked dispatch keeps the
+        # vegetated-column selection on the device.  Its two sites are the
+        # sibling's two (the n == 0 empty and the (n, N_OUTPUT) slab); the
+        # live mask never sizes a host allocation or a launch.
+        'evaluate_vege_flux_masked_slab': 2,
         'pack_bare_flux_slab': 2,
         'pack_vege_flux_slab': 2,
     },
@@ -698,10 +805,17 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     },
     'gpuwm/core/nssl2_qvexcess.py': {},
     'gpuwm/core/nssl2_radiation.py': {},
-    # The resident tick-zero analysis field is one caller-owned FP32 mass
-    # volume, 4 bytes per cell. Streamed history selects host NumPy zeros
-    # instead, so the restored full-domain metadata path opens no GPU store.
-    'gpuwm/core/refl.py': {'analysis_refl_10cm': 1},
+    # analysis_refl_10cm: under GPUWM_WRF_EXACT=1 the resident tick-zero
+    # frame is WRF's all-zero array, one caller-owned FP32 mass volume.
+    # scratch (18dbe1d5449, the analysis-frame diagnostic): a host/store
+    # analysis frame stages bounded 64-row horizontal slabs on the GPU, one
+    # FP32 slab per scratch slot, dropped when the slab is done; once per
+    # domain start, never per step.
+    # launch_refl10cm_wsm6: the WSM6 reflectivity column workspace (development branch 052440f32b4), three
+    # per-call arrays (5 float32, 4 float64 and 1 uint8 rows per level) sized for the columns in flight, one
+    # tile (wsm6_tile_columns: the card's resident capacity), returned to the pool when the call ends.
+    'gpuwm/core/refl.py': {'analysis_refl_10cm': 1, 'launch_refl10cm_wsm6': 3,
+                           'scratch': 1},
     # WRF v4.7.1 slope_rad / topo_shading (lane 281-namelist-gaps), only on a
     # domain that turns slope_rad on.  ``__init__`` allocates the carrier's
     # held planes once per domain -- diffuse_frac, topo_coszen, hrang and
@@ -787,7 +901,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         # ``for`` loop over fdlibm's reduction that this replaced.
         'ruc_tanhf_glibc': 1,
         'ruc_transpiration_cuda': 2,
-        # lane/speed-ruc.  58e52d010 (the full-width sfctmp reference
+        # development branch.  58e52d010 (the full-width sfctmp reference
         # contract): one float32 output per RucSurfaceTemperatureStep field
         # scattered back to the full RUC batch; the reference a fused kernel
         # is graded against, reached from tests/test_ruc_sfctmp_fused.py and
@@ -834,7 +948,7 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         'launch_shinhong': 6,
     },
     # Not a physics scheme: DomainState became a kernel-launching module
-    # at lane/speed-dycore-host 66af318bc, when mu_at_u_faces and
+    # at development branch 66af318bc, when mu_at_u_faces and
     # mu_at_v_faces moved to one face_mass launch.  The one site is that
     # launch's 2-D (ny, nx + 1) or (ny + 1, nx) float32 output, one per
     # call, which replaces the roll/add/multiply/concatenate chain's
@@ -842,7 +956,21 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     'gpuwm/core/state.py': {
         '_mass_faces_device': 1,
     },
+    # mp7 tables are immutable per-device setup: 512 FP32 words and
+    # 269 FP64 radar words. Direct oracle calls can allocate vt (one
+    # volume) and err (one word); production passes priced scratch.
+    # _table_for is a planted-module oracle table, also 512 FP32 words.
+    'gpuwm/core/gsfcgce4ice.py': {
+        'constant_table': 1, 'radar_table': 1, '_table_for': 1,
+        'launch_gsfcgce4ice': 2,
+    },
     'gpuwm/core/thompson.py': {},
+    # GPUWM_THOMPSON_F32=1 (experimental, opt-in): no allocation site the scanner
+    # counts. _binary32_table keeps one binary32 copy of each float64 Thompson
+    # table it is handed, once per card and address, so the bound is half the
+    # bytes of those tables; release_tables() drops them.
+    # GPUWM_THOMPSON_F32's graph step word: one float per card, held (3.0.12).
+    'gpuwm/core/thompson_f32.py': {'sync_graph_dt': 1},
     # THE SIX mp_physics=28 MODULES.  Entered here by the commit that merged
     # the port onto this line, which is the commit that first made them
     # visible to this scanner; the port itself predates the inventory.
@@ -932,7 +1060,17 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # did not, and the gate was red for it on every box since
     # (proof/node-reds-276).
     'gpuwm/core/wdm6.py': {'launch_wdm6': 1},
-    'gpuwm/core/wsm6.py': {},
+    # launch_wsm6: the column workspace that replaced the per-thread local frame (development branch
+    # 052440f32b4), one per call, wsm6_workspace_rows(nz) float32 rows for the columns in flight (one tile,
+    # at most the card's resident capacity), returned to the pool when the call ends.
+    # The fast-libm WSM6 call (3.0.12): its column workspace, held per card and
+    # size (the ordinary call's own tile-bounded size), and one step word per
+    # card and stream.
+    'gpuwm/core/wsm6.py': {'launch_wsm6': 1, '_launch_wsm6_fast_graph': 2},
+    # WSM3 init words are one 25-word constant table per device,
+    # uploaded with cp.asarray, which this raw allocator scanner excludes.
+    # All timestep fields use DomainState scratch.
+    'gpuwm/core/wsm3.py': {},
     # ---- the urban canopy models (sf_urban_physics 1-3), 2026-09-30 --------
     # MYJURB (MYJ under BEP/BEM): ``launch_myjurb``'s per-call bundle, the MYJ
     # roster plus EXCH_M -- eight (nz, ny, nx) outputs from one comprehension,
@@ -961,9 +1099,13 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # zeroed on the device per call; ``run_columns`` is the oracle-test
     # entry (``ucm_column_test``), not the forecast path, and sizes to the
     # columns a test hands it.
+    # ``_run_columns480`` is the same oracle-test entry for the explicit
+    # WRF 4.8 canopy generation (urban_ucm_generation = "wrf_480"): one
+    # status word per test column, never the forecast path.
     'gpuwm/core/urban_ucm.py': {
         '_status_word': 1,
         'run_columns': 2,
+        '_run_columns480': 1,
     },
     'gpuwm/core/ysu.py': {
         # The precedent this rule follows and the reason it is a ratchet
@@ -979,6 +1121,17 @@ _PHYSICS_ALLOCATION_INVENTORY = {
         # commit's preflight row.
         'launch_ysu': 10,
     },
+
+    # Physics constructor allocations are fixed domain/soil/history carriers,
+    # priced by physics_inventory_census. Default WSM6 delegates its kernels
+    # to the common loader and has no per-call allocation.
+    # _prepare_atmosphere_fused (development branch): the five phy_prep
+    # fields the unfused ufunc chain allocated implicitly, now named.
+    'gpuwm/core/physics.py': {'couple_sase_w_tendency': 1, '_held_zero_tendency_views': 1, 'scalar': 1, 'zero': 2, 'zeros': 1, 'materialize': 2, 'couple_column_tendencies': 1, '_physics_exner': 1, '_prepare_atmosphere': 1, '_prepare_atmosphere_fused': 5, '__init__': 22, 'zero_surface': 1, '_run_cumulus': 8, '_compose_tendencies': 1, '_run_sfclay': 4, '_run_myj_pbl': 1, '_run_ysu': 2, '_scalar_pblmix_rates': 1, '_run_shinhong': 2, '_run_sase': 2, '_zero_accumulator': 1, '_attach_urban': 2, 'initialize_physics': 37, '_run_radiation': 1},
+
+    # Physics constructor allocations are fixed domain/soil/history carriers,
+    # priced by physics_inventory_census. Default WSM6 delegates its kernels
+    # to the common loader and has no per-call allocation.
 }
 
 
@@ -1376,6 +1529,79 @@ def test_real_device_helper_allocation_inventory():
     assert _inventory((ROOT / rel).read_text(encoding="utf-8"), rel) == expected
 
 
+# Column adapters allocate their documented table and in-flight column slabs.
+# reflectivity (18dbe1d5449): the analysis-frame radar diagnostic for
+# mp=5, once per domain start and never per step: a ones dz volume, one
+# (ny, nx) zero surface plane and one unused output volume, each sized to
+# the state it is handed (a 64-row slab on the host/store road).
+_PHYSICS_ALLOCATION_INVENTORY.update({'gpuwm/core/fer_hires.py': {'reflectivity': 3}})
+# golden/ports-rad (2.9.0 round 2): the radiation and switch ports' sites,
+# entered with their bounds when the round merged them (the lane left them out).
+_PHYSICS_ALLOCATION_INVENTORY.update({
+    # aer_opt = 2: the column AOD, single-scattering albedo, asymmetry and
+    # the two band arrays of one radiation call, each (ncol, nz) or (ncol,)
+    # float32 and released with the call; bounded by the column chunk.
+    'gpuwm/core/aer_opt2.py': {'optics_device': 5},
+    # Lightning: the flash-rate planes (ny, nx) of one due call and the
+    # history extension; nothing scales with nz.
+    'gpuwm/core/lightning.py': {'extend': 1, 'launch_lightning': 2,
+                                'update_lightning': 3},
+    # New Goddard: its column inputs and the two heating/flux outputs of one
+    # radiation call, (ncol, nz) or (ncol, nz+1) float32, released with it.
+    'gpuwm/core/radiation_composition.py': {'__call__': 15},
+})
+# icloud = 2: cal_cldfra2 returns one (ncol, nz) float32 cloud fraction, the
+# same output cal_cldfra1 allocates on the icloud = 1 path.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['cal_cldfra2'] = 1
+# The WRF 4.8 solar constant stays on the card so a radiation-due step can be
+# captured as a graph (2.9.0 round 2): one zero-length float32 coordinate pair
+# per radiation call, 0 bytes; the radconst output it reads is solar.py's.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_solar_constant_device'] = 1
+# OLR at the top of the radiation column (2.9.1, rrtmgp-edge-olr): one
+# (ncol,) float32 per longwave call, released with it.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['__call__'] += 1
+# The Morrison edge-ring mask (2.9.1, rrtmgp-edge-olr): one (ny, nx) bool per
+# domain shape, built once and cached on the adapter; the ring columns the
+# microphysics never runs on size their cloud from their own moments.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_microphysics_columns'] = 1
+# GPUWM_RRTMG_FAST's fused RRTMGP (3.0.12): the chunk's flux rows the stock
+# solve returns (longwave all-sky and clear up and down; shortwave the same
+# and the direct beam, each (chunk, nlay + 1)) and the McICA bit masks,
+# (chunk, nlay, ngpt / 32) words: smaller than the boolean masks they replace.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py'].update(
+    _fused_lw_gas_rte=4, _fused_sw_gas_rte=5, _mcica_cloud_masks_bits=1)
+# WRF's top/bottom boundary fluxes on RTE+RRTMGP (2.9.2, rrtmgp-rows): one
+# (rows, ncol) float32 stack per call, 8 rows per spectrum run, released with
+# the call (columns/boundary_fluxes); and the clear-sky SW solve's zero band
+# cloud optics, one (chunk, nlay, nband) float32 per SW chunk
+# (columns/clear_sky_cloud).  The clear-sky solves' flux outputs allocate
+# inside _lw_rte/_sw_rte (out=None), already counted there.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['__call__'] += 1
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_clear_sky_cloud'] = 1
+# The paired solvers (rad-history, 2026-10-18): on the prepared route the
+# clear-sky top/surface rows come out of the same kernel as the all-sky
+# fluxes, so _lw_rte and _sw_rte each allocate one (ncol, nlev) float32
+# clear up/down pair per call on that path -- the pair the separate clear
+# solve used to allocate through its own out=None outputs.  The finalized
+# optics and staged Planck cubes that path no longer builds are gone, so
+# no priced term grows.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_lw_rte'] += 2
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['_sw_rte'] += 2
+# WRF's ocean mixed layer (2.9.1): initialize_ocean fills an absent (ny, nx)
+# mixed-layer field once at domain start, a persistent driver field.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/surface_ocean.py'] = {'initialize_ocean': 1}
+# development branch (aa6bdeed308): the coupled-ocean SST and SST-change history planes,
+# two (ny, nx) float32 allocated once on first diagnostic update.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/surface_ocean.py']['update_ocean_diagnostics'] = 1
+# development branch (04e65faa5ff): the native SW direct/diffuse/DNI history
+# split, three (ny, nx) float32 planes at driver construction (__init__ 21 ->
+# 22, one loop site); _run_radiation's DNI site allocates only when a caller
+# removed that plane.
+# development branch (97e9a3ca061): hail.py draws all its working set from the
+# state scratch arena (21 hail_*/hailcast_* slots); no pool allocation.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/hail.py'] = {}
+
+
 def _live_inventory() -> dict[str, dict[str, int]]:
     return {rel: _inventory((ROOT / rel).read_text(encoding="utf-8"), rel)
             for rel in _physics_gpu_modules()}
@@ -1420,11 +1646,14 @@ def test_the_ast_gate_catches_a_raw_allocation():
         anchor, "    sneaky = cp.empty((ncol, nz), dtype=DTYPE)\n" + anchor, 1)
     sites = _allocation_sites(injected, "gpuwm/core/mynn_pbl_gpu.py")
     assert sites, "the scanner did not see an injected cp.empty"
-    assert all(site[2] == "empty" for site in sites)
-    # And the same scanner over the real file sees exactly the recorded
-    # DMP-sibling buffers (4a0bb3f69), nothing more.
     real_sites = _allocation_sites(source, "gpuwm/core/mynn_pbl_gpu.py")
-    assert len(real_sites) == 4
+    assert (sorted(site[2] for site in sites)
+            == sorted([*(site[2] for site in real_sites), "empty"]))
+    # And the same scanner over the real file sees exactly the recorded
+    # DMP-sibling buffers (4a0bb3f69), their held twins under
+    # GPUWM_REGIONAL_MYNN_SCRATCH (3.0.12) and the plume ice flux of
+    # GPUWM_MYNN_W30 (3.0.16), nothing more.
+    assert len(real_sites) == 9
     assert {site[1] for site in real_sites} == {"mynn_dmp_mf_cuda"}
 
     unconverted = ROOT / "gpuwm/core/ysu.py"
@@ -1474,6 +1703,67 @@ def test_the_ast_gate_sees_an_allocation_behind_an_alias():
         "sw_allocate(lw_up)", "sw_allocate(lw_up)"]
 
 
+# Integrated port allocation audit, 2026-11-01. Each count remains literal.
+
+# AVGFLX updates caller-owned accumulators; no direct allocator.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/avgflx.py'] = {}
+
+# CAM: initialization ozone is ncol*59*13 float32. Calls own packed ncol fields and a worker_count-bounded byte workspace; cam3_memory.allocation_shapes prices these.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/cam3.py'] = {'__init__': 1, '__call__': 7}
+
+# CAM path helper returns ncol*15*(nz+1) float64 words per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/cam3_paths.py'] = {'lw_paths': 1}
+
+# Generic column adapter uses declared workspace; no direct allocator.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/column_microphysics.py'] = {}
+
+# GF held_lane lazily adds one persistent domain mass-volume per named held tendency.
+# GD packs ncol*nz inputs/outputs and ncol surface rows. Its solver arena
+# is bounded by gd_tile_columns and priced by gd_workspace_bytes.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gf.py'] = {'__call__': 22, 'held_lane': 1, 'gd_launch': 4}
+
+# BouLac can allocate its declared column output roster and PBLH when
+# caller buffers are absent; production reuses the priced driver planes.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/boulac.py'] = {'launch_boulac': 2}
+
+# QNSE returns its fixed mass/surface roster and one scalar tile-top word.
+# preflight prices these under physics_array_shapes and the PBL outputs.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/myjpbl.py'].update(
+    launch_qnse_pbl=1, qnse_pbl_step=3)
+
+# GFDL: fixed table/init arrays, persistent domain surface rows, and one column_chunk-bounded scratch slab; preflight.gfdleta_column_shapes prices these.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gfdleta.py'] = {'__init__': 7, 'retained_fields': 2, '__call__': 4}
+
+# KFCUP: persistent surface/level held rows, 12*nz*ncol and 5*ncol pack slabs, one kfcup_workspace_floats slab and one status word per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/kf.py'] = {'launch_kf': 5, 'ensure_trigger_history': 4, 'launch_kfcup_columns': 2, '__call__': 4}
+
+# Cumulus cloud merge owns one nz*ncol int32 layer mask per radiation call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/kfcup_radiation.py'] = {'merge_kfcup_clouds': 1}
+
+# KM5 launches use declared state scratch; no direct allocator.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/km5.py'] = {}
+
+# The generic column launch owns an optional theta-sized buffer; analysis reflectivity returns one domain mass-volume.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/mp_column_schemes.py'] = {'launch_column': 1, 'reflectivity': 1}
+
+# MRF returns domain tendency/diagnostic volumes and planes, a tile-bounded mrf_workspace_floats slab, and one validation word.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/mrf.py'] = {'launch_mrf': 6, 'validate_mrf_outputs': 1}
+
+# Driver held-state construction adds one row-driven persistent allocation site. Initialization adds selector-gated GSW, BMJ, TEMF, EEPS and column-cumulus surface/level fields, priced by field inventories.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'] = {'couple_sase_w_tendency': 1, '_held_zero_tendency_views': 1, 'zero': 2, 'zeros': 1, 'materialize': 2, 'couple_column_tendencies': 1, '_physics_exner': 1, '_prepare_atmosphere': 1, '_prepare_atmosphere_fused': 5, '__init__': 23, 'zero_surface': 1, '_run_radiation': 1, '_run_cumulus': 8, '_compose_tendencies': 1, '_run_sfclay': 4, '_run_myj_pbl': 1, '_run_ysu': 2, '_scalar_pblmix_rates': 1, '_run_shinhong': 2, '_run_sase': 2, '_zero_accumulator': 1, '_attach_urban': 2, 'initialize_physics': 59, '_run_keps': 1, '_run_qnse_pbl': 1}
+
+# Streaming column cumulus packs one tile geography plane in float64 per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/streaming.py'] = {'__init__': 3, '_twin_column_cumulus': 1}
+
+# Surface feedback owns one destination-window scratch array per field, matching the target prefix dimensions and nest window.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/surface_nests.py'] = {'commit_surface_feedback': 1}
+
+# TEMF surface launcher uses caller/state buffers; no direct allocator.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/temf_sfclay.py'] = {}
+
+# WDM5/6/7 validation each adds one uint32 status word per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wdm6.py'] = {'launch_wdm6': 1, '_launch': 1, 'launch_wdm5': 1}
+
 def test_no_physics_gpu_module_allocates_outside_its_workspace():
     """The property, not the instance: scan every physics GPU module.
 
@@ -1508,7 +1798,7 @@ def test_no_physics_gpu_module_allocates_outside_its_workspace():
     for rel in _CONVERTED:
         assert rel in live, rel
     assert live["gpuwm/core/mynn_pbl_gpu.py"] == {
-        "mynn_dmp_mf_cuda": 4}
+        "mynn_dmp_mf_cuda": 9}
 
 
 def test_the_allocation_allowlist_has_not_rotted():
@@ -1700,3 +1990,220 @@ def test_the_noahmp_leaf_batch_transients_are_bounded_by_the_column_batch():
         f"COLUMN_BATCH={batch} now prices the Noah-MP leaf transients at "
         f"{batch * 620 / 1024 ** 2:.2f} MiB, above the 4 MiB this row was "
         "entered under; re-derive the per-column figure and say what it costs")
+
+
+# Port integration allocation review. Raw site counts remain a ratchet.
+# Cloud fraction: one output, four work profiles and one status word;
+# merging adds at most two mass volumes, column-max one surface plane.
+# cloud_farms_transient_shapes prices 18 profiles plus two surface planes.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/cloud_fraction.py'] = {'cal_cldfra3': 3, 'merge_cumulus_clouds': 2, 'cloud_fraction_column_max': 1}
+# DFI: allocated once at startup, one copy per selected state carrier,
+# three diagnostic fields and three scalar status words. dfi_memory's
+# startup_shapes owns the state, saved bindings and coefficient bound.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/dfi.py'] = {'__init__': 9}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/dfi_model.py'] = {'__init__': 6}
+# FARMS: six outputs per column plus shared zero profiles/surface defaults;
+# preflight's 12 profile and 16 surface envelope includes their copies.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/farms.py'] = {'farms_surface_columns': 1, 'every_step': 4}
+# G3 persistent diagnostics use the named cumulus_state_layout shapes;
+# all other GF buffers retain the measured column-workspace owner.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gf.py'] = {'__call__': 23, 'held_lane': 1, 'gd_launch': 4}
+# CU99's harness fallbacks are four mass volumes, six surface arrays and
+# one flag; production supplies held carriers. Column workspace is exactly
+# kf_old_workspace_floats(nz,tile), priced by kf_column_workspace_bytes.
+# Fatal status is one uint32. Trigger history uses the named KF-CUP layout;
+# _call_kfcps owns one surface sentinel plane.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/kf.py'] = {'launch_kf': 5, 'launch_kf_old': 10, 'raise_kf_old_fatal': 1, 'ensure_trigger_history': 6, '_call_kfcps': 1, 'launch_kfcup_columns': 2, '__call__': 4}
+# Lightning's new reduction scratch is 2*nz float32, independent of nx/ny.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/lightning.py']['launch_lightning'] = 3
+# Noah-MP leaf arrays stay bounded by the caller's batch width n. Status
+# adds one uint32 and n booleans, pre adds one n-vector, thermal adds
+# n*len(BATS_PARAMETER_NAMES) and n*3, water adds fixed input/output strides.
+# The separate structural batch-bound test continues to check every site.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_sflx_post_slab.py']['_raise_for_status'] = 2
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_sflx_pre_slab.py']['evaluate_sflx_pre_slab'] = 10
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_thermal_slab.py']['evaluate_radiation_slab'] = 3
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_water_slab.py']['evaluate_water_slab'] = 8
+# Shape-enabled NSSL packs seven full-level sedimentation lanes, allocated
+# per gather, with its existing field and surface buffers. These are fixed
+# scheme dimensions, never derived from a weather value.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/nssl2_driver_support.py']['gather_initialize_and_sediment'] = 5
+# Added driver carriers: one volume per mixed passive tracer; Noah-MP
+# soil-option/cadence arrays use their declared shapes; SSiB owns its fixed
+# STATE, FORCING and STATIC slabs per surface column and one int32 flag.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'].update({'__init__': 24, 'initialize_physics': 67})
+# PX initializes only its named state planes, once per surface column.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/pxlsm_runtime.py'] = {'initialize': 1}
+# Newtonian relaxation caches two mass volumes, one surface plane and the
+# (ny+1,nx) v-face mask per grid shape. Other composed radiation is unchanged.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/radiation_composition.py'].update({'__call__': 18, '__init__': 1})
+# SSiB feedback stages one parent window at a time; the leading state/soil
+# extent is retained, with horizontal extent bounded by chunk_shape/nest ratio.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/ssib_nesting.py'] = {'feedback': 1}
+# Stations: two (buffer_size,points,15+7*levels) device output slots;
+# two (points,2,levels) wind packets; a job table matching static wind jobs.
+# Weather fallbacks are one surface and one mass field, only if absent.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/tslist.py'] = {'_bind_winds': 1, '_bind_tiles': 1, '_weather': 2}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/tslist_sampler.py'] = {'_allocate': 1}
+# Wind lookup adds one int32 turbine index, allocated once at attach.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wind_farm.py']['attach_wind_farm'] = 2
+# 3.0 port folds (seal 4).  Modules with no site keep an empty row, so a
+# future raw allocation is a diff.
+for _rel in ("gpuwm/core/afwa_severe.py", "gpuwm/core/rasm.py",
+             "gpuwm/core/sfs_output.py", "gpuwm/core/uh_layers.py"):
+    _PHYSICS_ALLOCATION_INVENTORY[_rel] = {}
+# CAM3 absorptivity refresh: one byte workspace, one descriptor row and one
+# ((nz+1)**2+5*nz+1)-word absorption row per resident WORKER, plus the
+# per-lane work rows; bounded by the launch's worker count, never by nx*ny.
+# Freed to the pool when the launch returns.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/cam3_launch.py'] = {'launch_columns': 4}
+# CAM3 streamed history: one retained (count, ny, nx) float32 volume per
+# retained absorptivity field and one (2, ny, nx) float64 clock, allocated
+# once when the stream manifest is first built.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/cam3.py']['streaming_manifest'] = 2
+# GRIMS shallow convection: one (ny, nx) zero RAINCV plane cached once; per
+# call two mass-shaped tendency outputs and, only with diagnostics, two
+# (ny, nx) int32 cloud-base/top planes.  Caller-owned outputs.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/grims.py'] = {'zero_raincv': 1, '__call__': 4}
+# misc_diag_print: per update 14 float and 3 int partials per reduction
+# block plus their 14/3-word results; drain stacks the queued 14-word
+# vectors.  Bounded by the block count, independent of the level count.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/misc_diag_print.py'] = {'_reduce': 4, 'drain': 1}
+# Fractional sea ice: one (ny, nx) saturation plane per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noah_fractional_seaice.py'] = {'qsat': 1}
+# Noah surface diagnostics refresh: three (ny, nx) output planes per call
+# (q2, t2, th2); the broadcast inputs are views made contiguous once.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noah_sfcdiags.py'] = {'refresh_any': 1}
+# NSCV shallow convection: mass-shaped tendency outputs, one (ny, nx)
+# pratesh plane, one uint32 status word, and a column workspace of exactly
+# nscv_workspace_floats(nz, tile) floats, bounded by the tile, not the nest.
+# 3.0.8: the NSCV column workspace is kept per card between calls (_get_workspace), one
+# allocation moved out of launch_shcu_nscv, not added.
+# 3.0.8 (feat/308-sas-convective-cloud): launch_shcu_nscv(convective_cloud=True) also
+# returns the output-only convective cloud water and cover, one mass-shaped float32
+# plane each, only when asked (two sites; none on the default call).
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/shcu_nscv.py'] = {'launch_shcu_nscv': 5, '_get_workspace': 1}
+# 3.0.8 (GFS v17 fold): the NSCV column workspace is borrowed from the card's one scratch arena
+# (gpuwm.core.column_scratch) instead of its own _get_workspace allocation: one site gone, none added.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/shcu_nscv.py'] = {'launch_shcu_nscv': 5}
+# KF trigger 2: the moisture-advection stencil writes one mass-shaped
+# perturbation volume, and a second only when separate=True.  Per call,
+# kfeta_trigger=2 only.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/kf.py']['trigger2_perturbations'] = 2
+# Noah-MP radiation adds an (n, 7) heating row and an (n, 3) crown row (two
+# exclusive branches); water adds option-selected parameter and forcing
+# extensions, each (n, stride + k).  All bounded by the batch width n, which
+# the structural batch-bound test still checks site by site.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_thermal_slab.py']['evaluate_radiation_slab'] = 5
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_water_slab.py']['evaluate_water_slab'] = 12
+# Snow compaction option 2 extends the forcing row by one (n, stride + 1)
+# surface-pressure slot; bounded by the batch width n like the others.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_water_slab.py']['evaluate_water_slab'] = 13
+# opt_runsrf/opt_runsub split WATER: the same (n, stride + k) parameter and
+# forcing extensions plus its (n, out) rows, bounded by the batch width n.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_water_slab.py']['_evaluate_split'] = 6
+# Startup driver carriers added by the 3.0 ports: TEMF's sfcevp and
+# exch_temf surface planes in __init__; fractional sea-ice *_sea planes,
+# soil smoiseq, crop type, the paper-written snow state, the Deng
+# longitude and irrigation planes in initialize_physics.  All allocated once
+# per domain at startup, (ny, nx) or (levels, ny, nx).
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'].update({'__init__': 26, 'initialize_physics': 75})
+# RRTMGP cldfra 1: one qv-shaped cloud-fraction volume per call.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/rrtmgp.py']['cal_cldfra1'] = 1
+# Wind induction: two surface planes, one mass tendency and one turbine row.
+# Legacy: two integer index arrays, one status, two mass tendencies, once.
+# MAV: finite validated arm/turbine tables O(arms*nt**2), one rotor profile,
+# three mass volumes and three surface planes, all initialized once.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wind_induction.py'] = {'__init__': 4}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wind_legacy.py'] = {'__init__': 5}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wind_mav.py'] = {'__init__': 19}
+# Stock aer3: three 14-band full-level slabs, a pressure halo, one surface
+# default and four diagnostic planes. cloud_farms_transient_shapes includes
+# the packed inputs and result copies in its conservative spectral envelope.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wrf_stock_aer3.py'] = {'optics_device': 6}
+# Noah-MP wetland option (Zhang et al. 2022; lane clean-wetland): the WATER
+# slab's par/fin wetland tails, bounded by the column chunk like the other
+# option tails; the wetland store/static/diagnostic planes in initialize_physics,
+# five (ny, nx) float32 planes allocated only when noahmp_wetland=1.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/noahmp_water_slab.py']['evaluate_water_slab'] += 2
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py']['initialize_physics'] += 1
+# These port modules allocate through declared caller scratch, numpy host
+# buffers or the owners recorded above. Empty rows catch future raw sites.
+_PHYSICS_ALLOCATION_INVENTORY.update({
+    'gpuwm/core/afwa_diagnostics.py': {}, 'gpuwm/core/clwrf.py': {},
+    'gpuwm/core/level_diagnostics.py': {}, 'gpuwm/core/level_output.py': {},
+    'gpuwm/core/misc_buckets.py': {}, 'gpuwm/core/native_surface_diagnostics.py': {},
+    'gpuwm/core/nssl2_shape.py': {}, 'gpuwm/core/nwp_diagnostics.py': {},
+    'gpuwm/core/nwp_hail.py': {}, 'gpuwm/core/nwp_windows.py': {},
+    'gpuwm/core/physics_tendency_output.py': {}, 'gpuwm/core/pxlsm.py': {},
+    'gpuwm/core/solar_diagnostics.py': {}, 'gpuwm/core/ssib_records.py': {},
+    'gpuwm/core/tracer_pblmix.py': {}, 'gpuwm/core/trajectory.py': {},
+})
+# 3.0.0 fold (WRF 4.8.0 assembly + Noah-MP clean lanes):
+# - dyn_lightning (WRF 4.8.0 L12, Lynn et al. 2012): per-step charging/flash
+#   work arrays bounded by the domain (nz, ny, nx), only with
+#   dyn_lightning_option > 0; wind_fitch480 allocates nothing of its own.
+# - initialize_physics 75 -> 78: the MYNN 4.8.0 diagnostic fields (one site,
+#   mynn480_gpu.diagnostic_shapes, only under bl_mynn_version = "wrf_480") and
+#   the two SNICAR LAP fields (LAP_WORDS and LAP_DEPOSITION_WORDS per column),
+#   only when snicar_lap_opt selects them.
+# - sfclay _dx_plane: one (ny, nx) grid-spacing plane for kim_tofd.
+# - shinhong launch_shinhong_480: four (nz, ny, nx) column scratch arrays of
+#   the 4.8.0 physics_mmm rewrite, bounded by the domain.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/dyn_lightning.py'] = {'launch_dyn_lightning': 6, 'update_dyn_lightning': 2}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/wind_fitch480.py'] = {}
+# - initialize_physics 78 -> 79: the Noah-MP wetland planes (noahmp_wetland=1 only;
+#   fold of fold/noahmp-clean fda9634eea), counted again after the absolute update.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'].update({'initialize_physics': 79})
+# 3.0.16, only under ruc_snow_closure: initialize_physics 79 -> 80, ruc_swe_lo,
+# one (ny, nx) float32 plane once per domain; ruc_snow_soil_step_cuda 11 -> 12,
+# one horizontal plane of ones on the per-leaf route.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py']['initialize_physics'] += 1
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/ruc_gpu.py']['ruc_snow_soil_step_cuda'] += 1
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/sfclay.py']['_dx_plane'] = 1
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/shinhong.py']['launch_shinhong_480'] = 4
+# - satmedmf (SA-TKE-EDMF, bl_pbl_physics = 901) fetches its kernels through get_kernel
+#   since 3.0.8, so the discovery sees the module; its allocations are 3.0.7's, entered
+#   here: build_table, the saturation table, once a process (its manifest's elements,
+#   float64); bind_physics_columns, the packed species (columns, nz, species + 1), the
+#   Exner plane, one surface word a column and the 16-word surface block, float64;
+#   run_device, the per-call outputs (columns x levels), and per launch the packed
+#   output, kpbl, the high-water word and the column workspace, whose width is a
+#   quarter of the card's free memory held between 512 MiB and 4 GiB
+#   (_workspace_budget_bytes).
+#   run_physics_fused (the forecast's call since perf/308-satmedmf-sas-speed): the float32
+#   copies of fields that are not contiguous float32, the per-tracer pointer table, the four
+#   tendency planes and one plane a tracer, the 32-column-tile workspace (the same budget)
+#   and the three-word status: one cp.empty/zeros site each, 11 in all.
+# - physics.py __init__ 26 -> 27: the held TKE and extra-species rates of SA-TKE-EDMF
+#   at a positive bldt, one (nz, ny, nx) float32 a held name (one zeros_like in a
+#   comprehension); nothing at bldt = 0 or under any other PBL.
+# 3.0.8: the SA-TKE-EDMF column workspace is kept per card between calls (_get_workspace),
+# one allocation moved out of run_device, not added.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/satmedmf.py'] = {'build_table': 1, 'run_device': 5, '_get_workspace': 1, 'bind_physics_columns': 4, 'run_physics_fused': 11}
+# 3.0.8 (GFS v17 fold): the SA-TKE-EDMF column workspace is borrowed from the card's one scratch arena,
+# as NSCV's above: _get_workspace's one site gone, none added.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/satmedmf.py'] = {'build_table': 1, 'run_device': 5, 'bind_physics_columns': 4, 'run_physics_fused': 11}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py'].update({'__init__': 27})
+# 3.0.8: the GFS v17 group (suite gfs_v17, experimental, opt-in; nothing here runs under a default suite).
+#   Recorded as the merge brought them (gfs_mp_post, gfs_photochem, gfs_surface); each array is sized by the
+#   column pool (columns x levels), so the bound is the run's column count.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gfs_mp_post.py'] = {'mp_generic_post_tempo': 4, 'maximum_hourly': 1, 'interface_tke': 1}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gfs_photochem.py'] = {'rates': 2}
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/gfs_surface.py'] = {'__init__': 2}
+
+# 3.0.9, the opt-in speed fold: work buffers made once per (device, thread, stream) and handed back on later calls
+# (YSU tiles, MYNN scalar diffusion), the dycore's cached unit map-factor slab, and four more sites in the fused
+# physics preparation. Recorded at today's counts, so any growth fails.
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/ysu.py"]["_borrow_ysu_workspace"] = 2
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/mynn_pbl_runtime.py"]["_borrow_mynn_scalar_work"] = 2
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/dycore.py"]["_cached_unit_msf"] = 1
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/dycore.py"]["_cached_unit_msf_ready"] = 1
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/physics.py"]["_prepare_atmosphere_fused"] = 9
+
+# 3.0.16, the opt-in physics options (docs/physics-options.md). Their field-sized work comes from named, priced
+# scratch slots (preflight.scratch_slot_registry); cloud_shadow_3d = 1 makes the two (ny, nx) fluxes it returns,
+# once a radiation call.
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/cloud_shadow3d.py"] = {"redistribute": 2}
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/pbl3d.py"] = {}
+_PHYSICS_ALLOCATION_INVENTORY["gpuwm/core/p3_wet_ice.py"] = {}

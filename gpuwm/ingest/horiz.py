@@ -21,6 +21,8 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Mapping
 
+import os
+
 import numpy as np
 
 from gpuwm.ingest.soil_contract import (
@@ -29,7 +31,10 @@ from gpuwm.ingest.soil_contract import (
 )
 
 from gpuwm.ingest.grib import Era5Snapshot
-from gpuwm.ingest.lake_temperature import LAKE_FIELDS, map_ice_free_lake_water
+from gpuwm.ingest.lake_temperature import (
+    LAKE_FIELDS, LAKE_ICE_COVER_THRESHOLD, map_ice_free_lake_water,
+    map_lake_ice,
+)
 from gpuwm.ingest.source_coverage import (
     SourceCoverageRefusal,
     SourceProjectionRefusal,
@@ -136,8 +141,19 @@ class HorizontalSnapshot:
     #: the reason to its refusal when a run requests a withheld field.
     #: ``None`` when nothing was withheld or the source does not say.
     withheld_fields: Mapping[str, str] | None = None
+    #: What the source's levels are, when a step after the mapping changed
+    #: ``PRES`` so that it no longer says: ``"isobaric"`` for a
+    #: pressure-level source whose ``PRES`` a roster member's anomaly scaled
+    #: with its surface (:mod:`gpuwm.ensemble.roster_anomaly`).  ``None``
+    #: (every mapped snapshot): the initializer reads it off ``PRES``
+    #: (:func:`gpuwm.ingest.real.source_column_assembly`).
+    source_levels: str | None = None
 
     def __post_init__(self) -> None:
+        if self.source_levels not in (None, "isobaric", "model"):
+            raise ValueError(
+                "source_levels must be None, 'isobaric' or 'model', got "
+                f"{self.source_levels!r}")
         if self.horizontal_operators is not None:
             object.__setattr__(
                 self, "horizontal_operators",
@@ -280,7 +296,8 @@ def global_longitude_period_columns(longitude, *, tolerance=1.0e-9):
 #: evaluates.  A declared family is a promise about what the source's
 #: coordinate arrays MEAN, so an unevaluated one has no safe reading --
 #: hence a named refusal here rather than degrees somewhere they are not.
-SUPPORTED_SOURCE_PROJECTIONS = ("lambert_conformal",)
+SUPPORTED_SOURCE_PROJECTIONS = ("lambert_conformal", "rotated_latitude_longitude",
+                                "polar_stereographic", "mercator")
 
 
 def declared_source_projection(snapshot):
@@ -339,11 +356,11 @@ def source_coordinate_transform(snapshot):
 
         return identity, False
     from gpuwm.ingest.source_coverage import lattice_identity
-    from gpuwm.mapped_source import declared_lambert_source_grid
+    from gpuwm.mapped_source import declared_projected_source_grid
     from gpuwm.static.projection import EARTH_RADIUS_M
 
     parameters = projection["parameters"]
-    source = declared_lambert_source_grid(parameters)
+    source = declared_projected_source_grid(projection)
     unit = float(parameters["axis_unit_m"])
     dx = float(parameters["dx_m"])
     dy = float(parameters["dy_m"])
@@ -354,8 +371,9 @@ def source_coordinate_transform(snapshot):
         x, y = source.latlon_to_ij(
             np.asarray(lat, dtype=np.float64),
             np.asarray(lon, dtype=np.float64))
-        # LambertGrid coordinates are one-based; axis zero sits on the
-        # first grid point, so the axis value of point i is (i-1)*dx.
+        # Declared-grid coordinates (Lambert or rotated) are one-based;
+        # axis zero sits on the first grid point, so the axis value of
+        # point i is (i-1)*dx.
         y_index = np.asarray(y, dtype=np.float64) - 1.0
         x_index = np.asarray(x, dtype=np.float64) - 1.0
         if parameters.get("same_grid_pairing") == "identity":
@@ -440,7 +458,8 @@ def _refuse_uncovered_in_source_plane(snapshot, pairings):
             target_geographic=(target_lat, target_lon))
 
 
-def orient_global_source_longitudes(snapshot, *target_longitudes):
+def orient_global_source_longitudes(snapshot, *target_longitudes,
+                                    target_latitudes=()):
     """Cut a globally periodic source axis opposite the target domain.
 
     A whole-globe source crop is a ring, but it is stored as a finite
@@ -476,7 +495,10 @@ def orient_global_source_longitudes(snapshot, *target_longitudes):
     target. If that guess is still unsafe, use the largest circular gap
     between target longitudes, and accept it only after checking all donor
     stencils. This remains a permutation of one source ring: no repeated
-    source pixels or different masked-search semantics are introduced.
+    source pixels or different masked-search semantics are introduced when
+    such a cut exists. A pole-enclosing target has no empty meridian: in
+    that case the same column selection keeps periodic donor halos on
+    both sides, so stencils crossing the stored seam see their neighbours.
     """
 
     from gpuwm.ingest.grib import Era5Snapshot
@@ -489,7 +511,9 @@ def orient_global_source_longitudes(snapshot, *target_longitudes):
         # the period detection below never fires -- this guard says so
         # explicitly rather than by arithmetic accident).
         return snapshot
-    cut = global_ring_cut(snapshot.longitude, *target_longitudes)
+    cut = global_source_cut(snapshot.latitude, snapshot.longitude,
+                            *target_longitudes,
+                            target_latitudes=target_latitudes)
     if cut is None:
         return snapshot
     return recut_global_ring(snapshot, cut)
@@ -500,7 +524,8 @@ class GlobalRingCut:
     """Where a whole-globe longitude ring is re-cut, and the axis it then has.
 
     ``start`` is the stored column that becomes column 0 and ``longitude``
-    is the re-cut axis.  Applying it is a permutation of stored columns
+    is the re-cut axis. ``halo`` adds periodic donor columns when the
+    targets cover every meridian. Applying it selects stored columns
     (:func:`recut_global_ring`), so a caller that holds only a source's
     axes -- a lazily packed forcing series describing its geometry before
     any field is read -- can state the geometry its snapshots will have
@@ -510,6 +535,9 @@ class GlobalRingCut:
     start: int
     period: int
     longitude: np.ndarray
+    halo: int = 0
+    pole_south: int = 0
+    pole_north: int = 0
 
     def columns(self) -> np.ndarray:
         """Stored column of each re-cut column."""
@@ -575,9 +603,64 @@ def global_ring_cut(longitude, *target_longitudes):
         if (float(candidate_x.min()) >= 1.0
                 and float(candidate_x.max()) <= longitude.size - 3.0):
             start, rotated = candidate, candidate_axis
+    proposed = _regular_longitude_index(rotated, pooled)
+    if not (float(proposed.min()) >= 1.0
+            and float(proposed.max()) <= longitude.size - 3.0):
+        # A polar cap reaches every meridian, so no cut can clear all
+        # stencils. Keep three periodic donor columns at both ends of the
+        # stored ring. This is the same column selection as a re-cut,
+        # including the masked-field donors, with no resampling.
+        halo = 3
+        start = -halo
+        extended = float(longitude[0]) + (
+            start + np.arange(longitude.size + 2 * halo)) * increment
+        return GlobalRingCut(start=start, period=period,
+                             longitude=extended, halo=halo)
     if start == 0:
         return None
     return GlobalRingCut(start=start, period=period, longitude=rotated)
+
+
+def global_source_cut(latitude, longitude, *target_longitudes,
+                      target_latitudes=()):
+    """Plan longitude and pole donors on the same unread source geometry.
+
+    A small cap can have a clear longitude cut while still needing rows
+    beyond the pole. Latitude support must therefore be checked separately.
+    """
+    cut = global_ring_cut(longitude, *target_longitudes)
+    period = global_longitude_period_columns(longitude)
+    latitude = np.asarray(latitude, dtype=np.float64)
+    if period is None or latitude.size < 4 or not target_latitudes:
+        return cut
+    low = min(float(np.min(values)) for values in target_latitudes)
+    high = max(float(np.max(values)) for values in target_latitudes)
+    south = (3 if abs(latitude[0] + 90.0) <= 1.0e-8
+             and low < latitude[1] else 0)
+    north = (3 if abs(latitude[-1] - 90.0) <= 1.0e-8
+             and high >= latitude[-2] else 0)
+    if not (south or north):
+        return cut
+    if cut is None:
+        cut = GlobalRingCut(start=0, period=period,
+                            longitude=np.asarray(longitude, dtype=np.float64))
+    return replace(cut, pole_south=south, pole_north=north)
+
+
+def polar_donor_latitude(latitude, cut):
+    """Metadata for the reflected rows beyond a global ring's poles."""
+    latitude = np.asarray(latitude, dtype=np.float64)
+    south, north = cut.pole_south, cut.pole_north
+    if cut.halo and latitude.size >= 4:
+        if abs(latitude[0] + 90.0) <= 1.0e-8:
+            south = cut.halo
+        if abs(latitude[-1] - 90.0) <= 1.0e-8:
+            north = cut.halo
+    if not (south or north):
+        return latitude, 0, 0
+    step = float(latitude[1] - latitude[0])
+    return (latitude[0] + (np.arange(latitude.size + south + north) - south)
+            * step, south, north)
 
 
 def recut_global_ring(snapshot, cut):
@@ -592,7 +675,7 @@ def recut_global_ring(snapshot, cut):
 
     stored = np.asarray(snapshot.longitude, dtype=np.float64)
     take = cut.columns()
-    if stored.size != cut.longitude.size or global_longitude_period_columns(
+    if stored.size + 2 * cut.halo != cut.longitude.size or global_longitude_period_columns(
             stored) != cut.period:
         raise ValueError(
             "a longitude re-cut was taken on another source axis; applying "
@@ -604,12 +687,20 @@ def recut_global_ring(snapshot, cut):
             "it would move values to longitudes they were not produced at")
     if isinstance(snapshot, WindowedAtmosphericSnapshot):
         snapshot = snapshot.full_snapshot()
-    return replace(
-        snapshot,
-        longitude=cut.longitude,
-        fields={name: np.asarray(value)[..., take]
-                for name, value in snapshot.fields.items()},
-    )
+    latitude, south, north = polar_donor_latitude(snapshot.latitude, cut)
+    if cut.halo or south or north:
+        from gpuwm.static.rust_bridge import global_source_donors
+        fields = {
+            name: global_source_donors(
+                value, period=cut.period, first=cut.start,
+                out_nx=cut.longitude.size, south=south, north=north,
+                vector=name in {"U", "V", "U10", "V10"})
+            for name, value in snapshot.fields.items()}
+    else:
+        fields = {name: np.asarray(value)[..., take]
+                  for name, value in snapshot.fields.items()}
+    return replace(snapshot, latitude=latitude,
+                   longitude=cut.longitude, fields=fields)
 
 
 def unrolled_source_ring(arrays, longitude, x):
@@ -1454,6 +1545,11 @@ def regular_horizontal_method(name: str, ndim: int) -> str:
 
 
 _MATCH_SURFACE_FIELDS = {"SKINTEMP"}
+# Surface atmospheric anchors use matching land/water support at coastlines.
+# Stock METGRID.TBL leaves atmospheric fields unmasked; this correction is
+# limited to the surface anchors, which real initialization uses for the low
+# column. Pressure and model levels retain their original support.
+_COASTAL_SURFACE_FIELDS = frozenset({"T2", "D2", "RH2", "Q2"})
 _WATER_FIELDS = {"SST", "SEAICE", "XICE"}
 _LAND_FIELDS = {
     "ST000007", "ST007028", "ST028100", "ST100289",
@@ -1525,6 +1621,94 @@ def _as_host_float64(value):
     if hasattr(value, "get"):
         value = value.get()
     return np.asarray(value, dtype=np.float64)
+
+
+def _coastal_surface_match(field, original, source_land, target_land,
+                           donor_y, donor_x, fraction_y, fraction_x, *,
+                           engine, native, workers, method, chain,
+                           land_only=False, closed_edges=15,
+                           nearest_y=None, nearest_x=None, reach=None):
+    """Map mixed coastal support in Rust while retaining all other bits.
+
+    ``reach`` is ``(limited, cells)`` from :func:`inland_air_reach`: a
+    water target flagged in ``limited`` takes no source water farther than
+    ``cells`` source cells and keeps ``original`` there, counted as
+    ``inland_beyond_reach``.
+    """
+    from gpuwm.ingest.cpu_backend import SURFACE_MATCH_COUNT_KEYS
+
+    def host(value):
+        return value.get() if hasattr(value, "get") else value
+
+    from gpuwm.ingest.cpu_backend import OpenSourceWindowEdge
+
+    beyond = []
+
+    def run(edges):
+        called = native.surface_match(
+            host(field), host(original), _as_host_bool(source_land),
+            host(donor_y), host(donor_x), host(fraction_y), host(fraction_x),
+            _as_host_bool(target_land), chain, method=method,
+            land_only=land_only, fill_value=0.0, closed_edges=edges,
+            nearest_y=None if nearest_y is None else host(nearest_y),
+            nearest_x=None if nearest_x is None else host(nearest_x),
+            workers=workers, **({} if reach is None else {"reach": reach}))
+        if reach is None:
+            return called
+        beyond[:] = [int(np.sum(called[2]))]
+        return called[0], called[1]
+
+    retried = None
+    try:
+        values, counts = run(closed_edges)
+    except OpenSourceWindowEdge as error:
+        if closed_edges == 15:
+            raise
+        # The matching-surface search reached an edge of the decoded window
+        # that is not an edge of the source grid. No knob lets a user widen
+        # that window (it is the route's own required source window), so the
+        # match runs again with the window's edges taken as closed: such a
+        # target takes the nearest matching donor inside the window, or keeps
+        # its original value, and the receipt counts it. Breakage it prevents:
+        # the HRRR soil-donor cases at a window edge (tests/test_hrrr_target.py)
+        # and an all-water boundary strip refused the whole preparation with a
+        # remedy ("expand the decoded source window") nobody can apply.
+        import sys
+        print(f"note: coastal surface matching: {error}; matched inside the decoded "
+              "window instead (open_window_edge_retried in the receipt)", file=sys.stderr)
+        retried = 1
+        values, counts = run(15)
+    tally = {key: int(np.sum(counts[:, slot]))
+             for slot, key in enumerate(SURFACE_MATCH_COUNT_KEYS)}
+    if beyond and beyond[0]:
+        tally["inland_beyond_reach"] = beyond[0]
+    if retried:
+        tally["open_window_edge_retried"] = retried
+    return engine.float32(values), tally
+
+
+def _coastal_regular_geometry(source_shape, target_y, target_x, method):
+    """The original regular plan's exact crop donor and FP32 fractions."""
+    from gpuwm.ingest.interpolation_support import regular_source_support
+
+    support = regular_source_support(source_shape, target_y, target_x)
+    origin_y = 0 if support is None else support.rows.start
+    origin_x = 0 if support is None else support.columns.start
+    if support is not None:
+        target_y, target_x = support.y, support.x
+        shape = support.shape
+    else:
+        target_y = np.asarray(target_y, dtype=np.float32)
+        target_x = np.asarray(target_x, dtype=np.float32)
+        shape = source_shape
+    donor_y = np.floor(target_y).astype(np.int32)
+    donor_x = np.floor(target_x).astype(np.int32)
+    if method == "bilinear":
+        donor_y = np.minimum(donor_y, shape[0] - 2)
+        donor_x = np.minimum(donor_x, shape[1] - 2)
+    fraction_y = target_y - donor_y.astype(np.float32)
+    fraction_x = target_x - donor_x.astype(np.float32)
+    return donor_y + origin_y, donor_x + origin_x, fraction_y, fraction_x
 
 
 def _land_pass_with_fractional_second_chance(
@@ -1758,6 +1942,11 @@ def _refuse_land_layers_not_in_their_unit(
 
 #: What each masked-chain count means, in the order the receipt reads them.
 _MASKED_REPAIR_WORDING = (
+    ("matched_surface",
+     "coastal value(s) mapped from source donors on the target surface"),
+    ("no_matching_surface",
+     "coastal value(s) with no reachable usable source donor on the target "
+     "surface kept their original analysis (single-surface fields kept their fill)"),
     ("sixteen_pt_outside_range",
      "value(s) where WPS sixteen_pt left {range} took four_pt's weighted "
      "mean of the same source cells"),
@@ -1782,6 +1971,10 @@ _MASKED_REPAIR_WORDING = (
      "inland water value(s) with no source water within "
      "INLAND_WATER_SOURCE_REACH_M took the daily-mean 2 m air temperature "
      "there (WRF use_tavg_for_tsk), instead of another basin's water"),
+    ("inland_beyond_reach",
+     "inland water value(s) with no source water within "
+     "INLAND_WATER_SOURCE_REACH_M kept the source's air over that place, "
+     "as WPS metgrid gives it, instead of another basin's air"),
     ("fill",
      "value(s) no usable source value reached kept METGRID.TBL "
      "fill_missing"),
@@ -1944,6 +2137,41 @@ def inland_water_targets(target_land, target_lake=None):
     return inland
 
 
+def inland_air_reach(snapshot, target_land, target_lat, statics=None, *,
+                     lake=None):
+    """The coastal air fields' inland-water reach, ``(limited, cells)`` or None.
+
+    Coastal matching (:data:`_COASTAL_SURFACE_FIELDS`) gives a water target
+    the 2 m air of source water.  For inland water the source does not
+    resolve, the nearest source water is another basin's: a Kansas
+    reservoir on a GFS domain searched its way to the Gulf of Mexico and
+    started at 71 F at a 57 F December dawn, a dot on the hour-0 map and a
+    7 K warm, wet column over the lake (2026-12-03 12Z, 3 km, 600 km box
+    at 39N 98W).  Inside :data:`INLAND_WATER_SOURCE_REACH_M` the source
+    water is this water's own; beyond it the target keeps the unmasked
+    analysis, the source's air over that place, which is what WPS metgrid
+    gives every target of these fields.
+
+    Unlike :func:`inland_water_reach` this holds for every inland water
+    cell, land-use lakes included, whatever the route's skin search: the
+    skin temperature's WPS answer is the nearest source water, but the air
+    temperature's WPS answer is the unmasked one.  The lakes are
+    ``lake`` when given, else ``statics.lake``.  None when the target has
+    no inland water.
+    """
+    target_land = _as_host_bool(target_land)
+    if lake is None:
+        lake = None if statics is None else getattr(statics, "lake", None)
+    if lake is not None and np.shape(lake) != np.shape(target_land):
+        lake = None
+    limited = inland_water_targets(target_land, lake)
+    if not np.any(limited):
+        return None
+    cells = INLAND_WATER_SOURCE_REACH_M / source_cell_spacing_m(
+        snapshot, target_lat)
+    return limited, float(cells)
+
+
 def source_cell_spacing_m(snapshot, target_lat):
     """The source grid's coarser cell spacing in metres near the target.
 
@@ -2010,17 +2238,33 @@ class _InlandReach:
         return filled
 
 
-def inland_water_reach(snapshot, target_land, target_lat, statics=None):
+def inland_water_reach(snapshot, target_land, target_lat, statics=None, *,
+                       whole_source_search=None):
     """The skin temperature's inland-water reach for one snapshot, or None.
 
     None when the target has no inland water or the source carries no
     2 m air temperature to fall back on (then metgrid's whole-array search
     stands, as before).
+
+    ``whole_source_search`` is a mask of target cells a route keeps on
+    metgrid's whole-array water search: they are never limited by the
+    reach, whatever else classes them as inland water.  The GFS route
+    hands it its land-use lakes by default (``gfs_lake_skin = "wps"``),
+    so a lake GFS does not resolve takes WPS's answer, the nearest GFS
+    water, as real.exe's TSK does without ``use_tavg_for_tsk``.
     """
     lake = None if statics is None else statics.lake
     if lake is not None and np.shape(lake) != np.shape(target_land):
         lake = None
     limited = inland_water_targets(target_land, lake)
+    if whole_source_search is not None:
+        keep = np.asarray(whole_source_search, dtype=bool)
+        if keep.shape != np.shape(target_land):
+            raise ValueError(
+                "whole_source_search must be on the target mass grid "
+                f"{np.shape(target_land)}, not {keep.shape}")
+        # A new array: ``limited`` may be the label cache's own.
+        limited = limited & ~keep
     if not np.any(limited):
         return None
     if (_INLAND_AIR_FIELD not in snapshot.fields
@@ -2073,53 +2317,198 @@ class DailyMeanAirTemperature:
         self._snapshots = snapshots
         self._hours = float(hours)
         self._value = None
+        self._by_grid = {}
+        self._grid_keys = {}
+
+    @staticmethod
+    def _grid_key(snapshot):
+        import json
+        return tuple((a.shape, a.tobytes()) for a in (
+            np.asarray(snapshot.latitude, dtype=np.float64),
+            np.asarray(snapshot.longitude, dtype=np.float64))) + (
+                json.dumps(snapshot.projection, sort_keys=True, default=dict),)
 
     def __call__(self, snapshot):
+        shape = tuple(np.shape(snapshot.fields["SKINTEMP"]))
+        key = self._grid_key(snapshot)
+        if key in self._by_grid:
+            return self._by_grid[key]
+        from gpuwm.ingest.source_metadata import snapshot_metadata
+        for i in self._posted(list(range(len(self._snapshots)))):
+            if i not in self._grid_keys:
+                self._grid_keys[i] = self._grid_key(snapshot_metadata(self._snapshots, i))
+        if any(other != key for other in self._grid_keys.values()):
+            # Initial analyses and moving sources can have different grids,
+            # including equal shapes at different locations. Group BEFORE
+            # adding arrays, not after a broadcast has already failed.
+            result = self._same_grid_mean(shape, snapshot)
+            self._by_grid[key] = result
+            return result
         if self._value is None:
             times = tuple(getattr(self._snapshots, "valid_times", None)
                           or (item.valid_time for item in self._snapshots))
             start = min(times)
             chosen = [index for index, when in enumerate(times)
                       if (when - start).total_seconds() < self._hours * 3600.0]
+            day = len(chosen)
+            chosen = self._posted(chosen)
+            reader = getattr(self._snapshots, "surface_field_values", None)
+            prefetch = getattr(self._snapshots, "prefetch_through", None)
+            if prefetch is not None:
+                # A source decoded batch by batch decodes the whole window in
+                # one batch, and only the window, before the reads below.
+                prefetch(chosen)
+            values = [None] * len(chosen)
+            if reader is not None and len(chosen) > 1:
+                # Every time's 2 m field read and verified side by side; the
+                # sum below still runs in forcing order, so the mean's bytes
+                # are the serial loop's.
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(
+                        max_workers=min(len(chosen), os.cpu_count() or 1),
+                        thread_name_prefix="inland-air") as pool:
+                    values = list(pool.map(
+                        lambda index: reader(index, _INLAND_AIR_FIELD), chosen))
             total = None
-            for index in chosen:
-                fields = self._snapshots[index].fields
-                if _INLAND_AIR_FIELD not in fields:
-                    raise ValueError(
-                        f"forcing time {times[index]} carries no "
-                        f"{_INLAND_AIR_FIELD} for the inland-water daily mean")
-                value = _as_host_float64(fields[_INLAND_AIR_FIELD])
+            for slot, index in enumerate(chosen):
+                value = values[slot]
+                if value is None:
+                    fields = self._snapshots[index].fields
+                    if _INLAND_AIR_FIELD not in fields:
+                        raise ValueError(
+                            f"forcing time {times[index]} carries no "
+                            f"{_INLAND_AIR_FIELD} for the inland-water daily mean")
+                    value = fields[_INLAND_AIR_FIELD]
+                value = _as_host_float64(value)
                 total = value.copy() if total is None else total + value
             span = (times[chosen[-1]] - start).total_seconds() / 3600.0
             self._value = (total / len(chosen), {
                 "window": (f"daily mean of {len(chosen)} forcing time(s) "
-                           f"over {span:g} h from {start.isoformat()}"),
+                           f"over {span:g} h from {start.isoformat()}"
+                           + ("" if len(chosen) == day else
+                              f" (the {len(chosen)} of the day's {day} the "
+                              "source had posted when the start state was "
+                              "built)")),
                 "times": [times[index].isoformat() for index in chosen]})
         field, receipt = self._value
-        if field.shape != np.shape(snapshot.fields["SKINTEMP"]):
-            raise ValueError(
-                "the daily-mean 2 m air temperature's grid differs from "
-                "this forcing time's")
+        if field.shape != shape:
+            # A series whose times come on two source grids (an analysis
+            # initial state on its own grid ahead of a boundary model's
+            # times): the mean for THIS time is the mean over the times on
+            # its own grid, which is what a per-source WPS avg_tsfc would be.
+            field, receipt = self._same_grid_mean(shape, snapshot)
+        self._by_grid[key] = (field, receipt)
         return field, receipt
+
+    def _posted(self, chosen):
+        """The day's forcing times that have posted, for a series read as posted.
+
+        A series prepared as its leads post (``posted_positions``) averages
+        the leads the SOURCE has posted when the start state is built (its
+        posting schedule, never how far our own fetch has got), at least the
+        start time, and the receipt names them; the reads below wait for
+        any of those leads the fetch has not moved yet.  So a live cycle
+        takes its posted leads and an archived cycle takes the whole day,
+        whatever the download cache held.  Breakage it prevents: a nested
+        HRRR run started while its cycle posted held its start state until
+        f023 posted (a recorded run, 2026-10-29), and every
+        single domain until f017 of an hourly cycle; and, counted from the
+        fetch's own progress, an archived cycle averaged 1 of 3 leads from a
+        cold cache and 3 of 3 from a warm one (lake temperatures up to
+        2.17 K apart, 2026-10-30).  A series read whole answers every time,
+        so its mean is the day's, as before.
+        """
+
+        ready = getattr(self._snapshots, "posted_positions", None)
+        if ready is None or not chosen:
+            return chosen
+        through = int(ready())
+        return [index for index in chosen if index < through] or chosen[:1]
+
+    def _same_grid_mean(self, shape, snapshot):
+        times = tuple(getattr(self._snapshots, "valid_times", None)
+                      or (item.valid_time for item in self._snapshots))
+        start = min(times)
+        reader = getattr(self._snapshots, "surface_field_values", None)
+        total, used = None, []
+        key = self._grid_key(snapshot)
+        posted = set(self._posted(list(range(len(times)))))
+        for index, when in enumerate(times):
+            if (when - start).total_seconds() >= self._hours * 3600.0:
+                continue
+            if index not in posted or self._grid_keys[index] != key:
+                continue
+            value = (reader(index, _INLAND_AIR_FIELD) if reader is not None
+                     else self._snapshots[index].fields.get(_INLAND_AIR_FIELD))
+            if value is None:
+                value = self._snapshots[index].fields.get(_INLAND_AIR_FIELD)
+                if value is None:
+                    raise ValueError(f"forcing time {when} carries no {_INLAND_AIR_FIELD}")
+            value = _as_host_float64(value)
+            if tuple(value.shape) != shape:
+                continue
+            total = value.copy() if total is None else total + value
+            used.append(when)
+        if total is None:
+            # An initial analysis alone on its grid: its own 2 m air
+            # temperature is the only one that grid has.
+            own = snapshot.fields.get(_INLAND_AIR_FIELD)
+            if own is None:
+                raise ValueError(
+                    "the daily-mean 2 m air temperature has no forcing time "
+                    f"on this forcing time's grid {shape}, and this time "
+                    f"carries no {_INLAND_AIR_FIELD} of its own")
+            when = getattr(snapshot, "valid_time", None)
+            return _as_host_float64(own), {
+                "window": ("this forcing time's own 2 m air temperature: no "
+                           "other forcing time shares its source grid"),
+                "times": [None if when is None else when.isoformat()]}
+        span = (used[-1] - used[0]).total_seconds() / 3600.0
+        return total / len(used), {
+            "window": (f"daily mean of {len(used)} forcing time(s) on this "
+                       f"time's own source grid over {span:g} h from "
+                       f"{used[0].isoformat()}"),
+            "times": [when.isoformat() for when in used]}
 
 _INLAND_AIR_PROVIDERS: list = []
 
 
-def with_inland_air_temperature(statics, snapshots):
+def with_inland_air_temperature(statics, snapshots, *, hours=None):
     """``statics`` carrying the forcing series' daily-mean 2 m air temperature.
 
     One :class:`DailyMeanAirTemperature` per forcing series, shared by the
     root and every child mapped from it, so the series is averaged once.
-    ``statics`` None or no series: returned unchanged.
+    ``statics`` None or no series: returned unchanged.  ``hours`` is the
+    source row's window (``inland_air_mean_hours``): None is the WPS day,
+    0 leaves the statics without a provider, so inland water takes each
+    snapshot's own 2 m air temperature and the start state reads no later
+    lead (a parent posting beside its nest).
+
+    A caller that names no window (a child mapped from the root's series,
+    gpuwm.ingest.nest_init) takes the window the route chose for that
+    series, so a tree's children average what its root averages.  Breakage
+    it prevents: the hex-global row's 0 reached the root only, and each
+    child of an as-posted tree from it still waited for the parent's
+    f023.
     """
     if statics is None or snapshots is None:
         return statics
-    for series, provider in _INLAND_AIR_PROVIDERS:
-        if series is snapshots:
+    if hours is None:
+        for series, window, provider in reversed(_INLAND_AIR_PROVIDERS):
+            if series is snapshots:
+                return (statics if provider is None else
+                        replace(statics, inland_air_temperature=provider))
+    window = 24.0 if hours is None else float(hours)
+    if window <= 0.0:
+        _INLAND_AIR_PROVIDERS.append((snapshots, window, None))
+        del _INLAND_AIR_PROVIDERS[:-2]
+        return statics
+    for series, chosen, provider in _INLAND_AIR_PROVIDERS:
+        if series is snapshots and chosen == window and provider is not None:
             break
     else:
-        provider = DailyMeanAirTemperature(snapshots)
-        _INLAND_AIR_PROVIDERS.append((snapshots, provider))
+        provider = DailyMeanAirTemperature(snapshots, hours=window)
+        _INLAND_AIR_PROVIDERS.append((snapshots, window, provider))
         del _INLAND_AIR_PROVIDERS[:-2]
     return replace(statics, inland_air_temperature=provider)
 
@@ -2131,6 +2520,8 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                 relative_humidity_convention="era5_mixed",
                                 backend="cuda", workers=None,
                                 cpu_bridge=None,
+                                inland_water_search=None,
+                                target_lake=None,
                                 ) -> HorizontalSnapshot:
     """Interpolate every field in ``snapshot`` to mass/U/V Lambert points.
 
@@ -2160,6 +2551,16 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
     ``assemble_for_route`` itself instead of declaring statics it does
     not have yet, and the soil router refuses whichever route arrives
     having done neither.
+
+    ``inland_water_search`` is a mass-grid mask of water cells whose skin
+    temperature keeps metgrid's whole-array water search instead of the
+    inland-water reach (:func:`inland_water_reach`); None limits every
+    inland water cell, as before.
+
+    ``target_lake`` is the route's land-use lake mask on the mass grid,
+    for a route that declares no ``water_temperature_statics`` here (GFS
+    settles them later): a lake is inland water for the 2 m air
+    (:func:`inland_air_reach`) even where it touches the domain's edge.
     """
     from gpuwm.ingest.preprocess_backend import resolve_preprocess_backend
 
@@ -2170,9 +2571,9 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
         raise TypeError("snapshot must be an Era5Snapshot")
     if not isinstance(grid, ProjectedGrid):
         raise TypeError("grid must be a ProjectedGrid")
-    if relative_humidity_convention not in {"era5_mixed", "water"}:
+    if relative_humidity_convention not in {"era5_mixed", "gfs_mixed", "water"}:
         raise ValueError(
-            "relative_humidity_convention must be 'era5_mixed' or 'water'")
+            "relative_humidity_convention must be 'era5_mixed', 'gfs_mixed' or 'water'")
 
     mass_lat, mass_lon = grid.latlon_mass()
     u_lat, u_lon = grid.latlon_u()
@@ -2205,7 +2606,9 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 water_temperature_statics=water_temperature_statics,
                 source_orography_catalog=source_orography_catalog,
                 relative_humidity_convention=relative_humidity_convention,
-                backend=backend, workers=workers, cpu_bridge=cpu_bridge)
+                backend=backend, workers=workers, cpu_bridge=cpu_bridge,
+                inland_water_search=inland_water_search,
+                target_lake=target_lake)
 
     def operand(name, values):
         return (snapshot.operand(name, values)
@@ -2219,9 +2622,14 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
     # The masked chain's library is bound here, before any field is
     # mapped, so a library that cannot run it is refused at the front of
     # the work with its remedy (both backends run the same Rust chain).
+    coastal_names = (_COASTAL_SURFACE_FIELDS.intersection(source_fields)
+                     if "LANDSEA" in source_fields else set())
     masked_chain = (_masked_chain_for_backend(engine)
-                    if (masked_names | set(METGRID_NUMBER_FIELDS)).intersection(source_fields) else None)
+                    if (masked_names | set(METGRID_NUMBER_FIELDS) | coastal_names).intersection(source_fields) else None)
     mass_coordinates: list = []
+    # The coastal air fields' inland-water reach, found once per snapshot
+    # at the first such field (inland_air_reach).
+    air_reach: list = []
 
     def masked_target_coordinates():
         # One pairing per snapshot: every masked field maps onto the same
@@ -2240,8 +2648,9 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
         # the WPS-parity donor set is the binarized flag, not the fraction.
         source_land = source_landsea > 0.5
         # ... and the fraction ungrib threw away, kept for the second-chance
-        # land pass below.  Any cell the source says is PART land can carry a
-        # land surface state; ECMWF's IFS integrates a land tile there.
+        # land pass below of the skin and snow fields.  Soil takes none: a
+        # cell at fraction <= 0.5 carries the ocean's soil state (see the
+        # masked chain call below).
         source_partial_land = source_landsea > 0.0
     if target_landmask is None:
         if source_land is None:
@@ -2386,6 +2795,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                         "LANDSEA is required to interpolate masked fields")
                 source_land_host = _as_host_bool(source_land)
                 partial_land_host = _as_host_bool(source_partial_land)
+                no_partial_land_host = np.zeros_like(partial_land_host)
                 target_land_host = _as_host_bool(target_land)
                 if name in _MATCH_SURFACE_FIELDS:
                     chain = _WPS_FULL_CHAIN
@@ -2470,12 +2880,24 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 # soil initializer builds its column, so it is marked and
                 # counted as no_source_land, not as fill.
                 soil = mode == "land" and name in _SOIL_FAMILY_FIELDS
-                inland = (inland_water_reach(snapshot, target_land_host,
-                                             mass_lat, water_temperature_statics)
+                inland = (inland_water_reach(
+                    snapshot, target_land_host, mass_lat,
+                    water_temperature_statics,
+                    whole_source_search=inland_water_search)
                           if mode == "skin" else None)
+                # Soil takes no fractional donor: WPS parity (ungrib
+                # make_zero_or_one, rrpr.F:869-876, and metgrid searches only
+                # the cells left land). An ECMWF cell at land fraction <= 0.5
+                # holds the ocean's soil state, not a land one: ARCO ERA5
+                # 2026-09-27 18Z has top-layer soil water 0.0000 at the median
+                # of every fraction bin up to 0.3, Marianas and Philippines.
+                # Taken here, it started Kiritimati at 0.000 from a 0.003 cell
+                # 300 km away. With no binarized land, island_soil_columns
+                # builds the column (skin temperature, field capacity).
                 called = native.wps_masked_chain(
                     layers, donors,
-                    None if mode == "plain" else partial_land_host,
+                    None if mode == "plain" else (
+                        no_partial_land_host if soil else partial_land_host),
                     target_y, target_x, targets, chain, mode=mode,
                     fill_value=np.nan if soil else fill,
                     physical_range=bounds, workers=chain_workers,
@@ -2517,13 +2939,15 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             out[output_name] = interpolated
             operators[output_name] = "+".join(chain)
         else:
-            if name == "RH":
-                if relative_humidity_convention == "era5_mixed":
-                    if "T" not in source_fields:
-                        raise ValueError(
-                            "T is required for ERA5 RH convention conversion")
-                    field = engine.era5_rh_to_water(
-                        field, source_fields["T"])
+            if (name == "RH" and relative_humidity_convention in {"era5_mixed", "gfs_mixed"}
+                    or name == "RH2" and relative_humidity_convention == "gfs_mixed"):
+                temperature_name = "T2" if name == "RH2" else "T"
+                if temperature_name not in source_fields:
+                    raise ValueError(
+                        f"{temperature_name} is required for {name} convention conversion")
+                # WPS ungrib repairs each RH/TT pair, including its surface
+                # pseudo-level, BEFORE metgrid interpolates either field.
+                field = engine.era5_rh_to_water(field, source_fields[temperature_name])
             method = regular_horizontal_method(name, field.ndim)
             operators[output_name] = method
             mapped_from = operand(name, field)
@@ -2539,6 +2963,25 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                         mapped_from, _device=getattr(engine, "name", None) == "cuda"))
             out[output_name] = mass_plan.apply(
                 mapped_from, method=method, source_support=True)
+            if name in coastal_names:
+                # Preserve the exact FP32 geometry of the original regular
+                # operator, including source-support crops' exact shifts.
+                target_y, target_x = masked_target_coordinates()
+                geometry = _coastal_regular_geometry(
+                    (len(snapshot.latitude), len(snapshot.longitude)),
+                    target_y, target_x, method)
+                native, chain_workers = masked_chain
+                if not air_reach:
+                    air_reach.append(inland_air_reach(
+                        snapshot, target_land, mass_lat,
+                        water_temperature_statics, lake=target_lake))
+                out[output_name], coastal_counts = _coastal_surface_match(
+                    field, out[output_name], source_land, target_land,
+                    *geometry, engine=engine,
+                    native=native, workers=chain_workers, method=method,
+                    chain=_WPS_FULL_CHAIN, reach=air_reach[0])
+                masked_repairs[output_name] = coastal_counts
+                operators[output_name] = method + ";coastal-matching:" + "+".join(_WPS_FULL_CHAIN)
             if name == "Z":
                 out[output_name] = (
                     engine.divide_float32(out[output_name], 9.81)
@@ -2606,15 +3049,23 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 "temperature assembly needs a mapped SKINTEMP and this "
                 "source carries none")
         source_sst = snapshot.fields.get("SST")
+        lake_targets = (water_temperature_statics.lake
+                        & ~water_temperature_statics.land)
         lake_water = map_ice_free_lake_water(
-            snapshot, mass_ty, mass_tx,
-            water_temperature_statics.lake & ~water_temperature_statics.land)
+            snapshot, mass_ty, mass_tx, lake_targets)
+        # wrf_compat asks for stock WRF byte for byte, and stock WRF's
+        # ungrib never reads the lake model's ice; every other policy gets it.
+        lake_ice = (None if water_temperature_statics.policy == "wrf_compat"
+                    else map_lake_ice(snapshot, mass_ty, mass_tx, lake_targets))
         assembly = assemble_for_route(
             water_temperature_statics,
             mapped_sst=(None if "SST" not in out
                         else _as_host_float64(out["SST"])),
             mapped_skin=_as_host_float64(out["SKINTEMP"]),
             mapped_lake_water=(None if lake_water is None else lake_water.values),
+            lake_ice=(None if lake_ice is None else (
+                np.nan_to_num(lake_ice.fraction, nan=0.0)
+                >= LAKE_ICE_COVER_THRESHOLD)),
             source_sst=(None if source_sst is None
                         else _as_host_float64(source_sst)),
             source_lat=np.asarray(snapshot.latitude, dtype=np.float64),
@@ -2635,6 +3086,34 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             out["LAKE_WATER_TEMP"] = lake_water.values
             water_temperature_receipt = {
                 **water_temperature_receipt, "lake_water_mapping": lake_water.receipt}
+        if lake_ice is not None:
+            # The source lake model's ice is the lake's ice, carried the way
+            # WRF carries lake ice with its lake model off: as the cell's ice
+            # fraction (XICE), raised to the lake model's cover where the
+            # sea-ice analysis gives less, with the ice-surface temperature
+            # as its skin.  ERA5's sea-ice analysis leaves most of a frozen
+            # Great Lake and every small lake open; before this those cells
+            # started as open water near 273 K.  Only cells with lake-model
+            # ice change; the soil route reads SKINTEMP on ice cells only.
+            fraction = lake_ice.fraction
+            known = np.isfinite(fraction)
+            xice = (_as_host_float64(out["XICE"]) if "XICE" in out
+                    else np.zeros(fraction.shape, dtype=np.float64))
+            raised = known & (fraction > xice)
+            iced = known & (fraction > 0.0)
+            if np.any(raised):
+                out["XICE"] = engine.float32(np.where(raised, fraction, xice))
+            if np.any(iced):
+                skin = _as_host_float64(out["SKINTEMP"])
+                out["SKINTEMP"] = engine.float32(
+                    np.where(iced, lake_ice.temperature, skin))
+            water_temperature_receipt = {
+                **water_temperature_receipt,
+                "lake_ice_mapping": {
+                    **lake_ice.receipt,
+                    "cells_ice_cover_raised": int(raised.sum()),
+                    "cells_skin_from_ice": int(iced.sum()),
+                }}
         # Once per domain, not once per forcing time: every time of a
         # domain assembles the same providers over the same cells.
         announce_water_temperature(
@@ -2668,6 +3147,7 @@ __all__ = [
     "interpolate_lake_skin_temperature",
     "DailyMeanAirTemperature",
     "INLAND_WATER_SOURCE_REACH_M",
+    "inland_air_reach",
     "inland_water_targets",
     "with_inland_air_temperature",
     "unrolled_source_ring",

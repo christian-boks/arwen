@@ -115,6 +115,7 @@ signature build.
 from __future__ import annotations
 
 import ctypes
+import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -823,7 +824,8 @@ class TilePlan:
 
         parms = self._parms
         addr = self._parms_addr
-        memcpy3d = rt.memcpy3DAsync
+        from gpuwm.hip_runtime import memcpy3d_function
+        memcpy3d = memcpy3d_function(rt)
         for copy in self.copies:
             src_arr = src[copy.name]
             dst_arr = dst[copy.name]
@@ -881,7 +883,7 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
                allow_pageable: bool = False,
                require_full_gather: bool = True,
                domain_arrays: Mapping[str, Any] | None = None,
-               nz: int | None = None, global_keys=()) -> TilePlan:
+               nz: int | None = None, global_keys=(), domain_shape=None) -> TilePlan:
     """Resolve ``spec`` against two inventories into a :class:`TilePlan`.
 
     ``domain_arrays`` names which of the two sides is the FULL domain (it is
@@ -921,6 +923,11 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
     layers_ok = nz is not None
     nz, ny, nx = domain_extents(domain_arrays, nz=nz)
     tnz, tny, tnx = domain_extents(tile_arrays, nz=nz if layers_ok else None)
+    if domain_shape is not None:
+        # A selection containing only staggered fields cannot identify the
+        # mass extent by inventory minima.
+        ny, nx = domain_shape
+        tny, tnx = spec.cny, spec.cnx
     if tnz != nz:
         raise SpecError(
             f"tile vertical extent {tnz} != domain {nz}; tiling is horizontal only")
@@ -979,8 +986,17 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
                 f"{direction}: kind {kind!r} has zero segments; an empty "
                 "transfer is indistinguishable from a speedup")
 
-        depth = int(src_arr.shape[0]) if src_arr.ndim >= 3 else 1
-        if (int(dst_arr.shape[0]) if dst_arr.ndim >= 3 else 1) != depth:
+        # Every axis ahead of (y, x) is depth.  A rank-4 carrier -- Grell
+        # 3D's ``g3_lev`` is (9, nz, ny, nx) -- is a stack of 9 * nz planes
+        # of one C-contiguous (ny, nx) pitch, which is exactly what the 3-D
+        # block copy walks.  ``shape[0]`` alone copied its first 9 planes
+        # and left the rest of the store stale: measured, the streamed
+        # g3_lev differed from the resident one in all 9 slots after one
+        # step while every rank-2 and rank-3 G3 carrier was bit-exact.
+        depth = math.prod(int(n) for n in src_arr.shape[:-2]) if src_arr.ndim >= 3 else 1
+        if (math.prod(int(n) for n in dst_arr.shape[:-2])
+                if dst_arr.ndim >= 3 else 1) != depth or (
+                tuple(src_arr.shape[:-2]) != tuple(dst_arr.shape[:-2])):
             raise SpecError(
                 f"{name}: vertical extents differ, {src_arr.shape} vs "
                 f"{dst_arr.shape}")
@@ -1045,7 +1061,7 @@ def _plan_cache(spec) -> dict:
 def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
               spec, direction: str, *, allow_pageable: bool = False,
               require_full_gather: bool = True,
-              nz: int | None = None, global_keys=()) -> TilePlan:
+              nz: int | None = None, global_keys=(), domain_shape=None) -> TilePlan:
     """Cached :func:`build_plan`, keyed by a structural signature.
 
     The signature covers every field's name, shape, dtype and memory class on
@@ -1055,13 +1071,14 @@ def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
     is part of the key because it decides the stagger classification.
     """
     key = (_signature(direction, src_arrays, dst_arrays),
-           allow_pageable, require_full_gather, nz, tuple(sorted(global_keys)))
+           allow_pageable, require_full_gather, nz, tuple(sorted(global_keys)), domain_shape)
     cache = _plan_cache(spec)
     plan = cache.get(key)
     if plan is None:
         plan = build_plan(src_arrays, dst_arrays, spec, direction,
                           allow_pageable=allow_pageable,
-                          require_full_gather=require_full_gather, nz=nz, global_keys=global_keys)
+                          require_full_gather=require_full_gather, nz=nz,
+                          global_keys=global_keys, domain_shape=domain_shape)
         cache[key] = plan
     return plan
 
@@ -1112,7 +1129,7 @@ def gather_tile(store, tile_state, spec, stream=None, *,
 
 def scatter_tile(tile_state, store, spec, stream=None, *,
                  allow_pageable: bool = False, names=None, inventory_fn=None,
-                 nz: int | None = None, global_keys=()) -> TilePlan:
+                 nz: int | None = None, global_keys=(), domain_shape=None) -> TilePlan:
     """``tile_state`` interior -> full-domain ``store``.
 
     The mirror of :func:`gather_tile`, driven by the spec's SCATTER segments,
@@ -1124,7 +1141,7 @@ def scatter_tile(tile_state, store, spec, stream=None, *,
     src = take(tile_state, names)
     dst = take(store, names)
     plan = make_plan(src, dst, spec, "scatter", allow_pageable=allow_pageable,
-                     nz=nz, global_keys=global_keys)
+                     nz=nz, global_keys=global_keys, domain_shape=domain_shape)
     plan.execute(src, dst, stream)
     return plan
 

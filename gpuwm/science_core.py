@@ -60,7 +60,7 @@ SCIENCE_CORE_CEILING = "0.3"
 #: falls back to their sdist, that sdist does not build (its pyo3 caps at
 #: 3.13), and pip fails a WHOLE resolution when one requirement fails --
 #: `pip install 'gpuwm[gpu-cu13,render]'`, the line install.sh itself
-#: runs, installed NO gpuwm at all on weather-node-1's python3.14.4.
+#: runs, installed NO gpuwm at all on test host A's python3.14.4.
 #: That is the concrete breakage this floor prevents, and it is an
 #: install-time fact: a 0.2.38 already sitting on a 3.13 box renders
 #: every product it ever did, which is why SCIENCE_CORE_FLOOR does not
@@ -106,7 +106,7 @@ SCIENCE_CORE_REQUIREMENT = (
 #: is not this project's call, wrf-rust is a separate repository, and the
 #: number here follows what the index actually serves.
 #:
-#: The gap this names is the one that took weather-node-1's install down
+#: The gap this names is the one that took test host A's install down
 #: on python3.14.4: an interpreter over the ceiling gets no wheel, pip
 #: falls back to an sdist whose pyo3 caps below it, and pip fails the
 #: WHOLE resolution when one requirement fails.  Nothing about that
@@ -164,14 +164,31 @@ def version_tuple(version: object) -> tuple[int, ...] | None:
 
 
 def version_supported(version: object) -> bool:
-    """Is ``version`` inside ``[floor, ceiling)``?"""
+    """Is ``version`` at or above the floor?
+
+    The floor names a breakage (releases below it do not install on every
+    supported interpreter).  The ceiling names none: a release at or above it
+    is not among the measured ones, so it runs with one log line, and an API
+    change there fails loudly at import or call time.
+    """
     found = version_tuple(version)
     if found is None:
         return False
     floor = version_tuple(SCIENCE_CORE_FLOOR)
     ceiling = version_tuple(SCIENCE_CORE_CEILING)
     assert floor is not None and ceiling is not None
-    return floor <= found and found < ceiling
+    if found < floor:
+        return False
+    if found >= ceiling and str(version) not in _ABOVE_CEILING_NOTED:
+        _ABOVE_CEILING_NOTED.add(str(version))
+        import sys
+        print(f"gpuwm: {SCIENCE_CORE_DISTRIBUTION} {version} is not among the measured releases "
+              f"(certified {SCIENCE_CORE_CERTIFIED}, window {SCIENCE_CORE_REQUIREMENT}); using it",
+              file=sys.stderr, flush=True)
+    return True
+
+
+_ABOVE_CEILING_NOTED: set[str] = set()
 
 
 def installed_science_core_version() -> str | None:

@@ -32,7 +32,7 @@ def workspace_specs(cfg):
     plane = (cfg.ny, cfg.nx)
     specs = [BatchArraySpec('batch_moist_mu0', plane, 'member'),
              BatchArraySpec('batch_moist_mu', plane, 'member')]
-    if cfg.moist_adv_opt == 1 and not (cfg.open_x or cfg.open_y):
+    if cfg.moist_adv_opt == 1:
         shape = (cfg.nz, cfg.ny, cfg.nx)
         specs += [BatchArraySpec('batch_moist_chm0', shape, 'member'),
                   BatchArraySpec('batch_moist_fold_work', shape, 'member')]
@@ -42,8 +42,14 @@ def workspace_specs(cfg):
 def required_scratch_slots(cfg):
     from gpuwm.core.preflight import scratch_slot_registry
     names = {'rk_ru_m', 'rk_rv_m', 'rk_ww_m', 'moist_rq_t'} if cfg.moist else set()
-    if cfg.moist and cfg.moist_adv_opt == 1 and not (cfg.open_x or cfg.open_y):
+    if cfg.moist and cfg.moist_adv_opt == 1:
         names.update(('pd_fxl', 'pd_fxc', 'pd_fyl', 'pd_fyc', 'pd_fzl', 'pd_fzc', 'moist_pd_q0'))
+        from gpuwm.core.dycore_fast import ADVECTION_ENV, requested
+        if requested(ADVECTION_ENV):
+            names.add('pd_scale')  # the opt-in two-pass apply of a member run alone
+        from gpuwm.core import open_pd_fct
+        if open_pd_fct.requested() and open_pd_fct.open_domain(cfg):
+            names.add('pd_scale')  # the opt-in open-edge step of a member run alone
     registry = scratch_slot_registry(cfg)
     if cfg.moist and cfg.specified:
         names.update(name for name in registry if name.startswith('lbc_') and name.endswith('_held'))
@@ -264,6 +270,10 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
                 apply_relax=apply_relax, physics_tendencies=physics, fixed_tendencies=fixed,
                 export_advective_forcing=export_advective_forcing, implicit=implicit)
         return single
+    if cfg.tracer_opt == 2:
+        raise BatchStateUnsupported(
+            'member tracer transport needs independent tracer_adv_opt and native '
+            'zero-inflow boundary bindings; use the ordinary member executor')
     if implicit is not None or cfg.zadvect_implicit:
         raise BatchStateUnsupported('member scalar transport needs its own IEVA column solve before applying implicit fluxes')
     if state.lateral_boundaries is not None and tables is None:
@@ -284,9 +294,21 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
     zero = prepare_bookkeeping(((tend, tend),), members=state.members, zero=True)
     forced = cfg.specified or cfg.nested
     bx, by = cfg.open_x or forced, cfg.open_y or forced
-    pd = final and cfg.moist_adv_opt == 1 and not (cfg.open_x or cfg.open_y)
+    pd = final and cfg.moist_adv_opt == 1
+    open_pd_edges = pd and original._open_pd_edges(cfg)
+    if open_pd_edges and original.open_pd_fct.enabled():
+        raise BatchStateUnsupported(
+            'GPUWM_OPEN_PD_FCT=1 (experimental) has no member-batched kernels; '
+            'unset it or use the ordinary member executor')
     from gpuwm.core.advection import vertical_orders
     vorder_scalar = vertical_orders(cfg)[0]
+    # moist.py passes scalar_horizontal_order(cfg) to both species routes
+    # (launch_pd_fluxes and launch_flux_div_scalar) since 2582c065c99.
+    from gpuwm.core.advection import scalar_horizontal_order
+    horder_scalar = scalar_horizontal_order(cfg)
+    if pd and horder_scalar not in (2, 3, 4, 5, 6):
+        raise ValueError("WRF advect_scalar_pd admits horder 2, 3, 4, 5 or 6")
+    pd_defines = () if horder_scalar == 5 else (('GPUWM_HORDER', int(horder_scalar)),)
     supplied = frozenset()
     selection = evaluated = None
     capture_rows = []
@@ -294,6 +316,7 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
     if tables is not None:
         from gpuwm.ensemble.batch_boundaries import _state_check, _relax
         from gpuwm.boundary_fields import HELD_BOUNDARY_FIELDS
+        from gpuwm.ingest.lateral_bc import specified_vapor_source
         _state_check(state, cfg, tables)
         selection, evaluated = tables.evaluate(tables.select(clock))
         supplied = frozenset(tables.fields)
@@ -304,8 +327,10 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
                 held = state.scratch((nz, ny, nx), 'lbc_' + name + '_held')
                 held_fields[name] = held
                 if apply_relax:
+                    source = specified_vapor_source(state, cfg, name)
                     capture_rows.append((held, _relax(state, cfg, tables, selection, evaluated,
-                        name, held, held, apply_relax=True)))
+                        name, held, held, apply_relax=True, source=source,
+                        source_mu=state.mup0 if source is not None else None)))
 
     def lateral(name, output, source):
         if tables is None or name not in supplied:
@@ -348,7 +373,7 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
                 _I(value) for value in (nz, ny, nx, state.has_msf, bx, by, vorder_scalar))
             flux = prepare_batch_kernel_launch(flux_spec, state.members,
                 ((nx + 1 + _TPB - 1) // _TPB, ny + 1, nz + 1), (_TPB, 1, 1),
-                flux_args, pointer_strides=strides)
+                flux_args, pointer_strides=strides, defines=pd_defines)
             if vorder_scalar == 5:
                 primary = flux
                 vertical = prepare_batch_kernel_launch(
@@ -377,12 +402,13 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
         else:
             flux = prepare_flux_div(q, ru, rv, ww, tend, state.rdnw, state.fnm, state.fnp,
                 state.msft, dx=cfg.dx, dy=cfg.dy, open_x=bx, open_y=by,
-                has_msf=state.has_msf, spec=forced, vorder=vorder_scalar)
+                has_msf=state.has_msf, spec=forced, vorder=vorder_scalar,
+                horder=horder_scalar)
             renorm = None
             update = _prepare_update(binding, q, q0, tend, mu0, mu, dt_eff,
                                      physics=physics, fixed=fixed, clamp=final,
                                      scale_msf=not lbc_after_msf)
-        rows.append((q0, q0_eff, sources, flux, renorm, update, lateral_launch, held, lbc_after_msf))
+        rows.append((q, q0, q0_eff, sources, flux, renorm, update, lateral_launch, held, lbc_after_msf))
 
     flow = []
     flow_names = ()
@@ -409,7 +435,7 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
         for held, capture in capture_rows:
             held.fill(0)
             capture()
-        for q0, q0_eff, sources, flux, renorm, update, lateral_launch, held, lbc_after_msf in rows:
+        for q, q0, q0_eff, sources, flux, renorm, update, lateral_launch, held, lbc_after_msf in rows:
             if pd and lateral_launch is not None:
                 zero()
                 lateral_launch()
@@ -429,6 +455,9 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
                     tend[:, :, -size:, :] = 0
                     tend[:, :, size:-size, :size] = 0
                     tend[:, :, size:-size, -size:] = 0
+                if open_pd_edges:
+                    original.add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx, cfg.dy,
+                                                        open_x=cfg.open_x, open_y=cfg.open_y)
             else:
                 if state.has_msf and lbc_after_msf:
                     cp.multiply(tend, state.msft[None, None], out=tend)

@@ -614,6 +614,54 @@ def smoke_aod_from_dry_mixing_ratio_device(smoke_ugkg, rho_dry, dz8w):
     return _smoke_array_device("smoke_aod", result, shape)
 
 
+def smoke_aod_from_transported_device(smoke_ugkg, alt, dz8w):
+    """Layer AOD at 550 nm of the forecast's own transported smoke, on device.
+
+    The HRRR v4.1.21 fork (smoke/module_add_emiss_burn.F:186-194): a value
+    outside [0, 1.1e4) ug/kg, NaN included, is taken as 1e-16, then
+    ``aod3d = 1e-6 * (4.0 + 0.5) * smoke * rho * dz8w`` with rho = 1/ALT, the
+    dry density chem_driver hands it (smoke/chem_driver.F:200).  The radiation
+    driver applies MIN(3, aod3d) (rrtmg_aer3_smoke_sw_optics).  Unlike the
+    prescribed-profile path this neither raises nor syncs: a transported
+    tracer is clamped the way the fork clamps it, every radiation call.  One
+    fused pass, one (nz, ny, nx) output and no temporaries: the same words as
+    rrtmg_smoke_dry_density + rrtmg_smoke_aod (round-to-nearest, no FMA).
+    """
+    import cupy as cp
+    shape = getattr(smoke_ugkg, "shape", None)
+    if shape is None or getattr(alt, "shape", None) != shape or (
+            getattr(dz8w, "shape", None) != shape):
+        raise ValueError(
+            "transported smoke, ALT and dz8w must share one (nz, ny, nx) shape; "
+            f"got {shape}, {getattr(alt, 'shape', None)}, "
+            f"{getattr(dz8w, 'shape', None)}")
+    result = cp.empty(shape, dtype=cp.float32)
+    if result.size:
+        _transported_smoke_kernel()(
+            cp.asarray(smoke_ugkg, dtype=cp.float32),
+            cp.asarray(alt, dtype=cp.float32),
+            cp.asarray(dz8w, dtype=cp.float32), result)
+    return result
+
+
+_TRANSPORTED_SMOKE_KERNEL = None
+
+
+def _transported_smoke_kernel():
+    global _TRANSPORTED_SMOKE_KERNEL
+    if _TRANSPORTED_SMOKE_KERNEL is None:
+        import cupy as cp
+        _TRANSPORTED_SMOKE_KERNEL = cp.ElementwiseKernel(
+            "float32 smoke, float32 alt, float32 dz", "float32 aod",
+            """
+            float x = (smoke >= 0.0f && smoke < 1.1e4f) ? smoke : 1.e-16f;
+            float ext2 = __fadd_rn(4.0f, 0.5f);
+            float rho = __fdiv_rn(1.0f, alt);
+            aod = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(1.e-6f, ext2), x), rho), dz);
+            """, "gpuwm_transported_smoke_aod")
+    return _TRANSPORTED_SMOKE_KERNEL
+
+
 def smoke_dry_air_density_device(alt):
     """Source dry density 1/ALT with an explicit single-rounded division."""
     import cupy as cp
@@ -747,3 +795,74 @@ def aer3_sw_optics_device(p3d, t3d, qv3d, dz8w, nwfa, nifa, nlayers,
              *((smoke,) if smoke is not None else ()),
              ztaua, zasya, zomga, taod))
     return ztaua, zasya, zomga, taod
+
+
+# WRF 4.6.1 Tegen six-type climatology. These entry points only orchestrate
+# device arrays. The interpolation and band sums run in rrtmg_aer1.cu.
+def _aer1_launch(name, count, args):
+    from gpuwm.core.kernels import load_module
+    if count:
+        load_module("rrtmg_aer1").get_function(name)(
+            ((count + 127) // 128,), (128,), args)
+
+
+def _aer1_array(name, value, shape):
+    import cupy as cp
+    if not isinstance(value, cp.ndarray) or value.dtype != cp.float32 or value.shape != shape:
+        raise ValueError(f"aer_opt=1 {name} needs float32 device shape {shape}")
+    if bool(cp.any(~cp.isfinite(value)).item()):
+        raise ValueError(f"aer_opt=1 {name} contains non-finite values")
+    return cp.ascontiguousarray(value)
+
+
+def aer1_climatology_device(latitude, longitude, tables):
+    import cupy as cp
+    nc = int(latitude.size)
+    lat = _aer1_array("latitude", latitude, (nc,))
+    lon = _aer1_array("longitude", longitude, (nc,))
+    if bool(cp.any((lat < -90) | (lat > 90) | (lon < -180) | (lon > 180)).item()):
+        raise ValueError("aer_opt=1 coordinates must use latitude [-90,90] and longitude [-180,180]")
+    out = cp.empty((nc, 12, 12, 6), cp.float32)
+    _aer1_launch("rrtmg_aer1_monthly", out.size,
+                 (np.int32(nc), lat, lon, cp.asarray(tables["latitude"]),
+                  cp.asarray(tables["longitude"]), cp.asarray(tables["climatology"]), out))
+    return out
+
+
+def aer1_time_pressure_device(monthly, julian, pressure, pressure_full, tables):
+    import cupy as cp
+    nc, nz = map(int, pressure.shape)
+    monthly = _aer1_array("aerodm", monthly, (nc, 12, 12, 6))
+    p = _aer1_array("pressure", pressure, (nc, nz))
+    pf = _aer1_array("interface pressure", pressure_full, (nc, nz+1))
+    if not np.isfinite(julian) or float(julian) < 0:
+        raise ValueError("aer_opt=1 julian must be finite and nonnegative")
+    if bool(cp.any((p <= 0)).item()) or bool(cp.any(p[:,1:] >= p[:,:-1]).item()) or bool(cp.any(pf[:,1:] >= pf[:,:-1]).item()):
+        raise ValueError("aer_opt=1 requires positive pressure decreasing from bottom to top")
+    timed = cp.empty((nc, 12, 6), cp.float32)
+    aerod = cp.empty((nc, nz, 6), cp.float32)
+    total = cp.empty(nc, cp.float32)
+    _aer1_launch("rrtmg_aer1_time", timed.size, (np.int32(nc), F(julian), monthly,
+                  cp.asarray(tables["month_days"]), timed))
+    _aer1_launch("rrtmg_aer1_pressure", aerod.size, (np.int32(nc), np.int32(nz), p, pf,
+                  cp.asarray(tables["pressure"]), timed, aerod))
+    _aer1_launch("rrtmg_aer1_total", nc, (np.int32(nc), np.int32(nz), aerod, total))
+    return aerod, total, timed
+
+
+def aer1_sw_optics_device(aerod, nlayers, sw_tables):
+    import cupy as cp
+    nc, nz, ns = map(int, aerod.shape)
+    if ns != 6 or type(nlayers) is not int or nlayers != nz+1:
+        raise ValueError("aer_opt=1 needs six species and one zero aerosol layer above the model top")
+    aerod = _aer1_array("aerod", aerod, (nc, nz, 6))
+    if bool(cp.any(aerod < 0).item()):
+        raise ValueError("aer_opt=1 layer optical depth must be nonnegative")
+    out = tuple(cp.empty((nc, 14, nlayers), cp.float32) for _ in range(3))
+    from gpuwm.core.rrtmg_sw import validate_aer1_optics_tables
+    validate_aer1_optics_tables(sw_tables)
+    coeffs = tuple(cp.asarray(np.ascontiguousarray(getattr(sw_tables, name), dtype=F))
+                   for name in ("rsrtaua", "rsrpiza", "rsrasya"))
+    _aer1_launch("rrtmg_aer1_optics", out[0].size,
+                 (np.int32(nc), np.int32(nz), np.int32(nlayers), aerod, *coeffs, *out))
+    return out

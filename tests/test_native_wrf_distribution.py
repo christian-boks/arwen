@@ -1,10 +1,13 @@
+# Replaces: test_standalone_native_smoke_forecast_annotation_still_guards_staging (now test_standalone_forecast_supervisor_annotation_still_guards_staging).
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -62,6 +65,11 @@ from tools.smoke_rw_wps_cpu_install import _safe_extract, _safe_extract_zip
 ROOT = Path(__file__).parents[1]
 
 
+def _run_python(*arguments, **options):
+    return subprocess.run([sys.executable, *arguments], capture_output=True,
+                          text=True, check=False, **options)
+
+
 def _stage_or_skip(destination):
     """Stage the standalone project, or say why the tree cannot.
 
@@ -82,18 +90,36 @@ def _stage_or_skip(destination):
         pytest.skip(str(error))
 
 
+@pytest.fixture(scope="module")
+def staged_project(tmp_path_factory):
+    """The standalone project, staged once for the module (once per
+    pytest-xdist worker), as ``(path, receipt)``.
+
+    Staging copies and import-scans about 735 tracked files, 3 s on an
+    idle desktop and longer on a loaded battery host, and fifteen tests
+    here used to stage a copy each to read it.  They read this one.  A
+    test that writes into the staged tree takes ``staged_copy``; the two
+    tests whose subject is a refused staging call the real staging.
+    """
+
+    destination = tmp_path_factory.mktemp("rw-wps-staging") / "rw-wps-python"
+    receipt = _stage_or_skip(destination)
+    return destination, receipt
+
+
+@pytest.fixture
+def staged_copy(staged_project, tmp_path):
+    """A private copy of the shared staging, for a test that writes into it."""
+
+    source, receipt = staged_project
+    destination = tmp_path / "rw-wps-python"
+    shutil.copytree(source, destination,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    return destination, receipt
+
+
 def test_distribution_builder_runs_directly_outside_checkout(tmp_path):
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "tools" / "build_native_wrf_distribution.py"),
-            "--help",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python(str(ROOT / 'tools' / 'build_native_wrf_distribution.py'), '--help', cwd=tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert "Build a hash-bound Linux gpuwm" in completed.stdout
     assert "native-WRF runtime distribution." in completed.stdout
@@ -109,13 +135,7 @@ def test_distribution_builder_runs_directly_outside_checkout(tmp_path):
 def test_standalone_release_tools_run_directly_outside_checkout(
     tmp_path, script, marker,
 ):
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / script), "--help"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python(str(ROOT / 'tools' / script), '--help', cwd=tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert marker in completed.stdout
 
@@ -160,17 +180,7 @@ def test_release_builder_stdout_is_one_strict_json_document(
 
 
 def test_windows_release_tool_runs_directly_outside_checkout(tmp_path):
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "tools" / "build_rw_wps_windows_release.py"),
-            "--help",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python(str(ROOT / 'tools' / 'build_rw_wps_windows_release.py'), '--help', cwd=tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert "complete Windows x86_64 CPU RW-WPS runtime" in completed.stdout
 
@@ -272,16 +282,17 @@ def test_rust_release_build_remaps_checkout_and_ignores_host_flags(
 
     assert "RUSTFLAGS" not in environment
     flags = environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-    assert flags[0] == (
-        f"--remap-path-prefix={source.resolve()}=/usr/src/rw-wps"
-    )
+    assert flags[:2] == [
+        f"--remap-path-prefix={Path.home()}=/users",
+        f"--remap-path-prefix={source.resolve()}=/usr/src/rw-wps",
+    ]
     if sys.platform == "win32":
-        assert flags[1:] == [
+        assert flags[2:] == [
             "-C", "link-arg=/Brepro",
             "-C", "target-feature=+crt-static",
         ]
     else:
-        assert flags == [flags[0]]
+        assert len(flags) == 2
     assert environment["CARGO_TARGET_DIR"] == str(target)
     assert environment["SOURCE_DATE_EPOCH"] == "1784709589"
 
@@ -419,13 +430,13 @@ def test_windows_installer_and_launcher_are_fail_closed():
     assert launcher.count("& $python -B -P -m") == 2
 
 
-def test_standalone_parser_resolves_a_named_parameter_set_without_forecast_runtime(tmp_path):
+def test_standalone_parser_resolves_a_named_parameter_set_without_forecast_runtime(
+        tmp_path, staged_copy):
     """The staged parser carries its registry and fixed-clock dependencies."""
     import tomllib
     from test_physics_params import _EXPERIMENT
 
-    staged = tmp_path / "rw-wps-python"
-    receipt = _stage_or_skip(staged)
+    staged, receipt = staged_copy
     assert "gpuwm/physics_params.py" in receipt["files"]
     assert "gpuwm/physics_params_registry_v1.json" in receipt["files"]
     assert "gpuwm/core/adaptive_clock.py" in receipt["files"]
@@ -480,17 +491,16 @@ for module in ("gpuwm.core.physics", "gpuwm.core.ruc", "gpuwm.core.ruc_gpu", "gp
         'wrf_rrtmg_compatibility = "wrf-rrtmg-4-4-legacy-v1"',
         'wrf_rrtmg_compatibility = "none"')
     environment["GPUWM_PHYSICS_PARAMS"] = str(set_path)
-    completed = subprocess.run([sys.executable, "-P", "-c", script], cwd=tmp_path,
-                               env=environment, capture_output=True, text=True, check=False)
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-def test_standalone_terrain_preparation_reads_measured_maps_without_forecast(tmp_path):
+def test_standalone_terrain_preparation_reads_measured_maps_without_forecast(
+        staged_project):
     """Non-flat preparation reaches the staged map readers and their data."""
     import tomllib
 
-    staged = tmp_path / "rw-wps-python"
-    receipt = _stage_or_skip(staged)
+    staged, receipt = staged_project
     names = {
         "terrain_clock_map.json", "terrain_clock_map_local_face.json",
         "terrain_clock_adaptive_local_face.json",
@@ -530,14 +540,12 @@ for name in ("gpuwm.core.model", "gpuwm.core.dycore", "gpuwm.core.physics", "cup
     environment = os.environ.copy()
     environment.update(PYTHONPATH=str(staged), CUDA_VISIBLE_DEVICES="",
                        GPUWM_NO_LOCAL_GPU="1", PYTHONDONTWRITEBYTECODE="1")
-    completed = subprocess.run([sys.executable, "-P", "-c", script], cwd=staged,
-                               env=environment, capture_output=True, text=True, check=False)
+    completed = _run_python('-P', '-c', script, cwd=staged, env=environment)
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-def test_standalone_python_project_excludes_forecast_executor(tmp_path):
-    staged = tmp_path / "rw-wps-python"
-    receipt = _stage_or_skip(staged)
+def test_standalone_python_project_excludes_forecast_executor(staged_project):
+    staged, receipt = staged_project
     files = set(receipt["files"])
 
     assert receipt["distribution"] == "rw-wps"
@@ -593,9 +601,16 @@ variants = member_variants.normalize_member_variants([
 ], 2)
 assert variants[0]["physics"] == {"sf_surface_physics": 2, "num_soil_layers": 4}
 assert variants[1]["surface"]["sst_offset_k"] == 1.0
+import sys
+from gpuwm import kernel_aot, kernel_aot_build
+from gpuwm.certify import compile_platform
+assert Path(kernel_aot.__file__).resolve().is_relative_to(Path.cwd())
+assert Path(kernel_aot_build.__file__).resolve().is_relative_to(Path.cwd())
+assert callable(compile_platform.nvrtc_banner)
+assert "gpuwm.supervisor" not in sys.modules
+assert "cupy" not in sys.modules
 """
-    completed = subprocess.run([sys.executable, "-P", "-c", script], cwd=staged,
-                               env=environment, capture_output=True, text=True, check=False)
+    completed = _run_python('-P', '-c', script, cwd=staged, env=environment)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "gpuwm/core/attribute_tracking.py" in files
     assert "gpuwm/toml_document.py" in files
@@ -654,13 +669,18 @@ assert variants[1]["surface"]["sst_offset_k"] == 1.0
     assert {(item["path"], item["module"]) for item in receipt["optional_internal_imports"]} >= {
         ("gpuwm/source_availability.py", "gpuwm.domain_wizard")}
     # The initial-state perturbation ships with the ingest package; the
-    # radiation ceiling it reads when a forecast runner builds one is in
-    # the RTE+RRTMGP module, which does not, and that import is named
-    # optional.
+    # radiation ceiling import is optional. A configuration may also need
+    # this module's cloud-optics metadata, in which case the package-derived
+    # closure stages it and leaves its forecast-only imports unreachable.
     assert "gpuwm/ingest/init_perturbation.py" in files
-    assert "gpuwm/core/rrtmgp.py" not in files
-    assert {(item["path"], item["module"]) for item in receipt["optional_internal_imports"]} >= {
-        ("gpuwm/ingest/init_perturbation.py", "gpuwm.core.rrtmgp")}
+    if "gpuwm/core/rrtmgp.py" in files:
+        assert "gpuwm/core/rrtmgp.py" in receipt["import_closure_files"]
+        assert any(item["path"] == "gpuwm/core/rrtmgp.py"
+                   and item["module"] == "gpuwm.core.physics"
+                   for item in receipt["optional_internal_imports"])
+    else:
+        assert {(item["path"], item["module"]) for item in receipt["optional_internal_imports"]} >= {
+            ("gpuwm/ingest/init_perturbation.py", "gpuwm.core.rrtmgp")}
     # Preparation builds and seals the moving-nest statics corridor, so the
     # corridor module ships.  Its check of a corridor sealed under an older
     # build contract reads the relocation planner and the relocation
@@ -683,9 +703,12 @@ assert variants[1]["surface"]["sst_offset_k"] == 1.0
     assert "gpuwm/core/adaptive_clock.py" in files
     assert "gpuwm/core/adaptive_timestep.py" in files
     assert "gpuwm/core/physics.py" not in files
-    assert {(item["path"], item["module"]) for item in receipt["optional_internal_imports"]} >= {
-        ("gpuwm/core/adaptive_clock.py", "gpuwm.core.physics"),
-        ("gpuwm/ingest/lateral_bc.py", "gpuwm.core.dycore")}
+    # lateral_bc.py no longer reaches gpuwm.core.dycore: the exact chain moved
+    # WRF_MUTS_SLOT into gpuwm.state_serialization_contract (2.9.1), which the
+    # standalone project already ships.
+    optional = {(item["path"], item["module"]) for item in receipt["optional_internal_imports"]}
+    assert ("gpuwm/core/adaptive_clock.py", "gpuwm.core.physics") in optional
+    assert ("gpuwm/ingest/lateral_bc.py", "gpuwm.core.dycore") not in optional
     # The chained writer ships with the era5, gfs and mapped routes; the
     # forecast admission it reaches only when it chains does not, and a
     # preparation-only install never chains, so that import is optional.
@@ -717,9 +740,9 @@ assert variants[1]["surface"]["sst_offset_k"] == 1.0
     assert "matplotlib" not in metadata
 
 
-def test_standalone_python_project_imports_without_source_tree_or_cupy(tmp_path):
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+def test_standalone_python_project_imports_without_source_tree_or_cupy(
+        tmp_path, staged_project):
+    staged, _receipt = staged_project
     script = r"""
 from importlib.abc import MetaPathFinder
 from pathlib import Path
@@ -966,14 +989,7 @@ for name in (
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(staged)
     environment["RW_WPS_STAGED_ROOT"] = str(staged)
-    completed = subprocess.run(
-        [sys.executable, "-P", "-c", script],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
 
 
@@ -1030,17 +1046,16 @@ def test_the_planning_door_reads_its_member_list_without_the_forecast_door(tmp_p
         "                     '--trajectories', sys.argv[1]])\n"
         "assert code == 0, code\n"
         "assert 'gpuwm.ensemble.recipe_door' not in sys.modules\n")
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(listed)], cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(
-            [str(ROOT), os.environ.get("PYTHONPATH", "")])},
-        capture_output=True, text=True, timeout=120)
+    completed = _run_python(
+        '-c', script, str(listed),
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(ROOT), os.environ.get("PYTHONPATH", "")])}, timeout=120)
     assert completed.returncode == 0, completed.stderr
     plan = json.loads(completed.stdout)
     assert [member["trajectory"]["source"] for member in plan["members"]] == ["hrrr", "rap"]
 
 
-def test_standalone_auto_backend_reads_the_card_load(tmp_path):
+def test_standalone_auto_backend_reads_the_card_load(tmp_path, staged_project):
     """The staged package prices its preparation against the card's load.
 
     Auto's load probe lived in the forecast memory preflight, which this
@@ -1058,8 +1073,7 @@ def test_standalone_auto_backend_reads_the_card_load(tmp_path):
     not read as a CuPy that could not load.
     """
 
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+    staged, _receipt = staged_project
     shadow = tmp_path / "shadow"
     (shadow / "cupy").mkdir(parents=True)
     (shadow / "cupy" / "__init__.py").write_text(
@@ -1069,6 +1083,8 @@ def test_standalone_auto_backend_reads_the_card_load(tmp_path):
         "\n"
         "\n"
         "class _Runtime:\n"
+        "    is_hip = False\n"
+        "\n"
         "    @staticmethod\n"
         "    def memGetInfo():\n"
         "        return int(os.environ['SHADOW_FREE_GIB']) * GIB, 32 * GIB\n"
@@ -1129,20 +1145,25 @@ price = price_forcing_preparation("mapped", exp, [snapshot] * 7)
 # 30 GiB free admits the host-retained, bounded CUDA preparation.
 assert 2 * GIB < price.need_bytes < 30 * GIB, price.need_bytes
 
+# A card another program has filled no longer sends auto to the CPU
+# (f80839b3f6, CPU and CUDA preparation must give the same child inputs):
+# the preparation waits for the memory and stays on the card.  The stand-in
+# card frees 30 GiB at the first wait.
+import time
+waits = []
+_sleep = time.sleep
+def _release(seconds):
+    waits.append(seconds)
+    os.environ["SHADOW_FREE_GIB"] = "30"
 os.environ["SHADOW_FREE_GIB"] = "0"
-chosen = backend.resolve_preprocess_backend("auto", price=price)
-assert chosen is cpu, chosen.selection
-reason = chosen.selection["reason"]
-assert reason.startswith("the CUDA preparation needs "), reason
-assert "the card has 0.0 GiB free of 32.0 GiB" in reason, reason
-fit = chosen.selection["device_fit"]
-assert fit["fits"] is False, fit
-assert fit["need_bytes"] == price.need_bytes, fit
-assert fit["free_bytes"] == 0, fit
-assert fit["route"] == "mapped", fit
-load = chosen.selection["device_load"]
-assert load["free_bytes"] == 0, load
-assert load["total_bytes"] == 32 * GIB, load
+time.sleep = _release
+try:
+    chosen = backend.resolve_preprocess_backend("auto", price=price)
+finally:
+    time.sleep = _sleep
+assert chosen is not cpu, chosen.selection
+assert chosen.name == "cuda", chosen.selection
+assert waits, "a full card must be waited for, not traded for the CPU"
 
 os.environ["SHADOW_FREE_GIB"] = "30"
 chosen = backend.resolve_preprocess_backend("auto", price=price)
@@ -1168,19 +1189,13 @@ assert Path(probe.__file__).resolve().is_relative_to(root)
     environment["CUDA_VISIBLE_DEVICES"] = "-1"
     environment["PYTHONPATH"] = os.pathsep.join((str(shadow), str(staged)))
     environment["RW_WPS_STAGED_ROOT"] = str(staged)
-    completed = subprocess.run(
-        [sys.executable, "-P", "-c", script],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
     assert "could not be loaded" not in completed.stderr
+    assert "waiting for" in completed.stderr, completed.stderr
 
 
-def test_standalone_preparation_publishes_at_its_seal(tmp_path):
+def test_standalone_preparation_publishes_at_its_seal(tmp_path, staged_project):
     """The staged chained writer admits a CUDA producer without a forecast.
 
     The package stages the chained writer for its era5, gfs and mapped
@@ -1190,8 +1205,7 @@ def test_standalone_preparation_publishes_at_its_seal(tmp_path):
     prices nothing.
     """
 
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+    staged, _receipt = staged_project
     script = r"""
 from pathlib import Path
 import os
@@ -1219,14 +1233,7 @@ assert "gpuwm.core.preflight" not in sys.modules
     environment["PYTHONPATH"] = str(staged)
     environment["RW_WPS_STAGED_ROOT"] = str(staged)
     environment["RW_WPS_WORK"] = str(tmp_path)
-    completed = subprocess.run(
-        [sys.executable, "-P", "-c", script],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
 
 
@@ -1352,9 +1359,9 @@ def test_standalone_scan_reads_from_gpuwm_import_verify(tmp_path):
     }]
 
 
-def test_standalone_fire_static_keeps_metadata_without_forecast_commands(tmp_path):
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+def test_standalone_fire_static_keeps_metadata_without_forecast_commands(
+        staged_project):
+    staged, _receipt = staged_project
     for name in ("fire_ideal.py", "sfire_debug.py"):
         assert not (staged / "gpuwm" / name).exists()
     for name in ("core/sfire_clock.py", "io/sfire_schema.py",
@@ -1385,36 +1392,37 @@ try: sfire.main(['--help'])
 except SystemExit as stopped: assert stopped.code == 0
 else: raise AssertionError('the staged static helper did not expose its CLI')
 """
-    result = subprocess.run([sys.executable, "-I", "-c", script, str(staged)],
-                            capture_output=True, text=True)
+    result = _run_python('-I', '-c', script, str(staged))
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_standalone_native_smoke_forecast_annotation_still_guards_staging(
-        tmp_path, monkeypatch):
+def test_standalone_forecast_supervisor_annotation_still_guards_staging(
+        tmp_path, monkeypatch, staged_project):
     import tools.build_rw_wps_release as release
-    key = ("gpuwm/ingest/wrfinput.py", "gpuwm.core.chem_sfire")
-    _stage_or_skip(tmp_path / "ready")
+    # The symbol-aware closure can now stage chem_sfire.import_native as a
+    # leaf, so removing that old annotation no longer crosses an executor
+    # boundary. Supervisor is still forbidden, regardless of its imports.
+    # The unmodified tree stages: ``staged_project`` is that staging.
+    key = ("gpuwm/certify/capsule.py", "gpuwm.supervisor")
     monkeypatch.setattr(release, "_OPTIONAL_STAGED_IMPORTS", {
         name: reason for name, reason in release._OPTIONAL_STAGED_IMPORTS.items()
         if name != key})
     with pytest.raises(RuntimeError, match="unresolved internal imports") as refused:
         _stage_or_skip(tmp_path / "missing-annotation")
-    assert "gpuwm.core.chem_sfire" in str(refused.value)
-    assert "gpuwm/ingest/wrfinput.py" in str(refused.value)
+    assert "gpuwm.supervisor" in str(refused.value)
+    assert "gpuwm/certify/capsule.py" in str(refused.value)
 
 
-def _finish_a_staged_preparation(tmp_path, preamble=""):
+def _finish_a_staged_preparation(tmp_path, staged, preamble=""):
     """Run a mapped preparation to its handoff through the staged door.
 
-    A stand-in adapter child writes a finished bundle; ``preamble`` runs
-    in the child interpreter before gpuwm is imported.
+    ``staged`` is the staged project (the module's shared staging).  A
+    stand-in adapter child writes a finished bundle; ``preamble`` runs in
+    the child interpreter before gpuwm is imported.
     """
 
     from test_source_adapters import _mapped_args
 
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
     root = tmp_path / "prepared"
     argv = _mapped_args()
     argv[argv.index("--output-root") + 1] = str(root)
@@ -1457,14 +1465,7 @@ for name in ("gpuwm.prepared_single_domain_forecast",
     environment["RW_WPS_STAGED_ROOT"] = str(staged)
     environment["RW_WPS_ADAPTER"] = str(adapter)
     environment["RW_WPS_ARGV"] = json.dumps(argv)
-    completed = subprocess.run(
-        [sys.executable, "-P", "-c", script],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
     assert "Traceback" not in completed.stderr, completed.stderr
     assert "prep: complete" in completed.stdout
@@ -1476,7 +1477,8 @@ for name in ("gpuwm.prepared_single_domain_forecast",
     return completed
 
 
-def test_standalone_preparation_finishes_without_the_forecast_runners(tmp_path):
+def test_standalone_preparation_finishes_without_the_forecast_runners(
+        tmp_path, staged_project):
     """A finished preparation hands off without a forecast to hand to.
 
     The package stages prep_output and stage_cli but neither forecast
@@ -1487,7 +1489,7 @@ def test_standalone_preparation_finishes_without_the_forecast_runners(tmp_path):
     with a stand-in adapter child that writes a finished bundle.
     """
 
-    _finish_a_staged_preparation(tmp_path)
+    _finish_a_staged_preparation(tmp_path, staged_project[0])
 
 
 #: The finder an editable gpuwm install (``pip install -e .``, as the
@@ -1513,14 +1515,16 @@ class _EditableGpuwmFinder:
         return None
 
 
-_sys.meta_path.append(_EditableGpuwmFinder)
+# Keep normal staged-path resolution first, then this fixture's checkout,
+# ahead of any real editable install already registered by the gate venv.
+_sys.meta_path.insert(_sys.meta_path.index(_PathFinder) + 1, _EditableGpuwmFinder)
 _spec = _util.find_spec("gpuwm.prepared_domain_tree_forecast")
 print("CHECKOUT RUNNER", _spec.origin)
 """
 
 
 def test_standalone_preparation_ignores_a_runner_another_tree_provides(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, staged_project):
     """A runner only another gpuwm tree has is a runner this one lacks.
 
     With gpuwm installed editable (publish.yml's test job) and the staged
@@ -1536,7 +1540,7 @@ def test_standalone_preparation_ignores_a_runner_another_tree_provides(
     assert checkout_runner.is_file()
     monkeypatch.setenv("RW_WPS_CHECKOUT", str(ROOT))
     completed = _finish_a_staged_preparation(
-        tmp_path, preamble=_EDITABLE_GPUWM_FINDER)
+        tmp_path, staged_project[0], preamble=_EDITABLE_GPUWM_FINDER)
     first = completed.stdout.splitlines()[0]
     # The finder is in effect: it hands the checkout's runner to find_spec.
     assert first.startswith("CHECKOUT RUNNER "), completed.stdout
@@ -1544,7 +1548,8 @@ def test_standalone_preparation_ignores_a_runner_another_tree_provides(
         checkout_runner.resolve())
 
 
-def test_the_standalone_package_reports_its_own_distribution_version(tmp_path):
+def test_the_standalone_package_reports_its_own_distribution_version(
+        tmp_path, staged_project):
     """A clean rw-wps install knows its version.
 
     gpuwm/__init__.py read the ``gpuwm`` distribution alone, and a clean
@@ -1559,8 +1564,7 @@ def test_the_standalone_package_reports_its_own_distribution_version(tmp_path):
 
     assert PYTHON_DISTRIBUTION in gpuwm.DISTRIBUTION_NAMES
     assert gpuwm.DISTRIBUTION_NAMES[0] == gpuwm.DISTRIBUTION_NAME
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+    staged, _receipt = staged_project
     site = tmp_path / "site"
     info = site / "rw_wps-9.8.7.dist-info"
     info.mkdir(parents=True)
@@ -1569,15 +1573,9 @@ def test_the_standalone_package_reports_its_own_distribution_version(tmp_path):
         encoding="utf-8")
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join((str(staged), str(site)))
-    completed = subprocess.run(
-        [sys.executable, "-S", "-P", "-c",
-         "import gpuwm; print(gpuwm.__version__); print(gpuwm.__file__)"],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python(
+        '-S', '-P', '-c', 'import gpuwm; print(gpuwm.__version__); print(gpuwm.__file__)',
+        cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
     version, location = completed.stdout.splitlines()
     assert version == "9.8.7"
@@ -1585,7 +1583,7 @@ def test_the_standalone_package_reports_its_own_distribution_version(tmp_path):
 
 
 def test_a_staged_package_reads_its_own_version_beside_an_installed_gpuwm(
-        tmp_path):
+        tmp_path, staged_copy):
     """The staged package's runtime check passes beside another gpuwm.
 
     install_gpuwm_native_wrf.sh installs the rw-wps wheel with ``pip
@@ -1599,8 +1597,7 @@ def test_a_staged_package_reads_its_own_version_beside_an_installed_gpuwm(
     later site directory carries an installed gpuwm, package and all.
     """
 
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+    staged, _receipt = staged_copy
     info = staged / "rw_wps-9.8.7.dist-info"
     info.mkdir()
     (info / "METADATA").write_text(
@@ -1631,14 +1628,7 @@ def test_a_staged_package_reads_its_own_version_beside_an_installed_gpuwm(
         "print(json.dumps({'version': gpuwm.__version__,"
         " 'file': gpuwm.__file__,"
         " 'receipt': _installed_record_receipt()}))")
-    completed = subprocess.run(
-        [sys.executable, "-S", "-P", "-c", program],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-S', '-P', '-c', program, cwd=tmp_path, env=environment)
     assert "version mismatch" not in completed.stderr, completed.stderr
     assert completed.returncode == 0, completed.stderr
     payload = json.loads(completed.stdout)
@@ -1713,7 +1703,7 @@ def test_the_installed_record_check_finds_the_console_scripts_pip_wrote(
         distribution._installed_record_receipt()
 
 
-def test_standalone_radar_grid_writer_is_staged(tmp_path):
+def test_standalone_radar_grid_writer_is_staged(tmp_path, staged_project):
     """gpuwm.obs.write_radar_grid writes, or refuses by name.
 
     The staged gpuwm.obs exports the radar-grid writer, whose default
@@ -1724,8 +1714,7 @@ def test_standalone_radar_grid_writer_is_staged(tmp_path):
     the named one, not an ImportError.
     """
 
-    staged = tmp_path / "rw-wps-python"
-    _stage_or_skip(staged)
+    staged, _receipt = staged_project
     script = r"""
 import os
 from pathlib import Path
@@ -1796,14 +1785,7 @@ else:
     else:
         environment[superob_bridge.SUPEROB_BRIDGE_ENV] = str(built)
         environment.pop(superob_bridge.SUPEROB_PYTHON_ENV, None)
-    completed = subprocess.run(
-        [sys.executable, "-P", "-c", script],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-P', '-c', script, cwd=tmp_path, env=environment)
     assert completed.returncode == 0, completed.stderr
     # Without the Rust static-fields library (publish.yml's test job
     # builds no natives) the grid helper's projection prints its
@@ -1863,13 +1845,7 @@ for module in (
 ):
     assert module not in sys.modules
 """
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_python('-c', script, cwd=ROOT)
     assert completed.returncode == 0, completed.stderr
 
 
@@ -2046,6 +2022,84 @@ def test_bridge_identity_translates_noexec_probe_error(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="temporary filesystem may be mounted noexec"):
         bridge_identity(bridge, "grib2_inventory")
+
+
+def _busy(*_args, **_kwargs):
+    raise OSError(errno.ETXTBSY, "Text file busy")
+
+
+def test_bridge_identity_waits_out_a_busy_frozen_copy(tmp_path, monkeypatch):
+    # bridge-probe-busy: a child another member's thread forked held the
+    # copy's write descriptor, execve said ETXTBSY, and a whole 20-member
+    # mapped-source ensemble stopped at one member's preparation (exit 78).
+    bridge = tmp_path / "grib2_inventory"
+    _fake_executable_bridge(bridge, _BRIDGE_ABI_MARKERS["grib2_inventory"])
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        if len(calls) < 3:
+            _busy()
+        return SimpleNamespace(
+            returncode=2, stdout="",
+            stderr="usage: grib2_inventory INPUT.grib2 [--decode]")
+
+    import time
+
+    monkeypatch.setattr("gpuwm.native_wrf_distribution.subprocess.run", run)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    identity = bridge_identity(bridge, "grib2_inventory")
+    assert identity["no_arg_returncode"] == 2
+    assert len(calls) == 3
+
+
+def test_bridge_identity_names_a_copy_that_stays_busy(tmp_path, monkeypatch):
+    bridge = tmp_path / "grib2_inventory"
+    _fake_executable_bridge(bridge, _BRIDGE_ABI_MARKERS["grib2_inventory"])
+    monkeypatch.setattr("gpuwm.native_wrf_distribution.subprocess.run", _busy)
+    monkeypatch.setattr("gpuwm.native_wrf_distribution._PROBE_BUSY_SECONDS",
+                        0.05, raising=False)
+    with pytest.raises(RuntimeError, match="stayed busy") as refused:
+        bridge_identity(bridge, "grib2_inventory")
+    assert "noexec" not in str(refused.value)
+
+
+def test_concurrent_callers_probe_the_same_bytes_once(tmp_path, monkeypatch):
+    import threading
+
+    bridge = tmp_path / "grib2_inventory"
+    _fake_executable_bridge(bridge, _BRIDGE_ABI_MARKERS["grib2_inventory"])
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return SimpleNamespace(
+            returncode=2, stdout="",
+            stderr="usage: grib2_inventory INPUT.grib2 [--decode]")
+
+    monkeypatch.setattr("gpuwm.native_wrf_distribution.subprocess.run", run)
+    barrier = threading.Barrier(20)
+    receipts, errors = [], []
+
+    def member():
+        barrier.wait()
+        try:
+            receipts.append(bridge_identity(bridge, "grib2_inventory"))
+        except Exception as error:  # noqa: BLE001 - collected for the assert
+            errors.append(error)
+
+    threads = [threading.Thread(target=member) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert len(calls) == 1
+    assert len(receipts) == 20 and all(r == receipts[0] for r in receipts)
+    # Other bytes are other bytes: they are probed again.
+    _fake_executable_bridge(bridge, _BRIDGE_ABI_MARKERS["grib2_inventory"] + b"v2")
+    bridge_identity(bridge, "grib2_inventory")
+    assert len(calls) == 2
 
 
 def test_gfs_provenance_prefers_bound_distribution_manifest(tmp_path, monkeypatch):
@@ -2311,3 +2365,40 @@ def test_runtime_check_usage_errors_reach_the_user(argv, message, monkeypatch,
         runtime_check.main(argv)
     assert caught.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_preparation_package_carries_ocean_configuration_without_gpu(
+        tmp_path, staged_project):
+    project, _receipt = staged_project
+    asset = project / "gpuwm/data/surface_ocean.json"
+    assert asset.read_bytes() == (ROOT / "gpuwm/data/surface_ocean.json").read_bytes()
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from gpuwm.config import RunConfig
+from gpuwm.surface_ocean import ocean_namelist_defaults
+cfg = RunConfig(nx=8, ny=8, nz=8, dx=9000, dy=9000,
+                ztop=12000, dt=10, run_seconds=20, sf_ocean_physics=1)
+for key, value in ocean_namelist_defaults().items():
+    assert getattr(cfg, key) == value, key
+assert 'cupy' not in sys.modules
+"""
+    env = dict(os.environ, GPUWM_NO_LOCAL_GPU="1", PYTHONPATH="")
+    result = _run_python('-P', '-c', code, str(project), cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_runtime_identity_keeps_a_git_status_timeout_unverified(monkeypatch):
+    """The receipt fallback remains truthful when the status subprocess times out."""
+    from gpuwm import provenance
+
+    monkeypatch.setattr(provenance, "git_executable", lambda: "git")
+    monkeypatch.setattr("gpuwm.runtime_manifest.git_checkout_root", lambda root: root)
+    monkeypatch.setattr(provenance.subprocess, "run", lambda *args, **kwargs: (
+        _ for _ in ()).throw(subprocess.TimeoutExpired(args[0], timeout=10)))
+    identity = provenance.git_identity(ROOT)
+    assert identity is not None and identity["dirty"] is None
+    assert "timed out" in identity["dirty_unknown_reason"]
+    assert not provenance.worktree_is_clean(identity)
+    receipt = provenance.Provenance(str(ROOT / "gpuwm"), str(ROOT), "source", git=identity)
+    assert "worktree unverified" in receipt.banner()

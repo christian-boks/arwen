@@ -139,6 +139,32 @@ def _soil_type(shape) -> np.ndarray:
 _SOURCES = {"era5": _era5_fields, "gfs": _gfs_fields, "hrrr": _hrrr_fields}
 
 
+@pytest.mark.parametrize("source", sorted(_SOURCES))
+def test_no_lsm_keeps_surface_preparation_without_initializing_soil(source):
+    fields = _SOURCES[source]()
+    shape = fields["LANDSEA"].shape
+    kwargs = dict(soil_type=_soil_type(shape))
+    reference = preprocess_noah_soil(fields, **kwargs)
+    inactive = preprocess_land_surface_soil(
+        fields, sf_surface_physics=0, num_soil_layers=5, **kwargs)
+    # Native init_soil_real has no scheme-0 soil initializer. Its common
+    # skin, ice, snow and deep-temperature preparation still takes place.
+    for name in ("landmask", "tsk", "snow_water", "snow_depth", "xice"):
+        np.testing.assert_array_equal(getattr(inactive, name),
+                                      getattr(reference, name))
+    sea_ice = fields["XICE"] >= 0.5
+    np.testing.assert_array_equal(inactive.deep_soil_temperature[~sea_ice],
+                                  reference.deep_soil_temperature[~sea_ice])
+    # Noah's post-initializer creates a 3-m ice column with TMN=271.4 K.
+    # No LSM leaves the common water TMN=TSK value in place instead.
+    np.testing.assert_array_equal(inactive.deep_soil_temperature[sea_ice],
+                                  fields["SKINTEMP"][sea_ice])
+    for name in ("soil_temperature", "soil_moisture", "liquid_moisture"):
+        value = getattr(inactive, name)
+        assert value.shape == (5, *shape)
+        assert np.count_nonzero(value) == 0
+
+
 # ---------------------------------------------------------------------------
 # 1.  a RUC config reaches RUC's geometry
 # ---------------------------------------------------------------------------
@@ -225,7 +251,9 @@ def test_wrfs_own_interpolation_is_not_exact_at_a_coinciding_node() -> None:
     fields = _hrrr_fields()
     state = preprocess_ruc_soil(
         fields, soil_type=_soil_type(fields["LANDSEA"].shape))
-    land = state.landmask >= 0.5
+    # An ice cell counts as land here but carries real.exe's RUC ice column
+    # (SMOIS 1, the TSK-to-TMN temperature column), not the interpolated nodes.
+    land = (state.landmask >= 0.5) & ~(np.asarray(state.xice) >= 0.5)
 
     depths = np.asarray(RUC_LEVEL_DEPTHS_M[9], dtype=np.float32)
     moved = 0
@@ -384,12 +412,30 @@ def test_noah_and_noahmp_soil_is_bitwise_what_it_was(scheme, source) -> None:
     fields = _SOURCES[source]()
     soil_type = _soil_type(fields["LANDSEA"].shape)
 
-    reference = preprocess_noah_soil(fields, soil_type=soil_type)
+    # The seam's one change for a Noah geometry is the land-state remap of
+    # the SOURCE moisture (gpuwm/ingest/land_state.py): a foreign soil
+    # model's moisture (ERA5's HTESSEL) is index-remapped onto Noah's
+    # hydraulics first; a Noah source (GFS) and HRRR's RUC (the table's
+    # ruc -> noah copy pair) are passed as is.  After that it is
+    # preprocess_noah_soil itself, byte for byte.
+    from gpuwm.ingest.land_state import convert_source_soil_moisture
+
+    converted, receipt = convert_source_soil_moisture(
+        fields, sf_surface_physics=scheme, soil_type=soil_type)
+    assert (converted is fields) == (source in ("gfs", "hrrr")), receipt
+    reference = preprocess_noah_soil(converted, soil_type=soil_type)
     through_seam = preprocess_land_surface_soil(
         fields, sf_surface_physics=scheme, soil_type=soil_type)
 
     assert type(through_seam) is type(reference) is NoahSoilState
+    # The seam also records the snow-analysis step (gpuwm/ingest/snow_analysis.py,
+    # SNODAS over CONUS); this route passes no domain, so it says none applied.
+    seam_state = dict(through_seam.land_state)
+    assert seam_state.pop("snow") == {"analysis": "none: this route passed no domain context"}
+    assert seam_state == receipt
     for name in NoahSoilState.__dataclass_fields__:
+        if name == "land_state":
+            continue
         raw_want = getattr(reference, name)
         raw_got = getattr(through_seam, name)
         if isinstance(raw_want, Mapping) or isinstance(raw_got, Mapping):
@@ -440,7 +486,7 @@ def test_an_unrecognised_land_surface_selector_is_refused() -> None:
     """
     fields = _era5_fields()
     soil_type = _soil_type(fields["LANDSEA"].shape)
-    for scheme in (0, 1, 5, 7, 8):
+    for scheme in (5, 9):
         with pytest.raises(ValueError, match="has no soil ingest"):
             preprocess_land_surface_soil(
                 fields, sf_surface_physics=scheme, soil_type=soil_type)
@@ -837,9 +883,9 @@ def test_a_source_that_states_its_values_at_layer_bottoms_is_admitted():
 
     for index, midpoint in enumerate((0.05, 0.25, 0.7, 1.5)):
         assert np.allclose(remapped_t[index],
-                           _line(t_nodes, midpoint), rtol=0.0, atol=1e-12)
+                           _line(t_nodes, midpoint), rtol=2.5e-7, atol=0.0)  # REAL arithmetic, as real.exe
         assert np.allclose(remapped_m[index],
-                           _line(m_nodes, midpoint), rtol=0.0, atol=1e-12)
+                           _line(m_nodes, midpoint), rtol=2.5e-7, atol=0.0)  # REAL arithmetic, as real.exe
 
 
 def test_a_location_the_sampler_has_no_rule_for_is_refused_by_name():
@@ -964,9 +1010,9 @@ def test_a_layer_top_source_starting_at_the_surface_remaps_on_its_own_value():
 
     for index, midpoint in enumerate((0.05, 0.25, 0.7, 1.5)):
         assert np.allclose(remapped_t[index],
-                           _line(t_nodes, midpoint), rtol=0.0, atol=1e-12)
+                           _line(t_nodes, midpoint), rtol=2.5e-7, atol=0.0)  # REAL arithmetic, as real.exe
         assert np.allclose(remapped_m[index],
-                           _line(m_nodes, midpoint), rtol=0.0, atol=1e-12)
+                           _line(m_nodes, midpoint), rtol=2.5e-7, atol=0.0)  # REAL arithmetic, as real.exe
 
 
 def test_a_derived_sample_that_lands_on_the_anchor_is_still_a_collision():

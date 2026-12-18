@@ -1,8 +1,8 @@
 # Hardware and VRAM sizing
 
-ArWen runs on one NVIDIA GPU with CUDA 12.x or 13.x, field-verified
-through 13.2 driver stacks on sm_89 by two independent nodes. This
-page explains how
+ArWen uses one NVIDIA GPU by default. The experimental `[devices]` option
+in 3.0.10 splits one forecast across NVIDIA GPUs on the same host. ArWen
+supports CUDA 12.x and 13.x. This page explains how
 the sizing model works, where its safety factor comes from, and what
 we measured on real hardware -- including the run where the estimator
 was wrong and what changed because of it.  Host RAM is sized
@@ -70,13 +70,65 @@ those intervals; supply a narrower input window to reduce them.
 | 24 GiB | 4 GiB | 20 GiB | four domains: 170x136 (12 km), 336x272 (3 km), 360x294 (1 km), 288x236 (500 m) |
 | 32 GiB | 6 GiB | 26 GiB | the reference-class case: 4 domains to 500 m at 400x400+ |
 
+## Drivers, CUDA majors and GPU architectures
+
+The GPU extra comes in two CUDA majors. Install one per environment.
+
+| | `all-cu12` (also `gpu-cu12`, `gpu`, `all` and the desktop runtime) | `all-cu13` |
+|---|---|---|
+| Minimum NVIDIA driver | R525: 525.60.13 on Linux, 527.41 on Windows (CUDA 12.0) | R580 (CUDA 13.0) |
+| NVRTC that compiles the forecast kernels on your machine | 12.9 (12.9.86 on 2026-10-15) | 13.4 (13.4.92 on 2026-10-15) |
+| Architectures that NVRTC compiles for | sm_50 to sm_121 (Maxwell to Blackwell) | sm_75 to sm_121 (Turing to Blackwell); not V100 (sm_70) or P100 (sm_60) |
+| GRIB2 post kernels (`--grib2`, `export-grib2`) | built-in machine code on sm_10x and sm_12x; a PTX ISA 8.0 image, compiled by the driver once, on every other card from sm_60 on | the same |
+
+The driver minimums are NVIDIA's for each CUDA major, not runs of ours:
+the oldest driver this release ran on is 595.91 (CUDA 13.2). On that
+driver, with an RTX PRO 6000 Blackwell (sm_120), both extras ran
+`gpuwm go forecast.toml --grib2` on a 12 km GFS case. The architecture
+rows are each NVRTC's own list of supported targets. The GRIB2 post PTX
+is compiled by NVRTC 12.0, so it declares PTX ISA 8.0, the ISA of CUDA
+12.0, which NVIDIA's drivers accept from R525 on; a test fails the build if
+it declares a newer one. CUDA 12.0's `ptxas` compiles it for sm_60, sm_61,
+sm_70, sm_75, sm_80, sm_86, sm_89 and sm_90. Run from the PTX on sm_89
+(RTX 4090, driver 610.57), its GPU output equals the CPU's bit for bit, on
+the post-processing tests and on a real 12 km frame. On sm_120 (RTX 5070 Ti,
+driver 595.99, CUDA 13.2), forced to the PTX, it also equals the CPU bit for
+bit on the same tests and frame. Driver 595.91 (CUDA 13.2, RTX PRO 6000,
+sm_120) loads it. A card also needs a driver that supports its
+architecture (Blackwell, for example, needs R570 or newer).
+Before 2.9.1 that image declared ISA 9.4, which drivers older than CUDA 13.4
+refuse (595.91 refused it). On every card without built-in machine code the
+GRIB2 products were then computed on the CPU, with the same bytes, and
+nothing was printed. When a card cannot load the post kernels now, the run
+prints one warning line naming the driver's error, and `gpuwm doctor` shows
+the same result on its "GPU post kernels" line.
+
+**The two majors give different forecasts.** Each extra compiles the
+forecast kernels with its own NVRTC, and different compilers produce
+different machine code. On the same card and driver, the same 12 km GFS case
+after 1 h differed in 1,700,303 of 3,438,677 float words between `all-cu12`
+and `all-cu13`: 2 m temperature by up to 0.34 K, accumulated rain by up to
+0.55 mm, and reflectivity by up to 68 dBZ at single points. Neither major is
+the reference. Compare runs, and quote identity results, within one major
+and one NVRTC build; [DETERMINISM.md](DETERMINISM.md) lists the NVRTC build
+among the pins.
+The release identity gates run on the `cu13` extra: for 2.9.0, NVRTC
+13.4.92 on sm_120.
+
+## One forecast across multiple GPUs
+
+A single-domain forecast or nested tree can use several cards through
+[`[devices]`](MULTIGPU.md). Use `gpuwm run CONFIG.toml` with the table in the
+config, or use `gpuwm sim` with a prepared bundle. Follow the [two-card worked
+example](MULTIGPU.md#worked-example-on-two-80-gb-cards) to check the free
+budget on each GPU and find the measured peaks in the forecast receipt.
+
 ## Independent runs on multiple GPUs
 
-A prepared single-domain forecast can use several cards through
-[`[devices]`](MULTIGPU.md). On a host with several cards,
+On a host with several cards,
 `gpuwm multi-run` starts any number of independent production runners at
 once, with one unique physical GPU per process. The convenient form invokes
-`gpuwm run`:
+`gpuwm run` with a one-card config:
 
 ```toml
 schema = "gpuwm.multi-run-plan/v1"
@@ -106,6 +158,30 @@ gpuwm multi-run plan.toml
 
 Independent entries may carry different domains, forcing, and physics. They
 need not be variants of one configuration.
+
+### Several runs on one card (experimental)
+
+By default every run needs a card of its own, and two runs that name one card
+are refused. A plan may opt in to sharing:
+
+```toml
+[card_sharing]
+runs_per_card = 3   # up to 3 runs on one card (default 1)
+mps = true          # default when runs_per_card > 1
+```
+
+Each run on a shared card takes one of `runs_per_card` counted slots of the
+card lock instead of the whole card. A slot records the run's priced
+reservation, and each run is admitted only when it fits beside the other
+slot holders' reservations that they have not yet used (a run that is still
+preparing holds no card memory yet, so free memory alone cannot see it). An
+ordinary run and slot holders still exclude each other at once. With `mps`
+the forecast phase of each shared card runs under its own private CUDA
+multi-process service (MPS) daemon, started and ended by `multi-run`; a
+daemon that does not start stops the plan by name rather than letting the
+runs share the card without it. Card sharing uses POSIX file locks and is
+refused on Windows. For many small runs of one shape, `gpuwm les-batch`
+([LES-BATCH.md](LES-BATCH.md)) runs them in one process instead.
 
 Prepared single-domain and domain-tree forecast routes use the shell-free
 module form (`gpuwm.prepared_single_domain_forecast` and
@@ -161,10 +237,10 @@ separate `cupy/` and `cuda/` children of each run's new cache root.
 Before launching forecasts, `preflight = "estimate"` runs `gpuwm check` once
 per selected GPU. `"alloc"` adds the allocation measurement, and `"off"`
 skips the checks with a warning. A nonzero check is reported and retained in
-the summary but does not block `gpuwm run`: sizing remains advice, consistent
-with the single-run command. Missing inputs or an unsafe configuration still
-fail in the run's normal validation path and contribute a nonzero aggregate
-status. Module-form runners use their production entry point's own input and
+the summary. Sizing remains advisory for these one-card config runs. Missing
+inputs or an unsafe configuration still fail in the run's normal validation
+path and contribute a nonzero aggregate status. Module-form runners use their
+production entry point's own input and
 memory preflight instead of pretending a config-driven check applies.
 Each config-form check runs in a fresh UUID-masked child while holding the
 same machine-wide physical-GPU lock used by its forecast, before importing
@@ -266,11 +342,11 @@ the runtime's own peak-watcher receipts. The measured peaks track
 (the affine form below plus a WDDM pool-slack term), the experimental
 tier is retired, and the 1.75 multiplier is gone from every gate.
 
-`gpuwm check` does not stop a later `gpuwm run` -- nothing prevents
-you from starting a forecast it warned about -- but since v1.1.0 an
-observed peak above the WDDM budget is an exit code 4, not a green
-exit with a warning in it. A script that reads the exit status is
-blocked; a person reading the output is advised.
+For a one-card config, `gpuwm check` advises you before you launch
+`gpuwm run`. Since v1.1.0 an observed peak above the WDDM budget gives
+`gpuwm check` exit code 4, which a script can use to gate a launch. With
+`[devices] count > 1`, `gpuwm run` independently checks the available
+memory on each selected card and refuses a split that exceeds its budget.
 
 A first single-domain forecast is far below any of these: the
 acceptance run (250x200x49 at 12 km, full physics) used ~6.3 GiB of
@@ -757,40 +833,44 @@ machine-level facts worth knowing:
 <!-- BEGIN GENERATED ftz-statement: hardware-fp32-subnormals (tools/ftz_receipt/render_statement.py) -->
 - FP32 subnormal handling was measured on this machine's GPU
   (NVIDIA GeForce RTX 5090, compute capability 12.0, driver
-  13.3 (13030)) across the 6 compile routes the model
+  13.3 (13030)) across the 7 compile routes the model
   uses, crossed with 6 arithmetic mechanisms.  The answer
   depends on the route:
-  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:84`,
+  - `R1` loader RawModule (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`]
   - `R1-ftztrue` loader RawModule + explicit --ftz=true (control)
-    (`gpuwm/core/kernels/__init__.py:84 + control flag`, cupy.RawModule),
+    (`gpuwm/core/kernels/__init__.py:1568 + control flag`, cupy.RawModule),
     effective NVRTC options `-std=c++17` `--ftz=true` `-ftz=true`:
     `flush-to-zero` on 6 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1_ftztrue.sass`]
   - `R2` direct NVRTC with the shortwave option tuple
-    (`gpuwm/core/rrtmg_sw.py:2906`, cupy.cuda.compiler.compile_using_nvrtc),
+    (`gpuwm/core/rrtmg_sw.py:3007`, cupy.cuda.compiler.compile_using_nvrtc),
     effective NVRTC options `-std=c++17` `--ftz=false`: `ieee-agreement` on
     6 of 6 mechanisms [disassembly `tools/ftz_receipt/receipt/sass/r2.sass`]
-  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3733`,
+  - `R3` direct NVRTC + cuda.function.Module (`gpuwm/core/rrtmg_lw.py:3847`,
     cupy.cuda.compiler.compile_using_nvrtc), effective NVRTC options
     `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
     [disassembly `tools/ftz_receipt/receipt/sass/r3.sass`]
-  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:296`,
+  - `R4` CuPy-generated ReductionKernel (`gpuwm/core/mynn_pbl_gpu.py:302`,
     cupy.ReductionKernel), effective NVRTC options `--std=c++17`
     `-ftz=true`: `flush-to-zero` on 6 of 6 mechanisms [disassembly of 6
     objects, `tools/ftz_receipt/receipt/sass/r4_0.sass` and siblings]
-  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:84`,
+  - `R5` inline PTX without .ftz (`gpuwm/core/kernels/__init__.py:1568`,
     gpuwm.core.kernels.load_module), effective NVRTC options `-std=c++17`
     `-ftz=true` (this route rides `R1`'s compile): `ieee-agreement` on 4 of
     6 mechanisms; `not-applicable` on 2 of 6 mechanisms [disassembly
     `tools/ftz_receipt/receipt/sass/r1.sass`, the object `R1` compiled]
+  - `R6` unflushed column loader (`gpuwm/core/kernels/__init__.py:1703`,
+    gpuwm.core.kernels.load_module_unflushed), effective NVRTC options
+    `-std=c++17` `--ftz=false`: `ieee-agreement` on 6 of 6 mechanisms
+    [disassembly `tools/ftz_receipt/receipt/sass/r6.sass`]
   `R5` and `R1` are kernels inside ONE compiled object -- same device, same
   flags, one compile -- and they did not measure alike, so on this device
   the outcome follows the instruction the compiler emitted rather than the
   hardware alone.
-  The control arm is essential: the 3 distinct bit tables among the 6 arms are
+  The control arm is essential: the 3 distinct bit tables among the 7 arms are
   what shows the pipeline responds to the flag at all.
   The consequences reach physics: each known instance is recorded in the
   physics registry ([PHYSICS.md](PHYSICS.md)), and the radiation preparation
@@ -798,8 +878,8 @@ machine-level facts worth knowing:
   Evidence: the device bit table `tools/ftz_receipt/receipt/bitpatterns.csv` (both
   passes byte-identical: true), the objects the routes themselves compiled,
   `tools/ftz_receipt/receipt/cubin/`, and their disassembly,
-  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.0,
-  V13.0.39), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
+  `tools/ftz_receipt/receipt/sass/` (Cuda compilation tools, release 13.4,
+  V13.4.92), all recorded in `tools/ftz_receipt/receipt/receipt.json`.
 <!-- END GENERATED ftz-statement: hardware-fp32-subnormals -->
 - The direct consequence is a branch flip on physically negligible inputs.
   Such a perturbation can grow into differences in resolved fields during a

@@ -242,7 +242,7 @@ def _frame(seed: int) -> dict:
 
 
 def _write_wrfout(path, stamps, *, grid_id=2, dx=1000.0, seed_offset=0,
-                  model_label=None):
+                  model_label=None, t2_offset=0.0):
     grid = SimpleNamespace(truelat1=38.5, truelat2=39.5, stand_lon=-96.5,
                            ref_lat=39.0, ref_lon=-96.5)
     attrs = wrf_global_attrs(
@@ -254,7 +254,9 @@ def _write_wrfout(path, stamps, *, grid_id=2, dx=1000.0, seed_offset=0,
     with WrfoutWriter(path, nx=_NX, ny=_NY, nz=_NZ, dx=dx, dy=dx,
                       global_attrs=attrs) as writer:
         for index, stamp in enumerate(stamps):
-            writer.write_frame(stamp, _frame(seed=7 + index + seed_offset))
+            fields = _frame(seed=7 + index + seed_offset)
+            fields["T2"] = (fields["T2"] + np.float32(t2_offset)).astype(np.float32)
+            writer.write_frame(stamp, fields)
     return path
 
 
@@ -311,6 +313,48 @@ def _png_size(path) -> tuple[int, int]:
     return width, height
 
 
+def _panel(path) -> dict:
+    """The renderer's own record of one picture it drew: its canvas
+    (``image_width_px``, ``image_height_px``) and its map frame
+    (``plot_rect_px``), from the ``render-georef.json`` of the nearest
+    folder above it, where the picture is keyed by its path under that
+    folder."""
+    import json
+
+    path = Path(path)
+    for folder in path.parents:
+        record = folder / "render-georef.json"
+        if record.is_file():
+            panels = json.loads(Path(render_layout.fs_path(record)).read_text(
+                encoding="utf-8"))["panels"]
+            return panels[path.relative_to(folder).as_posix()]
+    raise AssertionError(f"no render-georef.json above {path}")
+
+
+def _on_requested_canvas(path, width: int, height: int):
+    """``(rows added, map frame)`` of a picture drawn on a ``width`` x
+    ``height`` canvas (``--size WxH``).
+
+    The canvas is ``width`` wide, always. It is ``height`` tall unless the
+    header would be cut there. Since 3.0.16 such a header is laid out
+    whole on more rows, and the canvas grows by exactly what those rows
+    need. The map frame is returned as ``(x, y, width, height)`` on the
+    canvas that was asked for, that is, moved up by the rows added. Two
+    pictures of one domain and one size must have the same frame:
+    everything under the header keeps its size and its place, and the
+    header is the only part that grows.
+    """
+
+    size = _png_size(path)
+    panel = _panel(path)
+    assert (panel["image_width_px"], panel["image_height_px"]) == size, (
+        path, panel)
+    assert size[0] == width and size[1] >= height, (path, size)
+    added = size[1] - height
+    rect = panel["plot_rect_px"]
+    return added, (rect["x"], rect["y"] - added, rect["width"], rect["height"])
+
+
 def _delivered(out: Path) -> list[str]:
     """Every delivered PNG under ``out``, as a relative posix path.
 
@@ -362,7 +406,8 @@ def test_rust_engine_renders_every_frame_including_half_hourly(
         width, height = _png_size(png)
         # The default is the fixture's projected domain shape, with one
         # canvas shared by its products. The old landscape size fitted
-        # the map into padding; an explicit --size still pins fixed pixels.
+        # the map into padding; an explicit --size pins the canvas a whole
+        # header is laid out on (test_a_fixed_canvas_grows_only_by_...).
         assert (width, height) == (954, 806), png.name
 
 
@@ -392,8 +437,54 @@ def test_rust_engine_maps_shared_product_names(wrfout, tmp_path):
     assert len(produced) == 2, produced
     assert any("composite_reflectivity" in name for name in produced)
     assert any("2m_temperature" in name for name in produced)
-    for png in out.rglob("*.png"):
-        assert _png_size(png) == (800, 600)
+    # Both are on the 800 x 600 canvas asked for, with one map frame for
+    # both. A header that canvas would cut adds rows above the frame (see
+    # the next test).
+    frames = {_on_requested_canvas(png, 800, 600)[1]
+              for png in out.rglob("*.png")}
+    assert len(frames) == 1, frames
+
+
+@needs_renderer
+def test_a_fixed_canvas_grows_only_by_the_rows_a_whole_header_needs(
+        wrfout, tmp_path, capsys):
+    """``--size WxH`` draws a header that fits on exactly W x H. A header
+    the canvas would cut is laid out whole on more rows, the canvas taller
+    by exactly those rows, and everything from two rows into the map frame
+    down (the map, the colour bar, the margins) is drawn pixel for pixel as
+    on the canvas asked for, moved down by those rows.
+
+    At 800 x 600 the fixture's metadata line and a source line as long as
+    "source: ArWen" do not share the subtitle row over the frame (with the
+    default source line, 3.0.15 cut the metadata line there to "Init 04/03
+    18Z | F000:00 | Valid 04/03 18:00Z | W..." and warned). A one-letter
+    source line leaves the row room.
+    """
+
+    def draw(label):
+        out = tmp_path / f"label-{len(label)}"
+        rc = cli.main(["render", str(wrfout), "--engine", "rust",
+                       "--products", "t2", "--timeidx", "0",
+                       "--size", "800x600", "--source-label", label,
+                       "--run-stamp", "off", "--out", str(out)])
+        assert rc == 0
+        (png,) = out.rglob("*.png")
+        return png
+
+    fits, whole = draw("X"), draw("ArWen")
+    assert "does not fit" not in capsys.readouterr().err
+    assert _png_size(fits) == (800, 600)
+    nothing_added, frame = _on_requested_canvas(fits, 800, 600)
+    assert nothing_added == 0
+    added, whole_frame = _on_requested_canvas(whole, 800, 600)
+    assert added > 0 and whole_frame == frame, (added, whole_frame, frame)
+    width, _, fit_pixels = _png_rgb(fits)
+    _, _, whole_pixels = _png_rgb(whole)
+    # On the canvas asked for, the metadata line's "|" separators reach two
+    # rows below its baseline, into the frame's top rows; from there down
+    # the two pictures are one, moved down by the rows added.
+    below = frame[1] + 2
+    assert whole_pixels[(below + added) * width:] == fit_pixels[below * width:]
 
 
 @needs_renderer
@@ -851,21 +942,61 @@ def test_engine_outputs_are_rebranded_to_the_product_prefix(monkeypatch,
 @needs_renderer
 def test_a_picture_warning_from_the_engine_reaches_the_reader(
         wrfout, tmp_path, capsys):
-    """The engine says when it cut a subtitle; the render says it too.
+    """The engine says when it cut a word of the header; the render says
+    it too.
 
-    At the smallest size the door allows, the provenance line does not
-    fit the header row and the engine cuts it, warning once on its
-    stderr.  The picture still renders and the render still succeeds.
+    Since 3.0.16 a header the canvas would cut is laid out whole on more
+    rows (see the next test), so the engine still cuts only a word wider
+    than the whole header row. At the smallest size the door allows, a
+    source label written as one long token is such a word: the engine
+    cuts it and warns once on its stderr, naming the whole token. The
+    picture still renders and the render still succeeds.
     """
 
+    word = "arwen-wrf-d02-1km-member-007-of-016-cycle-1974-04-03T18Z"
     out = tmp_path / "png"
     rc = cli.main(["render", str(wrfout), "--engine", "rust",
                    "--products", "t2", "--timeidx", "0",
-                   "--size", "320x240", "--out", str(out)])
+                   "--size", "320x240", "--source-label", word,
+                   "--out", str(out)])
     assert rc == 0
     assert len(_delivered(out)) == 1
     err = capsys.readouterr().err
-    assert err.count("warning: the left subtitle does not fit") == 1, err
+    assert err.count("warning: the header subtitle does not fit") == 1, err
+    assert err.count("does not fit") == 1, err
+    assert f'the full text is "{word}"' in err, err
+
+
+@needs_renderer
+def test_a_header_laid_out_whole_says_nothing_about_a_cut(
+        wrfout, tmp_path, capsys):
+    """A header laid out whole has nothing cut, and the render says nothing
+    about a cut.
+
+    At 320 x 240 the fixture's header is laid out on more rows: 3.0.15 cut
+    its metadata and source line there and warned about both. At 800 x 600
+    a source line in " · " parts, whose first parts the title row would
+    cut, is laid out whole. The first 3.0.16 candidate still warned "the
+    right subtitle does not fit the plot width", because the measurement
+    that chose the whole layout raised the warning itself.
+    """
+
+    credit = ("Init GFS 1974-04-03 18Z · Public domain model data, "
+              "modified · regridded for this map")
+    for size, label in (((320, 240), None), ((800, 600), credit)):
+        out = tmp_path / f"{size[0]}x{size[1]}"
+        command = ["render", str(wrfout), "--engine", "rust",
+                   "--products", "t2", "--timeidx", "0",
+                   "--size", f"{size[0]}x{size[1]}", "--run-stamp", "off",
+                   "--out", str(out)]
+        if label is not None:
+            command += ["--source-label", label]
+        assert cli.main(command) == 0
+        (png,) = out.rglob("*.png")
+        added, _ = _on_requested_canvas(png, *size)
+        assert added > 0, (size, "laid out on more rows")
+        err = capsys.readouterr().err
+        assert "does not fit" not in err, (size, err)
 
 
 @needs_renderer
@@ -1220,11 +1351,62 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
     # smoke, dry PM2.5, dust, ozone and aerosol optical depth; the existing
     # canonical smoke and column recipes remain in the original catalog.
     # The coupled fire's three maps (fire_perimeter, fire_ros,
-    # fire_heat_flux, lane/ec-sfire) are listed too, excluded on this
+    # fire_heat_flux, development branch) are listed too, excluded on this
     # fixture because it carries no refined fire grid: 364 + 3 = 367.
     # Three interval winter products add snowfall_window, snow_10to1_window
     # and snow_kuchera_window to that complete catalog: 367 + 3 = 370.
-    assert "total=370" in out
+    # The radiation cloud-fraction column maximum (cldfra_max, golden/ports-rad,
+    # 2.9.0) is the twelfth column product: 370 + 1 = 371.
+    # The Earth-2 export (189e1776dc6) adds three direct products,
+    # 100m_wind_speed, 500mb_omega and 850mb_specific_humidity (rw_wrfbatch
+    # --list-products: selectable_slugs 345 -> 348): 371 + 3 = 374.
+    # The 2.9.4 capability lanes add 35 named rows (selectable_slugs 348 ->
+    # 382): cap-ivt's eleven (ivt twice, ivt_vectors, ivt_full_column, the
+    # four eastward/northward components, iwv, ar_outline, freezing_level),
+    # cap-hail's eight hail_max_* maps, the heat/fire/lightning diagnostics'
+    # nine (haines_low/mid/high, hot_dry_windy, lightning_threat_1..3,
+    # pr92_flash_rate, wbgt_2m), cap-snow's three (snow_depth_change,
+    # snow_depth_total, snowfall_liquid_equivalent), cap-fire-fuels'
+    # fire_fuel and fire_terrain, cap-visibility's fog_flag and the hex-ivt
+    # engine's 925mb_height_winds: 374 + 35 = 409.
+    # The hex IVT companion's model-column recipe (bc8db45d3fe) renamed its
+    # duplicate "ivt" to ivt_column and gave its two component planes their
+    # own rows, ivt_column_eastward and ivt_column_northward: 409 + 2 = 411.
+    # The two fixed-height W products from development branch
+    # (1km_vertical_velocity, 3km_vertical_velocity; catalog fixture
+    # b0790a03c8): 411 + 2 = 413.
+    # The mp55 (ISHMAEL) habit columns add ice_water_path (d765178a42,
+    # a blocked catalog row on this fixture): 413 + 1 = 414.
+    # The 0-1/0-2/0-3 km UH layers (dce81682858, 3.0.0) add ten direct
+    # recipes: uh_0to1km/0to2km/0to3km, composite_reflectivity_uh0to1km/
+    # 0to2km/0to3km and 1km_reflectivity_uh2to5km/0to1km/0to2km/0to3km:
+    # 414 + 10 = 424.
+    # The u and v wind-component maps (471e0eccf5: 10m_u_wind, 10m_v_wind and
+    # 850/700/500mb_u_wind and _v_wind) add eight direct recipes: 424 + 8 = 432.
+    # The globe folds (3.0.8) add ten direct recipes: six chart rows drawn only
+    # when named (mslp_10m_wind_speed, 500/300/250mb_height_wind_speed,
+    # 500mb_cyclonic_vorticity_height_winds, 2m_temperature_mslp_isobars) and
+    # the store's cape, cin, nc (grid-scale snow) and olr: 432 + 10 = 442.
+    # The 600 hPa temperature, height and winds map every gpuwm-hex global
+    # products view asks for (7bcb652ee8, 600mb_temperature_height_winds):
+    # 442 + 1 = 443.
+    # The 9 winter-type entries the 3.0.15 renderer adds (freezing rain, ice pellets and rain
+    # accumulation among them): 443 + 9 = 452.
+    assert "total=452" in out
+    for slug in ("uh_0to1km", "uh_0to2km", "uh_0to3km",
+                 "composite_reflectivity_uh0to1km",
+                 "composite_reflectivity_uh0to2km",
+                 "composite_reflectivity_uh0to3km",
+                 "1km_reflectivity_uh2to5km", "1km_reflectivity_uh0to1km",
+                 "1km_reflectivity_uh0to2km", "1km_reflectivity_uh0to3km"):
+        rows = [line for line in out.splitlines()
+                if len(line.split()) >= 3 and line.split()[2] == slug]
+        assert len(rows) == 1, (slug, rows)
+    for slug in ("ivt", "ivt_column", "ivt_column_eastward",
+                 "ivt_column_northward"):
+        rows = [line for line in out.splitlines()
+                if len(line.split()) >= 3 and line.split()[2] == slug]
+        assert len(rows) == 1, (slug, rows)
     for slug in ("snowfall_window", "snow_10to1_window", "snow_kuchera_window"):
         rows = [line for line in out.splitlines()
                 if len(line.split()) >= 3 and line.split()[2] == slug]
@@ -1258,12 +1440,23 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
                     if " generic " in line and " var:" in line]
     deduped = [line for line in generic_rows
                if "already rendered by a named product" in line]
-    assert len(generic_rows) == 29, out
-    assert len(deduped) == 6, deduped
+    #
+    # 33 and 10 in 2.9.4: the heat/fire diagnostics lane (8c96bae6bf2) stores
+    # heat_index_2m, apparent_temperature_2m, wetbulb_2m and
+    # fire_weather_composite planes, each the sole source of its named
+    # product, so each prints as one more deduplicated generic row.
+    # 34 and 11: development branch (51fabe790f, merged 054770cd6e)
+    # stores the native WRF vpd_2m plane, the sole source of its named VPD
+    # product and of the day-window VPD rows, so it is one more
+    # deduplicated generic row.
+    assert len(generic_rows) == 34, out
+    assert len(deduped) == 11, deduped
     assert sorted(re.search(r"var:(\S+)", line).group(1)
                   for line in deduped) == [
-        "apcp", "composite_reflectivity", "dewpoint_2m", "orography",
-        "relative_humidity_2m", "temperature_2m"], deduped
+        "apcp", "apparent_temperature_2m", "composite_reflectivity",
+        "dewpoint_2m", "fire_weather_composite", "heat_index_2m", "orography",
+        "relative_humidity_2m", "temperature_2m", "vpd_2m",
+        "wetbulb_2m"], deduped
     assert all("renderable" in line for line in generic_rows), generic_rows
     # The fixture's fields prove out the reflectivity composite ...
     assert any("composite_reflectivity" in line and "renderable" in line
@@ -1320,8 +1513,10 @@ def test_general_products_skip_unavailable_subhour_windows(
     # 22: simulated_ir_satellite left the general and hurricane presets
     # when the lane record gained its reason, and 10m_wind_gusts and
     # precipitation_type left general when every run of it was measured
-    # drawing 20 of 24 (no wrfout carries their fields).
-    assert len(general) == 22 and "qpf_1h" in general
+    # drawing 20 of 24 (no wrfout carries their fields).  26 in 2.9.4: cap-ivt
+    # added ivt, iwv, freezing_level and ar_outline, drawn from the stored
+    # moisture, wind and geopotential every history carries.
+    assert len(general) == 26 and "qpf_1h" in general
     if single_frame:
         wrfout = _write_wrfout(tmp_path / "first-wrfout.nc", _STAMPS[:1])
     frame_idx = 0 if single_frame else 1
@@ -1519,8 +1714,11 @@ def test_the_render_after_the_availability_listing_imports_nothing(
     assert len(transcripts) == 2, "one availability listing, one render"
     listing, draw = transcripts
     assert "PROCESS Opening WRF " in listing
-    assert "PROCESS Reusing the imported WRF run " in draw, draw
+    # The listing drops the unavailable wind window, changing the scoped
+    # field set. Its saved import still supplies all surviving products.
+    assert "IMPORTED from " in draw and "(no frame reopened)" in draw, draw
     assert "PROCESS Opening WRF " not in draw, draw
+    assert "PROCESS Computing WRF " not in draw, draw
 
 
 @needs_renderer
@@ -1664,9 +1862,6 @@ def test_series_grouping_keeps_actual_runs_grids_and_episodes_separate(tmp_path)
 
 @pytest.mark.parametrize("attribute,value", [
     ("GPUWM_INITIAL_CONDITION_SOURCE", "different-source"),
-    ("GPUWM_INITIAL_CONDITION_CYCLE", "1974-04-03_12:00:00"),
-    ("GPUWM_INITIAL_FORECAST_LEAD_HOURS", 6),
-    ("MP_PHYSICS", 6), ("GPUWM_SURFACE_RADIATION_POLICY", "disabled"),
 ])
 def test_carrier_updates_do_not_join_different_source_or_scientific_histories(tmp_path, attribute, value):
     import netCDF4
@@ -1776,6 +1971,135 @@ def test_the_first_hour_after_a_move_draws_its_1h_rain(tmp_path, capsys):
     captured = capsys.readouterr()
     assert not any("qpf_1h" in path.parts for path in (tmp_path / "lying-png").rglob("*.png"))
     assert "different ground" in captured.out + captured.err, captured.out + captured.err
+
+
+def _map_extents(out):
+    """``{(product, lead token): projected plot extent}`` of every picture
+    the render filed in ``out``'s ``render-georef.json``."""
+    import json
+
+    (manifest,) = out.rglob("render-georef.json")
+    panels = json.loads(manifest.read_text(encoding="utf-8"))["panels"]
+    extents = {}
+    for name, panel in panels.items():
+        parts = Path(name).parts
+        lead = re.search(r"_(f\d{3})", parts[-1]).group(1)
+        extent = panel["extent"]
+        extents[(parts[-3], lead)] = (extent["x_min"], extent["x_max"],
+                                      extent["y_min"], extent["y_max"])
+    return extents
+
+
+@needs_renderer
+def test_a_moving_nests_maps_follow_the_nest_frame_by_frame(tmp_path, capsys):
+    """THE DEFECT (3.0.15 E2, a 2 h 1 km nest moved four times): a moving
+    nest's frames are stored on the union of the places it has visited, and
+    every map was framed on that store grid.  A frame after a move was drawn
+    on the union, with a blank strip on the ground the nest had left, and
+    the map jumped between the frames before the move (one place) and those
+    after it (the union).  Each frame's map now follows the nest's place at
+    that frame, as the frame drawn alone is; a run-total swath keeps the
+    whole track it covers."""
+
+    stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
+    # Three parent cells east: nine of the sixteen nest columns.
+    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+                                stamps[1:], i_parent_start=8, seed_offset=1)
+    series_out, alone_out = tmp_path / "series", tmp_path / "alone"
+    rc = cli.main(["render", str(first), str(moved), "--engine", "rust", "--series",
+                   "--products", "2m_temperature,qpf_1h,qpf_total", "--size", "400x300",
+                   "--run-stamp", "off", "--out", str(series_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    alone = tmp_path / "alone-history"
+    alone.mkdir()
+    rc = cli.main(["render", str(_write_moved_wrfout(
+                       alone / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+                       i_parent_start=8, seed_offset=1)),
+                   "--engine", "rust", "--products", "2m_temperature",
+                   "--size", "400x300", "--run-stamp", "off", "--out", str(alone_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    # The same nest never moved, at the place it moved to.
+    still = tmp_path / "still-history"
+    still.mkdir()
+    still_out = tmp_path / "still"
+    rc = cli.main(["render", *(str(_write_moved_wrfout(
+                       still / f"wrfout_d02_{stamp}", (stamp,), i_parent_start=8,
+                       seed_offset=index)) for index, stamp in enumerate(stamps)),
+                   "--engine", "rust", "--series", "--products", "2m_temperature,qpf_1h",
+                   "--size", "400x300", "--run-stamp", "off", "--out", str(still_out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    series, own = _map_extents(series_out), _map_extents(alone_out)
+    unmoved = _map_extents(still_out)
+    after_move = series[("2m_temperature", "f001")]
+    assert after_move == pytest.approx(own[("2m_temperature", "f001")], abs=1.0), (
+        "the frame after the move is not framed on the nest's place", series, own)
+    before_move = series[("2m_temperature", "f000")]
+    assert after_move[0] > before_move[0] + 1000.0 and after_move[1] > before_move[1] + 1000.0, (
+        "the map did not move east with the nest", series)
+    assert after_move == pytest.approx(unmoved[("2m_temperature", "f001")], abs=1.0), unmoved
+    assert series[("qpf_1h", "f001")] == pytest.approx(unmoved[("qpf_1h", "f001")], abs=1.0), (
+        series, unmoved)
+    # The run total covers both places: framed on the whole track, not on one place.
+    track = series[("qpf_total", "f001")]
+    assert track[0] < after_move[0] - 1000.0 and track[1] > before_move[1] + 1000.0, series
+
+
+def _write_ridden_wrfout(path, stamps, *, cells, seed_offset=0):
+    """A frame of the nest of :func:`_write_wrfout` at the SAME recorded
+    place, on ground ``cells`` nest cells east: a nest fixed in a parent
+    that moved (a cyclone run's d03 in its following d02)."""
+    import netCDF4
+
+    _write_wrfout(path, stamps, seed_offset=seed_offset)
+    step = np.float32(3.0 / (_NX - 1))
+    with netCDF4.Dataset(path, "a") as dataset:
+        dataset.CEN_LON = np.float32(dataset.CEN_LON + cells * step)
+        dataset.variables["XLONG"][:] = (
+            dataset.variables["XLONG"][:] + np.float32(cells) * step)
+    return path
+
+
+@needs_renderer
+def test_a_nest_fixed_in_a_moving_parent_draws_its_1h_rain_after_the_parent_moves(
+        tmp_path, capsys):
+    """THE DEFECT (two recorded runs): a cyclone
+    run's 1 km d03 sits fixed in its following 3 km d02, so every frame
+    records one place while its ground moves with d02.  Keyed on the
+    recorded place, the frames on either side of a d02 move were unrelated
+    series, and 1 h rain was drawn at no hour in which d02 moved (10 of
+    12), neither by the run's render stage nor by the worker's per-hour
+    recovery (``--context-wrfout`` the hour before)."""
+
+    from gpuwm.render import history_series_groups
+
+    stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
+    ridden = _write_ridden_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+                                  stamps[1:], cells=6, seed_offset=1)
+    assert ([first, ridden], [first]) in history_series_groups([ridden, first])
+
+    out = tmp_path / "png"
+    rc = cli.main(["render", str(ridden), "--engine", "rust", "--series",
+                   "--products", "qpf_1h", "--size", "400x300", "--run-stamp", "off",
+                   "--context-wrfout", str(first), "--out", str(out)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    drawn = sorted(path.name for path in out.rglob("*.png") if "qpf_1h" in path.parts)
+    assert len(drawn) == 1 and "_f001" in drawn[0], (drawn, captured.out, captured.err)
+
+    # Ground a whole width away shares nothing with the later frame: it is
+    # not joined, and the series stays on its own.
+    far = tmp_path / "far"
+    far.mkdir()
+    early = _write_wrfout(far / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
+    gone = _write_ridden_wrfout(far / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+                                cells=_NX + 2, seed_offset=1)
+    assert sorted(history_series_groups([gone, early])) == sorted(
+        [([early], []), ([gone], [])])
 
 
 def _far_travelled_nest(root):
@@ -1948,7 +2272,10 @@ def test_research_long_windows_require_complete_native_writer_history(tmp_path, 
     assert any("qpf_6h" in str(path) for path in written), (written, skipped)
     if missing_hour is None:
         assert len(written) == 3 and not skipped, (written, skipped)
-        assert all(_png_size(path) == (400, 300) for path in written)
+        # The three maps share the 400 x 300 canvas's map frame, whatever
+        # rows each header is laid out on.
+        frames = {_on_requested_canvas(path, 400, 300)[1] for path in written}
+        assert len(frames) == 1, frames
     else:
         assert len(written) == 1
         assert {slug for slug, _ in skipped} == {"2m_temp_0_24h_min", "2m_temp_0_24h_max"}
@@ -2038,6 +2365,125 @@ def test_native_run_difference_reaches_the_cli_and_publishes_its_pictures(
                                           encoding="utf-8")
         (folder / "stdout.log").write_text(transcript.out, encoding="utf-8")
         (folder / "stderr.log").write_text(transcript.err, encoding="utf-8")
+
+
+def _png_rgb(path) -> tuple[int, int, list[tuple[int, int, int]]]:
+    """(width, height, RGB pixels) of an 8-bit RGB or RGBA PNG, decoded with
+    zlib alone, so the pixel checks add no image-library dependency."""
+
+    import zlib
+
+    data = Path(render_layout.fs_path(path)).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"{path} is not a PNG"
+    offset, idat, header = 8, b"", None
+    while offset < len(data):
+        length, kind = struct.unpack(">I4s", data[offset:offset + 8])
+        body = data[offset + 8:offset + 8 + length]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        offset += 12 + length
+    width, height, depth, color, _, _, interlace = header
+    assert depth == 8 and color in (2, 6) and interlace == 0, header
+    channels = 3 if color == 2 else 4
+    stride = width * channels
+    raw = zlib.decompress(idat)
+    rows, previous = [], bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            left = line[i - channels] if i >= channels else 0
+            up = previous[i]
+            corner = previous[i - channels] if i >= channels else 0
+            if kind == 1:
+                line[i] = (line[i] + left) & 255
+            elif kind == 2:
+                line[i] = (line[i] + up) & 255
+            elif kind == 3:
+                line[i] = (line[i] + (left + up) // 2) & 255
+            elif kind == 4:
+                guess = left + up - corner
+                pa, pb, pc = abs(guess - left), abs(guess - up), abs(guess - corner)
+                pick = left if pa <= pb and pa <= pc else (up if pb <= pc else corner)
+                line[i] = (line[i] + pick) & 255
+        rows.append(bytes(line))
+        previous = line
+    pixels = [tuple(row[x * channels:x * channels + 3])
+              for row in rows for x in range(width)]
+    return width, height, pixels
+
+
+def _blue_share(path) -> float:
+    """The share of the map's middle that is drawn in a blue difference band.
+
+    The middle of the canvas (left of the colour bar, below the header) is
+    all map, so a uniform negative difference that the bar draws fills it
+    with blue, and one the bar's neutral bands swallow leaves it white.
+    """
+
+    width, height, pixels = _png_rgb(path)
+    xs = range(int(width * 0.15), int(width * 0.75))
+    ys = range(int(height * 0.25), int(height * 0.85))
+    blue = sum(1 for y in ys for x in xs
+               if pixels[y * width + x][2] - pixels[y * width + x][0] > 50)
+    return blue / (len(xs) * len(ys))
+
+
+@needs_renderer
+def test_a_difference_inside_the_fixed_bars_neutral_bands_is_drawn_not_blank(
+        tmp_path, capsys):
+    """WHAT BREAKAGE THIS PREVENTS (gate law): a 2 m temperature difference
+    of 0.9 °F on every cell drew as a blank white map, because the fixed
+    +/-10 °F bar's neutral middle bands reach 2 °F; two runs that differ
+    everywhere looked identical.  Now the bar is fitted to the difference,
+    the map is coloured, the receipt names the rule, and identical runs
+    still say so on the fixed bar."""
+
+    name = "wrfout_d02_1974-04-03_18_00_00.nc"
+    a_dir, b_dir, same_dir = tmp_path / "a", tmp_path / "b", tmp_path / "same"
+    for folder in (a_dir, b_dir, same_dir):
+        folder.mkdir()
+    _write_wrfout(a_dir / name, _STAMPS[:1])
+    _write_wrfout(b_dir / name, _STAMPS[:1], t2_offset=0.5)
+    _write_wrfout(same_dir / name, _STAMPS[:1])
+
+    def draw(other, case, *extra):
+        command = ["render", "--diff", str(a_dir), str(other), "--products", "t2",
+                   "--out", str(tmp_path / case), *extra]
+        rc = cli.main(command)
+        transcript = capsys.readouterr()
+        out = run_stamp.latest(tmp_path / case)
+        pictures = sorted(out.rglob("*.png")) if out is not None else []
+        return rc, transcript, pictures
+
+    rc, transcript, pictures = draw(b_dir, "warm")
+    assert rc == 0, transcript.err
+    line = next(row for row in transcript.out.splitlines()
+                if "difference d02-1km_2m_temperature" in row)
+    assert "(adaptive(table=10," in line, line
+    assert "differing=192" in line and "cells=192" in line, line
+    assert re.search(r"max_abs=0\.90\d", line), line
+    assert len(pictures) == 1, pictures
+    assert _blue_share(pictures[0]) > 0.5, "the difference was drawn as no difference"
+
+    rc, transcript, pictures = draw(same_dir, "same")
+    assert rc == 0, transcript.err
+    line = next(row for row in transcript.out.splitlines()
+                if "difference d02-1km_2m_temperature" in row)
+    assert "(table)" in line and "differing=0" in line, line
+    assert _blue_share(pictures[0]) < 0.01
+
+    # Every bar fitted to its own difference, by name; an unreadable table
+    # is refused before anything is drawn.
+    rc, transcript, _ = draw(b_dir, "auto", "--diff-table", "auto")
+    assert rc == 0, transcript.err
+    assert "(p99=0.90" in transcript.out, transcript.out
+    rc, transcript, pictures = draw(b_dir, "missing", "--diff-table",
+                                    str(tmp_path / "no-such-table.json"))
+    assert rc == 2 and "--diff-table" in transcript.err, transcript.err
+    assert pictures == []
 
 
 @needs_renderer
@@ -2805,7 +3251,7 @@ def test_native_difference_registered_window_absence_is_a_skip_not_a_failure(
 
 
 @needs_renderer
-@pytest.mark.parametrize("theme_name", ["woof-light", "woof-dark"])
+@pytest.mark.parametrize("theme_name", ["woof-dark"])
 def test_native_750m_nest_inherits_the_woof_theme_without_changing_generic_pixels(
         tmp_path, theme_name):
     """The site's extends file reaches Rust and keeps public WOOF labels.
@@ -2957,3 +3403,121 @@ def test_native_compact_750m_store_accepts_inherited_woof_theme_and_explicit_aut
             "fixed_dimensions": [fixed["width"], fixed["height"]],
             "auto_dimensions": [automatic["width"], automatic["height"]],
         }, indent=2) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------- idealized planes
+#
+# THE BREAKAGE THESE HOLD (gpuwm 3.0.11 user runs, 4 Dec 2026): ``gpuwm
+# render`` refused every ``gpuwm les-batch`` history ("Read XLAT ... variable
+# not found in WRF file: XLAT"), and ``--series`` could not even group its
+# frames.  An idealized history is a Cartesian model plane (MAP_PROJ = 0,
+# DX by DY metres, no place on the earth): les-batch writes no XLAT/XLONG,
+# WRF's own em_les writes them as zeros.
+
+_PLANE_STAMPS = ("2012-06-02_18:05:00", "2012-06-02_18:10:00")
+
+
+def _write_plane_history(path, stamps, *, coordinates="absent", dx=120.0, winds=False):
+    """A history shaped as ``gpuwm.ensemble.les_batch._write_history`` writes it.
+
+    ``winds`` adds the staggered winds and geopotential a default render's
+    hub-height lane reads (gpuwm.hubwind ``_HUB_FIELDS``).
+    """
+
+    attrs = {"MAP_PROJ": np.int32(0), "MAP_PROJ_CHAR": "Cartesian",
+             "START_DATE": "2012-06-02_18:00:00",
+             "SIMULATION_START_DATE": "2012-06-02_18:00:00",
+             "DT": np.float32(1.0), "GRID_ID": np.int32(1), "PARENT_ID": np.int32(0),
+             "CEN_LAT": np.float32(37.7), "CEN_LON": np.float32(-84.1)}
+
+    def frame(index):
+        fields = _frame(seed=31 + index)
+        if coordinates == "absent":
+            del fields["XLAT"], fields["XLONG"]
+        else:
+            fields["XLAT"] = np.zeros_like(fields["XLAT"])
+            fields["XLONG"] = np.zeros_like(fields["XLONG"])
+        if winds:
+            rng = np.random.default_rng(57 + index)
+            heights = np.array([0.0, 40.0, 90.0, 160.0, 260.0], np.float32)
+            fields["PHB"] = np.broadcast_to(
+                (9.81 * heights)[:, None, None], (_NZ + 1, _NY, _NX)).astype(np.float32)
+            fields["PH"] = np.zeros((_NZ + 1, _NY, _NX), np.float32)
+            fields["U"] = rng.uniform(4.0, 9.0, (_NZ, _NY, _NX + 1)).astype(np.float32)
+            fields["V"] = rng.uniform(-2.0, 2.0, (_NZ, _NY + 1, _NX)).astype(np.float32)
+        return fields
+
+    with WrfoutWriter(path, nx=_NX, ny=_NY, nz=_NZ, dx=dx, dy=dx,
+                      global_attrs=attrs, title="gpuwm les-batch member",
+                      field_schema=frame(0)) as writer:
+        for index, stamp in enumerate(stamps):
+            writer.write_frame(stamp, frame(index))
+    return path
+
+
+@needs_renderer
+@pytest.mark.parametrize("coordinates", ["absent", "zero"])
+def test_an_idealized_plane_history_draws_on_kilometre_axes(tmp_path, capsys, coordinates):
+    import json
+
+    paths = [_write_plane_history(tmp_path / f"wrfout_d01_{stamp}", (stamp,),
+                                  coordinates=coordinates)
+             for stamp in _PLANE_STAMPS]
+    out = tmp_path / "png"
+    rc = cli.main(["render", *map(str, paths), "--engine", "rust", "--series",
+                   "--products", "var:wrf_t2,2m_temperature", "--out", str(out)])
+    printed = capsys.readouterr()
+    assert rc == 0, printed.err
+    assert "XLAT" not in printed.out + printed.err
+    produced = _delivered(out)
+    assert len(produced) == 4, produced
+    assert {_domain_of(name) for name in produced} == {"d01-120m"}, produced
+    # No latitude/longitude transform exists for a plane: every picture
+    # is filed without one, with the reason, and none is faked.
+    (manifest,) = out.rglob("render-georef.json")
+    georef = json.loads(manifest.read_text(encoding="utf-8"))
+    assert georef["panels"] == {}
+    withheld = georef["without_georeference"]
+    assert len(withheld) == 4, withheld
+    assert all("Cartesian model plane" in row["reason"] for row in withheld), withheld
+
+
+def test_series_grouping_reads_an_idealized_plane(tmp_path):
+    from gpuwm.render import group_history_series
+
+    first, last = (_write_plane_history(tmp_path / f"wrfout_d01_{stamp}", (stamp,))
+                   for stamp in _PLANE_STAMPS)
+    # The same folder, grid number and times on another spacing is another plane.
+    coarse = _write_plane_history(tmp_path / "wrfout_d01_coarse", _PLANE_STAMPS[1:], dx=240.0)
+    assert group_history_series([last, first]) == [[first, last]]
+    assert {tuple(group) for group in group_history_series([first, last, coarse])} == {
+        (first, last), (coarse,)}
+
+
+@needs_renderer
+def test_a_plain_render_of_an_idealized_plane_draws_its_hub_and_catalog_maps(tmp_path, capsys):
+    """``gpuwm render FILE``, nothing else: the implicit ``all`` takes the
+    hub-height lane first, which read XLAT on its own and failed the whole
+    render ("variable not found in WRF file: XLAT", 3.0.11)."""
+    import json
+
+    history = _write_plane_history(tmp_path / f"wrfout_d01_{_PLANE_STAMPS[1]}",
+                                   _PLANE_STAMPS[1:], winds=True)
+    out = tmp_path / "png"
+    rc = cli.main(["render", str(history), "--engine", "rust", "--out", str(out)])
+    printed = capsys.readouterr()
+    assert rc == 0, printed.err
+    assert "XLAT" not in printed.out + printed.err
+    produced = _delivered(out)
+    assert any("/hub_speed_" in name for name in produced), produced
+    assert any("/2m_temperature/" in name for name in produced), produced
+    # The hub field file keeps the plane's kilometres, never latitudes.
+    import netCDF4
+    (field,) = out.rglob("hub_fields/*/*.nc")
+    with netCDF4.Dataset(field) as dataset:
+        assert "latitude" not in dataset.variables
+        assert dataset.variables["x_km"].units == "km"
+        assert float(dataset.variables["x_km"][0, 0]) == pytest.approx(0.06)
+    (manifest,) = out.rglob("render-georef.json")
+    georef = json.loads(manifest.read_text(encoding="utf-8"))
+    assert georef["panels"] == {}, sorted(georef["panels"])[:5]

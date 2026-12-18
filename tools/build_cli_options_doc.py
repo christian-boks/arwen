@@ -41,6 +41,14 @@ NOTES: dict[str, str] = {
         "terrain, land use and soil at its own spacing by default; "
         "`--parent-terrain` keeps its parent's, interpolated, and "
         "`--geog-root` names the WPS_GEOG tree the child is built from."),
+    "gpuwm check": (
+        "`--met-em DIR` (in place of CONFIG) prices card memory from a "
+        "WPS metgrid directory alone, the input of `gpuwm run --met-em`: "
+        "it reads no WPS_GEOG, so a machine with no geography staged "
+        "gets the memory verdict and not exit 6.  The boundaries are "
+        "priced at the directory's namelist.input `interval_seconds`, and "
+        "with `--vram-gib` the figure is the one `gpuwm check CONFIG "
+        "--vram-gib` gives for the imported namelist pair."),
     "gpuwm go": (
         "`--no-memory-gate` is the only escape from the pre-fetch memory "
         "gate.  The gate runs before the chain downloads anything, and "
@@ -52,7 +60,9 @@ NOTES: dict[str, str] = {
     "gpuwm run": (
         "`--allow-shared-gpu`, `--gpu-uuid`, `--prep-timeout` and "
         "`--supervisor-max-restarts` are the command-line spellings of "
-        "settings STREAMING.md documents only as run-plan keys."),
+        "settings STREAMING.md documents only as run-plan keys. To split a "
+        "configuration-driven forecast across cards, set `[devices] count = 2` "
+        "in the TOML. See [MULTIGPU.md](MULTIGPU.md) for card selection."),
     "gpuwm render": (
         "`--pair-labels`, `--pair-subtitle` and `--pair-title` title and "
         "label the paired CPU-vs-GPU figure `--pair` composes."),
@@ -88,6 +98,7 @@ PARSER_FACTORY = {"gpuwm.source_cli": "_parser"}
 #: program inside one script, with its own parser and its own options.
 #: Name -> ``(module, factory)``.
 MODE_FLAG_DOORS = {
+    "gpuwm ensemble-products --members": ("gpuwm.ensemble.pool", "build_parser"),
     "gpuwm-prepared-forecast --materialize-authorities": (
         "gpuwm.prepared_single_domain_forecast", "build_materialize_parser"),
 }
@@ -200,17 +211,17 @@ def _arguments(parser: argparse.ArgumentParser) -> list[tuple[str, str]]:
             continue
         if isinstance(action, argparse._SubParsersAction):
             continue  # the subcommand tree; each branch is its own door
-        text = portable(" ".join((action.help or "").split()))
+        text = portable(" ".join((action.help or "").replace("%%", "%").split()))
         rows.append((_positional_spelling(action), text or NO_HELP))
     return rows
 
 
-def _options(parser: argparse.ArgumentParser) -> list[tuple[str, str]]:
+def _options(parser: argparse.ArgumentParser, *, command: str = "") -> list[tuple[str, str]]:
     """``(spelling, help)`` for every option except ``--help``."""
 
     rows: list[tuple[str, str]] = []
     for action in parser._actions:
-        names = [o for o in action.option_strings if o.startswith("--")]
+        names = list(action.option_strings)
         if not names or "--help" in names:
             continue
         spelling = ", ".join(sorted(names))
@@ -220,8 +231,15 @@ def _options(parser: argparse.ArgumentParser) -> list[tuple[str, str]]:
             spelling += f" {action.metavar}"
         if action.help == argparse.SUPPRESS:
             text = HIDDEN
+            if command in {"gpuwm go", "gpuwm ensemble"} and action.dest in {
+                "stage_only", "warm_kernels", "static_cache_root", "static_cache_key",
+                "readiness_fold", "live_products_width",
+            }:
+                text = "Accepted for compatibility. This option has no effect on this command."
+                if action.dest == "warm_kernels":
+                    text += " Automatic warm-up is controlled separately by `GPUWM_KERNEL_PLAN`."
         else:
-            text = portable(" ".join((action.help or "").split()))
+            text = portable(" ".join((action.help or "").replace("%%", "%").split()))
         rows.append((spelling, text or NO_HELP))
     return sorted(rows)
 
@@ -343,7 +361,7 @@ def render() -> str:
         "Regenerate it with `python -m tools.build_cli_options_doc` "
         "after changing any option.",
         "",
-        "Everything is listed with the help text the tool itself "
+        "Visible options use the help text the tool itself "
         "prints.  A door's positional arguments come first, in the "
         "order they are written on the command line and under the "
         "names its `--help` usage line gives them: `[NAME]` is "
@@ -356,7 +374,7 @@ def render() -> str:
     built = doors()
     for name in sorted(built):
         arguments = _arguments(built[name])
-        rows = _options(built[name])
+        rows = _options(built[name], command=name)
         lines.append(f"## `{name}`")
         lines.append("")
         note = NOTES.get(name)

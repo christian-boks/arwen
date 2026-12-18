@@ -40,7 +40,6 @@ use crate::runtime::{
 };
 use crate::severe::{build_planned_input_fetches, build_shared_timing_for_pair};
 use crate::shared_context::{
-    TitleProvenance,
     WeatherPanelField, build_weather_map_request, model_time_subtitle, source_subtitle,
     static_chrome_scale, static_supersample_factor, static_supersample_sharpen,
 };
@@ -215,35 +214,6 @@ struct NativeDerivedField {
 }
 
 impl DerivedBatchRequest {
-    pub(crate) fn from_hrrr(request: &HrrrDerivedBatchRequest) -> Self {
-        Self {
-            model: ModelId::Hrrr,
-            date_yyyymmdd: request.date_yyyymmdd.clone(),
-            cycle_override_utc: request.cycle_override_utc,
-            forecast_hour: request.forecast_hour,
-            source: request.source,
-            domain: request.domain.clone(),
-            out_dir: request.out_dir.clone(),
-            cache_root: request.cache_root.clone(),
-            use_cache: request.use_cache,
-            recipe_slugs: request.recipe_slugs.clone(),
-            surface_product_override: None,
-            pressure_product_override: None,
-            source_mode: request.source_mode,
-            allow_large_heavy_domain: request.allow_large_heavy_domain,
-            contour_mode: request.contour_mode,
-            native_fill_level_multiplier: request.native_fill_level_multiplier,
-            output_width: request.output_width,
-            output_height: request.output_height,
-            png_compression: request.png_compression,
-            place_label_overlay: request.place_label_overlay.clone(),
-            output_suffix: None,
-            subtitle_left_override: None,
-            subtitle_right_override: None,
-            title_provenance: TitleProvenance::default(),
-        }
-    }
-
     fn png_write_options(&self) -> PngWriteOptions {
         PngWriteOptions {
             compression: self.png_compression,
@@ -557,14 +527,6 @@ fn cropped_decode_cache_path(
     );
     path.set_file_name(format!("{suffix}.bin"));
     path
-}
-
-pub fn run_hrrr_derived_batch(
-    request: &HrrrDerivedBatchRequest,
-) -> Result<HrrrDerivedBatchReport, Box<dyn std::error::Error>> {
-    Ok(into_hrrr_report(run_derived_batch(
-        &DerivedBatchRequest::from_hrrr(request),
-    )?))
 }
 
 fn run_derived_batch_from_loaded_bundles(
@@ -955,6 +917,8 @@ fn run_derived_batch_from_loaded_bundles_with_precomputed(
                 None,
             )?;
         }
+        // The user's own scale for this product, if one was set (plot_design::apply_user_scale).
+        crate::plot_design::apply_user_scale(&recipe_slug, &mut render_request);
         let save_timing = save_png_profile_with_options(
             &render_request,
             &output_path,
@@ -1046,7 +1010,7 @@ fn run_derived_batch_from_loaded_bundles_with_precomputed(
                     let lane_projection = grid_projection.clone();
                     let worker_fetch_keys = input_fetch_keys.clone();
                     let recipes = &derived_output_recipes;
-                    handles.push(scope.spawn(move || {
+                    handles.push(rustwx_render::threads::spawn_scoped(scope, move || {
                         let mut rendered = Vec::new();
                         loop {
                             let index = next_index.fetch_add(1, Ordering::Relaxed);
@@ -1543,39 +1507,6 @@ fn computed_from_native_values(
         }
     }
     Ok(computed)
-}
-
-/// Build a single derived render artifact for an HRRR live-preview
-/// surface. Takes the planner-decoded generic surface/pressure types so
-/// callers can reuse a `LoadedBundleSet` rather than re-decoding HRRR
-/// natively. Reroutes through the same generic compute kernel as the
-/// batched derived lane.
-pub fn build_hrrr_live_derived_artifact(
-    recipe_slug: &str,
-    surface: &GenericSurfaceFields,
-    pressure: &GenericPressureFields,
-    grid: &rustwx_core::LatLonGrid,
-    projected: &ProjectedMap,
-    domain_bounds: (f64, f64, f64, f64),
-    date_yyyymmdd: &str,
-    cycle_utc: u8,
-    forecast_hour: u16,
-    source: SourceId,
-) -> Result<HrrrDerivedLiveArtifact, Box<dyn std::error::Error>> {
-    build_hrrr_live_derived_artifact_with_render_mode(
-        recipe_slug,
-        surface,
-        pressure,
-        grid,
-        projected,
-        domain_bounds,
-        date_yyyymmdd,
-        cycle_utc,
-        forecast_hour,
-        source,
-        NativeContourRenderMode::Automatic,
-        1,
-    )
 }
 
 pub fn build_hrrr_live_derived_artifact_with_render_mode(
@@ -2090,6 +2021,7 @@ fn build_render_artifact_with_contour_mode(
     });
     request.projected_lines = projected.lines.clone();
     request.projected_polygons = projected.polygons.clone();
+    request.projected_place_labels.extend(projected.labels.iter().cloned());
     apply_source_raster_policy(source, &mut request);
     maybe_apply_native_contour_fill_for_mode(
         recipe,
@@ -2458,6 +2390,7 @@ fn build_render_artifact_with_contour_mode_profiled(
     });
     request.projected_lines = projected.lines.clone();
     request.projected_polygons = projected.polygons.clone();
+    request.projected_place_labels.extend(projected.labels.iter().cloned());
     apply_source_raster_policy(source, &mut request);
     let request_base_build_ms = request_base_build_start.elapsed().as_millis();
 
@@ -2595,13 +2528,6 @@ fn native_contour_product_config(recipe: DerivedRecipe) -> Option<NativeContourP
         }),
         _ => None,
     }
-}
-
-pub fn native_contour_line_levels_for_recipe_slug(
-    recipe_slug: &str,
-) -> Result<Option<Vec<f64>>, String> {
-    let recipe = DerivedRecipe::parse(recipe_slug)?;
-    Ok(native_contour_product_config(recipe).map(|config| config.line_levels.to_vec()))
 }
 
 fn maybe_apply_native_contour_fill_for_mode(
@@ -2853,6 +2779,8 @@ fn render_derived_heavy_recipe(
             projection,
         )?;
     }
+    // The user's own scale for this product, if one was set (plot_design::apply_user_scale).
+    crate::plot_design::apply_user_scale(recipe.slug(), &mut render_request);
     let save_timing =
         save_png_profile_with_options(&render_request, &output_path, &request.png_write_options())?;
     let render_ms = render_start.elapsed().as_millis();
@@ -3117,6 +3045,7 @@ fn surface_wind_barb_layer(
     let stride_x = ((visible_nx as f64 / 30.0).round() as usize).clamp(3, 128);
     let stride_y = ((visible_ny as f64 / 18.0).round() as usize).clamp(3, 96);
     WindBarbLayer {
+        direction_arrows: false,
         u: u_kt.to_vec(),
         v: v_kt.to_vec(),
         stride_x,
@@ -3510,6 +3439,8 @@ fn render_derived_output_recipe(
         )
         .map_err(thread_render_error)?;
     }
+    // The user's own scale for this product, if one was set (plot_design::apply_user_scale).
+    crate::plot_design::apply_user_scale(recipe.slug(), &mut render_request);
     let save_timing =
         save_png_profile_with_options(&render_request, &output_path, &request.png_write_options())
             .map_err(thread_render_error)?;
@@ -3589,6 +3520,7 @@ pub(crate) struct DerivedLaneStyle {
     pub render_density: rustwx_render::RenderDensity,
     pub legend: rustwx_render::LegendControls,
     pub title: String,
+    pub empty_note: Option<String>,
 }
 
 /// Resolve the production render styling for one derived/heavy store slug
@@ -3624,6 +3556,7 @@ pub(crate) fn derived_store_variable_style(
         lines: Vec::new(),
         polygons: Vec::new(),
         inverse_raster_projection: None,
+        labels: Vec::new(),
     };
     let values = vec![0.0_f64; grid.shape.len()];
 
@@ -3637,6 +3570,7 @@ pub(crate) fn derived_store_variable_style(
             render_density: request.render_density,
             legend: request.legend,
             title: recipe.title().to_string(),
+            empty_note: request.empty_note,
         });
     }
 
@@ -3669,6 +3603,7 @@ pub(crate) fn derived_store_variable_style(
         render_density: artifact.request.render_density,
         legend: artifact.request.legend,
         title: recipe.title().to_string(),
+        empty_note: artifact.request.empty_note,
     })
 }
 

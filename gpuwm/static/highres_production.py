@@ -40,18 +40,21 @@ never inferred by the reader:
   does not arise for it.  ``fields = "auto"`` takes it only where the
   selected land-cover source reaches no part of the footprint (poleward
   of 78 N or 60 S for CGLC-MODIS-LCZ).
-- A domain whose footprint is continued past 180 degrees is refused
-  before anything is fetched, because the mosaic window writer still
-  emits the cut -180..180 frame; tile enumeration and source coverage
-  already cross the line, the window writer does not yet.
+- A domain whose footprint is continued past 180 degrees takes its
+  terrain built turned half a turn (tiles and grid together, which
+  changes no cell), where the cut -180..180 frame of the window writer
+  and the warp holds it.  Land cover and soil are not built across the
+  line yet: ``fields = "auto"`` takes terrain alone there and says why,
+  ``fields = "all"`` is refused before anything is fetched.  A footprint
+  that occupies every longitude is refused before anything is fetched.
 - Coverage is per source, not per program: each source declares its own
   envelope (:data:`gpuwm.static.highres_fetch.TERRAIN_SOURCES`) and the
   footprint is checked against the source actually selected.  A named
   source whose envelope the footprint lies wholly outside is refused,
   naming which dataset does not reach where; one it partly leaves is
   built, the rest taking the baseline.
-- ``on_refuse`` selects between a hard error (default) and an explicit,
-  receipted fallback to the unchanged 30s baseline.
+- An enabled overlay refuses unavailable required coverage. An all-water
+  footprint is admitted without a baseline-terrain workaround.
 - TMN is recomputed in both modes; monthly climatologies stay 30s with
   counted donor fill in the full mode and untouched in terrain-only.
 - An enabled block that ends up replacing zero cells is itself a refusal:
@@ -102,6 +105,8 @@ from .highres_fetch import (COPERNICUS_DEM_VERTICAL_DATUM,
                             landcover_source as _landcover_row,
                             landcover_window_audit,
                             terrain_source_coverage,
+                            dateline_rotation_deg, rotate_footprint,
+                            rotate_tiles,
                             FootprintBBox, _require_cut_frame_window)
 from .projection import ProjectedGrid
 
@@ -128,6 +133,8 @@ _TERRAIN_SOURCE_CHOICES = ("auto",) + tuple(sorted(TERRAIN_SOURCES))
 #: :data:`~gpuwm.static.highres_fetch.DEFAULT_LANDCOVER_SOURCE` everywhere.
 _LANDCOVER_SOURCE_CHOICES = ("auto",) + tuple(sorted(LANDCOVER_SOURCES))
 _SOIL_SOURCE_CHOICES = ("soilgrids", "wps-geog")
+#: ``lcz_pervious`` choices (gpuwm.static.highres.LCZ_PERVIOUS_CHOICES).
+_LCZ_PERVIOUS_CHOICES = ("urban", "split")
 
 #: Fields each mode replaces.
 _REPLACED_FIELDS_TERRAIN = ("HGT_M",)
@@ -141,7 +148,7 @@ _MODIS21_ISLAKE = MODIS21_ISLAKE
 _REPLACED_FIELDS = ("HGT_M", "LANDUSEF", "LANDMASK", "LU_INDEX",
                     "SOILCTOP", "SCT_DOM", "SOILCBOT", "SCB_DOM")
 
-_ON_REFUSE_CHOICES = ("error", "fallback-30s")
+_ON_REFUSE_CHOICES = ("error",)
 
 
 # Re-exported, not redefined: the class lives in a leaf module so the CLI
@@ -174,13 +181,8 @@ def require_geography_stack() -> None:
     under the old spelling: that one refused a perfectly good wheel
     install for missing a library nothing on the default path reads.
 
-    Raised OUTSIDE the ``on_refuse`` handler on purpose.  ``on_refuse =
-    "fallback-30s"`` is a statement about *source coverage* -- "this
-    domain reaches past the published data, carry on at 30 arc-seconds"
-    -- and quietly applying it to a broken install would hand back
-    baseline terrain because a library was missing, which is the exact
-    silent degradation the rest of this module refuses.  An incomplete
-    environment is fixable in one command, so it is always reported.
+    A missing library is an installation error, not source coverage.
+    An enabled overlay never silently substitutes baseline terrain.
     """
     from .geog_stack import missing_highres_engine
 
@@ -215,6 +217,10 @@ class HighresStaticConfig:
     static_source: object = None
     #: SoilGrids overlay, or selected WPS geography below terrain/land cover.
     soil_source: str = "soilgrids"
+    #: What the unpaved part of a built LCZ pixel becomes with no urban
+    #: canopy: "urban" (WRF's whole-pixel ISURBAN) or "split" (FRC_URB to
+    #: ISURBAN, the rest to NATURAL; gpuwm.static.highres.lcz_pervious_split).
+    lcz_pervious: str = "urban"
 
     def smoothing_for(self, domain_id):
         """This carrier's terrain smoothing for one domain."""
@@ -233,6 +239,8 @@ class HighresStaticConfig:
             echoed["max_dx_m"] = float(self.max_dx_m)
         if self.soil_source != "soilgrids":
             echoed["soil_source"] = self.soil_source
+        if self.lcz_pervious != "urban":
+            echoed["lcz_pervious"] = self.lcz_pervious
         if self.terrain_smoothing:
             echoed["terrain_smoothing"] = [list(row)
                                            for row in self.terrain_smoothing]
@@ -300,7 +308,10 @@ class HighresDefaultRow:
 #: worldwide, where USGS 3DEP stages no tile over the sea and none outside
 #: the United States, so one source serves every sub-km domain of a nest
 #: tree.  Land use and soil stay on the baseline (the default land-cover
-#: file alone is 2.28 GB).  A domain coarser than every row keeps the
+#: file alone is 2.28 GB) down to :data:`LAND_COVER_DEFAULT_MAX_DX_M`,
+#: below which the 30-arc-second cells show as rectangles and
+#: :func:`grid_highres_config` widens the row to land cover and soil on
+#: that grid alone.  A domain coarser than every row keeps the
 #: baseline, and a configuration none of whose domains reaches a row runs
 #: exactly as it did before this table existed.
 HIGHRES_DEFAULT_BY_DX: tuple[HighresDefaultRow, ...] = (
@@ -308,6 +319,40 @@ HIGHRES_DEFAULT_BY_DX: tuple[HighresDefaultRow, ...] = (
                       terrain_source="copernicus-dem-glo30",
                       on_refuse="error", tile_megabytes=40),
 )
+
+
+#: The finest spacing at which the default keeps land use and soil on the
+#: 30-arc-second baseline.  A 30-arc-second cell is about 925 m north-south
+#: and 755 m east-west at 35 N, so at or below this spacing one baseline
+#: cell covers 1.5 or more grid cells and the grid's land shows as about
+#: 1 km rectangles.  A domain this fine that runs the engine's default row
+#: (declared by none, or written into the configuration with the row's own
+#: settings) also takes land cover and soil at source resolution
+#: (``fields = "auto"``: CGLC-MODIS-LCZ 100 m land cover and SoilGrids
+#: 250 m soil, terrain-only where the land cover reaches no part of the
+#: footprint), as a downscaled child this fine already does
+#: (:data:`gpuwm.offline_child_geography.CHILD_LAND_COVER_MAX_DX_M`).
+#: Breakage it prevents (a recorded run, 2026-11-11, a 1 km ->
+#: 333 m -> 111 m HRRR domain tree): the 111 m grid's LU_INDEX was 7 x 8-9
+#: cell blocks of 30-arc-second land use, and its 2 m temperature at +1 h
+#: showed those blocks as sharp-edged warm rectangles 1-2 km across.
+LAND_COVER_DEFAULT_MAX_DX_M = 600.0
+
+
+def grid_highres_config(config, grid):
+    """The carrier ``config`` builds ``grid`` with.
+
+    The default row's terrain-only carrier, widened to land cover and soil
+    on a grid at :data:`LAND_COVER_DEFAULT_MAX_DX_M` or finer.  Any other
+    carrier, a declared one included, is returned as written, and so is
+    every grid coarser than the threshold, so a configuration with no
+    domain that fine builds exactly as before.
+    """
+    if (config is None or default_row_of(config) is None
+            or config.fields != "terrain"
+            or float(grid.dx) > LAND_COVER_DEFAULT_MAX_DX_M + _DX_TOLERANCE_M):
+        return config
+    return replace(config, fields="auto", landcover_source="auto")
 
 
 def default_highres_cache_root() -> Path:
@@ -460,15 +505,19 @@ def parse_static_table(raw, *, source: str, base_dir
     if not isinstance(raw, dict):
         raise ValueError(
             f"[static] of {source} must be a table, got {raw!r}.")
-    known_keys = ("highres", "source", "source_fields")
+    known_keys = ("highres", "source", "source_fields", "geog_data_res",
+                  "geog_root")
     unknown = sorted(set(raw) - set(known_keys))
     if unknown:
         named = ", ".join(
             f"{key!r}{did_you_mean(key, known_keys)}" for key in unknown)
         raise ValueError(
             f"[static] of {source} does not have a key or table {named}; "
-            "known: the sub-table [static.highres] and the keys source and "
-            "source_fields.")
+            "known: the sub-table [static.highres] and the keys source, "
+            "source_fields, geog_data_res and geog_root.")
+    if "geog_root" in raw:
+        from gpuwm.geog_assets import geog_root_from_tables
+        geog_root_from_tables({"static": raw}, base_dir=Path(base_dir))
     from .external_source import parse_static_source
     static_source = parse_static_source(raw, source=source)
     table = raw.get("highres")
@@ -479,6 +528,8 @@ def parse_static_table(raw, *, source: str, base_dir
             enabled=False, cache_root=default_highres_cache_root(),
             static_source=static_source)
     if table is None:
+        if "geog_root" in raw:
+            return None
         raise ValueError(
             f"[static] of {source} declares nothing; declare "
             "[static.highres] or [static] source, or remove the table.")
@@ -487,7 +538,8 @@ def parse_static_table(raw, *, source: str, base_dir
             f"[static.highres] of {source} must be a table, got {table!r}.")
 
     known = ("enabled", "cache_root", "on_refuse", "terrain_source",
-             "fields", "landcover_source", "soil_source", "max_dx_m")
+             "fields", "landcover_source", "soil_source", "max_dx_m",
+             "lcz_pervious")
     unknown = sorted(set(table) - set(known))
     if unknown:
         named = ", ".join(
@@ -524,8 +576,9 @@ def parse_static_table(raw, *, source: str, base_dir
         raise ValueError(
             f"on_refuse in [static.highres] of {source} must be one of "
             f"{list(_ON_REFUSE_CHOICES)}, got {on_refuse!r}.  'error' "
-            "stops the case at a refusal; 'fallback-30s' proceeds on the "
-            "unchanged 30-arc-second baseline and says so in the receipt.")
+            "stops the case if the declared overlay cannot be built. "
+            "The old fallback-30s workaround is retired: an all-water "
+            "footprint is now a valid high-resolution result.")
 
     terrain_source = table.get("terrain_source", "auto")
     if terrain_source not in _TERRAIN_SOURCE_CHOICES:
@@ -566,6 +619,17 @@ def parse_static_table(raw, *, source: str, base_dir
             "terrain and land cover, with soil water categories reconciled "
             "to the resulting land mask in Rust.")
 
+    lcz_pervious = table.get("lcz_pervious", "urban")
+    if lcz_pervious not in _LCZ_PERVIOUS_CHOICES:
+        raise ValueError(
+            f"lcz_pervious in [static.highres] of {source} must be one of "
+            f"{list(_LCZ_PERVIOUS_CHOICES)}, got {lcz_pervious!r}.  'urban' "
+            "makes every built Local Climate Zone pixel urban, as WRF does; "
+            "'split' gives each one's unpaved share (1 - FRC_URB of "
+            "URBPARM_LCZ.TBL) to the natural land-use class, so with no "
+            "urban canopy that share evaporates (its own tile under the "
+            "Noah mosaic).")
+
     max_dx_m = table.get("max_dx_m")
     if max_dx_m is not None:
         if (isinstance(max_dx_m, bool)
@@ -585,7 +649,8 @@ def parse_static_table(raw, *, source: str, base_dir
                                landcover_source=str(landcover),
                                soil_source=str(soil_source),
                                max_dx_m=max_dx_m,
-                               static_source=static_source)
+                               static_source=static_source,
+                               lcz_pervious=str(lcz_pervious))
 
 
 # ---------------------------------------------------------------------------
@@ -711,9 +776,35 @@ def _bound(fetched, *, source_id: str, role: str, source_url: str,
         scale_factor=scale_factor)
 
 
+def _window_tiles(tiles, bbox: FootprintBBox, cache_root: Path,
+                  rotation: float, manifest: dict):
+    """(tiles, footprint) a window writer is given: the fetched tiles and
+    the footprint as they are, or, for a footprint continued past 180
+    degrees, both turned by ``rotation`` (:func:`rotate_tiles`), which the
+    manifest records."""
+    if not rotation:
+        return tiles, bbox
+    turned = rotate_tiles(tiles, rotation, cache_root)
+    window_bbox = rotate_footprint(bbox, rotation)
+    manifest["terrain_window_rotation"] = {
+        "longitude_turn_deg": rotation,
+        "window_footprint": window_bbox.as_dict(),
+        "why": ("the footprint is continued past 180 degrees; its tiles "
+                "and the grid are turned by the same angle, which changes "
+                "no cell's terrain, so the window is cut in -180..180"),
+        "turned_tiles": [item.receipt() for item in turned],
+    }
+    return turned, window_bbox
+
+
 def _fetch_terrain(bbox: FootprintBBox, cache_root: Path, coverage, *,
-                   grid=None, baseline=None, urlopen=None):
+                   grid=None, baseline=None, urlopen=None,
+                   rotation: float = 0.0):
     """Fetch/derive terrain for the selected source; return (bound, manifest).
+
+    ``rotation``: the turn a dateline footprint's window is cut in
+    (:func:`gpuwm.static.highres_fetch.dateline_rotation_deg`); the tiles
+    are fetched for the footprint as it is.
 
     ``bound`` is ``None`` when the source publishes no tile over the
     footprint.  An unpublished tile -- an all-water square, a square
@@ -735,7 +826,9 @@ def _fetch_terrain(bbox: FootprintBBox, cache_root: Path, coverage, *,
                         item.bytes for item in tiles if not item.cache_hit)}
         if not tiles:
             return None, manifest
-        window = derive_terrain_window(tiles, bbox, cache_root)
+        window_tiles, window_bbox = _window_tiles(tiles, bbox, cache_root,
+                                                  rotation, manifest)
+        window = derive_terrain_window(window_tiles, window_bbox, cache_root)
         bound = _bound(
             window, source_id=coverage.source_id, role="terrain",
             source_url=THREE_DEP_SOURCE_URL,
@@ -777,8 +870,11 @@ def _fetch_terrain(bbox: FootprintBBox, cache_root: Path, coverage, *,
         return None, manifest
     with prep_stage("static_terrain_window", label="Build terrain source window",
                     count=len(tiles)):
+        window_tiles, window_bbox = _window_tiles(tiles, bbox, cache_root,
+                                                  rotation, manifest)
         window, window_audit = derive_global_terrain_window(
-            tiles, bbox, cache_root, sea_level_fill=None, source_nodata=nodata)
+            window_tiles, window_bbox, cache_root, sea_level_fill=None,
+            source_nodata=nodata)
     bound = _bound(
         window, source_id=coverage.source_id, role="terrain",
         source_url=coverage.source_url, license_id=coverage.license_id,
@@ -852,11 +948,15 @@ def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
             f"{component}_{depth}": item.receipt()
             for (component, depth), item in soil_fetched.items()
         },
+        # Which SoilGrids source produced each window, what moved over
+        # the network per source, and what a source that did not answer
+        # said (empty when the soil is the selected WPS geography).
+        "soilgrids_fetch": (soil_fetched.receipt()
+                            if hasattr(soil_fetched, "receipt") else {}),
         "bytes_fetched": (
             terrain_manifest["terrain_bytes_fetched"]
             + sum(item.bytes for item in downloaded if not item.cache_hit)
-            + sum(item.bytes for item in soil_fetched.values()
-                  if not item.cache_hit)),
+            + int(getattr(soil_fetched, "bytes_moved", 0))),
         "landcover_year": year,
         "landcover_anachronism_years": anachronism_years,
     }
@@ -892,6 +992,20 @@ def _any_cell_covered(coverage) -> bool:
         int(fields[key]["cells_outside_coverage"])
         < int(fields[key]["cell_count"])
         for key in ("terrain", "land_use") if key in fields)
+
+
+def _footprint_is_all_water(baseline) -> bool:
+    """Whether the 30-arc-second baseline calls every cell of the domain water.
+
+    Over open water the high-resolution terrain is sea level, exactly what
+    the baseline already holds, so an overlay that changes nothing there is
+    the right answer, not a broken overlay.  A storm-following nest starts
+    over open ocean in most cycles (TC phase 1, helene-2024092400-1km: the
+    zero-cells refusal stopped its preparation) and reaches land only
+    through its move corridor.
+    """
+    landmask = baseline.get("LANDMASK")
+    return landmask is not None and not bool(np.any(np.asarray(landmask) > 0.5))
 
 
 def _anchor_is_given(grid) -> bool:
@@ -1036,38 +1150,10 @@ def _write_receipt(config: HighresStaticConfig, receipt: dict) -> Path:
 
 
 def _refusal_remedy(config) -> str:
-    """What the user writes to get past a refusal under ``on_refuse = "error"``.
-
-    A declared block only needs its ``on_refuse`` changed.  The
-    grid-spacing default is a block the user never wrote, so telling them
-    to edit it names nothing they have: they get the default spelled out
-    as a complete block, once with the fallback and once switched off.
-    """
-    row = default_row_of(config)
-    if row is None:
-        return ("  (on_refuse = \"error\"; set on_refuse = \"fallback-30s\" "
-                "in [static.highres] to proceed on the unchanged "
-                "30-arc-second baseline)")
-    # A TOML basic string, which JSON's string escapes spell exactly.
-    cache_root = json.dumps(str(config.cache_root))
-    return (
-        f"  The configuration declares no [static.highres] block, so this "
-        f"domain took the default for grid spacings at or below "
-        f"{row.max_dx_m:g} m: {row.terrain_source} terrain, stopping when it "
-        "cannot be built.  To keep that default and proceed on the unchanged "
-        "30-arc-second baseline when it refuses, add this block to the "
-        "experiment configuration:\n"
-        "[static.highres]\n"
-        "enabled = true\n"
-        f"cache_root = {cache_root}\n"
-        f"fields = \"{row.fields}\"\n"
-        f"terrain_source = \"{row.terrain_source}\"\n"
-        f"max_dx_m = {row.max_dx_m:.1f}\n"
-        "on_refuse = \"fallback-30s\"\n"
-        "or, to keep the 30-arc-second terrain on every domain:\n"
-        "[static.highres]\n"
-        "enabled = false\n"
-        f"cache_root = {cache_root}")
+    """Name the selected data source without proposing a retired workaround."""
+    return (f"  Check the declared terrain source {config.terrain_source!r} "
+            f"and its coverage (cache {config.cache_root}). An all-water "
+            "footprint is accepted; missing required land coverage still refuses.")
 
 
 def apply_highres_statics(baseline, grid, *, config, domain_id: int,
@@ -1076,26 +1162,25 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
 
     Returns ``(fields, receipt)``.  ``config`` absent or disabled is the
     identity: the exact ``baseline`` object comes back with ``None`` and
-    nothing is fetched, printed, or written.  Refusals follow
-    ``config.on_refuse``: ``"error"`` raises :class:`HighresRefusal`,
-    ``"fallback-30s"`` returns the unchanged baseline beneath a receipt
-    that names the refusal.
+    nothing is fetched, printed, or written. An enabled overlay raises
+    :class:`HighresRefusal` if its required land coverage is unavailable.
     """
     if config is None or not getattr(config, "enabled", False):
         return baseline, None
     if not _scope_reaches(config, grid):
         return baseline, None
+    config = grid_highres_config(config, grid)
 
     # Before the footprint, before the plan, before the first byte is
     # requested.  See require_geography_stack: this is deliberately not
-    # inside the try below, so `on_refuse = "fallback-30s"` cannot turn a
-    # broken install into a silent 30-arc-second run.
+    # inside the try below: a broken install is diagnosed before acquisition.
     urban = int(getattr(config, "sf_urban_physics", 0) or 0)
     if urban > 0 and config.fields != "terrain":
         from .highres import landcover_legend
         landcover_legend(_select_landcover(config).source_id,
                          sf_urban_physics=urban,
                          use_wudapt_lcz=int(getattr(config, "use_wudapt_lcz", 0)))
+    require_lcz_pervious(config)
     require_geography_stack()
 
     from .highres import static_compute_workaround
@@ -1135,9 +1220,13 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
         if detail.get("mode") == "terrain":
             scope = f"terrain only, {terrain_id}"
         else:
+            soil_from = sorted(set(((detail.get("fetch") or {}).get(
+                "soilgrids_fetch") or {}).get("sources", {}).values()))
             scope = (f"terrain {terrain_id}, land use "
                      f"{detail['landcover']['source_id']}, soil "
-                     + ("soilgrids-v2" if config.soil_source == "soilgrids"
+                     + (("soilgrids-v2" + (f" from {'+'.join(soil_from)}"
+                                           if soil_from else ""))
+                        if config.soil_source == "soilgrids"
                         else "selected WPS geography"))
         print(f"[static.highres] d{int(domain_id):02d}: APPLIED "
               f"({scope}; cells replaced: "
@@ -1162,16 +1251,10 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
         receipt["status"] = "REFUSED"
         receipt["refusal"] = {"reason": refusal.reason,
                               "detail": refusal.detail}
-        if config.on_refuse != "fallback-30s":
-            raise HighresRefusal(
-                refusal.reason,
-                refusal.detail + _refusal_remedy(config)) from refusal
-        receipt["fallback"] = "unchanged 30-arc-second baseline statics"
-        path = _write_receipt(config, receipt)
-        print(f"[static.highres] d{int(domain_id):02d}: REFUSED "
-              f"({refusal.reason}) -- proceeding on the 30s baseline per "
-              f"on_refuse = \"fallback-30s\" (receipt {path})")
-        return baseline, receipt
+        _write_receipt(config, receipt)
+        raise HighresRefusal(
+            refusal.reason,
+            refusal.detail + _refusal_remedy(config)) from refusal
 
 
 
@@ -1198,15 +1281,23 @@ def _scoped_plan_line(config: HighresStaticConfig, grid,
             tiles = ()
         if tiles:
             cache = Path(config.cache_root) / "copernicus_dem_glo30"
-            cached = sum(
-                (cache / f"Copernicus_DSM_COG_10_{tile}_DEM.tif").is_file()
-                for tile in tiles)
+            from .highres_fetch import absent_marker
+            paths = [cache / f"Copernicus_DSM_COG_10_{tile}_DEM.tif"
+                     for tile in tiles]
+            cached = sum(path.is_file() for path in paths)
+            # Tiles an earlier fetch was told are not published (all sea)
+            unpublished = sum(not path.is_file()
+                              and absent_marker(path).is_file()
+                              for path in paths)
             megabytes = next(
                 (row.tile_megabytes for row in HIGHRES_DEFAULT_BY_DX
                  if row.terrain_source == config.terrain_source), 40)
-            missing = len(tiles) - cached
+            missing = len(tiles) - cached - unpublished
             line += (f"; {len(tiles)} one-degree tile(s), {cached} already "
-                     f"cached, {missing} to download (about "
+                     f"cached, "
+                     + (f"{unpublished} known not to be published, "
+                        if unpublished else "")
+                     + f"{missing} to download (about "
                      f"{missing * megabytes} MB; all-sea tiles are not "
                      "published and download nothing)")
     line += f"; cache {config.cache_root}"
@@ -1249,24 +1340,29 @@ def _terrain_only_reason(config, landcover: LandcoverSource | None,
 def _apply_terrain_only(baseline, grid, *, config: HighresStaticConfig,
                         coverage, bbox: FootprintBBox, urlopen=None,
                         landcover: LandcoverSource | None = None,
-                        terrain_smoothing=WPS_DEFAULT):
+                        terrain_smoothing=WPS_DEFAULT,
+                        rotation: float = 0.0, reason: str | None = None):
     """Replace terrain alone from a near-global source.
 
     Land use, soil and every monthly climatology stay exactly as the
     30-arc-second baseline built them, and the receipt says so in
     ``fields_retained_30s`` so nobody can read this as a full overlay.
+    ``rotation`` is the turn a dateline footprint is built in
+    (:func:`gpuwm.static.highres_fetch.dateline_rotation_deg`); ``reason``
+    replaces the stated reason for terrain alone.
     """
     try:
         terrain, fetch_manifest = _fetch_terrain(
             bbox, config.cache_root, coverage, grid=grid, baseline=baseline,
-            urlopen=urlopen)
+            urlopen=urlopen, rotation=rotation)
     except CoverageError as error:
         raise HighresRefusal("missing-source-coverage", str(error))             from error
 
+    rotation_kw = {"lon_rotation_deg": rotation} if rotation else {}
     with prep_stage("static_terrain_warp", label="Resample terrain onto domain"):
         overrides, source_audit = build_terrain_override(
             grid, terrain=terrain, halo=HALO, baseline=baseline,
-            terrain_smoothing=terrain_smoothing)
+            terrain_smoothing=terrain_smoothing, **rotation_kw)
     with prep_stage("static_terrain_merge", label="Merge terrain into static fields"):
         merged, merge_audit = merge_terrain_override(baseline, overrides)
 
@@ -1274,7 +1370,8 @@ def _apply_terrain_only(baseline, grid, *, config: HighresStaticConfig,
     cell_count = int(np.asarray(baseline["HGT_M"]).size)
     total_changed = counts["HGT_M"]
     field_coverage = source_audit.pop("coverage")
-    if total_changed == 0 and _any_cell_covered(field_coverage):
+    all_water = total_changed == 0 and _footprint_is_all_water(baseline)
+    if total_changed == 0 and _any_cell_covered(field_coverage) and not all_water:
         raise HighresRefusal(
             "zero-cells-replaced",
             f"the enabled high-resolution terrain overlay "
@@ -1284,7 +1381,7 @@ def _apply_terrain_only(baseline, grid, *, config: HighresStaticConfig,
             "must not present itself as applied")
 
     fetch_manifest["bytes_fetched"] = fetch_manifest["terrain_bytes_fetched"]
-    reason = _terrain_only_reason(config, landcover, bbox)
+    reason = reason or _terrain_only_reason(config, landcover, bbox)
     detail = {
         "mode": "terrain",
         "terrain_only_reason": reason,
@@ -1310,6 +1407,10 @@ def _apply_terrain_only(baseline, grid, *, config: HighresStaticConfig,
         "attribution": coverage.attribution,
         "tmn": "recomputed from baseline SOILTEMP over the new HGT_M",
     }
+    if all_water:
+        detail["unchanged_reason"] = (
+            "all-water footprint: the baseline calls every cell water, where "
+            "the high-resolution terrain is sea level too, so no cell changed")
     return merged, detail
 
 
@@ -1368,14 +1469,36 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
            terrain_smoothing=WPS_DEFAULT):
     _require_projected_grid(grid)
     bbox = domain_footprint(grid, HALO)
-    # Plan review, before a single byte is requested: the window writers
-    # still emit the cut -180..180 frame, so a continued footprint has no
-    # mosaic and the run must stop here rather than after enumerating and
-    # downloading its tiles.  Both modes pass through this line, and the
-    # writers call the same function as a backstop.
-    _require_cut_frame_window(bbox)
+    # A footprint continued past 180 degrees is built turned half a turn,
+    # where the cut -180..180 frame the window writers and the warp read
+    # holds it (dateline_rotation_deg).  A footprint no turn holds (one
+    # that occupies every longitude) stops here, at plan review, before a
+    # single byte is requested; the writers call the same function as a
+    # backstop.
+    rotation = dateline_rotation_deg(bbox)
+    if not rotation:
+        _require_cut_frame_window(bbox)
     landcover_row = _select_landcover(config)
     mode, coverage = _resolve_plan(config, bbox)
+    reason = None
+    if rotation and mode == "all":
+        # Land cover is clipped from one global raster and soil is read in
+        # Goode Homolosine, which is not symmetric about the pole, so the
+        # turned build covers terrain alone.  THE BREAKAGE THIS NAMES: a
+        # land-cover window cut across 180 degrees is pasted a planet apart.
+        if config.fields == "all":
+            raise HighresRefusal(
+                "dateline-window-unbuilt",
+                f"fields = \"all\" needs high-resolution land cover and soil, "
+                f"and the domain+halo footprint {bbox.as_dict()} is "
+                "continued past 180 degrees: terrain is built across the "
+                "line, land cover and soil windows are not yet.  Set fields "
+                "= \"auto\" or \"terrain\" to take high-resolution terrain "
+                "here with land use and soil on the 30-arc-second baseline")
+        mode = "terrain"
+        reason = ("the domain+halo footprint crosses 180 degrees (longitudes "
+                  f"{bbox.lon_min:.2f}..{bbox.lon_max:.2f}), where land cover "
+                  "and soil windows are not built yet")
     if mode == "all":
         # The land-use leg targets one inventory: the crosswalk's category
         # numbers are only meaningful against MODIS 21.
@@ -1384,10 +1507,12 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
     if mode == "terrain":
         smoothing_kw = {} if terrain_smoothing.is_default else {
             "terrain_smoothing": terrain_smoothing}
+        rotation_kw = ({"rotation": rotation, "reason": reason}
+                       if rotation else {})
         return _apply_terrain_only(baseline, grid, config=config,
                                    coverage=coverage, bbox=bbox,
                                    urlopen=urlopen, landcover=landcover_row,
-                                   **smoothing_kw)
+                                   **smoothing_kw, **rotation_kw)
 
     soil_kw = ({} if config.soil_source == "soilgrids"
                else {"soil_source": config.soil_source})
@@ -1408,6 +1533,8 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
     # mask from the same function.  The whole baseline goes too: every
     # cell a source does not cover takes it.
     from .highres import landcover_legend, expand_landuse_baseline
+    split_kw = ({} if getattr(config, "lcz_pervious", "urban") == "urban"
+                else {"lcz_pervious": config.lcz_pervious})
     mapping, category_count = landcover_legend(
         landcover_row.source_id, sf_urban_physics=config.sf_urban_physics,
         use_wudapt_lcz=config.use_wudapt_lcz)
@@ -1419,7 +1546,7 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
         landcover_mapping=mapping, category_count=category_count,
         baseline_ocean=baseline_ocean, halo=HALO, baseline=baseline,
         landcover_water=landcover_row.water,
-        terrain_smoothing=terrain_smoothing, **soil_kw)
+        terrain_smoothing=terrain_smoothing, **soil_kw, **split_kw)
     merged, merge_audit = merge_highres_overrides(baseline, overrides)
     field_coverage = source_audit.pop("coverage")
 
@@ -1434,7 +1561,8 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
             changed = changed.any(axis=0)
         changed_any |= changed
     total_changed = int(np.count_nonzero(changed_any))
-    if total_changed == 0 and _any_cell_covered(field_coverage):
+    all_water = total_changed == 0 and _footprint_is_all_water(baseline)
+    if total_changed == 0 and _any_cell_covered(field_coverage) and not all_water:
         raise HighresRefusal(
             "zero-cells-replaced",
             "the enabled high-resolution overlay produced fields identical "
@@ -1490,6 +1618,10 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
         detail["attributions"]["soil"] = "selected WPS geography"
     if "anachronism" in landcover_record:
         detail["anachronism"] = landcover_record["anachronism"]
+    if all_water:
+        detail["unchanged_reason"] = (
+            "all-water footprint: the baseline calls every cell water, and "
+            "the high-resolution sources agree, so no cell changed")
     return merged, detail
 
 
@@ -1551,6 +1683,34 @@ def _mentions_urban(node) -> bool:
     if isinstance(node, list):
         return any(_mentions_urban(value) for value in node)
     return False
+
+
+def require_lcz_pervious(config) -> None:
+    """Refuse ``lcz_pervious = "split"`` where it would be wrong or inert.
+
+    With an urban canopy the Noah driver already runs each city cell's
+    unpaved share (1 - FRC_URB2D) as NATURAL, so splitting the land use as
+    well counts that share twice.  A land-cover source with no Local
+    Climate Zone classes (Annual NLCD) has nothing to split, so the run
+    would carry "split" in its identity and change nothing.
+    """
+    if getattr(config, "lcz_pervious", "urban") != "split":
+        return
+    if config.fields == "terrain":
+        raise ValueError(
+            "lcz_pervious = \"split\" with fields = \"terrain\" changes "
+            "nothing: no land cover is replaced, so no LCZ pixel is split")
+    if int(getattr(config, "sf_urban_physics", 0) or 0) > 0:
+        raise ValueError(
+            "lcz_pervious = \"split\" with an urban canopy "
+            "(sf_urban_physics > 0) counts the unpaved share twice: the "
+            "canopy's FRC_URB2D already runs it as the natural class")
+    source_id = _select_landcover(config).source_id
+    if source_id != "cglc-modis-lcz":
+        raise ValueError(
+            f"lcz_pervious = \"split\" needs the CGLC-MODIS-LCZ land cover; "
+            f"{source_id!r} has no Local Climate Zone classes, so nothing "
+            "would be split")
 
 
 def static_highres_identity(config):
@@ -1747,10 +1907,9 @@ def require_prepared_highres(receipt, grid, *, config, domain_id, case_date):
     """Reject mismatched overlays after the caller verifies the static digest."""
     if not overlay_active(config, grid):
         return
+    config = grid_highres_config(config, grid)
     overlay = receipt.get("highres") if isinstance(receipt, dict) else None
     allowed = {"APPLIED"}
-    if config.on_refuse == "fallback-30s":
-        allowed.add("REFUSED")
     if (not isinstance(overlay, dict) or overlay.get("status") not in allowed
             or not prepared_highres_settings_match(overlay.get("config"), config)
             or overlay.get("case_date") != case_date.isoformat()
@@ -1776,6 +1935,7 @@ def apply_prepared_highres(baseline, grid, *, config, domain_id, case_date,
     if not overlay_active(config, grid):
         fields = prepare_fields(baseline, grid, domain_id=domain_id, run=run)
         return fields, bind_receipt(fields, baseline_receipt)
+    config = grid_highres_config(config, grid)
     previous = (baseline_receipt.get("highres")
                 if isinstance(baseline_receipt, dict) else None)
     if (isinstance(previous, dict) and previous.get("status") == "APPLIED"
@@ -1796,6 +1956,7 @@ def apply_prepared_highres(baseline, grid, *, config, domain_id, case_date,
 __all__ = [
     "HighresRefusal", "HighresStaticConfig", "RECEIPT_SCHEMA",
     "HIGHRES_DEFAULT_BY_DX", "HighresDefaultRow",
+    "LAND_COVER_DEFAULT_MAX_DX_M", "grid_highres_config",
     "default_highres_cache_root", "default_static_highres",
     "overlay_active", "raw_domain_spacings", "resolve_static_highres",
     "US_COVERAGE_ENVELOPE", "apply_highres_statics", "parse_static_table",

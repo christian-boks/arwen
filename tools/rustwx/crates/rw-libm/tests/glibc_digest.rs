@@ -10,7 +10,7 @@
 //! platform the gate runs on, to the exact outputs of the reference:
 //!
 //! * binary32 sinf, cosf, tanf, atanf, expf, logf, log10f, powf, atan2f:
-//!   glibc 2.43 itself (Ubuntu 2.43-2ubuntu2.4, x86-64 with FMA, node-2);
+//!   glibc 2.43 itself (Ubuntu 2.43-2ubuntu2.4, x86-64 with FMA, a test host);
 //! * binary64 asin, acos: CORE-MATH's C cr_asin / cr_acos (glibc's own are
 //!   IBM's LGPL code, not correctly rounded, and not transcribed).
 //!
@@ -87,7 +87,7 @@ fn inputs_f64(salt: u64) -> impl Iterator<Item = f64> {
         let w = word(i, salt);
         if i % 2 == 0 {
             // every encoding with |x| <= 1, uniformly over bit patterns
-            f64::from_bits(w % 0x3ff0_0000_0000_0001 | (w & (1 << 63)))
+            f64::from_bits((w % 0x3ff0_0000_0000_0001) | (w & (1 << 63)))
         } else {
             (w >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
         }

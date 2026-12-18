@@ -22,7 +22,7 @@ arm on a node and are deferred, not blocked.
   refuses the run.
 * **`$SCRATCH` is outside every git worktree.** Same reason. The observation
   cache already lives outside, at
-  `~/gpuwm/cache/obsbattery/battery`.
+  `<cache root>/obsbattery/battery`.
 * **The GPU is authorized and free.** No step here shares the card with a
   timing run; the dual-run pair is bursty and may split across authorized
   cards, a long timing run may not.
@@ -49,7 +49,7 @@ arm on a node and are deferred, not blocked.
 ```
 CFG=configs/battery/case_20240521.toml
 CYCLE=2024-05-21_12:00:00
-OBS=~/gpuwm/cache/obsbattery/battery
+OBS=<cache root>/obsbattery/battery
 ```
 
 ## 1. Free, seconds: re-ask every static gate
@@ -251,7 +251,7 @@ the engine, the registration discipline and the readers as libraries with
 nothing wiring them together. `tools/obs_battery_score.py` is that wiring.
 
 **Its reading half is already exercised, on a real WRF v4.6.1 `wrfout`**
-(`~/Downloads/wrf-thompson-500m-all-domains-12Z-00Z-20260722`, 13 frames,
+(13 frames,
 200 x 250 at dx 12 km):
 
 ```

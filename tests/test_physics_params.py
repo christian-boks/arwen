@@ -185,7 +185,8 @@ def _load_ruc():
 
 
 def _cu(module: str) -> str:
-    return (kernel_loader._KDIR / f"{module}.cu").read_text(encoding="utf-8")
+    source = "mynn_pbl" if module == "mynn_dmp_sibling" else module
+    return (kernel_loader._KDIR / f"{source}.cu").read_text(encoding="utf-8")
 
 
 def _build(text: str):
@@ -200,10 +201,15 @@ def test_every_registered_anchor_occurs_as_declared():
 
 def test_registry_defaults_are_the_literals_in_the_kernels():
     rows = pp.registry()
-    assert set(rows) == {
+    assert {n for n in rows if not n.startswith("sas.")} == {
         "mynn.czil", "mynn.prandtl", "mynn.cns", "mynn.alp1",
-        "mynn.edmf_entrainment", "ruc.z0.tall", "ruc.z0.short", "ruc.rs"}
+        "mynn.edmf_entrainment", "ruc.z0.tall", "ruc.z0.short", "ruc.rs",
+        "boulac.ceps_b", "boulac.ck_b", "boulac.temin", "boulac.th0",
+        "boulac.third", "boulac.ep", "boulac.dthv_min", "boulac.exch_min",
+        "thompson.ice_entry_blend"}
     for row in rows.values():
+        if row.kind == "kernel-transform":     # structural, no literal to compare
+            continue
         for site in row.sites:
             assert pp._literal_value(site.literal) == pp._float32(row.default)
 
@@ -323,7 +329,7 @@ def test_an_active_set_rewrites_exactly_its_literals():
     assert "SL_EXP(-0.4f * 0.1f * sqrtf(restar))" in surface
     # Everything else in the unit is byte-for-byte the file.
     assert len(surface) == len(_cu("mynn_surface")) - len("0.085f") + len("0.1f")
-    other = _cu("ysu")
+    other = _cu("ysu_default")
     assert pp.edit_kernel_source("ysu", other) is other
 
 

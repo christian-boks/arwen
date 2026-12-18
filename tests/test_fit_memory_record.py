@@ -52,6 +52,26 @@ def _card_terms(gib):
 
 
 @pytest.fixture
+def staged_wif(monkeypatch, tmp_path):
+    """WRF's monthly aerosol climatology where the WIF search sees it, as the test's decision.
+
+    The New forecast plans are HRRR-suite mp_physics=28 domains with specified boundaries, so resolving one
+    asks whether QNWFA_QNIFA_SIGMA_MONTHLY.dat is on this machine; conftest keeps its download offline. A
+    machine that had staged it passed these tests and a clean checkout (the public CI's cpu job) refused
+    every ERA5 plan below with the WIF precondition. The stub is the smallest structurally valid WPS
+    intermediate file, as test_companion_physics.stage_wif stages it; memory pricing never reads it.
+    """
+    from gpuwm.ingest import wif_climatology
+    from wif_intermediate_stub import write_minimal_wif_intermediate
+
+    dataset = tmp_path / "staged-wif" / wif_climatology.WIF_CLIMATOLOGY_FILE
+    dataset.parent.mkdir()
+    write_minimal_wif_intermediate(dataset)
+    monkeypatch.setenv(wif_climatology.WIF_CLIMATOLOGY_PATH_ENV, str(dataset))
+    return dataset
+
+
+@pytest.fixture
 def isolated_mynn(monkeypatch):
     """Keep runtime choices and their published widths private to each fit regression."""
     import sys
@@ -100,8 +120,10 @@ def test_sizing_and_emitted_check_use_raw_measurements_before_tier_references(
     expected = scratch.choose_mynn_column_chunk(49, card=card, environ={}).chunk
     monkeypatch.setattr(domain_wizard, "_sizing_phases_for_card",
                         lambda *args, **kwargs: scratch.resolve_mynn_column_chunk(49))
+    # The seam returns (rc, geography_missing_only) since 38df1d7de4; the
+    # chunk resolved inside the pricing context stands in for rc.
     monkeypatch.setattr(domain_wizard, "_check_emitted_config_for_card",
-                        lambda *args, **kwargs: scratch.resolve_mynn_column_chunk(49))
+                        lambda *args, **kwargs: (scratch.resolve_mynn_column_chunk(49), False))
     published = scratch.MYNN_PBL_COLUMN_CHUNK
     profile = object() if measured else None
     assert domain_wizard._sizing_phases(object(), free_bytes=free, vram_gib=gib, profile=profile) == expected
@@ -249,7 +271,7 @@ def _gib(value: int) -> float:
     return round(value / GIB, 2)
 
 
-def test_an_era5_draft_is_priced_as_a_record_though_its_check_waits_for_the_download(tmp_path, capsys):
+def test_an_era5_draft_is_priced_as_a_record_though_its_check_waits_for_the_download(tmp_path, capsys, staged_wif):
     resolution, _exp, data = resolve_plan(
         load_plan(_gui_plan(tmp_path, source="era5", route="experiment", cycle="1999-05-03T18")),
         require_inputs=False)
@@ -403,9 +425,24 @@ def test_named_card_polygon_fit_acceptance_matches_the_runtime_budget(
     _resolution, exp, _data = resolve_plan(load_plan(_gui_plan(seed, **draft)), require_inputs=False)
     capsys.readouterr()
     interval = domain_wizard.source_forcing_interval_seconds("gfs")
+    # The runtime's forcing slots, as the `gpuwm go` gate prices them: a
+    # one-domain, one-card run on its chained preparation's head holds one.
+    from gpuwm.ingest.boundary_stream import chained_resident_forcing_slots
+    slots = chained_resident_forcing_slots(exp)
     runtime = pf.estimate_phases(exp, source="gfs", forcing_interval_seconds=interval,
-                                 ingest_forcing_interval_seconds=interval, vram_gib=target_gib)
+                                 ingest_forcing_interval_seconds=interval, vram_gib=target_gib,
+                                 resident_forcing_intervals=slots)
     envelope = runtime.peak_envelope_bytes
+    if headroom_bytes < 0 and runtime.forecast.history_snapshot_bytes:
+        # The history frame's device snapshot only takes the room the card
+        # leaves (preflight.fit_history_snapshot), so "too big by one byte"
+        # is one byte past the forecast with no snapshot at all.
+        with monkeypatch.context() as patch:
+            patch.setattr(pf, "borrowed_history_snapshot_bytes", lambda exp: 0)
+            envelope = pf.estimate_phases(
+                exp, source="gfs", forcing_interval_seconds=interval,
+                ingest_forcing_interval_seconds=interval,
+                vram_gib=target_gib, resident_forcing_intervals=slots).peak_envelope_bytes
     width = scratch._RESOLVED[49].chunk
     free_bytes = envelope + pf.EXTERNAL_MARGIN_BYTES + headroom_bytes
     assert 0 < free_bytes < target["total_bytes"]
@@ -436,7 +473,7 @@ def test_named_card_polygon_fit_acceptance_matches_the_runtime_budget(
         assert document["kind"] == "memory" and "EXCEEDS" in document["error"]
 
 
-def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys):
+def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys, staged_wif):
     from gpuwm.cli import build_parser
     from gpuwm.runplan import run_plan_main
 
@@ -447,7 +484,7 @@ def test_resolve_prints_the_record_on_its_machine_channel(tmp_path, capsys):
     assert memory_fit(document)["fits"] is True
 
 
-def test_a_plan_naming_its_own_config_has_no_fitted_memory(tmp_path):
+def test_a_plan_naming_its_own_config_has_no_fitted_memory(tmp_path, staged_wif):
     era5 = load_plan(_gui_plan(tmp_path, source="era5", route="experiment", cycle="1999-05-03T18"))
     config, _ = generate_intent_config(era5, destination=tmp_path / "written")
     path = tmp_path / "own-config.json"
@@ -555,7 +592,38 @@ def test_new_forecast_says_how_big_a_too_big_hrrr_draft_is(tmp_path, monkeypatch
     # (the HRRR default suite became MYNN PBL and surface layer with RUC,
     # 346 to 398), 0542178eb (the GSD MYNN generation, to 408.7),
     # a64145961 (the sixth-order filter's workspace priced, to 414.7) and
-    # cd2d67020 (to 416.6).
-    assert memory["fits"] is False and memory["budget_gib"] == 6.75 and 405 < memory["need_gib"] < 425, memory
+    # cd2d67020 (to 416.6).  development branch gave the one-card
+    # road the A13 pool residue bound this HRRR suite carries on the
+    # ranked road (2.25 GiB in place of the ratio's 13 per cent of the
+    # subtotal), to 377.2.
+    assert memory["fits"] is False and memory["budget_gib"] == 6.75 and 365 < memory["need_gib"] < 390, memory
     assert body["message"] == (f"Too big for the 8 GB card: this grid needs about {memory['need_gib']:.1f} GiB "
                                "and 6.8 GiB is usable."), body
+
+
+@pytest.mark.parametrize("failure,status", [
+    ("timeout", 502), ("missing", 404), ("path", 400),
+])
+def test_fit_page_preserves_runner_failure_contract(tmp_path, monkeypatch, failure, status):
+    """Exercise the farm failures directly instead of relying on worker timing."""
+    import subprocess
+    from gpuwm.gui.api import PathRefused
+
+    runner = Runner(tmp_path / "jobs")
+    api = Api(tmp_path / "runs", runner=runner, token="t" * 43, port=0,
+              version="test", bind="127.0.0.1")
+
+    def fail(*args, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args[0], timeout=10)
+        if failure == "missing":
+            raise FileNotFoundError(2, "missing engine", "engine-python")
+        raise PathRefused("invalid path")
+
+    monkeypatch.setattr("gpuwm.gui.jobs.subprocess.run", fail)
+    monkeypatch.setattr(api, "_get", lambda *_args: api._cached("failure", ["engine-python"], 1))
+    try:
+        reply = api.handle("GET", "/api/failure", {}, b"")
+        assert reply.status == status and reply.body["ok"] is False
+    finally:
+        api.close()

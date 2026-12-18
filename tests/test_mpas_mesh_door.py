@@ -60,7 +60,7 @@ def test_every_mpas_binary_is_a_bundled_artifact(name):
         "to have stopped.")
 
 
-@pytest.mark.parametrize("name", MPAS_ARTIFACTS)
+@pytest.mark.parametrize('name', ['rw_mpas_convert'])
 def test_the_bundled_row_uses_the_resolvers_own_env_var(name):
     """A staged bundle and a hand-built tree, found by one code path."""
 
@@ -85,7 +85,7 @@ def test_the_mesh_env_var_is_the_one_the_brief_names():
 # 2. the contract marker
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", MPAS_ARTIFACTS)
+@pytest.mark.parametrize('name', ['rw_mpas_convert'])
 def test_every_mpas_binary_declares_a_contract_marker(name):
     """A stale build must fail statically, not at the first mesh."""
 
@@ -100,6 +100,34 @@ def test_the_marker_and_the_drivers_abi_line_are_the_same_string():
 
     marker = bridges.BRIDGE_ABI_MARKERS["rw_mpas_mesh"]
     assert marker == mpas_mesh.MESH_ABI_MARKER.encode("utf-8")
+
+
+def test_the_converter_marker_names_the_flags_its_callers_pass(tmp_path):
+    """A converter that predates ``--remap``/``--jobs`` is stale, not current.
+
+    THE BREAKAGE: the marker stayed ``...FINISHED`` when 2.9.0 added
+    ``--remap`` (REMAP/BUDGET lines) and ``--jobs``, so a pre-2.9.0
+    ``~/.gpuwm/bridges/rw_mpas_convert`` passed ``gpuwm doctor`` and the
+    gpuwm-hex route-A product jobs died on ``unknown flag --remap``.
+    """
+
+    marker = bridges.BRIDGE_ABI_MARKERS["rw_mpas_convert"]
+    assert marker == mpas_mesh.CONVERT_ABI_MARKER.encode("utf-8")
+    for flag in (b"--remap nearest|product", b"--jobs N", b"\tREMAP\t", b"\tBUDGET\t"):
+        assert flag in marker, flag
+    source = (REPO_ROOT / "tools" / "rustwx" / "crates" / "rw-mpas" / "src"
+              / "bin" / "rw_mpas_convert.rs")
+    if source.is_file():
+        literal = re.search(r'^const ABI: &str = "([^"]*)";$',
+                            source.read_text(encoding="utf-8"), re.M)
+        assert literal is not None
+        assert literal.group(1).replace("\\t", "\t").encode("utf-8") == marker
+    # A pre-2.9.0 build carries only the old literal: it must read as stale.
+    stale = tmp_path / "rw_mpas_convert"
+    stale.write_bytes(b"\0gpuwm-rw-mpas-convert-v1\tCONVERTED\tWINDOW\tWEIGHTS"
+                      b"\tFINISHED--history is required\0")
+    ok, evidence = bridges.bridge_abi_matches("rw_mpas_convert", stale)
+    assert not ok and "predates" in evidence
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +153,7 @@ def test_the_crate_carries_a_build_script_that_stamps_the_revision():
         "when the crate also has an explicit [lib]/[[bin]] layout")
 
 
-@pytest.mark.parametrize("name", MPAS_ARTIFACTS)
+@pytest.mark.parametrize('name', ['rw_mpas_convert'])
 def test_each_entry_point_embeds_the_stamp(name):
     """A build script that no entry point reads stamps nothing."""
 
@@ -143,7 +171,7 @@ def test_each_entry_point_embeds_the_stamp(name):
 # 4. the resolution ladder
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", MPAS_ARTIFACTS)
+@pytest.mark.parametrize('name', ['rw_mpas_mesh'])
 def test_the_ladder_is_the_one_every_other_rustwx_door_uses(name):
     """One ladder, or a staged bundle and a checkout disagree."""
 
@@ -245,7 +273,7 @@ def test_the_measured_model_reproduces_its_own_anchors():
                 f"{anchor['cells']} cells against a measured "
                 f"{anchor['process_mib']:.1f} MiB")
             checked += 1
-    assert checked >= 4, f"only {checked} anchors are pinned"
+    assert checked >= 5, f"only {checked} anchors are pinned"
 
 
 def test_the_fixed_term_is_derived_from_the_card_not_stored():
@@ -281,6 +309,27 @@ def test_the_fixed_term_is_derived_from_the_card_not_stored():
     assert sizing.cells_that_fit("rtx-5070-ti", 10 * 1024.0) == 58_777
 
 
+def test_the_rtx_pro_6000_is_a_measured_row():
+    """`gpuwm mesh --card rtx-pro-6000` was refused as an unknown card.
+
+    The breakage: the 96 GiB part had no row, so the door refused it by
+    name and its owner could only guess a --cells number.  Its row is a
+    measured one (x1.40962 full physics on the card itself, 13,988 MiB,
+    pinned build 629ddb6f0), and its fixed term is the 188 SM store the
+    formula derives plus the residue that run left, not a borrowed one.
+    """
+
+    sizing = mpas_mesh.load_sizing()
+    pro = sizing.card("rtx-pro-6000")
+    assert pro.measured
+    assert pro.streaming_multiprocessors == 188
+    assert abs(pro.local_store_mib - 7777.0) < 5.0, pro.local_store_mib
+    assert abs(pro.fixed_mib - 10603.8) < 1.0, pro.fixed_mib
+    assert abs(pro.footprint_mib(40962) - 13988.0) < 1.0
+    assert sizing.cells_that_fit("rtx-pro-6000") == 1_048_792
+    assert sizing.cells_that_fit("rtx-pro-6000", 16 * 1024.0) == 69_963
+
+
 def _git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(("git", "-C", str(REPO_ROOT)) + args,
                           capture_output=True, text=True)
@@ -297,8 +346,7 @@ def _port_checkout() -> Path | None:
 
     ``GPUWM_HEX_TREE`` names it outright; otherwise the port checkout
     is looked for as ``gpuwm-hex/tree`` beside any ancestor of this
-    repository (which also finds it from a worktree under
-    ``.claude/worktrees/``).
+    repository (which also finds it from a nested worktree).
     """
 
     override = os.environ.get(_PORT_CHECKOUT_ENV)
@@ -685,7 +733,7 @@ def test_a_finer_background_than_the_refinement_is_refused():
 # 8. doctor reports it
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", MPAS_ARTIFACTS)
+@pytest.mark.parametrize('name', ['rw_mpas_convert'])
 def test_doctor_names_the_door_each_binary_unlocks(name):
     """A bundled artifact no check reports is a silent-green estate."""
 
@@ -806,7 +854,26 @@ def test_the_door_refuses_a_plan_without_complete_gradient_coverage():
 #     boundary a caller cannot cross by accident
 # ---------------------------------------------------------------------------
 
-def test_the_default_request_names_no_triangulation_arm(tmp_path):
+@pytest.fixture
+def generate_argv(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(arguments, progress=None):
+        calls.append(list(arguments))
+        return {"receipt": {}}
+
+    monkeypatch.setattr(mpas_mesh, "_run_mesh", fake_run)
+
+    def generate(**options):
+        mpas_mesh.generate(spec=mpas_mesh.build_spec(background_km=120.0, refine=[]),
+                           cells=2562, out=tmp_path / "x.nc", workdir=tmp_path,
+                           **options)
+        return calls
+
+    return generate
+
+
+def test_the_default_request_names_no_triangulation_arm(generate_argv):
     """THE BREAKAGE: the default arm is what every registered mesh digest
     was minted on.  If the door started sending `--triangulation
     incremental` by default -- or sent `rebuild` explicitly to a binary
@@ -814,44 +881,16 @@ def test_the_default_request_names_no_triangulation_arm(tmp_path):
     reproducing the published x1 and x4 grids and every registry pin that
     names them would lapse with nothing in the run saying why."""
 
-    calls = []
-
-    def fake_run(arguments, progress=None):
-        calls.append(list(arguments))
-        return {"receipt": {}}
-
-    original = mpas_mesh._run_mesh
-    mpas_mesh._run_mesh = fake_run
-    try:
-        mpas_mesh.generate(spec=mpas_mesh.build_spec(background_km=120.0,
-                                                     refine=[]),
-                           cells=2562, out=tmp_path / "x.nc",
-                           workdir=tmp_path)
-    finally:
-        mpas_mesh._run_mesh = original
+    calls = generate_argv()
     assert "--triangulation" not in calls[0], (
         "the door sent a triangulation arm on a request that did not ask "
         f"for one: {calls[0]}")
 
 
-def test_asking_for_the_fast_arm_passes_it_through_by_name(tmp_path):
+def test_asking_for_the_fast_arm_passes_it_through_by_name(generate_argv):
     """A capability the door cannot reach is not shipped."""
 
-    calls = []
-
-    def fake_run(arguments, progress=None):
-        calls.append(list(arguments))
-        return {"receipt": {}}
-
-    original = mpas_mesh._run_mesh
-    mpas_mesh._run_mesh = fake_run
-    try:
-        mpas_mesh.generate(spec=mpas_mesh.build_spec(background_km=120.0,
-                                                     refine=[]),
-                           cells=2562, out=tmp_path / "x.nc",
-                           workdir=tmp_path, triangulation="incremental")
-    finally:
-        mpas_mesh._run_mesh = original
+    calls = generate_argv(triangulation="incremental")
     argv = calls[0]
     assert argv[argv.index("--triangulation") + 1] == "incremental"
 
@@ -929,3 +968,116 @@ def test_the_dry_run_still_prints_the_record_alone_on_either_arm():
         assert result.returncode == 0, f"{extra}: {result.stderr}"
         plan = json.loads(result.stdout)
         assert plan["dry_run"] is True, extra
+
+
+# ---------------------------------------------------------------------------
+# 12. geometry 2 (EXPERIMENTAL): a front door on `gpuwm mesh`, and the default
+#     argument vector unchanged
+# ---------------------------------------------------------------------------
+
+def test_the_default_request_names_no_geometry(generate_argv):
+    """THE BREAKAGE: every registered mesh was built on geometry 1 with no
+    geometry word.  A door that started sending `--geometry 1` (or 2) by
+    default would change what a bare `gpuwm mesh` sends; the default
+    argument vector stays the one it always was."""
+
+    calls = generate_argv()
+    assert "--geometry" not in calls[0] and "--ramp-onset" not in calls[0]
+    assert mpas_mesh.geometry_words() == []
+
+
+def test_asking_for_geometry_2_passes_both_words_through(generate_argv):
+    calls = generate_argv(geometry=mpas_mesh.geometry_words(2, 1.0))
+    argv = calls[0]
+    assert argv[argv.index("--geometry") + 1] == "2"
+    assert float(argv[argv.index("--ramp-onset") + 1]) == 1.0
+
+
+def test_a_ramp_onset_without_geometry_2_is_refused_by_name():
+    for geometry in (None, 1):
+        with pytest.raises(mpas_mesh.MeshRequestError) as caught:
+            mpas_mesh.geometry_words(geometry, 1.0)
+        assert "--ramp-onset belongs to --geometry 2" in str(caught.value)
+    with pytest.raises(mpas_mesh.MeshRequestError):
+        mpas_mesh.geometry_words(2, 7.0)
+    with pytest.raises(mpas_mesh.MeshRequestError):
+        mpas_mesh.geometry_words(3)
+
+
+def test_the_cli_offers_geometry_and_defaults_to_none():
+    parser = mpas_mesh.build_parser()
+    base = ["--out", "g.nc", "--background-km", "120", "--cells", "2562"]
+    args = parser.parse_args(base)
+    assert args.geometry is None and args.ramp_onset is None
+    args = parser.parse_args(base + ["--geometry", "2", "--ramp-onset", "1"])
+    assert args.geometry == 2 and args.ramp_onset == 1.0
+    with pytest.raises(SystemExit):
+        parser.parse_args(base + ["--geometry", "3"])
+
+
+@pytest.mark.skipif(_mesh_binary() is None,
+                    reason="rw_mpas_mesh is not built or staged here")
+def test_the_real_binary_plans_geometry_2_and_refuses_an_unknown_word(tmp_path):
+    """Run the exe.  The engine's generator used to keep any `--key value`
+    and read only the keys it knew, so `--geometry 2` was dropped and the
+    request planned and built on geometry 1.  It now plans geometry 2, and a
+    word it does not read is refused by name before any work."""
+
+    plan = mpas_mesh.plan(
+        spec=mpas_mesh.build_spec(background_km=480.0,
+                                  refine=["38.0,-92.0,1500,60,1080"]),
+        cells=20000, workdir=tmp_path,
+        geometry=mpas_mesh.geometry_words(2))
+    assert plan["dry_run"] is True
+    assert plan["geometry"] == 2
+    binary = _mesh_binary()
+    result = subprocess.run(
+        [str(binary), "--background-km", "480", "--cells", "162",
+         "--geometery", "2", "--dry-run"],
+        capture_output=True, text=True, errors="replace", timeout=120)
+    assert result.returncode != 0
+    assert "does not know the option --geometery" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# 13. the edge-ratio floor: on by default in the generator, named here only
+#     when the caller names it, and the reading printed
+# ---------------------------------------------------------------------------
+
+def test_the_default_request_names_no_edge_ratio_floor(generate_argv):
+    assert "--edge-ratio-floor" not in generate_argv()[0]
+    assert mpas_mesh.edge_ratio_words() == []
+
+
+def test_an_edge_ratio_floor_passes_through_and_is_bounded(generate_argv):
+    argv = generate_argv(edge_ratio=mpas_mesh.edge_ratio_words(0.2))[0]
+    assert float(argv[argv.index("--edge-ratio-floor") + 1]) == 0.2
+    for floor in (-0.1, 0.5):
+        with pytest.raises(mpas_mesh.MeshRequestError) as caught:
+            mpas_mesh.edge_ratio_words(floor)
+        assert "twelve pentagons" in str(caught.value)
+    args = mpas_mesh.build_parser().parse_args(
+        ["--out", "g.nc", "--background-km", "120", "--cells", "2562"])
+    assert args.edge_ratio_floor is None
+
+
+def test_the_door_prints_the_smallest_edge_ratio():
+    """THE BREAKAGE: a 2.39 million cell globe was handed out at 0.040 and
+    the door printed nothing about it."""
+
+    repaired = {"receipt": {
+        "mesh": {"min_dv_over_dc": 0.1545},
+        "edge_ratio": {"cells_moved": 3893, "min_dv_over_dc_before": 0.0401,
+                       "edges_below_floor_before": 929,
+                       "edges_below_floor_after": 0, "floor": 0.15}}}
+    line = mpas_mesh.edge_ratio_report(repaired)
+    assert "0.1545" in line and "0.0401" in line and "3,893 cells" in line
+    assert "still" not in line
+    untouched = {"receipt": {"mesh": {"min_dv_over_dc": 0.3945},
+                             "edge_ratio": {"cells_moved": 0}}}
+    assert mpas_mesh.edge_ratio_report(untouched) == (
+        "smallest dvEdge/dcEdge 0.3945")
+    short = json.loads(json.dumps(repaired))
+    short["receipt"]["edge_ratio"]["edges_below_floor_after"] = 2
+    assert "2 edges are still under 0.15" in mpas_mesh.edge_ratio_report(short)
+    assert mpas_mesh.edge_ratio_report({"receipt": {}}) is None

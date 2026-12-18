@@ -1,7 +1,7 @@
 use crate::RustwxRenderError;
 use crate::colormap::{LegendControls, LegendMode, LevelDensity, RenderDensity};
 use crate::presentation::{LineworkRole, PolygonRole, ProductVisualMode};
-use crate::projected_map::{ProjectedBasemap, ProjectedMap};
+use crate::projected_map::ProjectedMap;
 use crate::projection::ProjectionSpec;
 use rustwx_core as core;
 use serde::{Deserialize, Serialize};
@@ -464,6 +464,35 @@ pub enum ProjectedMarkerShape {
     #[default]
     Plus,
     Cross,
+    /// Point up: how storm reports are usually marked.
+    Triangle,
+    /// Point down.
+    TriangleDown,
+    Square,
+    Diamond,
+    /// Five points.
+    Star,
+}
+
+impl ProjectedMarkerShape {
+    /// The names an overlay file may give, in the order they are listed.
+    pub const NAMES: [&'static str; 8] =
+        ["circle", "plus", "cross", "triangle", "triangle_down", "square", "diamond", "star"];
+
+    /// A shape by its overlay-file name (`triangle-down` reads as `triangle_down`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "circle" => Self::Circle,
+            "plus" => Self::Plus,
+            "cross" => Self::Cross,
+            "triangle" => Self::Triangle,
+            "triangle_down" => Self::TriangleDown,
+            "square" => Self::Square,
+            "diamond" => Self::Diamond,
+            "star" => Self::Star,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -475,6 +504,10 @@ pub struct ProjectedPointOverlay {
     pub width_px: u32,
     #[serde(default)]
     pub shape: ProjectedMarkerShape,
+    /// The colour inside a closed shape (circle, triangle, square, diamond,
+    /// star); `None` draws the outline only.
+    #[serde(default)]
+    pub fill: Option<Color>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -517,6 +550,14 @@ pub struct ProjectedPlaceLabelStyle {
     pub label_placement: ProjectedLabelPlacement,
     #[serde(default)]
     pub label_bold: bool,
+    /// The label's text size, in thousandths of the size `label_scale`
+    /// gives (1000 = unchanged).
+    #[serde(default = "default_label_size_permille")]
+    pub label_size_permille: u16,
+}
+
+fn default_label_size_permille() -> u16 {
+    1000
 }
 
 impl Default for ProjectedPlaceLabelStyle {
@@ -534,6 +575,7 @@ impl Default for ProjectedPlaceLabelStyle {
             label_offset_y_px: -2,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         }
     }
 }
@@ -626,6 +668,19 @@ pub struct ContourLayer {
     pub major_width: Option<u32>,
 }
 
+/// A translucent banded fill drawn beneath a contour layer: a value at or
+/// above `levels[i]` (and below `levels[i + 1]`, if any) takes `colors[i]`;
+/// below `levels[0]`, NaN and non-finite values are left clear.  The colours
+/// carry their own alpha so the field underneath shows through.  It is
+/// drawn over the data raster and under linework and contour lines, so the
+/// 2026-11-05: "shading inside the UH contours").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourFillLayer {
+    pub data: Vec<f32>,
+    pub levels: Vec<f64>,
+    pub colors: Vec<Color>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContourLinePattern {
     Solid,
@@ -684,6 +739,9 @@ impl ContourLayer {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindBarbLayer {
+    /// Direction-only arrows, in the same earth-relative convention as winds.
+    #[serde(default)]
+    pub direction_arrows: bool,
     pub u: Vec<f32>,
     pub v: Vec<f32>,
     pub stride_x: usize,
@@ -726,6 +784,7 @@ impl Default for WindBarbStyle {
 impl WindBarbLayer {
     pub fn from_fields(u: &Field2D, v: &Field2D, style: WindBarbStyle) -> Self {
         Self {
+            direction_arrows: false,
             u: u.values.clone(),
             v: v.values.clone(),
             stride_x: style.stride_x.max(1),
@@ -809,6 +868,10 @@ pub struct MapRenderRequest {
     pub subtitle_left: Option<String>,
     pub subtitle_center: Option<String>,
     pub subtitle_right: Option<String>,
+    /// Round the legend out to multiples of this many display units.
+    /// Leave the field's standard colour mapping intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legend_crop_step: Option<f64>,
     pub cbar_tick_step: Option<f64>,
     #[serde(default)]
     pub render_density: RenderDensity,
@@ -870,11 +933,43 @@ pub struct MapRenderRequest {
     #[serde(default)]
     pub projected_points: Vec<ProjectedPointOverlay>,
     pub projected_lines: Vec<ProjectedLineOverlay>,
+    /// Translucent fills under the contour lines; empty draws nothing and
+    /// serialises nothing, so every request without one is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contour_fills: Vec<ContourFillLayer>,
     pub contours: Vec<ContourLayer>,
     pub wind_barbs: Vec<WindBarbLayer>,
     #[serde(default)]
     pub wind_streamlines: Vec<WindStreamlineLayer>,
     pub semantics: Option<ProductSemantics>,
+    /// The note the map carries when the field has no value the colour
+    /// scale draws (for example "No 0 C level: ..."). `None` uses the
+    /// renderer's generic note. See `render::empty_map_note`.
+    #[serde(default)]
+    pub empty_note: Option<String>,
+    /// A key naming the map's line sets (an ensemble's members on a paintball or spaghetti map), each label in its
+    /// own colour. A map with no colour bar draws it in the bar's slot beside the map (`crate::line_key`), never over
+    /// the map, and keeps a colour-bar map's map box. Empty -- every other map -- draws and serialises nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_key: Vec<LineKeyEntry>,
+    /// The layout of this map as one cell of a sheet (`LayoutTable::plan_sheet`, `LayoutTable::plan_sheet_on`), set by
+    /// whoever builds the sheet's members. It travels with the map. Registered for the process (`register_canvas_plan`), or
+    /// kept for the thread, it was also the layout of any other map whose canvas is a whole multiple of the cell, or
+    /// that a render worker picked up in the middle of the sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_plan: Option<crate::layout_plan::CanvasPlan>,
+    /// What `field` is, when the title names the map's other fields too: `MSLP / 10m Winds` fills the 10 m wind speed
+    /// and draws the pressure as contours. A run difference subtracts `field` alone and is titled by this
+    /// (`crate::difference::difference_title`). `None` for a map whose title names its fill. Nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_title: Option<String>,
+}
+
+/// One label of a map's line key and the colour its text is drawn in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineKeyEntry {
+    pub label: String,
+    pub color: Color,
 }
 
 const fn default_supersample_factor() -> u32 {
@@ -900,6 +995,7 @@ impl MapRenderRequest {
             subtitle_left: None,
             subtitle_center: None,
             subtitle_right: None,
+            legend_crop_step: None,
             cbar_tick_step: None,
             render_density: RenderDensity::default(),
             legend: LegendControls::default(),
@@ -919,11 +1015,21 @@ impl MapRenderRequest {
             projected_place_labels: Vec::new(),
             projected_points: Vec::new(),
             projected_lines: Vec::new(),
+            contour_fills: Vec::new(),
             contours: Vec::new(),
             wind_barbs: Vec::new(),
             wind_streamlines: Vec::new(),
             semantics: None,
+            empty_note: None,
+            line_key: Vec::new(),
+            member_plan: None,
+            fill_title: None,
         }
+    }
+
+    /// The plan this map is laid out by: its own as a sheet's cell, else the one registered for its canvas.
+    pub fn canvas_plan(&self) -> Option<crate::layout_plan::CanvasPlan> {
+        self.member_plan.or_else(|| crate::layout_plan::canvas_plan_for(self.width, self.height))
     }
 
     pub fn from_core_field(field: core::Field2D, scale: ColorScale) -> Self {
@@ -937,6 +1043,7 @@ impl MapRenderRequest {
         request.cbar_tick_step = product.default_tick_step();
         request.semantics = Some(product.semantics());
         request.visual_mode = product.default_visual_mode();
+        request.empty_note = product.empty_note().map(str::to_string);
         request.product_metadata = Some(
             core::ProductKeyMetadata::new(product.display_title())
                 .with_native_units(request.field.units.clone()),
@@ -969,13 +1076,6 @@ impl MapRenderRequest {
         request
     }
 
-    pub fn for_core_derived_product(
-        field: core::Field2D,
-        product: crate::weather::DerivedProductStyle,
-    ) -> Self {
-        Self::for_derived_product(field.into(), product)
-    }
-
     pub fn for_palette_fill(
         field: Field2D,
         palette: crate::weather::WeatherPalette,
@@ -1002,11 +1102,6 @@ impl MapRenderRequest {
         self
     }
 
-    pub fn with_raster_sample_mode(mut self, raster_sample_mode: RasterSampleMode) -> Self {
-        self.raster_sample_mode = raster_sample_mode;
-        self
-    }
-
     pub fn with_semantics(mut self, semantics: ProductSemantics) -> Self {
         self.semantics = Some(semantics);
         self
@@ -1014,50 +1109,6 @@ impl MapRenderRequest {
 
     pub fn with_product_metadata(mut self, product_metadata: core::ProductKeyMetadata) -> Self {
         self.product_metadata = Some(product_metadata);
-        self
-    }
-
-    pub fn with_product_provenance(mut self, provenance: core::ProductProvenance) -> Self {
-        let metadata =
-            self.product_metadata.take().unwrap_or_else(|| {
-                core::ProductKeyMetadata::new(self.title.clone().unwrap_or_else(|| {
-                    self.field.product.as_named().unwrap_or("field").to_string()
-                }))
-                .with_native_units(self.field.units.clone())
-            });
-        self.product_metadata = Some(metadata.with_provenance(provenance.clone()));
-        self.semantics = Some(provenance.into());
-        self
-    }
-
-    pub fn set_rgba_grid(&mut self, rgba_grid: RgbaGridField) -> &mut Self {
-        self.rgba_grid = Some(rgba_grid);
-        self
-    }
-
-    pub fn with_rgba_grid(mut self, rgba_grid: RgbaGridField) -> Self {
-        self.rgba_grid = Some(rgba_grid);
-        self
-    }
-
-    pub fn set_projected_domain(&mut self, domain: ProjectedDomain) -> &mut Self {
-        self.projected_domain = Some(domain);
-        self
-    }
-
-    pub fn with_projected_domain(mut self, domain: ProjectedDomain) -> Self {
-        self.projected_domain = Some(domain);
-        self
-    }
-
-    pub fn apply_projected_basemap(&mut self, basemap: &ProjectedBasemap) -> &mut Self {
-        self.projected_lines = basemap.lines.clone();
-        self.projected_polygons = basemap.polygons.clone();
-        self
-    }
-
-    pub fn with_projected_basemap(mut self, basemap: &ProjectedBasemap) -> Self {
-        self.apply_projected_basemap(basemap);
         self
     }
 
@@ -1071,16 +1122,6 @@ impl MapRenderRequest {
 
     pub fn with_projected_map(mut self, projected: &ProjectedMap) -> Self {
         self.apply_projected_map(projected);
-        self
-    }
-
-    pub fn add_projected_place_label(&mut self, place_label: ProjectedPlaceLabel) -> &mut Self {
-        self.projected_place_labels.push(place_label);
-        self
-    }
-
-    pub fn with_projected_place_label(mut self, place_label: ProjectedPlaceLabel) -> Self {
-        self.projected_place_labels.push(place_label);
         self
     }
 
@@ -1519,6 +1560,7 @@ mod tests {
                 role: PolygonRole::Generic,
             }],
             inverse_raster_projection: None,
+            labels: Vec::new(),
         };
 
         let request =

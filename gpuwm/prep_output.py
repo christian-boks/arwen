@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import contextvars
 import io
 import os
 from pathlib import Path
@@ -14,6 +14,7 @@ import time
 
 from gpuwm.explain import explain_enabled, split
 from gpuwm.command_output import AdapterOutputError, DiagnosticLog, text_chunks
+from gpuwm.thread_output import current_stream, redirect_output
 # From the render layout, which the standalone preparation wheel stages,
 # and at import rather than inside forecast_command: that call runs while
 # the preparation's output is still held.
@@ -21,6 +22,26 @@ from gpuwm.render_layout import DEFAULT_RENDER_PRODUCTS
 
 HEARTBEAT_SECONDS = 20.0
 TAIL_SIZE = 32768
+
+#: Set while a chain hosts this preparation (``gpuwm go``, ``gpuwm run-plan``):
+#: the chain goes on to the forecast itself, or, under ``--prepare-only``,
+#: names the next command from its one shared place
+#: (``gpuwm.go_cli._prepare_only_finished``).  The preparer's own
+#: ``gpuwm sim`` handoff line then said a second, different next step (3.0.8
+#: usability round: the ICON route printed it and the GFS route printed none).
+_HOSTED = contextvars.ContextVar("gpuwm_prep_hosted", default=False)
+
+
+class hosted_by_chain:
+    """Run a preparation as one stage of a chain (see :data:`_HOSTED`)."""
+
+    def __enter__(self):
+        self._token = _HOSTED.set(True)
+        return self
+
+    def __exit__(self, *_exc):
+        _HOSTED.reset(self._token)
+        return False
 
 
 def failure_summary(diagnostic):
@@ -161,7 +182,7 @@ def _run_preparation(args, launch):
     from gpuwm import source_cli, stage_cli
 
     root = Path(args.output_root)
-    terminal, errors = sys.stdout, sys.stderr
+    terminal, errors = current_stream(sys.stdout), current_stream(sys.stderr)
     try:
         root.parent.mkdir(parents=True, exist_ok=True)
         descriptor, name = tempfile.mkstemp(prefix=root.name[:48] + "-prep-", suffix=".log",
@@ -241,9 +262,10 @@ def _run_preparation(args, launch):
         worker = threading.Thread(target=heartbeat, name="prep-progress", daemon=True)
         worker.start()
         try:
-            with contextlib.redirect_stdout(Output(terminal, "stdout", log)), \
-                    contextlib.redirect_stderr(Output(errors, "stderr", log)), \
-                    source_cli.redirect_adapter_output(sys.stdout, sys.stderr):
+            output = Output(terminal, "stdout", log)
+            error_output = Output(errors, "stderr", log)
+            with redirect_output(output, error_output), \
+                    source_cli.redirect_adapter_output(output, error_output):
                 code = launch()
                 if log.failure is not None:
                     code = 74
@@ -274,5 +296,6 @@ def _run_preparation(args, launch):
             print(f"prep: cannot start the forecast: {reason}\nDetails: {log_path}",
                   file=errors)
         else:
-            print(f"Run the forecast:\n  {command}", file=terminal)
+            if not _HOSTED.get():
+                print(f"Run the forecast:\n  {command}", file=terminal)
     return code

@@ -175,7 +175,6 @@ def test_comparing_across_courses_refuses_and_names_both_courses():
 def test_comparing_across_product_sets_refuses_and_names_the_field():
     left = _capsule()
     right = copy.deepcopy(left)
-    del right["seal"]
     right["course"]["products"] = right["course"]["products"][:-1]
     right["course"]["product_set_sha256"] = speedrun.product_set_digest(
         right["course"]["products"])
@@ -189,7 +188,6 @@ def test_comparing_across_product_sets_refuses_and_names_the_field():
 def test_comparing_a_cold_record_against_a_warm_one_refuses():
     left = _capsule()
     right = copy.deepcopy(left)
-    del right["seal"]
     right["compile"]["mode"] = "warm"
     right["comparability"] = speedrun.comparability_block(right)
     right = speedrun.seal(right)
@@ -213,7 +211,6 @@ def test_a_tampered_capsule_cannot_reach_the_comparison_at_all():
 
 def test_zero_wrfout_frames_is_a_void_record_naming_the_reason():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["evidence"]["wrfout_frames"] = 0
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -223,7 +220,6 @@ def test_zero_wrfout_frames_is_a_void_record_naming_the_reason():
 
 def test_a_missing_declared_product_is_a_void_record_naming_the_product():
     capsule = _capsule()
-    del capsule["seal"]
     dropped = capsule["evidence"]["products_rendered"].pop()
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -233,7 +229,6 @@ def test_a_missing_declared_product_is_a_void_record_naming_the_product():
 
 def test_an_empty_product_file_is_a_void_record():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["outputs"]["files"][0]["bytes"] = 0
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -242,7 +237,6 @@ def test_an_empty_product_file_is_a_void_record():
 
 def test_a_forecast_that_did_not_pass_validity_is_void():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["evidence"]["forecast_validity"] = "FAIL"
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -253,7 +247,6 @@ def test_a_forecast_that_did_not_pass_validity_is_void():
 def test_a_void_record_cannot_be_compared():
     left = _capsule()
     right = _capsule()
-    del right["seal"]
     right["evidence"]["wrfout_frames"] = 0
     right = speedrun.seal(right)
     with pytest.raises(speedrun.RecordVoid) as excinfo:
@@ -263,7 +256,6 @@ def test_a_void_record_cannot_be_compared():
 
 def test_stage_walls_must_account_for_the_capsule_wall():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["clock"]["stages"] = {"prepare": 5.0}
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -280,7 +272,11 @@ def test_the_capsule_states_whether_compile_is_inside_the_clock():
     capsule = _capsule()
     assert capsule["compile"]["included_in_clock"] is True
     assert capsule["compile"]["kernel_compile_seconds"] == 61.0
-    assert "kernel_compile" in capsule["clock"]["stages"] or True
+    # Compilation is already inside the measured stages. Adding another
+    # 61 seconds here would double-count it in the 251-second run.
+    assert capsule["clock"]["stages"] == {
+        "prepare": 5.0, "forecast": 134.0, "render": 108.0,
+    }
 
 
 def test_a_cold_course_run_on_a_warm_cache_refuses_before_the_clock_starts():
@@ -490,7 +486,6 @@ def test_the_dual_run_screen_sets_the_claim_from_the_product_digests():
 def test_a_dual_run_whose_products_differ_sets_the_claim_false():
     arm_a = _capsule()
     arm_b = _capsule()
-    del arm_b["seal"]
     arm_b["outputs"]["product_set_sha256"] = "f" * 64
     arm_b = speedrun.seal(arm_b)
     block = speedrun.determinism_screen(arm_a, arm_b)
@@ -506,7 +501,6 @@ def test_the_screen_refuses_two_arms_from_different_courses():
 
 def test_a_record_may_not_claim_determinism_without_the_screen():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["determinism"] = {"status": speedrun.NOT_SCREENED, "claim": True}
     capsule = speedrun.seal(capsule)
     status, reasons = speedrun.evidence_verdict(capsule)
@@ -602,7 +596,7 @@ def test_the_door_takes_explain_like_every_other_subcommand():
 def _shipped_run_tree(root: Path) -> Path:
     """One run folder in the layout the chain publishes.
 
-    Transcribed from a real node-1 run:
+    Transcribed from a real test host 1 run:
     ``<run>/run/wrfout/wrfout_d01_...``, ``<run>/run/report.json``, and
     ``<run>/png/<domain>/<product>/<valid-day>/*.png``.  The first
     version of the reader looked for ``<run>/wrfout`` and
@@ -640,7 +634,7 @@ def test_the_reader_finds_the_frames_the_chain_actually_wrote(tmp_path):
 def test_the_reader_finds_the_tree_runners_own_validity_verdict(tmp_path):
     """A DOMAIN TREE writes no report.json.
 
-    MEASURED on node-1 2026-08-20: the nested course integrated eight
+    MEASURED on test host 1 2026-08-20: the nested course integrated eight
     frames across two nests, rendered sixty-four pictures, and the
     capsule called it VOID with ``forecast_validity 'unavailable'``.
     The single-domain runner publishes ``run/report.json``; the tree
@@ -662,7 +656,7 @@ def test_the_reader_finds_the_tree_runners_own_validity_verdict(tmp_path):
 def test_a_run_plan_driven_course_finds_its_run_under_chain(tmp_path):
     """``run-plan`` nests the go chain one directory deeper.
 
-    MEASURED on node-1: run-plan's ``prepared`` route publishes at
+    MEASURED on test host 1: run-plan's ``prepared`` route publishes at
     ``<output_root>/chain/run-.../`` while ``gpuwm go`` publishes at
     ``<outdir>/run-.../``.  Resolving the run root with the go rule on a
     run-plan case directory found no run folder at all.
@@ -709,7 +703,7 @@ def test_stage_walls_come_from_run_plans_own_event_stream(tmp_path):
 def test_stage_walls_are_attributed_by_phase_and_summed_not_overwritten():
     """run-plan's stage names are coarser than its phases, and repeat.
 
-    MEASURED on node-1: the five ``stage_finished`` records were
+    MEASURED on test host 1: the five ``stage_finished`` records were
     ``prepare(authority)``, ``fetch(fetch)``, ``prepare(manifest)``,
     ``forecast(forecast)``, ``finalize(render)``.  Keying on ``stage``
     puts render under ``finalize`` -- so a record's render cell reads
@@ -774,7 +768,6 @@ def test_stage_walls_that_exceed_the_records_own_clock_are_void():
     """
 
     capsule = _capsule()
-    del capsule["seal"]
     capsule["clock"]["stages"] = {"prepare": 5.0, "forecast": 806.0,
                                   "render": 241.0}
     capsule = speedrun.seal(capsule)
@@ -786,7 +779,6 @@ def test_stage_walls_that_exceed_the_records_own_clock_are_void():
 
 def test_a_record_that_attributed_nothing_but_orchestration_is_void():
     capsule = _capsule()
-    del capsule["seal"]
     capsule["clock"]["stages"] = {
         "orchestration": capsule["clock"]["wall_seconds"]}
     capsule = speedrun.seal(capsule)
@@ -872,7 +864,7 @@ def test_the_capsule_carries_the_renderer_identity():
 def test_the_prepare_cell_is_every_on_clock_stage_before_the_forecast():
     """The two doors name the pre-forecast phases differently.
 
-    MEASURED on node-1: a tree record's stages were ``authority 0.2,
+    MEASURED on test host 1: a tree record's stages were ``authority 0.2,
     manifest 6.3, forecast 95.4, render 7.8`` -- rw-wps's preparation
     wall lands under ``manifest`` on the run-plan route and under
     ``prepare`` on the go route.  A row that read only ``prepare``
@@ -880,7 +872,6 @@ def test_the_prepare_cell_is_every_on_clock_stage_before_the_forecast():
     """
 
     capsule = _capsule()
-    del capsule["seal"]
     capsule["clock"]["wall_seconds"] = 111.3
     capsule["clock"]["stages"] = {
         "authority": 0.201, "manifest": 6.315, "forecast": 95.394,

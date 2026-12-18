@@ -28,6 +28,18 @@ from test_nest_relocation_staging import (_cpu_tree, _footprint_statics,
 
 import datetime as dt
 
+from test_relocation_runner import _clock, _logged
+from test_relocation_runner import _model as _runner_model
+
+
+def _model(parent, child):
+    """The runner's fake tree, walkable as Model.walk_parent_first walks
+    it: a surface track row reads the started domains with a grid (finest
+    first) and the root's grid for its swath window (62a80fbe08)."""
+    model = _runner_model(parent, child)
+    model.walk_parent_first = lambda: iter((parent, child))
+    return model
+
 INIT = dt.datetime(2025, 10, 24, 12)
 
 
@@ -42,33 +54,37 @@ class _Grid:
         return (self.lat0 + (y - 1.0) * self.step,
                 self.lon0 + (x - 1.0) * self.step)
 
-
-def _clock(ticks):
-    # ``spec`` carries the domain's activation epoch: the state publisher
-    # derives ``domain_start_offset`` from ``spec.start_ticks``
-    # (gpuwm/core/state.py), so a fake clock without it cannot cross a
-    # period boundary.  Both domains here start with the run.
-    return SimpleNamespace(ticks=int(ticks), tick_den=1,
-                           elapsed_seconds=float(ticks),
-                           spec=SimpleNamespace(start_ticks=0,
-                                                step_ticks=60))
+    def latlon_to_ij(self, lat, lon):
+        return (1.0 + (lon - self.lon0) / self.step,
+                1.0 + (lat - self.lat0) / self.step)
 
 
-def _model(parent, child):
-    nodes = {int(parent.cfg.grid_id): parent, int(child.cfg.grid_id): child}
-    model = SimpleNamespace(
-        root=parent,
-        schedule=SimpleNamespace(period_ticks=60,
-                                 clock=SimpleNamespace(tick_den=1)),
-        experiment_fingerprint="f" * 64)
-    model.node = lambda gid: nodes[gid]
-    return model
+@pytest.fixture(autouse=True)
+def _native_surface_contract(monkeypatch):
+    """A surface row's intensity is the native TC field product since
+    62a80fbe08; its reductions have their own tests, and this file is about
+    the seam (the same stand-in test_storm_track_writer.py uses)."""
+    from gpuwm.core import storm_track_writer as tw
+    from gpuwm.tc import field_products
+
+    def sample(state, grid, centre, **kwargs):
+        return dict(latitude_deg=centre[0], longitude_deg=centre[1],
+                    mslp_hpa=964.4, vmax10_m_s=tw.peak_wind_m_s(state),
+                    radii_nm={k: [0.] * 4 for k in ('34', '50', '64')},
+                    radii_reach_grid_edge={k: [False] * 4
+                                           for k in ('34', '50', '64')})
+    monkeypatch.setattr(field_products, 'diagnose', sample)
 
 
 def _dress(parent, child):
-    """Give the fake tree the two things a track row is read from."""
+    """Give the fake tree the two things a track row is read from.
+
+    A surface row samples the finest started grid that holds the fix
+    (62a80fbe08), so the parent's grid spans the tracker's fixes (parent
+    cells i 10-11, j 8); the child's 7 x 7 grid at the same origin does not.
+    """
     for node in (parent, child):
-        node.grid = _Grid()
+        node.grid = _Grid(e_we=21, e_sn=21) if node is parent else _Grid()
         node.state.physics = SimpleNamespace(fields={
             "u10": np.full((6, 6), 30.0, dtype=np.float32),
             "v10": np.full((6, 6), 40.0, dtype=np.float32)})
@@ -119,9 +135,22 @@ def _config(cadence=None, track=None):
         track=track)
 
 
+def _gridded_initializer(parent_plane):
+    """The staging initializer, its rebuilt child given a grid a surface
+    row can ask for a position (a real rebuild returns the nest's grid)."""
+    base = _initializer(parent_plane)
+
+    def initialize(new_dc, parent_node, **kwargs):
+        result = base(new_dc, parent_node, **kwargs)
+        result.grid = _Grid()
+        return result
+
+    return initialize
+
+
 def _runner(parent_plane, config, provider, **kwargs):
     kwargs.setdefault("staging", "host")
-    kwargs.setdefault("initializer", _initializer(parent_plane))
+    kwargs.setdefault("initializer", _gridded_initializer(parent_plane))
     kwargs.setdefault("static_provenance", "synthetic (test)")
     kwargs.setdefault("on_child_built", lambda *args: None)
     return RelocationRunner(
@@ -399,7 +428,10 @@ def test_an_hour_long_run_records_its_initial_position(tmp_path):
         encoding="utf-8").splitlines()[1:]
     assert _seconds(rows)[0] == 0.0, (
         "a run's track must start at its own initial time")
-    assert _seconds(rows) == [float(t) for t in range(0, 3600, 360)]
+    # ... and ends at its final model time, 3540, which is no cadence
+    # boundary: close_receipt takes one last fix there so the track does not
+    # stop a cadence short of the final history frame (904a87bdc8).
+    assert _seconds(rows) == [float(t) for t in range(0, 3600, 360)] + [3540.0]
 
 
 def test_a_run_without_a_track_is_still_untouched_at_t_zero(tmp_path):
@@ -514,18 +546,6 @@ def test_a_position_only_track_steers_nothing_either(tmp_path):
 # instant the row is written.  A map tailing progress.jsonl can then draw
 # the track without also tailing (and parsing the declared header of) a
 # second file.
-
-
-def _logged(model, tmp_path):
-    from datetime import datetime
-
-    from gpuwm.progress_log import StepLog, publish_step_log
-
-    log = StepLog(start_time=datetime(2026, 8, 15, 0, 0, 0),
-                  run_seconds=3600.0,
-                  jsonl_path=tmp_path / "progress.jsonl")
-    publish_step_log(model, log)
-    return log
 
 
 def _fixes(tmp_path, log):

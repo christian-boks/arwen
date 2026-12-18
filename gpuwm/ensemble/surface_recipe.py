@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+from types import SimpleNamespace
 
 from gpuwm.ensemble.surface_controls import (
     KIND, OPTIONS as _OPTIONS, DEFAULTS as _DEFAULTS,
@@ -129,10 +130,17 @@ def _module(xp):
     key = (id(xp), device)
     if key not in _MODULES:
         options = ("--std=c++17", "--fmad=false", "--ftz=false")
-        module = xp.RawModule(code=_SOURCE, options=options)
+        # RawModule appends -ftz=true, which NVRTC refuses beside the
+        # explicitly unflushed policy. Compile directly, as the existing
+        # legacy radiation adapter does, retaining every requested option.
+        image, _ = xp.cuda.compiler.compile_using_nvrtc(
+            _SOURCE, options, None, "ensemble_surface.cu")
+        image = image.encode() if isinstance(image, str) else image
+        module = xp.cuda.function.Module()
+        module.load(image)
         from gpuwm.certify.kernel_manifest import record_module
         record_module("gpuwm.ensemble.surface_recipe", source=_SOURCE,
-                      options=options, module=module)
+                      options=options, module=SimpleNamespace(ptx=image))
         _MODULES[key] = module
     return _MODULES[key]
 
@@ -174,8 +182,37 @@ def _advanced(state):
             float(getattr(state, "domain_start_offset", 0.0)))
 
 
+def _sst_offset_refusal_detail(xp, temperatures, land, lake, ice, parameters, *, domain_id):
+    """Name where an SST-offset refusal comes from: cells, field, domain, values.
+
+    Only built once the kernel has already refused, so the passing path
+    pays nothing.  THE BREAKAGE THIS NAMES (WOOF 2026-11-06, Pickens ERA5
+    WoFS ensemble): the refusal said only "outside 170..400 K"; the cause
+    was 44 of 210 open-water d01 cells whose initialized ``sst`` was 0 K
+    because the source had no SST there.
+    """
+    open_water = (land < 0.5) & (lake < 0.5) & (ice == 0)
+    water = int(open_water.sum())
+    offset = parameters[1:2].astype(xp.float32)
+    parts = []
+    for name, temperature in temperatures:
+        value = temperature + offset
+        bad = open_water & ~(xp.isfinite(value) & (value >= 170.0) & (value <= 400.0))
+        count = int(bad.sum())
+        if not count:
+            continue
+        before = temperature[bad]
+        low, high = float(before.min()), float(before.max())
+        cause = ("; the initialization left 0 K there, i.e. the init source has no "
+                 "SST on those water cells" if low == high == 0.0 else "")
+        parts.append(f"{name}: {count} of {water} open-water cells, initialized "
+                     f"{low:.6g}..{high:.6g} K before the {float(offset.get()[0]):+.3f} K offset{cause}")
+    where = "" if domain_id is None else f" on domain {domain_id}"
+    return f"{where} ({'; '.join(parts)})" if parts else where
+
+
 def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
-                         array_module=None, realization=None):
+                         array_module=None, realization=None, at_checkpoint_branch=False):
     """Apply one member realization to one initialized physical domain."""
     options = validate_surface_recipe(value)
     identity = {"member_id": member_id, "seed": _seed(seed), "options": options}
@@ -184,7 +221,7 @@ def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
         if previous["identity"] != identity:
             raise ValueError("surface-state domain was already initialized for another member, seed or recipe")
         return previous["receipt"]
-    if _advanced(state):
+    if _advanced(state) and not at_checkpoint_branch:
         return {**surface_recipe_descriptor(options, seed=seed), "member_id": member_id,
                 "domain_id": domain_id, "applied": False,
                 "reason": "continued or reconstructed domains retain their advanced surface state"}
@@ -266,9 +303,11 @@ def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
             raise ValueError("surface-state SST offset needs the initialized ocean surface temperature")
     failure = int(bad.get()[0])
     if failure:
+        sst_detail = (_sst_offset_refusal_detail(xp, temperatures, land, lake, ice, parameters,
+                                                 domain_id=domain_id) if failure & 2 else "")
         raise ValueError("surface-state input validation failed before mutation: " + "; ".join(
             message for bit, message in ((1, "soil water or phase partition is outside its valid range"),
-                (2, "offset ocean temperature is outside 170..400 K"),
+                (2, "offset ocean temperature is outside 170..400 K" + sst_detail),
                 (4, "RUC soil category or dry/reference moisture bounds are invalid")) if failure & bit))
     from gpuwm.ensemble.state_sha import hash_state_arrays
     before = hash_state_arrays((name, fields[name]) for name in changed_names)
@@ -296,7 +335,8 @@ def apply_surface_recipe(state, *, value, member_id, seed, domain_id=None,
                "changed_surface": before != after, "launches": launches,
                "soil_moisture_floor": (None if floor_table is None else
                     "ordinary Noah SMCDRY category floor; 0.005 m3 m-3 fallback where no positive category value exists"),
-               "phase": "initialized physics before first forecast step"}
+               "phase": ("restored checkpoint before first branch step" if at_checkpoint_branch else
+                         "initialized physics before first forecast step")}
     state._ensemble_surface_state = {"identity": identity, "receipt": receipt}
     return receipt
 

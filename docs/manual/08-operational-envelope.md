@@ -69,7 +69,7 @@ takes about 1.5 GB off any RAM ceiling
 ## 8.3 Launch-to-first-step and fetch
 
 Prep scaling (single domain, GFS, 6 h forcing, wizard defaults, warm caches,
-cold download, weather-node-1): 15 s at 0.14 M cells, 37 s at 4.39 M, 79 s at
+cold download, test host 1): 15 s at 0.14 M cells, 37 s at 4.39 M, 79 s at
 12.6 M, 100 s at the largest card-resident 16.8 M, 373 s at a tile-streamed
 41.6 M; 24 h forcing at mid size +68%; a 3-domain tree 61 s for 13.3 M cells;
 first run on a box +31 s flat [receipt:ARWEN-PRESIM-SCALING-2026-08-16.md].
@@ -107,8 +107,7 @@ governor in section 6.5. Moving nests exist for the same envelope reason: a
 low-VRAM card runs a smaller nest that follows the weather at a resolution a
 static nest of the same cost could not reach (section 2.5). The DA demo fits a
 full six-cycle, ten-member nowcast in 16 GB (727 s on a rented RTX 4080; peak
-near 15.9 GB, nearly flat in ensemble size because members advance sequentially)
-[docs/da-nowcast-quickstart.md].
+near 15.9 GB, nearly flat in ensemble size because members advance sequentially).
 
 ## 8.5 The memory gate: one measured envelope
 
@@ -181,7 +180,40 @@ receipt above is the one measured where a user stands [commit 6775450d9].
 - **Estate checking.** `gpuwm doctor` verifies the installed estate against the
   real binaries and says `untested` where it cannot probe (section 6.7).
 
-## 8.7 What has no published number
+## 8.7 Where a step's time goes: the step timer
+
+Experimental, off by default: `GPUWM_STEP_TIMING=1` times every outer step (one
+step of the outermost domain, with every nested step inside it), and
+`GPUWM_STEP_TIMING=N` times every Nth one. `GPUWM_STEP_TIMING_TABLE=M` prints the
+table every M outer steps (default 10; `0` prints it only at the end). The table
+goes to the step log (a `step_timing` record in `progress.jsonl`, and the text
+log) and to `report.json` under `step_timing`.
+
+```bash
+GPUWM_STEP_TIMING=10 gpuwm run les.toml --outdir run/les
+```
+
+For each domain it gives card seconds, share of the timed time and
+milliseconds per step for: the Runge-Kutta large steps, the pressure and
+density diagnostics, the acoustic sub-steps (and how many per step), momentum
+advection, scalar advection, diffusion and the large-eddy closure,
+microphysics, radiation, surface layer and land, the boundary-layer scheme,
+cumulus, other physics, lateral boundaries, nest forcing, feedback, halo and
+copy work, the step end, per-step checks, history output, checkpoints, and
+host time between steps.
+
+How it measures: on a timed outer step it records a CUDA event on the current
+stream at every stage boundary, and at the end of that outer step the host waits
+once for the card and reads the time between each pair of events. Each interval
+belongs to the stage that was open when it began, so the stages add up to the
+card time of the step and a nested stage is counted once. Time the card spends
+waiting for the host is counted where the host was. The first outer step of each
+run leg is not timed (it pays kernel compilation and first-touch allocation).
+With the switch off nothing is patched and nothing runs; with it on, the
+forecast is word for word the forecast without it
+[gpuwm/core/step_timer.py; tests/test_step_timer.py].
+
+## 8.8 What has no published number
 
 So the envelope is not over-read: no full-physics tile-streaming capacity
 multiplier exists (section 6.5); no 2.5.0-line throughput reference exists (the

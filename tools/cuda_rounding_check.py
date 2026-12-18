@@ -183,6 +183,61 @@ def _literal_value(node: ast.AST, bindings: dict) -> object:
     raise ValueError("source is assembled at run time")
 
 
+#: The field Python 3.12 added to nodes 3.11 already parses: PEP 695's type parameters on function and class
+#: definitions.  A 3.11 parse has no such field, so its ``ast.dump`` left out the ``type_params=[]`` the 3.12
+#: form shows.
+_FIELD_ADDED_IN_3_12 = {"FunctionDef": "type_params", "AsyncFunctionDef": "type_params",
+                        "ClassDef": "type_params"}
+
+
+def _dump_as_3_12(node) -> str:
+    """``ast.dump(node, include_attributes=False)`` as Python 3.12 writes it, on Python 3.11.
+
+    The same walk as 3.12's ``ast.dump`` with no indent: every field by name, a field the node lacks left
+    out, an optional field holding None left out, empty lists shown, and the PEP 695 ``type_params`` of a
+    function or class definition shown as ``[]`` (no 3.11 source can have type parameters).
+    """
+    if isinstance(node, ast.AST):
+        cls = type(node)
+        added = _FIELD_ADDED_IN_3_12.get(cls.__name__)
+        fields = cls._fields + ((added,) if added and added not in cls._fields else ())
+        args = []
+        for name in fields:
+            try:
+                value = getattr(node, name)
+            except AttributeError:
+                if name != added:
+                    continue
+                value = []
+            if value is None and getattr(cls, name, ...) is None:
+                continue
+            args.append(f"{name}={_dump_as_3_12(value)}")
+        return f"{cls.__name__}({', '.join(args)})"
+    if isinstance(node, list):
+        return "[" + ", ".join(_dump_as_3_12(item) for item in node) + "]"
+    return repr(node)
+
+
+def _ast_sha256(node: ast.AST) -> str:
+    """sha256 of a node's AST dump, the same on every Python this repository runs.
+
+    Python 3.13 made ``ast.dump`` leave out empty list fields unless
+    ``show_empty=True``, so the same source hashed differently under 3.12 and
+    3.14: a baseline written under one interpreter failed the audit binding
+    under the other for 232 unchanged compile sites, and the ten-character
+    unit keys taken from these hashes no longer matched their sites.  The
+    3.12 form (every field shown) is the recorded one.  Python 3.11, the
+    public CI's interpreter and the floor of ``requires-python``, has no
+    ``type_params`` field, so its dump of every function differed too: the
+    public cpu job failed the audit binding on all 268 compile sites of
+    3.0.11 with no source changed.  There the 3.12 form is written by hand.
+    """
+    if sys.version_info < (3, 12):
+        return hashlib.sha256(_dump_as_3_12(node).encode()).hexdigest()
+    extra = {"show_empty": True} if sys.version_info >= (3, 13) else {}
+    return hashlib.sha256(ast.dump(node, include_attributes=False, **extra).encode()).hexdigest()
+
+
 def inventory(root: Path) -> dict:
     """Name every CUDA file, literal and compile site without importing CuPy."""
     package = Path(root) / "gpuwm"
@@ -240,14 +295,13 @@ def inventory(root: Path) -> dict:
             record = {"file": label, "line": node.lineno, "constructor": name,
                       "source_expression": ast.unparse(source_node) if source_node else "",
                       "status": "unresolved",
-                      "call_sha256": hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()}
+                      "call_sha256": _ast_sha256(node)}
             scopes = [scope for scope in ast.walk(tree)
                       if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                       and scope.lineno <= node.lineno <= scope.end_lineno]
             scope = min(scopes, key=lambda item: item.end_lineno - item.lineno) if scopes else None
             record["factory"] = scope.name if scope else "<module>"
-            record["factory_sha256"] = hashlib.sha256(
-                ast.dump(scope if scope else node, include_attributes=False).encode()).hexdigest()
+            record["factory_sha256"] = _ast_sha256(scope if scope else node)
             local_bindings = dict(bindings)
             if scope is not None:
                 # Resolve local literal assignments in source order. Unknown
@@ -314,10 +368,40 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
     # These files are components, not the sources their runtime compiles.
     # Their real factories are included by composed_units. Compiling a
     # fragment without its defines/libm creates false coverage and errors.
-    fragments = {"p3", "rrtmg_lw", "rrtmg_sw", "terrain_drag", "urban_bep_bem",
+    # acm2pbl.cu takes its constants, block size and arithmetic macros from
+    # gpuwm/core/acm2pbl.py's module_source; alone it fails with ACM_RIC undefined.
+    # The units after "urban_bep_bem" are compiled by their own factories
+    # (headers, integer tiers, macros or no shared preamble); alone each
+    # fails to compile (EEPS_NZ, gfk_*, GB_LITERAL_*, SL_EXP, an unspliced
+    # #include, the reservoir header, the snow tables, TD_KMAX, the
+    # preamble's own macros).  composed_units compiles what runs.
+    fragments = {"acm2pbl", "p3", "p3_zdiag", "fast_sbm", "rrtmg_lw", "rrtmg_sw", "terrain_drag", "urban_bep_bem",
+                 "eeps", "etanew", "gbmpbl", "mynnsfc_b66187f", "nextgen_cfe", "nextgen_reservoirs",
+                 "snow_lap", "snow_papers", "terrain_drag_gwdo480", "vortex_init",
                  "rrtmg_lw_chain", "rrtmg_lw_chain_coalesced", "rrtmg_lw_zbatched",
                  "rrtmg_lw_taugb02_10_11_12", "rrtmg_lw_taugb03_05",
-                 "rrtmg_lw_taugb06_09", "rrtmg_lw_taugb13_16"}
+                 "rrtmg_lw_taugb06_09", "rrtmg_lw_taugb13_16",
+                 # Appended to a whole module and compiled with it, never alone: the
+                 # GPUWM_RRTMG_FAST shortwave and longwave kernels (rrtmg_fast.sw_fast_source /
+                 # lw_fast_source) and the default cloudy-columns McICA walk, compiled after
+                 # rrtmg_mcica_wrf.cu (rrtmg_mcica._mcica_cloudy_module).  composed_units
+                 # compiles each as it runs.
+                 "rrtmg_fast_lw", "rrtmg_fast_sw", "rrtmg_mcica_cloudy",
+                 # The dycore switches' fragments (gpuwm.core.dycore_fast.unit_source appends
+                 # each to its ordinary unit); composed_units compiles them as they run.
+                 "smag_deform_fast", "pd_advection_fast", "dycore_slow_fast", "eos_fast",
+                 # GPUWM_OPEN_PD_FCT's fragment (gpuwm.core.open_pd_fct.unit_source appends it to
+                 # pd_advection); composed_units compiles it as it runs.
+                 "open_pd_fct",
+                 # The 3.0.12 nest and relaxation kernels, composed after lbc_state.cu
+                 # (gpuwm.core.lbc_nest_units) and nest.cu (gpuwm.core.nest_interp's FORCE
+                 # module); composed_units compiles them as they run.
+                 "lbc_nest", "nest_force",
+                 # GFS v17 (experimental, opt-in): gpuwm.core.gfs_radiation_inputs._module and
+                 # gpuwm.gfs_v17_start._module compile these without the shared preamble, with their own
+                 # REAL defines (and, strict, the glibc_flt64.cuh header); composed_units takes both from
+                 # the factories themselves, one unit per precision.
+                 "gfs_radiation_inputs", "gfs_v17_start"}
     direct = {"rrtmg_legacy_prep", "rrtmg_legacy_adapter", "rrtmg_mcica_wrf", "ruc_spp"}
     stock = [unit for unit in stock
              if unit.key not in {"kernels:" + name for name in fragments | direct}]
@@ -378,11 +462,26 @@ def composed_units(root: Path) -> list[Unit]:
     terrain = module("terrain_drag")
     bem = module("urban_bem")
     mosaic = module("noah_mosaic")
+    acm2 = module("acm2pbl")
     nt = module("ntiedtke_fused")
+    sfc = module("noah_sfcdiags")
+    p3 = module("p3_device")
+    fsbm = module("fast_sbm_cuda")
+    # The direct FAST_SBM compiler resolves these quoted headers through -I.
+    # Expand them here so the receipt binds their bytes without a host path.
+    fsbm_source = (kdir / "fast_sbm.cu").read_text(encoding="utf-8")
+    fsbm_source = re.sub(r'^#include "([^"]+)"$',
+                         lambda match: (kdir / match[1]).read_text(encoding="utf-8"),
+                         fsbm_source, flags=re.MULTILINE)
     units = [
+        Unit("composed:noah_sfcdiags", sfc._source(), ()),
+        Unit("composed:fast_sbm", fsbm_source, tuple(fsbm.CUDA_OPTIONS)),
+        Unit("composed:p3_reflectivity", p3.p3_reflectivity_source(kernel_dir=kdir),
+             tuple(p3.DEFAULT_OPTIONS)),
         Unit("composed:rrtmg_lw", lw._gpu_source(), ("-std=c++17", "--ftz=false")),
         Unit("composed:rrtmg_sw", sw_defines + (kdir / "rrtmg_sw.cu").read_text(encoding="utf-8"),
              ("-std=c++17", "--ftz=false")),
+        Unit("composed:acm2pbl", acm2.module_source(), tuple(acm2.MODULE_OPTIONS)),
         Unit("composed:terrain_drag", terrain.module_source(), tuple(terrain.MODULE_OPTIONS)),
         Unit("composed:urban_bem", bem.module_source(), tuple(bem.MODULE_OPTIONS)),
         Unit("composed:noah_mosaic", module_source("noah_mosaic", kernel_dir=kdir),
@@ -397,10 +496,155 @@ def composed_units(root: Path) -> list[Unit]:
         units.append(Unit("direct:" + name,
                           (kdir / f"{name}.cu").read_text(encoding="utf-8"),
                           ("-std=c++17", "--ftz=false")))
+    # The default cloudy-columns McICA module and GPUWM_RRTMG_FAST's two modules (opt-in), each
+    # assembled the way its compile site assembles it.
+    fast = module("rrtmg_fast")
+    units += [
+        Unit("direct:rrtmg_mcica_cloudy",
+             (kdir / "rrtmg_mcica_wrf.cu").read_text(encoding="utf-8") + "\n"
+             + (kdir / "rrtmg_mcica_cloudy.cu").read_text(encoding="utf-8"),
+             ("-std=c++17", "--ftz=false")),
+        Unit("composed:rrtmg_lw_fast", fast.lw_fast_source(lw._gpu_source()),
+             ("-std=c++17", "--ftz=false")),
+        Unit("composed:rrtmg_sw_fast",
+             fast.sw_fast_source(sw_defines + (kdir / "rrtmg_sw.cu").read_text(encoding="utf-8")),
+             ("-std=c++17", "--ftz=false")),
+    ]
+    # The opt-in dycore and Thompson units, composed and compiled outside the shared loader with
+    # the ordinary units' RawModule-route options (gpuwm.core.dycore_fast, thompson_fast_pow).
+    dyfast, fastpow = module("dycore_fast"), module("thompson_fast_pow")
+    units += [Unit(f"composed:{name}", dyfast.unit_source(name),
+                   tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
+              for name in ("pd_advection_fast", "smag_deform_fast", "dycore_slow_fast", "eos_fast")]
+    open_fct = module("open_pd_fct")
+    units.append(Unit(f"composed:{open_fct.UNIT}", open_fct.unit_source(),
+                      tuple(dyfast.FAST_UNIT_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
+    units += [Unit(f"composed:{name}", fastpow.unit_source(name),
+                   tuple(fastpow.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:])
+              for name in (fastpow.UNIT, fastpow.F32_UNIT)]
+    # The 3.0.12 lateral-boundary and FORCE units (default outside strict numerics), the
+    # GPUWM_NEST_FAST_INTERP module and GPUWM_REGIONAL_FAST_LIBM's nest edge module (opt-in).
+    lbc_nest, nest_interp, transition = (module("lbc_nest_units"), module("nest_interp"),
+                                         module("microphysics_transition"))
+    units.append(Unit(f"composed:{lbc_nest.UNIT}", lbc_nest.unit_source(),
+                      tuple(lbc_nest.OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
+    for fast in (False, True):
+        source, options = nest_interp.force_module_source(fast)
+        units.append(Unit("composed:nest_force" + ("_fast_interp" if fast else ""), source,
+                          tuple(options)))
+    units.append(Unit("composed:nest_microphysics_fast", transition.fast_edge_source(),
+                      tuple(transition.FAST_EDGE_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
     ruc = module("ruc_spp")
     units.append(Unit("direct:ruc_spp", (kdir / "ruc_spp.cu").read_text(encoding="utf-8"),
                       tuple(ruc.MODULE_OPTIONS)))
+
+    def package(name):
+        value = importlib.import_module("gpuwm." + name)
+        if not Path(value.__file__).resolve().is_relative_to(root):
+            raise RuntimeError(f"source factory {name} was imported outside the checked tree")
+        return value
+
+    # Units each factory compiles itself (see source_units' fragments), in
+    # this process's numerics (fast unless GPUWM_NUMERICS says strict).
+    from gpuwm.core.kernels import module_options, module_source_int_defines
+    from gpuwm.numerics import is_strict
+    eta, gbm, sl = module("etanew"), module("gbmpbl"), module("mynnsfc_b66187f")
+    cfe, reservoirs = package("hydro.cfe"), package("hydro.reservoirs")
+    papers = (kdir / "snow_papers.cu").read_text(encoding="utf-8")
+    # gpuwm.hydro.cfe._compile_cfe and gpuwm.hydro.reservoirs.compile_unit.
+    strict_ieee = ("--fmad=false", "--prec-div=true", "--prec-sqrt=true") if is_strict() else ()
+    units += [
+        # EEPS compiles one image per column depth; 50 levels is one tier.
+        Unit("composed:eeps[EEPS_NZ=50]",
+             module_source_int_defines("eeps", (("EEPS_NZ", 50),), kernel_dir=kdir),
+             tuple(module_options("eeps"))),
+        Unit("composed:etanew", eta.module_source(), tuple(eta.module_options())),
+        Unit("composed:gbmpbl", gbm.compile_source(cooperative=True), tuple(gbm.MODULE_OPTIONS)),
+        Unit("composed:gbmpbl_paired", gbm.compile_source(cooperative=False),
+             tuple(gbm.MODULE_OPTIONS)),
+        Unit("composed:mynnsfc_b66187f", sl.module_source(), tuple(sl.OPTIONS)),
+        Unit("composed:nextgen_cfe", cfe._cfe_source()[1],
+             ("-std=c++17", "--ftz=false") + strict_ieee),
+        Unit("composed:nextgen_reservoirs", reservoirs.kernel_source(None),
+             ("--std=c++17", "--ftz=false") + strict_ieee),
+        Unit("composed:snow_papers", papers, ("-std=c++17", "--ftz=false")),
+        Unit("composed:snow_lap", papers + "\n" + (kdir / "snow_lap.cu").read_text(encoding="utf-8"),
+             ("-std=c++17", "--ftz=false")),
+        Unit("composed:terrain_drag_gwdo480", terrain.gwdo480_module_source(),
+             tuple(terrain.MODULE_OPTIONS)),
+        # gpuwm/tc/vortex.py: the bare file through cupy.RawModule, whose
+        # route adds -ftz=true.
+        Unit("composed:vortex_init", (kdir / "vortex_init.cu").read_text(encoding="utf-8"),
+             ("--std=c++17", "-ftz=true", "--device-as-default-execution-space")),
+    ]
+    # GFS v17 (experimental, opt-in): the source and options each factory hands cupy.RawModule, read
+    # by running the factory itself against a recording RawModule, one unit per precision it builds.
+    radiation_inputs, start = module("gfs_radiation_inputs"), package("gfs_v17_start")
+    for label, fast in (("fast", True), ("strict", False)):
+        source, options = raw_module_request(radiation_inputs._module, fast, cupy_holder=radiation_inputs)
+        units.append(Unit(f"composed:gfs_radiation_inputs[{label}]", source,
+                          options + RAW_MODULE_ROUTE_OPTIONS))
+    for precision in ("double", "float"):
+        source, options = raw_module_request(start._module, precision)
+        units.append(Unit(f"composed:gfs_v17_start[{precision}]", source,
+                          options + RAW_MODULE_ROUTE_OPTIONS))
     return units
+
+
+#: What CuPy's RawModule route appends after a module's own options (cupy.cuda.compiler
+#: _compile_with_cache_cuda adds -ftz=true; the literal sites above are compiled the same way).
+RAW_MODULE_ROUTE_OPTIONS = ("-ftz=true", "--device-as-default-execution-space")
+
+
+def raw_module_request(factory, *arguments, cupy_holder=None) -> tuple[str, tuple[str, ...]]:
+    """The (source, options) one ``cupy.RawModule`` call in ``factory(*arguments)`` receives.
+
+    The factory runs with a recording stand-in for CuPy (its module attribute ``cp`` when
+    ``cupy_holder`` is given, else the ``cupy`` import) and without the kernel manifest, so no
+    device is opened and nothing is compiled; the unit is the compile request that runs.
+    """
+    import types
+    # The submodule itself: the package exports a function of the same name.
+    kernel_manifest = importlib.import_module("gpuwm.certify.kernel_manifest")
+
+    requests = []
+
+    def raw_module(code=None, options=(), **_keywords):
+        requests.append((code, tuple(options)))
+        return object()
+
+    stand_in = types.SimpleNamespace(RawModule=raw_module)
+    saved_import = sys.modules.get("cupy")
+    saved_record = kernel_manifest.record_module
+    saved_holder = getattr(cupy_holder, "cp", None) if cupy_holder is not None else None
+    sys.modules["cupy"] = stand_in
+    kernel_manifest.record_module = lambda *args, **kwargs: None
+    if cupy_holder is not None:
+        cupy_holder.cp = stand_in
+    try:
+        factory(*arguments)
+    finally:
+        if saved_import is None:
+            sys.modules.pop("cupy", None)
+        else:
+            sys.modules["cupy"] = saved_import
+        kernel_manifest.record_module = saved_record
+        if cupy_holder is not None:
+            cupy_holder.cp = saved_holder
+    if len(requests) != 1:
+        raise RuntimeError(f"{factory.__module__}.{factory.__name__} made {len(requests)} RawModule requests, not one")
+    source, options = requests[0]
+    if not isinstance(source, str) or not _CUDA_DECLARATION.search(source):
+        raise RuntimeError(f"{factory.__module__}.{factory.__name__} handed RawModule no CUDA source")
+    return source, options
+
+
+def _terminated(operation: str) -> str:
+    """CuPy's template closes an operation with ``;``, so a factory may end
+    its operation without one (microphysics_transition._carry_number_field);
+    the probe adds it only then, keeping every other probe's bytes."""
+    text = operation.rstrip()
+    return operation if text.endswith((";", "}")) else operation + ";"
 
 
 def elementwise_operation_unit(key, kernel, options=()) -> Unit:
@@ -425,7 +669,8 @@ def elementwise_operation_unit(key, kernel, options=()) -> Unit:
               + '\nextern "C" __global__ void operation_probe('
               + ", ".join(parameters) + ") {\n"
               + "const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
-              + "\n".join(setup) + "\n" + kernel.operation + "\n" + "\n".join(stores) + "\n}\n")
+              + "\n".join(setup) + "\n" + _terminated(kernel.operation) + "\n"
+              + "\n".join(stores) + "\n}\n")
     return Unit("operation:" + key, source, tuple(options) + ("-std=c++17", "-ftz=true"))
 
 
@@ -532,8 +777,10 @@ def capture_compiler_sources(destination: Path, compiler=None):
 
 
 def _options(unit: Unit, arch: int) -> tuple[str, ...]:
+    from gpuwm.cuda_subnormals import effective_options
     options = tuple(option for option in unit.options
                     if not option.startswith(("-arch=", "--gpu-architecture=")))
+    options = effective_options(unit.source, options)
     if not any(option.lstrip("-").startswith("ftz=") for option in options):
         options += ("-ftz=true",)
     if "--device-as-default-execution-space" not in options:
@@ -666,6 +913,41 @@ def baseline_manifest(data: dict) -> dict:
             "units": {row["unit"]: audit_record(row) for row in data["units"]}}
 
 
+NATIVE_FIELDS = ("native_errors", "native_differences", "native_dataflow_differences")
+
+
+def updated_baseline(previous: dict, data: dict, *, native: bool, complete: bool) -> dict:
+    """The recorded baseline with this run's units and the current inventory written over it.
+
+    Rows this run did not compile are kept as recorded, unless ``complete`` (the run compiled every
+    unit), when a non-captured row the tree no longer compiles is dropped. A run without the native
+    disassembler keeps a replaced row's recorded native fields only where its source and options are
+    unchanged, since the native result is a function of those; a new or changed unit is then left
+    with its native half not recorded, which the native audit reports until a native run fills it.
+    """
+    if previous["architectures"] != data["architectures"]:
+        raise ValueError("an updated baseline must keep the recorded target sequence "
+                         f"{previous['architectures']}, not {data['architectures']}")
+    manifest = baseline_manifest(data)
+    units = {} if complete else dict(previous["units"])
+    if complete:
+        units.update({key: row for key, row in previous["units"].items() if key.startswith("captured:")})
+    for key, record in manifest["units"].items():
+        old = previous["units"].get(key)
+        if not native:
+            same = (old is not None and old["source_sha256"] == record["source_sha256"]
+                    and old["options"] == record["options"])
+            for field in NATIVE_FIELDS:
+                # audit_record's form of a field no native compile filled
+                record[field] = old[field] if same else (
+                    {} if field == "native_errors"
+                    else {"sha256": hashlib.sha256(b"{}").hexdigest(), "sites": {}})
+            record["coverage"] = ("compiled" if not (record["errors"] or record["native_errors"])
+                                  else "compile_failed")
+        units[key] = record
+    return dict(previous, inventory=manifest["inventory"], units=dict(sorted(units.items())))
+
+
 def inventory_changes(current: dict, baseline: dict) -> list[str]:
     """Changed sources fail before a compiler result can inherit a baseline."""
     differences = []
@@ -681,6 +963,29 @@ def public_inventory(data: dict) -> dict:
     return {key: ([{k: v for k, v in row.items() if k != "source"} for row in value]
                   if isinstance(value, list) else value)
             for key, value in data.items()}
+
+
+def _nvrtc_version() -> list[int] | None:
+    """Installed NVRTC major/minor version without opening a CUDA device."""
+    try:
+        from cupy.cuda import nvrtc
+        return list(nvrtc.getVersion())
+    except Exception:
+        return None
+
+
+def select_units(units: list[Unit], patterns: list[str], *, operations: bool) -> list[Unit]:
+    """The units a --unit filter names; every pattern has to name at least one.
+
+    A pattern that named nothing used to drop out silently while another pattern matched: a native
+    regeneration that listed an ElementwiseKernel operation unit without --operations recorded every
+    other unit and left that row's native half empty, which the native audit then reported as changed.
+    """
+    unmatched = [pattern for pattern in patterns if not any(pattern in unit.key for unit in units)]
+    if unmatched:
+        hint = "" if operations else " (operation: units are audited only with --operations)"
+        raise ValueError(f"requested unit filter matched no source: {', '.join(unmatched)}{hint}")
+    return [unit for unit in units if any(pattern in unit.key for pattern in patterns)]
 
 
 def _compare_job(payload):
@@ -707,6 +1012,9 @@ def main(argv=None) -> int:
     parser.add_argument("--inventory-only", action="store_true")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--write-baseline", type=Path, help="save frozen diagnostics for review; never a numerical certification")
+    parser.add_argument("--update-baseline", type=Path,
+                        help="write this run's units and the current inventory over a recorded baseline, keeping "
+                             "the rows it did not compile (and, without --nvdisasm, unchanged rows' native half)")
     parser.add_argument("--reuse-audit", type=Path,
                         help="reuse same-source/options/target receipts from this compiler installation")
     args = parser.parse_args(argv)
@@ -737,11 +1045,11 @@ def main(argv=None) -> int:
         if args.operations:
             units.extend(operation_units(args.root))
         if args.unit:
-            units = [unit for unit in units if any(pattern in unit.key for pattern in args.unit)]
-            if not units:
-                raise ValueError("requested unit filter matched no source")
+            units = select_units(units, args.unit, operations=args.operations)
+        current_nvrtc = _nvrtc_version()
         data = {"inventory": public_inventory(source_inventory), "units": [],
                 "architectures": args.arch or list(DEFAULT_ARCHITECTURES),
+                "nvrtc_version": current_nvrtc,
                 "interpretation": "Compiler signatures are diagnostics; equal signatures do not prove word identity."}
         options = {"keep_ptx": args.keep_ptx, "nvrtc_library": args.nvrtc_library,
                    "nvdisasm": args.nvdisasm, "native_only": args.native_only,
@@ -751,20 +1059,29 @@ def main(argv=None) -> int:
             previous = json.loads(args.reuse_audit.read_text(encoding="utf-8"))
             if previous["architectures"] != data["architectures"]:
                 raise ValueError("reused compiler receipts must have the same target sequence")
-            for row in previous["units"]:
-                if row["errors"] or row["native_errors"]:
-                    continue
-                reused[row["unit"]] = row
+            previous_nvrtc = previous.get("nvrtc_version")
+            nvrtc_matches = (
+                previous_nvrtc is None
+                or current_nvrtc is None
+                or list(previous_nvrtc) == list(current_nvrtc)
+            )
+            if nvrtc_matches:
+                for row in previous["units"]:
+                    if row["errors"] or row["native_errors"]:
+                        continue
+                    reused[row["unit"]] = row
 
-        def record(row):
+        def record(row, *, persist: bool = True):
             data["units"].append(row)
             comparison = row["native_differences"] if args.native_only else row["differences"]
             counts = {arch: len(sites) for arch, sites in comparison.items()}
             print(f"{row['unit']}: {row['status']} {counts}", flush=True)
-            # A detached interrupted sweep retains every completed receipt.
-            args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+            if persist:
+                # A detached interrupted sweep retains every completed receipt.
+                args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
         pending_units = []
+        reused_count = 0
         for unit in units:
             row = reused.get(unit.key)
             if (row is not None
@@ -774,9 +1091,12 @@ def main(argv=None) -> int:
                     and (not args.nvdisasm or all("sass_sha256" in row["compiled"].get(str(arch), {})
                                                  for arch in data["architectures"]))):
                 row = dict(row, receipt_reused=True)
-                record(row)
+                record(row, persist=False)
+                reused_count += 1
             else:
                 pending_units.append(unit)
+        if reused_count:
+            args.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
         if args.workers == 1:
             for unit in pending_units:
                 record(compare_unit(unit, data["architectures"], **options))
@@ -790,6 +1110,13 @@ def main(argv=None) -> int:
     if args.write_baseline:
         args.write_baseline.write_text(json.dumps(baseline_manifest(data), indent=1, sort_keys=True) + "\n",
                                       encoding="utf-8")
+    if args.update_baseline:
+        if args.inventory_only:
+            parser.error("--update-baseline needs compiled units, not --inventory-only")
+        previous = json.loads(args.update_baseline.read_text(encoding="utf-8"))
+        merged = updated_baseline(previous, data, native=bool(args.nvdisasm),
+                                  complete=not args.unit and args.operations and args.captures is None)
+        args.update_baseline.write_text(json.dumps(merged, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     failed = any(row["status"] != "same_signatures" for row in data["units"])
     return 1 if failed and not args.report_only else 0
 

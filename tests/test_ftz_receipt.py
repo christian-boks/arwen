@@ -12,6 +12,8 @@ import csv
 import hashlib
 import json
 import sys
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -210,14 +212,22 @@ def test_each_arm_matches_the_site_it_claims(receipt):
         # already used.  Same option tuple, new constructor.
         "R2": ("gpuwm/core/rrtmg_sw.py",
                "cupy.cuda.compiler.compile_using_nvrtc", "__init__"),
+        # R3 is the default longwave module.  Since 3.0.12 the file holds a
+        # second direct-NVRTC site with the same option tuple, the module of
+        # the opt-in GPUWM_RRTMG_FAST switch, so the arm names its function.
         "R3": ("gpuwm/core/rrtmg_lw.py",
-               "cupy.cuda.compiler.compile_using_nvrtc", None),
+               "cupy.cuda.compiler.compile_using_nvrtc", "_gpu_module"),
         "R4": ("gpuwm/core/mynn_pbl_gpu.py", "cupy.ReductionKernel",
                "_nonpositive"),
     }
     for route_id, (path, kind, enclosing) in expected.items():
         site = ri.find_site(inventory, file=path, constructor_kind=kind,
                             enclosing=enclosing)
+        # The probe writes the arm's site as file:line through ri.locate;
+        # the inventory pins the site by symbol and must still find it.
+        line = ri.locate(site, ROOT)
+        assert (ROOT / path).read_text(encoding="utf-8").splitlines()[
+            line - 1].strip() == site["text"], route_id
         recorded = receipt["routes"][route_id]
         recorded_path, _, recorded_line = recorded["site"].rpartition(":")
         assert recorded_path == path
@@ -262,6 +272,22 @@ def test_a_constant_answer_parser_fails_the_fixture_pair():
         assert absent["without_ftz"] and not absent["with_ftz"]
 
 
+
+def _calibrate_default_compile_routes(request):
+    """Run the default route receipt and its flag-sensitive controls before
+    any strict compiler hook is installed. The child keeps this queued card.
+    """
+    from gpuwm import wrf_exact
+    if not wrf_exact.ENABLED:
+        return False
+    environment = {k: v for k, v in os.environ.items()
+                   if not k.startswith("GPUWM_WRF_EXACT")}
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q",
+        "-p", "no:cacheprovider", "-m", "gpu", request.node.nodeid],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return True
+
 # ---- control 2: the probe is sensitive to what it measures ---------------
 
 _PTX_MUL = ('asm volatile("mul.rn.f32 %0, %1, %2;" : "=f"(r) '
@@ -270,13 +296,15 @@ _PTX_CVT = 'asm volatile("cvt.rn.f32.f64 %0, %1;" : "=f"(r) : "d"(a));'
 
 
 @requires_gpu
-def test_probe_sensitivity_control_moves_the_bit_column(receipt):
+def test_probe_sensitivity_control_moves_the_bit_column(receipt, request):
     """Rewrite the inline-PTX helper and the d2f encoder; the bits must move.
 
     If the mutated arm produced the same words as the shipped one, the probe
     would not be measuring the instruction it names, and every R5 cell would
     be an accident.
     """
+    if _calibrate_default_compile_routes(request):
+        return
     import numpy as np
     import cupy as cp
     from gpuwm.core import kernels as gpuwm_kernels
@@ -317,7 +345,9 @@ def test_probe_sensitivity_control_moves_the_bit_column(receipt):
 
 
 @requires_gpu
-def test_the_committed_table_reproduces_on_this_device(receipt):
+def test_the_committed_table_reproduces_on_this_device(receipt, request):
+    if _calibrate_default_compile_routes(request):
+        return
     inventory = ri.load_inventory(ROOT)
     rows, _meta = probe.run_probe(inventory)
     assert probe.bitpatterns_csv(rows) == (

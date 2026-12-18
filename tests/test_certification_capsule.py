@@ -313,7 +313,7 @@ def test_all_four_sites_name_a_declared_emission_site():
         if name == "gpuwm.runtime":
             owners = {node.name: node for node in tree.body
                       if isinstance(node, ast.FunctionDef)}
-            calls = [node for node in ast.walk(owners["run_experiment"])
+            calls = [node for node in ast.walk(owners["_run_experiment"])
                      if isinstance(node, ast.Call)
                      and isinstance(node.func, ast.Name)
                      and node.func.id == "_run_built_experiment"]
@@ -324,9 +324,12 @@ def test_all_four_sites_name_a_declared_emission_site():
                       and isinstance(node.func, ast.Name)
                       and node.func.id == "_emit_front_door_capsule"
                       for kw in node.keywords if kw.arg == "emission_site"]
+            # 3.0.11: the label follows the domain count, so a single
+            # domain split across cards (no prepared steppers) is still
+            # labelled single-domain.
             expected = ast.parse(
-                "'runtime.run_experiment:single-domain' if prepared_steppers "
-                "is not None else 'runtime.run_experiment:domain-tree'",
+                "'runtime.run_experiment:single-domain' if len(exp.domains) "
+                "== 1 else 'runtime.run_experiment:domain-tree'",
                 mode="eval").body
             assert len(labels) == 1
             assert ast.dump(labels[0]) == ast.dump(expected)
@@ -482,7 +485,7 @@ def test_the_digest_is_computed_after_the_final_sync_and_the_writer_drain():
 
     # run_experiment delegates ordinary singles to integrate_prepared_case,
     # and both adaptive singles and domain trees to _run_built_experiment.
-    # Since the simulated-radar merge (lane/284-simradar, e4d945f49, merged
+    # Since the simulated-radar merge (development branch, e4d945f49, merged
     # at 794dafd16) the single arm hands integrate_prepared_case to
     # gpuwm.simulated_radar.run_with_radar as its runner rather than calling
     # it by name.  The wrapper only calls it; its radar thread reads history
@@ -491,7 +494,7 @@ def test_the_digest_is_computed_after_the_final_sync_and_the_writer_drain():
     # own, after that function's final sync.  The runner handed over counts
     # as delegated, and the wrapper is held to computing no digest.
     delegated = set()
-    for node in ast.walk(functions["run_experiment"]):
+    for node in ast.walk(functions["_run_experiment"]):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             delegated.add(node.func.id)
             if (node.func.id == "run_with_radar" and node.args
@@ -506,6 +509,7 @@ def test_the_digest_is_computed_after_the_final_sync_and_the_writer_drain():
     assert not digest_lines(wrapper)
 
     assert not digest_lines(functions["run_experiment"])
+    assert not digest_lines(functions["_run_experiment"])
     for name in ("integrate_prepared_case", "_run_built_experiment"):
         body = functions[name]
         sync = [node.lineno for node in ast.walk(body)

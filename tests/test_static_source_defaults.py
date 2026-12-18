@@ -52,9 +52,38 @@ def test_analyzed_vegetation_survives_runtime_selection_exactly():
     assert initial_vegetation_fraction(met, static, datetime(2026, 10, 2)) is vegetation
     legacy = initial_vegetation_fraction(SimpleNamespace(fields={}), static, datetime(2026, 10, 2))
     np.testing.assert_array_equal(legacy, np.full((2, 2), 25.0))
+    # [U-E1] A cell outside 0-100 % takes the climatology, never a refusal
+    # of the whole run (HRRR 2025-05-19 18Z was refused after 1,270 s).
     met.fields["VEGFRA"] = np.full((2, 2), 100.1)
-    with pytest.raises(ValueError, match="percent"):
+    np.testing.assert_array_equal(
+        initial_vegetation_fraction(met, static, datetime(2026, 10, 2)),
+        np.full((2, 2), 25.0))
+    met.fields["VEGFRA"] = np.ones((3, 2))
+    with pytest.raises(ValueError, match="different vegetated area"):
         initial_vegetation_fraction(met, static, datetime(2026, 10, 2))
+
+
+def test_analyzed_vegetation_repairs_bad_cells_one_by_one(capsys):
+    """[U-E1] HRRR 2025-05-19 18Z: interpolated 100 % cells land a few ulps
+    above 100 and must stay the analysis; missing or sentinel cells take the
+    GREENFRAC climatology cell by cell; every other cell keeps the analysis."""
+    from gpuwm.ingest.vegetation import initial_vegetation_fraction
+    static = {"LANDMASK": np.array([[1, 1, 1], [1, 0, 1]]),
+              "GREENFRAC": np.full((12, 2, 3), 0.25)}
+    above = np.nextafter(np.float32(100.0), np.float32(200.0))
+    analyzed = np.array([[above, 40.0, np.nan], [-1.0e-6, 9999.0, 61.5]],
+                        dtype=np.float32)
+    got = initial_vegetation_fraction(
+        SimpleNamespace(fields={"VEGFRA": analyzed}), static, datetime(2025, 5, 19, 18))
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(
+        got, np.array([[100.0, 40.0, 25.0], [0.0, 25.0, 61.5]], np.float32))
+    err = capsys.readouterr().err
+    assert "2 cell(s) within" in err and "2 missing or out-of-range cell(s) (1 on land)" in err
+    # A wholly valid analysis is returned as the very object, untouched.
+    clean = np.array([[0.0, 100.0, 3.0], [4.0, 5.0, 6.0]], np.float32)
+    assert initial_vegetation_fraction(
+        SimpleNamespace(fields={"VEGFRA": clean}), static, datetime(2025, 5, 19)) is clean
 
 
 def test_source_runtime_declaration_refuses_a_dropped_initial_field():
@@ -128,9 +157,11 @@ def _shipped_static_source_configs():
     from gpuwm.static.source_defaults import with_declared_source_static_defaults
     found = []
     for path, raw in _shipped_tables():
-        row_id = (with_declared_source_static_defaults(raw).get("static")
-                  or {}).get("source")
-        if row_id is not None:
+        table = with_declared_source_static_defaults(raw).get("static") or {}
+        row_id = table.get("source")
+        # A recipe-only table takes no field from the row's file
+        # (test_a_shipped_config_on_its_own_cone_builds_from_wps_geog).
+        if row_id is not None and table.get("source_fields") != ["recipe"]:
             found.append(pytest.param(path, row_id,
                                       id=f"{_shipped_name(path)}-{row_id}"))
     return found
@@ -161,9 +192,10 @@ def test_a_shipped_config_on_its_own_cone_builds_from_wps_geog(path):
     """Breakage it prevents: these 13 shipped configurations stopped at
     "Prepare root static fields" in 2.8.6 staging (the case grid's
     projection differs) because a row they never named was applied by
-    default.  The default is set aside, the carrier is the one they had
-    before the row existed, and the declared form of the same row still
-    refuses their 3 km root grid by name."""
+    default.  The file is set aside (no field of it is taken) and the
+    carrier holds only the row's WPS_GEOG soil datasets for another cone;
+    the declared form of the same row still refuses their 3 km root grid
+    by name."""
     import tomllib
     from gpuwm.domain_wizard import experiment_from_text
     from gpuwm.static.external_source import (
@@ -179,7 +211,9 @@ def test_a_shipped_config_on_its_own_cone_builds_from_wps_geog(path):
     assert record["reason"] == DEFAULTED_FALLBACK_REASON
     assert record["used"] == "WPS_GEOG"
     carrier = resolve_static_highres(raw, source=str(path), base_dir=path.parent)
-    assert getattr(carrier, "static_source", None) is None
+    held = carrier.static_source
+    assert held.id == row_id and held.recipe_only and held.engine_names() == ()
+    assert record["geog_data_res"] == "bnu_soil_30s"
     exp = experiment_from_text(text, source=str(path))
     root = grids_from_projection_config(exp)[0]
     # The builder reads the grid; it sees the same record as the table.
@@ -228,14 +262,13 @@ def test_a_defaulted_source_on_its_own_cone_is_still_taken():
     assert carrier.static_source.id == "hrrr-conus-v4"
 
 
-#: Shipped configurations that RECORD a refusal rather than a run: the
-#: recent DA deck's literal 601 point domain (438760594), whose required
-#: native HRRR window starts south of row 0.  The deck README says so, and
-#: the refusal must stay the static source's own words.
-_RECORDED_STATIC_REFUSALS = {
-    "da_rerun_286/recent/requested-601-center31/authority/experiment",
-    "da_rerun_286/recent/requested-601-center31/base/experiment",
-}
+#: Configurations that RECORD a refusal rather than a run (a literal point
+#: domain whose required native HRRR window starts south of row 0, 438760594)
+#: carry a ``<stem>.recorded-refusal`` file beside them, and the refusal must
+#: stay the static source's own words.  The marker, not a list of names here,
+#: says which: this test file is public and those configurations are not.
+def _records_static_refusal(path):
+    return path.with_name(f"{path.stem}.recorded-refusal").is_file()
 
 
 @pytest.mark.parametrize("path,row_id", _shipped_static_source_configs())
@@ -254,7 +287,7 @@ def test_every_shipped_static_source_config_samples_its_source(path, row_id):
     row = static_source_row(row_id)
     exp = experiment_from_text(path.read_text(encoding="utf-8"), source=str(path))
     root = grids_from_projection_config(exp)[0]
-    if _shipped_name(path) in _RECORDED_STATIC_REFUSALS:
+    if _records_static_refusal(path):
         with pytest.raises(StaticSourceError, match="leaves the source"):
             sampling_window(row, root)
         return
@@ -267,7 +300,7 @@ def test_every_shipped_static_source_config_samples_its_source(path, row_id):
         assert sampling_window(row, load_hrrr_target_domain(target).grid()) == window
 
 
-def _native_root(tmp_path, monkeypatch, **projection):
+def _native_root(tmp_path, monkeypatch, recipe=None, **projection):
     """Run tools/hrrr_build_native_static.py on the native fixture's target
     (optionally on another cone), with no configuration file so the
     builder's own hrrr default applies, the field build replaced by the
@@ -293,6 +326,11 @@ def _native_root(tmp_path, monkeypatch, **projection):
 
     def fake_build(grid, root, *, selection, source_coverage_report):
         selections.append(selection)
+        if recipe is not None:
+            # What build_static reports when it rebuilds with a recipe.
+            source_coverage_report["static_source_recipe"] = {
+                "id": "hrrr-conus-v4", "status": "OFF_GRID_RECIPE",
+                "geog_data_res": recipe}
         return dict(arrays)
     monkeypatch.setattr(producer, "build_static", fake_build)
     out, sealed = tmp_path / "out.npz", tmp_path / "out.json"
@@ -313,8 +351,9 @@ def test_native_root_receipt_says_a_defaulted_source_was_set_aside(tmp_path, mon
     # The fixture's 3 km target sits on its own 30/60 cone, as the shipped
     # LES and bubble roots do on theirs.
     (selection,), receipt = _native_root(tmp_path / "off", monkeypatch)
-    assert selection.static_source is None
+    assert selection.static_source.recipe_only
     record = receipt["static_source_fallback"]["d01"]
+    assert record["geog_data_res"] == "bnu_soil_30s"
     assert record["id"] == "hrrr-conus-v4"
     assert record["reason"] == DEFAULTED_FALLBACK_REASON
     assert record["used"] == "WPS_GEOG"
@@ -329,3 +368,55 @@ def test_native_root_receipt_says_a_defaulted_source_was_set_aside(tmp_path, mon
         stand_lon=-97.5, dx_m=1000.0, dy_m=1000.0)
     assert selection.static_source.id == "hrrr-conus-v4"
     assert "static_source_fallback" not in receipt
+
+
+def test_native_root_receipt_names_the_datasets_the_recipe_read(tmp_path, monkeypatch):
+    """Breakage it prevents: the recipe's record stopped the native static
+    tool (KeyError 'dataset'), and once past it the receipt named the default
+    texture while the arrays were built on the source's."""
+    from gpuwm.static import build
+    geog = tmp_path / "off" / "geog"
+    for name in ("bnu_soiltype_top", "bnu_soiltype_bot"):
+        (geog / name).mkdir(parents=True)
+        (geog / name / "index").write_text("type=categorical\n")
+    _, receipt = _native_root(tmp_path / "off", monkeypatch, recipe="bnu_soil_30s")
+    assert receipt["geog_selection"]["soil_top"].endswith("bnu_soiltype_top")
+    assert receipt["geog_selection"]["soil_bottom"].endswith("bnu_soiltype_bot")
+    assert receipt["geog_selection"]["landuse"].endswith(
+        build._DEFAULT_GEOG_DIRS["landuse"])
+    assert receipt["geog_source_coverage"]["static_source_recipe"]["id"] == "hrrr-conus-v4"
+    assert receipt["static_source_fallback"]["d01"]["geog_data_res"] == "bnu_soil_30s"
+
+
+def test_native_root_receipt_says_the_default_texture_where_the_pair_is_not_staged(
+        tmp_path, monkeypatch):
+    """The receipt names what was built: on a tree without the row's datasets
+    the arrays are on the default texture, and it said the source's."""
+    from gpuwm.static import build
+    _, receipt = _native_root(tmp_path / "off", monkeypatch, recipe="default")
+    for role in ("soil_top", "soil_bottom"):
+        assert receipt["geog_selection"][role].endswith(build._DEFAULT_GEOG_DIRS[role])
+    assert receipt["static_source_fallback"]["d01"]["geog_data_res"] == "default"
+
+
+def test_hrrr_wizard_ladder_12_3_emits_no_declared_source_off_its_cone(tmp_path):
+    """Breakage it prevents: ``gpuwm domain --source hrrr --ladder 12-3``
+    wrote ``[static] source = "hrrr-conus-v4"`` on the generic cone, so the
+    3 km nest (the row's spacing, another cone) was refused by name in
+    ``go`` instead of taking the defaulted WPS_GEOG fallback."""
+    import tomllib
+    from gpuwm.cli import main as cli_main
+    out = tmp_path / "okc.toml"
+    rc = cli_main(["domain", "--point", "36.5,-97.5", "--source", "hrrr",
+                  "--cycle", "2024-05-06T18", "--hours", "6",
+                  "--ladder", "12-3", "--vram-gib", "96",
+                  "--out", str(out)])
+    assert rc in (0, None)
+    raw = tomllib.loads(out.read_text(encoding="utf-8"))
+    assert raw["projection"]["truelat1"] != 38.5
+    assert "source" not in raw.get("static", {})
+    # The runtime default off the cone takes no field of the file, only the
+    # row's WPS_GEOG soil datasets, so neither grid is refused.
+    from gpuwm.static.source_defaults import with_source_static_defaults
+    assert with_source_static_defaults(raw, "hrrr")["static"] == {
+        "source": "hrrr-conus-v4", "source_fields": ["recipe"]}

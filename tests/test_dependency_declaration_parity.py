@@ -56,7 +56,7 @@ Two of the include entries are DATA anchors that carry no import surface --
 neither can grow Python without somebody deciding it should.
 
 ``tests/`` is scanned too, but only to justify the ``[dev]`` extra: the test
-suite is the only consumer ``pytest`` and ``psutil`` have.
+suite is the only consumer ``pytest`` has.
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ import ast
 import re
 import sys
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -91,11 +92,13 @@ _FIRST_PARTY = frozenset({"gpuwm", "tools", "tilestream",
 #: the point is that adding an import forces a decision about who ships it.
 _PROVIDERS: dict[str, tuple[str, ...]] = {
     "h5py": ("h5py",),
+    "rustmatrix": ("rustmatrix",),
     "PIL": ("pillow",),
     "affine": ("affine",),
-    "cupy": ("cupy-cuda12x", "cupy-cuda13x"),
-    "cupy_backends": ("cupy-cuda12x", "cupy-cuda13x"),
-    "cupyx": ("cupy-cuda12x", "cupy-cuda13x"),
+    "cupy": ("cupy-cuda12x", "cupy-cuda13x", "cupy-rocm-7-0"),
+    "cupy_backends": ("cupy-cuda12x", "cupy-cuda13x", "cupy-rocm-7-0"),
+    "cupyx": ("cupy-cuda12x", "cupy-cuda13x", "cupy-rocm-7-0"),
+    "cuda": ("cuda-pathfinder",),
     "huggingface_hub": ("huggingface_hub",),
     "jsonschema": ("jsonschema",),
     "threadpoolctl": ("threadpoolctl",),
@@ -111,17 +114,35 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     "rasterio": ("rasterio",),
     "scipy": ("scipy",),
     "shapefile": ("pyshp",),
+    "py7zr": ("py7zr",),
     "wrf": ("wrf-rust",),
     # The companion distribution, split out of this one in 2.5.0 when the
     # gpuwm wheel measured 103.62 MiB against PyPI's 100 MiB per-file cap.
     # It carries the RRTMGP and Thompson table directories; gpuwm pins it
     # `==` and gpuwm.data_assets resolves through it.
     "gpuwm_data": ("gpuwm-data",),
+    # The 3.0 kernel-pack companions (SIZE-01 split the precompiled packs out
+    # of the engine wheel): gpuwm pins both `==` and gpuwm.kernel_aot resolves
+    # its default packs through them.
+    "gpuwm_kernels": ("gpuwm-kernels",),
+    "gpuwm_kernels_startup": ("gpuwm-kernels-startup",),
+    # NO public distribution provides this: the site's storm-tracker hook,
+    # imported only under WOOF_TC_TRACKER -- see _OPTIONAL_BY_DESIGN.
+    "woof_tools_tc_tracker": (),
     # NO distribution provides this: it is the repository's own mapped
     # parity battery (tests/test_mapped_engine_parity.py), and tests/ does
     # not ship.  The two decode instruments that import it are
     # checkout-only by construction -- see _OPTIONAL_BY_DESIGN.
     "test_mapped_engine_parity": (),
+    # NO distribution provides these either: tools/wrf_exact_localize's trace
+    # hooks and comparer, reached by the exact chain's localization
+    # instruments after a sys.path insert -- see _OPTIONAL_BY_DESIGN.
+    "cmpphys": (),
+    "woof_hook": (),
+    "woof_hook2": (),
+    "woof_hook3": (),
+    "woof_gf_inputs": (),
+    "woof_wsm6_inputs": (),
     "arwen_global": ("arwen-global",),
     "cdsapi": ("cdsapi",),
     "setuptools": ("setuptools",),
@@ -129,6 +150,25 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
     # tests/test_no_undefined_names.py locates the linter through the
     # wheel's own module (ruff.__main__.find_ruff_bin).
     "ruff": ("ruff",),
+    # The Earth-2 doors (2.9.3): the runner scripts execute in the separate
+    # earth2studio interpreter GPUWM_EARTH2_PYTHON names -- see
+    # _OPTIONAL_BY_DESIGN.
+    "earth2studio": ("earth2studio",),
+    "hexcore": ("gpuwm-hex",),
+    "torch": ("torch",),
+    "torch_harmonics": ("torch-harmonics",),
+    "xarray": ("xarray",),
+    # tools/hf_inventory.py, a maintainer inventory instrument -- see
+    # _OPTIONAL_BY_DESIGN.
+    "requests": ("requests",),
+    # A soil-grids s3:// copy (gpuwm/static/highres_fetch.py) and NCCL for [devices] hosts
+    # (gpuwm/core/multihost.py) -- see _OPTIONAL_BY_DESIGN.
+    "boto3": ("boto3",),
+    "nvidia": ("nvidia-nccl-cu13", "nvidia-nccl-cu12"),
+    # NO distribution provides this: `compression` is the standard library
+    # from Python 3.14 (compression.zstd), absent before it -- see
+    # _OPTIONAL_BY_DESIGN.
+    "compression": (),
 }
 
 #: Modules this project deliberately never declares, because a *declared*
@@ -136,6 +176,14 @@ _PROVIDERS: dict[str, tuple[str, ...]] = {
 #: would pin a version we do not care about and would hide the real
 #: relationship.  If the guarantor ever leaves the table, this fires.
 _GUARANTORS: dict[str, tuple[str, str]] = {
+    "cuda": (
+        "cupy-cuda13x",
+        "The CuPy 14 wheels (cupy-cuda13x and cupy-cuda12x alike, both pinned "
+        ">=14.0 by the gpu extras) require cuda-pathfinder, which ships the "
+        "`cuda.pathfinder` namespace.  gpuwm/forecast_readiness.py imports it "
+        "inside binding(), only after it has established CuPy 14, and reads "
+        "it through CuPy's guarantee, never on its own account.",
+    ),
     "PIL": (
         "matplotlib",
         "matplotlib requires pillow>=8, so a base install always has it. "
@@ -150,6 +198,22 @@ _GUARANTORS: dict[str, tuple[str, str]] = {
         "Both are now [geog]-gated together (see _EXTRA_GATED): the one "
         "function that touches affine is the pure-Python warp fallback's "
         "raster geometry, which cannot run without rasterio anyway.",
+    ),
+}
+
+#: Version constraints on a distribution a declared dependency already installs.  Nothing imports them by
+#: name: the line only narrows what the guarantor resolves.  Each row names the guarantor and the breakage.
+_CONSTRAINTS: dict[str, tuple[str, str]] = {
+    "nvidia-cuda-nvrtc": (
+        "cupy-cuda13x",
+        "cupy-cuda13x[ctk] installs NVRTC through cuda-toolkit; [gpu-cu13] keeps it below 13.5 because no "
+        "kernel ULP row, frame recording or startup image is recorded for NVRTC 13.5 (2.9.13 GPU gate, "
+        "tests/_toolchain_rows.py: no row for NVRTC 13.5 on sm_120).",
+    ),
+    "nvidia-nvjitlink": (
+        "cupy-cuda13x",
+        "cuda-toolkit 13.4.3 pins every component but nvJitLink (>=13.4.92,<14); [gpu-cu13] keeps it with NVRTC "
+        "below 13.5 so the batch kernels' PTX link uses the compiler that wrote it (2.9.13 R6).",
     ),
 }
 
@@ -192,7 +256,88 @@ _GENERATED_SOURCE_CONSUMERS: dict[str, tuple[str, str, str]] = {
 #: Modules that are genuinely optional at run time: the importing code has a
 #: try/except and a documented answer for the absent case, so declaring them
 #: would be declaring something the product does not need.
+#: Why the Earth-2 runner scripts' imports are not declared (2.9.3).
+_EARTH2_INTERPRETER = (
+    "the Earth-2 doors (2.9.3): gpuwm/earth2_runner.py, "
+    "earth2_diagnose_runner.py, earth2_diagnostic_runner.py and earth2_io.py "
+    "are the scripts gpuwm earth2 and gpuwm earth2-diagnose launch as a "
+    "subprocess in the interpreter GPUWM_EARTH2_PYTHON names, the one with "
+    "earth2studio and its torch stack installed. The gpuwm interpreter never "
+    "imports them, and without that interpreter the doors refuse by naming "
+    "the variable. Declaring the stack here would pull a multi-GiB torch "
+    "install into every gpuwm install for a door that runs beside it, not "
+    "inside it."
+)
+
 _OPTIONAL_BY_DESIGN: dict[str, str] = {
+    "compression": (
+        "gpuwm/parent_strip.py imports compression.zstd, the standard library from Python 3.14, inside a "
+        "try/ImportError: on 3.14 a parent strip is written zstd, before it the built-in deflate codec is "
+        "used, and reading a zstd strip without it refuses by naming Python 3.14. No distribution supplies "
+        "it, so there is nothing to declare; on 3.14 the scan counts it as the standard library."
+    ),
+    "boto3": (
+        "gpuwm/static/highres_fetch.py imports it only when the soil-grids copy variable names an s3:// "
+        "copy, to read it with this machine's own AWS credentials, and says so by name when it is absent; "
+        "the public sources are read over HTTPS and a bare run never imports it."
+    ),
+    "nvidia": (
+        "gpuwm/core/multihost.py looks for libnccl.so.2 in the nvidia.nccl wheel only for [devices] hosts "
+        "(experimental, 3.0.15), after GPUWM_NCCL_LIBRARY; NCCL is loaded at run time and not shipped "
+        "(docs/public/MULTIGPU.md names both wheels), and a one-machine run never imports it."
+    ),
+    "woof_tools_tc_tracker": (
+        "gpuwm/runtime.py and gpuwm/prepared_single_domain_forecast.py import it "
+        "only when WOOF_TC_TRACKER is set, as the site's storm-tracker hook on "
+        "each committed history frame; no engine door sets it and a bare run "
+        "never imports it."
+    ),
+    "rustmatrix": (
+        "tools/build_radar_scattering_tables.py (labs/radar-bands, 2.9.11) is the "
+        "maintainer build that regenerates the shipped C/X-band scattering tables "
+        "(bowecho_simradar data/scattering-*.bin) with the T-matrix package; no "
+        "forecast, preparation or radar door imports it, and the tables it writes "
+        "ship as data."
+    ),
+    "hexcore": (
+        "gpuwm/output_formats.py imports hexcore.forecast_door only for a store "
+        "whose engine is gpuwm-hex (self.engine == 'gpuwm-hex'), i.e. on a "
+        "machine where gpuwm-hex wrote the run; gpuwm-hex depends on gpuwm, not "
+        "the reverse, and an ArWen store never reaches the import."
+    ),
+    "earth2studio": _EARTH2_INTERPRETER,
+    "torch": _EARTH2_INTERPRETER,
+    "xarray": _EARTH2_INTERPRETER,
+    "torch_harmonics": (
+        "gpuwm/earth2_runner.py imports torch_harmonics inside a try/except "
+        "(and the runner itself runs in GPUWM_EARTH2_PYTHON): the banded DISCO "
+        "contraction is a memory optimisation and a no-op when "
+        "torch-harmonics is absent."
+    ),
+    "requests": (
+        "tools/hf_inventory.py is the read-only Hugging Face Earth-2 "
+        "inventory a maintainer runs from a checkout to rebuild the model "
+        "table. No gpuwm door imports it (gpuwm hf-fetch downloads with "
+        "urllib), so a user's install never reaches it."
+    ),
+    "cmpphys": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
+    "woof_hook": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
+    "woof_hook2": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
+    "woof_hook3": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
+    "woof_gf_inputs": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
+    "woof_wsm6_inputs": (
+        "the WRF exact chain's localization instruments (2.9.1): tools/coupled_exact_trace.py, tools/coupled_gf_receipt.py and tools/coupled_trace_receipt.py put tools/wrf_exact_localize on sys.path and import its trace hooks and comparer by bare name. That directory does not ship (packages.find names `tools`, not `tools*`), so from a wheel the import fails by name; the scripts are maintainer instruments that replay a recorded WRF run from a checkout, and no wheel-user path reaches them."
+    ),
     "test_mapped_engine_parity": (
         "tools/extract_mapped_engine_goldens.py and "
         "tools/mapped_engine_parity_sweep.py import the mapped parity "
@@ -236,6 +381,20 @@ _OPTIONAL_BY_DESIGN: dict[str, str] = {
 #: capability is genuinely optional"; it is deliberately more work than
 #: promoting the dependency.
 _EXTRA_GATED: dict[str, tuple[tuple[str, ...], str]] = {
+    "py7zr": (
+        ("hydro-conus",),
+        "Decodes the CONUS NHDPlus V2.1 .7z source archives only, inside an "
+        "explicit --hydro run on a CONUS domain. py7zr and its codecs are "
+        "LGPL-2.1-or-later, outside the permissive licences a bare install "
+        "carries; without it the door prepares the worldwide fabric and says why.",
+    ),
+    "cuda": (
+        ("gpu-cu13",),
+        "Reachable only through CuPy 14's own requirement on cuda-pathfinder "
+        "(the same guarantee under [gpu-cu12], whose cupy-cuda12x>=14.0 "
+        "carries it), inside the forecast-readiness binding that runs only "
+        "beside a card; a base install never imports it.",
+    ),
     "cupy": (
         ("gpu-cu12", "gpu-cu13"),
         "CuPy ships one wheel per CUDA major and a pip extra cannot detect "
@@ -308,6 +467,15 @@ _EXTRA_GATED: dict[str, tuple[tuple[str, ...], str]] = {
         "build-the-table dependency, not a read-the-table one. The import is "
         "guarded and names this extra.",
     ),
+    "yaml": (
+        ("dev",),
+        "2.9.0 (r290/publish-test-job): tools/workflow_job_replay.py and "
+        "tools/workflow_rehearsals.py read the repository's own workflow "
+        "YAML to replay a CI job and census the release rehearsals before a "
+        "publish. Both are release-engineering tools run from a checkout with "
+        "the [dev] extra, which already declares pyyaml for the publish.yml "
+        "contract tests; no forecast or data door imports them.",
+    ),
     "pytest": (
         ("dev",),
         "The test suite. tilestream/ ships 41 `test_*.py` modules inside the "
@@ -315,12 +483,6 @@ _EXTRA_GATED: dict[str, tuple[tuple[str, ...], str]] = {
         "the one gated module that a user's site-packages does contain -- "
         "but nothing outside those files imports them, and only `pytest` "
         "collects them. Shipping them at all is the tiles lane's call.",
-    ),
-    "psutil": (
-        ("dev",),
-        "tests/test_prepare_hrrr_wrf.py's decoder fixture walks its own "
-        "process ancestry on Windows to find the cmd.exe shim Popen "
-        "returned. Test-only, Windows-only.",
     ),
 }
 
@@ -347,6 +509,21 @@ _NEUTRALISED_EXTRAS: dict[str, str] = {
 #: invitation to a shadowed import, and the row is what makes adding another
 #: one a decision.
 _SYS_PATH_SIBLING_SITES: dict[str, str] = {
+    "tools/coupled_wsm6_receipt.py": (
+        "the exact chain's WSM6 localization receipt (2.9.1): inserts its own "
+        "directory and imports coupled_dycore_receipt, which ships beside it. "
+        "A checkout instrument."
+    ),
+    "tools/coupled_dycore_receipt.py": (
+        "the exact chain's localization receipt (2.9.1): inserts its own directory and "
+        "imports coupled_trace_receipt, which ships beside it in tools/; it also "
+        "inserts tools/wrf_exact_localize, which does not ship. A checkout instrument."
+    ),
+    "tools/coupled_reflectivity_probe.py": (
+        "the exact chain's reflectivity probe (2.9.1): inserts its own directory and "
+        "imports coupled_dycore_receipt and coupled_trace_receipt, which ship beside it. "
+        "A checkout instrument."
+    ),
     "tools/nssl2_variant_probe.py": (
         "inserts its own directory and imports nssl2_mp18_digest_probe. The "
         "comment above it says the insert is deliberate because "
@@ -366,10 +543,12 @@ _SYS_PATH_SIBLING_SITES: dict[str, str] = {
         "so it is a checkout-only script by construction. Terrain lane's "
         "file; handed off rather than changed here."
     ),
-    "tilestream/render_case.py": (
-        "inserts <repo>/tools -- which in an install is "
-        "<site-packages>/tools -- and imports da_nowcast_render at module "
-        "level and again inside _draw_lines. Tiles lane's file."
+    "tools/health_census_receipt.py": (
+        "the scheduled health-field census receipt (3.0.9): `run` inserts "
+        "TREE/tools and TREE ahead of everything, imports health_field_census "
+        "by bare name, and asserts it resolved to TREE/tools -- the receipt is "
+        "sealed to the checkout it measured, so resolving an installed copy "
+        "would be the defect. A checkout instrument."
     ),
 }
 
@@ -411,18 +590,18 @@ def _shipped_sources(config: dict) -> list[Path]:
     return files
 
 
+@lru_cache(maxsize=None)
 def _top_level_imports(path: Path):
-    """``(module, lineno)`` for every absolute import in one file."""
-
+    """Immutable import census, shared by the checks in each worker."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                yield alias.name.split(".")[0], node.lineno
-        elif isinstance(node, ast.ImportFrom):
-            if node.level or not node.module:   # relative: first-party
-                continue
-            yield node.module.split(".")[0], node.lineno
+            imports.extend((alias.name.split(".")[0], node.lineno)
+                           for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            imports.append((node.module.split(".")[0], node.lineno))
+    return tuple(imports)
 
 
 #: Shipped tools that reach a module of the TEST TREE by bare name after
@@ -444,22 +623,19 @@ _TEST_TREE_IMPORT_SITES: dict[str, tuple[str, ...]] = {
     # helpers so the timing runs on the inputs the suite certifies.
     # Checkout-only by the same construction as the two above.
     "tools/rrtmg_prep_device_check.py": ("test_rrtmg_legacy_prep_device",),
-    # The packed DA member-leg proof (69a8b88ad, 098816bc9): it binds the
-    # established public GPU fixture -- the cycle-join and nested-forecast
-    # suites' experiment, wiring, terrain and land builders -- and hashes
-    # those two suites' bytes as the proof's source identity, so the proof
-    # and the suites cannot drift apart.  Its GPU arms refuse without the
-    # node operator's OWNER check and one complete card UUID, and the import
-    # sits inside that guard (_fixture_imports).  Checkout-only by the same
-    # construction as the three above.
-    "tools/da_member_leg_proof.py": ("test_da_cycle_join_gpu",
-                                     "test_da_nested_forecast_gpu"),
     # These numerical review tools explicitly insert the checkout's tests
     # directory. Their fixture helpers are verified by the liveness gate
     # below and are not runtime dependencies of an installed distribution.
     "tools/mynn_exact_review.py": ("_mynn_families", "_mynn_families_gsd41"),
+    "tools/mynn_tkeadvect_check.py": ("_mynn_families", "_mynn_families_gsd41"),
     "tools/mynn_review_restart.py": ("test_mynn_pbl_runtime",),
     "tools/terrain_clock_review_bench.py": ("test_terrain_clock_review",),
+    # The correct-mode water-budget receipt (2.9.0 7abd12219) runs the same
+    # WSM6 and New Tiedtke columns as tests/test_correct_mode_water_budget.py
+    # through that suite's mirror and residual helpers, so the receipt and
+    # the suite cannot measure different columns.  Checkout-only by the same
+    # construction as the rows above.
+    "tools/correct_mode_water_budget_receipt.py": ("test_correct_mode_water_budget",),
 }
 
 
@@ -664,6 +840,9 @@ def test_every_declaration_is_imported(shipped_imports, test_suite_imports,
         wanted |= set(_providers(module))
     for module in _GUARANTORS:                      # guarantors are consumed
         wanted.add(_canonical(_GUARANTORS[module][0]))
+    for distribution, (guarantor, _why) in _CONSTRAINTS.items():   # a constraint narrows its guarantor
+        assert _canonical(guarantor) in declaration["all"], (distribution, guarantor)
+        wanted.add(_canonical(distribution))
 
     unused = sorted(declaration["all"] - wanted)
     assert not unused, (
@@ -719,6 +898,17 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
     aggregates = {"all", "all-cu12", "all-cu13", "gpu"}
     excused = {
         "dev": "the test suite, not a runtime capability",
+        "rocm": "the experimental AMD (ROCm/HIP) backend's CuPy build. "
+                "cupy-rocm-7-0 and cupy-cuda12x/13x all install the one "
+                "`cupy` package, so an aggregate carrying both would pip "
+                "one over the other; CUDA is the default and `--backend "
+                "amd` is the explicit selection (project ruling 2026-11-01: "
+                "an AMD backend from the same kernel source).",
+        "torch": "the experimental PyTorch front for the adjoints "
+                 "(gpuwm.ad.torch); no forecast needs it, and PyTorch is "
+                 "a large install that must match the box CUDA build.",
+        "torch-cu12": "the same PyTorch front, paired with the CUDA 12 "
+                      "CuPy (gpuwm[gpu-cu12]); no forecast needs it.",
         "publish": "maintainer-only mirror publishing, needs credentials "
                    "on a dataset repository no user has",
         "geog": "the PARITY FALLBACK for the high-resolution warp, not "
@@ -730,6 +920,10 @@ def test_all_covers_every_extra_a_forecast_user_needs(declaration, pyproject):
                 "aggregate but tests/test_static_highres_warp_routing.py, "
                 "which makes rasterio/pyproj/affine unimportable and "
                 "requires the default terrain build to still answer.",
+        "hydro-conus": "the LGPL-2.1+ 7z decoder for the CONUS NHDPlus hydro "
+                       "source archives; hydro is opt-in and the worldwide "
+                       "fabric covers CONUS without it, and [all] stays on "
+                       "permissive licences (licence ruling 2026-10-14).",
         "mcp": "the arwen-mcp server's protocol stack, an agent "
                "integration surface rather than a forecast capability; "
                "a person following the quickstart runs forecasts from "
@@ -978,8 +1172,12 @@ def test_the_shipped_surface_matches_the_packaging_declaration(pyproject):
         "configs/ now carries Python, so it is part of the shipped import "
         "surface; it was declared as a data directory only")
     assert any(p.as_posix().endswith("gpuwm/cli.py") for p in shipped)
-    assert any(p.as_posix().endswith("tools/da_nowcast.py") for p in shipped)
+    assert any(p.as_posix().endswith("tools/obs_radar_grid_build.py") for p in shipped)
     assert any(p.as_posix().endswith("tilestream/harness.py") for p in shipped)
     assert not any("ftz_receipt" in p.as_posix() for p in shipped), (
         "tools/ subpackages have no __init__ route into the wheel; the "
         "scanner must not pretend they ship")
+    # This generator reads tests/data and imports sealed test helpers. It
+    # belongs with the checkout-only battery, outside the tools top level.
+    assert (REPO_ROOT / "tools/battery/diffusion_cache_source_receipt.py").is_file()
+    assert not any(p.name == "diffusion_cache_source_receipt.py" for p in shipped)

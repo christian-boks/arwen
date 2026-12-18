@@ -45,10 +45,10 @@ _SMALL_CARD_REQUEST = ["domain", "--point", "35.5,-97.5", "--root-dx", "3",
     # Scheme choices stay on the request that follows the advice, over the
     # suite it names, so a suite is priced with them.  The microphysics
     # row is aerosol-aware Thompson: since 4193eb0da the HRRR default is
-    # the gsd41 template, whose scalar_pblmix=1 reads Thompson-aerosol
-    # fields only, so any other microphysics over it is refused by name
-    # before any pricing (2f65da582); the row's question, a scheme pinned
-    # over every lighter suite, is asked with the one it accepts.
+    # the gsd41 template, whose scalar_pblmix=1 read Thompson-aerosol
+    # fields only until U-E4, so any other microphysics over it was refused
+    # by name before any pricing (2f65da582); the row's question, a scheme
+    # pinned over every lighter suite, is asked with the HRRR scheme.
     '{"microphysics": "thompson-aerosol-mp28"}',
     '{"cumulus": "off"}',
 ])
@@ -117,7 +117,19 @@ def test_a_named_shallower_ladder_is_the_deepest_one_that_fits(
 
     shallower_presets = ("12-3-1", "12-3", "12")
     named_any = False
-    for vram in ("4", "4.5", "4.6"):
+    # 4.6, 5 and 5.5 GiB since the 3.0.0 kernel set: its grid-independent
+    # envelope (2.88 GiB + the 0.50 GiB margin) leaves a 4 or 4.5 GiB card
+    # no budget for any layout, which is a different refusal.  4.6, 5 and 5.1
+    # since HAILCAST's column arrays left its per-thread frame
+    # (fix/308-memory-leftovers): the 0.5 km nest's backing store shrank, so
+    # the deep ladder fits from 5.2 GiB; read at 0.1 GiB steps from 4.6 to
+    # 5.5, these three reach the minimum layout and name 12, 12-3-1, 12-3-1.
+    # 4.5, 4.6 and 5 since the nest residue (3.0.10): the deep
+    # tree's 0.5 km nest holds most of it, so its nest term fell and the
+    # deep ladder fits from 5.1 GiB; read at 0.1 GiB steps from 4.0 to 5.3,
+    # these three reach the minimum layout and name 12, 12-3 and 12-3-1
+    # (3.0.8's price: 4.6 named 12, 5 and 5.1 named 12-3-1).
+    for vram in ("4.5", "4.6", "5"):
         rc, message = _run("12-3-1-0.5", vram, tmp_path / f"deep-{vram}.toml")
         # Watched firing: the minimum-layout memory refusal on every card.
         assert rc == 2, message
@@ -330,7 +342,12 @@ def test_the_source_default_is_named_first_when_it_fits():
 
 def test_a_small_card_names_the_source_default_and_prints_no_candidate_warnings(
         tmp_path, capsys):
-    """5.5 GiB, the 500 m ladder, no suite named.
+    """5.75 GiB, the 500 m ladder, no suite named.
+
+    (5.5 GiB until the 3.0.0 kernel set's grid-independent envelope grew:
+    the source default no longer fits 5.5 GiB either, so 5.75 GiB is now
+    the card where the sub-km default is refused and the source's own
+    default fits, measured on fix/seal4-uh.)
 
     (6 GiB until dad24232a priced the Thompson kernels at the shallow
     exports nz <= 64 launches: the sub-km default's 4.68 GiB envelope now
@@ -346,7 +363,7 @@ def test_a_small_card_names_the_source_default_and_prints_no_candidate_warnings(
 
     from gpuwm.physics_menu import default_profile_for
 
-    request = ["domain", "--point", "39.1,-94.6", "--vram-gib", "5.5",
+    request = ["domain", "--point", "39.1,-94.6", "--vram-gib", "5.75",
                "--ladder", "12-3-1-0.5", "--source", "gfs", "--hours", "6",
                "--cycle", "2026-08-12T00"]
     rc = cli_main([*request, "--out", str(tmp_path / "refused.toml")])

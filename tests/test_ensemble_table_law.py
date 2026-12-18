@@ -44,6 +44,9 @@ REPO = Path(__file__).resolve().parents[1]
 #: An allowed word may be said. It may not be what a comparison or a match
 #: case tests against: that is a branch on the id, whatever the word also means.
 ALLOWED_WORDS = {
+    "nbm": (
+        "the NBM snow-to-liquid ratio the winter types read (snow_nbm_total, the rw_nbm_slr step, 3.0.14 "
+        "site rows): a ratio grid beside the members, not a forecast source; no comparison tests it."),
     "mapped": (
         "the generic table-driven route (a mapping and a composition document). "
         "It is the route a new model's rows use, so the word names no model. "
@@ -54,6 +57,10 @@ ALLOWED_WORDS = {
     "blend": (
         "an English word (time blend, terrain blend) that is also an alias of "
         "the nbm row."),
+    "hex": (
+        "hexadecimal (a seed or digest spelled in hex: seed_hex, "
+        "parent_dt_fp32_hex) that is also an alias of the hex-global row "
+        "(2.9.2). Here the word names the number base, not the row."),
 }
 
 #: Identifiers defined outside the ensemble line whose historical name
@@ -66,6 +73,13 @@ ALLOWED_NAMES = {
 
 #: Whole files, each a single implementation's own code or a kept import path.
 ALLOWED_FILES = {
+    "gpuwm/ensemble/roster.py": (
+        "the member rosters (experimental, 3.0.15): each shipped roster is a data row naming its members' "
+        "engines and starts, and the GEFS donor is the roster's own perturbation store, fetched and "
+        "decoded here because no preparation runner serves it."),
+    "gpuwm/ensemble/roster_door.py": (
+        "the door of the member rosters (experimental, 3.0.15): it hands roster.py's GEFS donor to the runs "
+        "and names the engines the roster rows name."),
     "gpuwm/ensemble/gfs_physical_contract.py": (
         "import path kept for the native GFS preparation and its tests. It "
         "holds no table and no rule: it binds one packaged contract document "
@@ -618,7 +632,7 @@ def test_every_preparation_chain_declares_its_review():
 
 def test_a_chain_review_makes_the_call_the_chain_branches_made(monkeypatch, tmp_path):
     """Each row asks what the door's per-chain branches asked, with the same arguments."""
-    from gpuwm import go_cli, hrrr_route_inputs
+    from gpuwm import go_cli, hrrr_route_inputs, era5_preparation
     from gpuwm.regional_preparation import preparation_chain_reviews
 
     asked = []
@@ -626,7 +640,9 @@ def test_a_chain_review_makes_the_call_the_chain_branches_made(monkeypatch, tmp_
                         lambda config, **options: asked.append(("plan", config, options)))
     monkeypatch.setattr(hrrr_route_inputs, "run_route_inputs",
                         lambda config, exp, *, raw: asked.append(("route inputs", config, exp, raw)))
-    config, exp, raw = tmp_path / "member" / "experiment.toml", object(), {"fetch": {}}
+    monkeypatch.setattr(era5_preparation, "review",
+                        lambda config, exp, **kwargs: asked.append(("case inputs", config, exp, kwargs)))
+    config, exp, raw = tmp_path / "member" / "experiment.toml", object(), {"fetch": {"source": "era5"}}
     scratch = tmp_path / "review"
     posting = {"transport": "aws", "as_posted": True, "late_after_minutes": 30.0}
     answered = {}
@@ -639,7 +655,9 @@ def test_a_chain_review_makes_the_call_the_chain_branches_made(monkeypatch, tmp_
         "prepared:go": [("plan", config, dict(outdir=scratch / "plan", run_stamp=False,
                                               data_dir=scratch / "data", **posting))],
         "prepared:hrrr": [("route inputs", config, exp, raw)],
-        "prepared:staged": []}
+        "prepared:staged": [],
+        "prepared:case-data": [("case inputs", config, exp,
+                                  dict(raw=raw, scratch=scratch, posting=posting))]}
 
 
 def _shipped_member(tmp_path, stem, edit=None):
@@ -720,7 +738,7 @@ GOLDEN = {
         "de7f6542d82cbec219d3ef0c5b5665fa86cfa33a24a84afb06117482389ce6d4",
         "2bcf3fa4c75907d5a43e7f321bbfca571bec01b58379b05c3180bef34d587bdf"),
     "hrrr-f00-f12-physical-fields-v1": (
-        # lane/hrrr-statics commit 6a69b356f, merged by b3462fb33:
+        # development branch commit 6a69b356f, merged by b3462fb33:
         # retain analyzed surface VEGFRA (GRIB2 2/0/4) in percent on the
         # mass grid, rather than replacing it with monthly climatology.
         "153e9ae308606d21e33ae7d3c2fbc7ae33a52447bae11d9731cb2455d9a412fa",

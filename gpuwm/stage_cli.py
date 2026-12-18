@@ -58,7 +58,6 @@ the documented boundary, and it is a real one.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.machinery
 import json
@@ -68,6 +67,7 @@ from pathlib import Path
 from typing import Mapping, NamedTuple
 
 from gpuwm import run_stamp
+from gpuwm.file_digest import sha256_file
 
 #: The two runner modules, as importable module names.  A wheel has no
 #: ``tools/`` directory, so a script path would be a promise only a git
@@ -269,12 +269,7 @@ class StageRefusal(ValueError):
 
 def _sha256(path: Path) -> str:
     """``sha256`` of one file, streamed."""
-
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(_DIGEST_CHUNK), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_file(path, block_bytes=_DIGEST_CHUNK)
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +474,9 @@ def resolve_bundle(prepared_root: Path) -> dict:
         if document.is_file():
             break
     else:
+        continued = _continuation_head_bundle(root)
+        if continued is not None:
+            return continued
         raise StageRefusal(_unbindable_root_refusal(root))
     try:
         payload = json.loads(document.read_text(encoding="utf-8"))
@@ -512,6 +510,45 @@ def resolve_bundle(prepared_root: Path) -> dict:
         "domains": domains,
         "payload": payload,
     }
+
+
+def _continuation_head_bundle(root: Path) -> dict | None:
+    """A restored forcing prefix, bound at the head its descriptor pins.
+
+    A checkpoint taken while the boundaries were still streaming stores a
+    forcing PREFIX (``gpuwm.ingest.stream_resume seal-prefix``): the head,
+    every interval the restart needs, and ``continuation.json``, which pins
+    the head digest and every file's digest.  It has no seal document yet:
+    the continuation producer relays the later intervals into it and copies
+    the seal in last.  So it is bound exactly as the original chained
+    forecast was, at its head (``--prepared-head-sha256``).
+
+    THE BREAKAGE (the recorded run, 2026-10-26, GFS streamed 3 km,
+    gpuwm 2.9.7): ``go --prepared-root PREFIX --restart`` refused such a
+    prefix as "carries none of proof.json, receipt.json", so a forecast
+    that failed mid-run, or a spot resume on a new box, could not continue
+    from its checkpoint.  The refusal's teeth are kept where they belong:
+    the prefix must pass its descriptor and file digests, and
+    :func:`resolve_head_bundle` (``bind_head``) still refuses a head whose
+    producer failed, was stopped or is silent, so a partial tree that no
+    live continuation is finishing is never run.
+
+    ``None`` when ``root`` carries no continuation descriptor.
+    """
+
+    from gpuwm.ingest.boundary_stream import BoundaryStreamError
+    from gpuwm.ingest.stream_resume import DESCRIPTOR_NAME, verify_prefix
+
+    if not (root / DESCRIPTOR_NAME).is_file():
+        return None
+    try:
+        descriptor, _head = verify_prefix(root)
+    except (BoundaryStreamError, OSError, ValueError, KeyError) as error:
+        raise StageRefusal(
+            f"{root} is a restored forcing prefix whose "
+            f"{DESCRIPTOR_NAME} does not verify ({error}), so its bytes are "
+            "not the ones the checkpoint bound and it must not be run") from None
+    return resolve_head_bundle(root, str(descriptor["head_sha256"]))
 
 
 def resolve_head_bundle(prepared_root: Path, head_sha256: str) -> dict:
@@ -650,13 +687,15 @@ def packaged_source_of(prepared_root: Path, *,
     schemas = source_schemas()
     observed_composition = _sha256(composition)
     mapping_bytes = mapping.read_bytes()
-    for source, profile_id in packaged_profile_sources().items():
-        pins = packaged_authority_sha256(profile_id)
-        if (observed_composition == pins["composition"]
-                and isinstance(manifest, Mapping)
-                and manifest.get("schema") == schemas.get(source)
-                and bound_mapping_refusal(profile_id, mapping_bytes) is None):
-            return source
+    from gpuwm.source_authorities import packaged_profile_family
+    for source, family_head in packaged_profile_sources().items():
+        for profile_id in packaged_profile_family(family_head):
+            pins = packaged_authority_sha256(profile_id)
+            if (observed_composition == pins["composition"]
+                    and isinstance(manifest, Mapping)
+                    and manifest.get("schema") == schemas.get(source)
+                    and bound_mapping_refusal(profile_id, mapping_bytes) is None):
+                return source
     return None
 
 
@@ -917,7 +956,7 @@ def sim_command(bundle: dict, *, experiment_config: Path,
                 render_products: str | None = None,
                 render_dir: Path | None = None,
                 tiles=None, stream_init: str | None = None, devices: int | None = None, devices_options=None,
-                simulated_radar=None,
+                simulated_radar=None, edge_hold=None,
                 memory_gate: bool = True) -> list[str]:
     """The exact runner command this prepared tree needs.
 
@@ -947,6 +986,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
         raise StageRefusal(f"unknown runner arm {layout!r}")
     stream_flags = streaming_flags(layout, tiles=tiles, stream_init=stream_init)
     stream_flags += devices_flags(layout, options=devices_options)
+    if edge_hold is not None:
+        stream_flags += ["--edge-hold", str(edge_hold)]
     from gpuwm.simulated_radar_config import execution_flags as radar_flags
     try:
         stream_flags += radar_flags(simulated_radar)
@@ -1052,6 +1093,9 @@ def preflight_bundle(bundle: dict, *, experiment_config: Path,
         from gpuwm import prepared_single_domain_forecast as runner
 
         args = runner.build_parser().parse_args(command[3:])
+        # Defect: parser defaults are None, while the normal forecast main
+        # resolves omitted clock flags from its bound config before preflight.
+        runner._resolve_clock_arguments(args)
         inputs = runner.preflight_prepared_forecast(
             source=args.source, prepared_root=args.prepared_root,
             proof_sha256=args.proof_sha256,
@@ -1166,6 +1210,8 @@ def claim_run_dir(args, bundle: dict, *, claim: bool = True) -> Path:
 def sim_main(args) -> int:
     """``gpuwm sim``: the forecast, alone.
 
+    ``--hosts`` (EXPERIMENTAL) reaches the runner as ``GPUWM_HOSTS``.
+
     Nothing is fetched. Rendering stays off unless products are requested;
     that opt-in draws each output frame of every grid as it lands, on the
     runner's own render worker.  The line ``gpuwm prep`` prints asks for
@@ -1175,6 +1221,9 @@ def sim_main(args) -> int:
     happens instead of behind a pipe -- the whole point of running the
     simulation on its own is watching it run.
     """
+    if getattr(args, "hosts", None):
+        import os as _os
+        _os.environ["GPUWM_HOSTS"] = str(args.hosts)
 
     from gpuwm.explain import explain_enabled, render
 
@@ -1230,6 +1279,7 @@ def sim_main(args) -> int:
             health_debug=getattr(args, "health_debug", False),
             render_products=getattr(args, "render_products", None),
             render_dir=getattr(args, "render_dir", None),
+            **({"edge_hold": args.edge_hold} if getattr(args, "edge_hold", None) is not None else {}),
             tiles=getattr(args, "tiles", None),
             devices=getattr(args, "devices", None),
             devices_options=_devices_table_argument(
@@ -1269,8 +1319,12 @@ def sim_main(args) -> int:
                        "output frame as it lands")
     else:
         render_note = f"no fetch; frame maps disabled (--render-products {requested})"
-    if os.environ.get("GPUWM_VERIFY_VISUALS", "1").lower() not in {"0", "false", "off"}:
-        render_note += "; observation verification at finish as reports are available"
+    from gpuwm.verification_visuals import requested as verification_requested
+    from gpuwm.verification_visuals import verification_scope
+    verify = verification_requested(args)
+    if verify:
+        render_note += ("; observation verification at finish as reports are "
+                        "available (--no-verify-visuals skips it)")
     print(f"sim: {bundle.get('root', bundle['document'].parent)} -- "
           f"{bundle['schema']} "
           f"(source {bundle['source']}, "
@@ -1287,7 +1341,41 @@ def sim_main(args) -> int:
         from gpuwm import prepared_domain_tree_forecast as runner_module
     else:
         from gpuwm import prepared_single_domain_forecast as runner_module
-    return runner_module.main(command[3:])
+    # The runner's finish hook reads the variable; the scope carries this
+    # door's --no-verify-visuals to it, as `gpuwm go` does.
+    with verification_scope(verify):
+        code = runner_module.main(command[3:])
+    if code == 0 and plots:
+        _finish_sim_pictures(outdir, requested, getattr(args, "render_dir", None),
+                             explain=explain_enabled(args),
+                             restart=getattr(args, "restart", None))
+    return code
+
+
+def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bool,
+                         restart=None) -> None:
+    """The end of a ``gpuwm sim`` run that drew pictures: ``gpuwm go``'s render stage over the same folder.
+
+    The runner draws each frame as it lands with at most one hour of earlier frames beside it, so the maps that fold
+    the whole series (``uh_2to5km_run_max``, ``uh_2to5km_3h_max``, ``qpf_6h``, the run and daily extremes) were drawn
+    only by ``gpuwm go``'s end-of-run windowed pass, which ``gpuwm sim`` never ran.  THE BREAKAGE THIS PREVENTS (WOOF
+    a trial run, 2026-11-10): a Hex with Regional 1 km nest, which runs through ``gpuwm sim``, drew
+    ``uh_2to5km_run_max`` at F001 and F002 only and no ``uh_2to5km_3h_max``, while a ``gpuwm go`` run of the same
+    request drew both at every hour.  The stage fills only what is missing: frames drawn while the forecast ran are
+    verified by digest and kept (measured: 1 s for a 7-frame 3 km run).  A failure here leaves the forecast's result
+    as it is and says so.  ``restart`` is a resumed run's checkpoint, carried as ``gpuwm go``'s chain carries it: the
+    maps keep the colour scales the run held before it, and its first hour is drawn with the frames saved before it.
+    """
+
+    from gpuwm import go_cli
+
+    render = Path(render_dir) if render_dir is not None else Path(outdir) / "png"
+    plan = {"run": Path(outdir), "render": render, "publish_root": render.parent / "www", "publish_cmd": None,
+            "hydro": "auto", "render_products": products, "restart": restart, "render_section": None}
+    try:
+        go_cli._render_stage(plan, explain=explain, door="sim")
+    except Exception as error:  # noqa: BLE001 - the forecast finished; its pictures so far stand
+        print(f"sim: the end-of-run pictures were not drawn: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1329,6 +1417,10 @@ def register_cli(subparsers) -> None:
                     "runner makes is unchanged.  --print-command emits "
                     "the exact runner line so you can drive it "
                     "yourself.")
+    from gpuwm.output_formats import add_arguments
+    add_arguments(sim)
+    from gpuwm.ocean.settings import add_arguments as add_wave_arguments
+    add_wave_arguments(sim)
     sim.add_argument("prepared_root", type=Path, metavar="PREPARED_ROOT",
                      help="a prepared tree written by `gpuwm prep "
                           "--output-root`, by the rw-wps console script, "
@@ -1371,12 +1463,22 @@ def register_cli(subparsers) -> None:
     sim.add_argument("--devices", type=int, default=None, metavar="N",
                      help="resident slab count; replaces [devices] count "
                           "(on a tree, for every grid [devices] domains names)")
+    sim.add_argument("--hosts", default=None, metavar="HOST:CARDS,...",
+                     help=("EXPERIMENTAL: run the [devices] split's ranks on several machines, "
+                          "e.g. hostA:0-7,hostB:0-7: one rank per card listed, the first host "
+                          "is this one, the others are started over ssh with the same command "
+                          "and need the same installation and inputs at the same paths and "
+                          "NCCL (nvidia-nccl-cu13); replaces [devices] count and ids"))
     sim.add_argument("--devices-table", default=None, metavar="JSON",
                      dest="devices_table",
                      help="[devices] table as JSON (count, grid, ids, transport, "
                           "and on a tree domains); validated by the runner, "
                           "without modifying the prepared configuration or its "
                           "digests")
+    from gpuwm.cli_numbers import nonnegative_float
+    sim.add_argument("--edge-hold", type=nonnegative_float, metavar="KM",
+                     help="Override the prepared root's hydrometeor envelope in km. "
+                          "Zero preserves the linear boundary tables.")
     sim.add_argument("--tiles", default=None, metavar="JSON",
                      help="single-domain streaming override as a JSON [tiles] "
                           "mapping; validated by the runner, without modifying "
@@ -1394,6 +1496,8 @@ def register_cli(subparsers) -> None:
                           "history frame of every grid as it lands, while the "
                           "forecast runs: comma-separated catalog selectors, "
                           "'all', or 'none'. Omitted means no rendering")
+    from gpuwm.verification_visuals import add_argument as add_verification_argument
+    add_verification_argument(sim)
     sim.add_argument("--render-dir", type=Path, default=None, metavar="DIR",
                      help="picture directory (default OUTDIR/png); "
                           "ignored without --render-products")

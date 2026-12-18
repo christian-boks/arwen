@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 
+from gpuwm.remote_artifact_cache import _hash as _file_sha
+
 SCHEMA = "gpuwm.remote-artifacts.v1"
 OUTPUT_SET_SCHEMA = "arwen.committed-output-set.v1"
 INDEX_SCHEMA = "gpuwm.remote-artifact-index.v1"
@@ -94,14 +96,6 @@ def _raw(path, maximum):
 def _stamp(path):
     value = path.stat()
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
-
-
-def _file_sha(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _authority(path, payload, *, sequence=None):
@@ -210,15 +204,22 @@ def _hosted_producer(record, state, outer):
 
 # How long a watcher may wait for a wrapper that has already reaped its runner.
 # The wrapper's cleanup ladder is three three-second stages plus a one-second
-# child wait, so 15.0 s covers that ten-second arithmetic worst case. Measured
-# as the wall interval between the runner's last instruction and the wrapper's
-# publication of result.json, on one Linux x86-64 host under CPython 3.14, six
-# runs each: 0.092-0.115 s when the runner simply exits, and 6.375-6.477 s when
-# it leaves an owned descendant that ignores SIGINT and SIGTERM, which is the
-# case the ladder exists for. That measurement runs on the real clock in
-# tests/test_remote_completion_transition.py; every other test there fakes it,
-# so this budget is observed rather than asserted.
-COMPLETION_SECONDS = 15.0
+# child wait, but every pass of each stage also walks /proc for the job's
+# processes, and on a loaded node with thousands of processes one walk takes a
+# second or more: the 15 s this replaced covered only the ten-second
+# arithmetic, and a wrapper still finishing its ladder would have been taken
+# for one that never settles. It is the stop door's bound
+# (gpuwm.remote_worker.STOP_CONFIRM_SECONDS), which waits on the same ladder.
+# Measured as the interval between the runner's last instruction and the
+# wrapper's publication of result.json, on one Linux x86-64 host under
+# CPython 3.14, six runs each: 0.092-0.115 s when the runner simply exits, and
+# 6.375-6.477 s when it leaves an owned descendant that ignores SIGINT and
+# SIGTERM, which is the case the ladder exists for; 6.7-7.2 s for that case
+# at load 55-86 on 20 cores. That measurement runs on the real clock in
+# tests/test_remote_completion_transition.py, with a third case whose walks
+# take 2 s each (over 16 s); every other test there fakes the clock, so this
+# budget is observed rather than asserted.
+COMPLETION_SECONDS = 60.0
 COMPLETION_POLL_SECONDS = 2.0
 
 # A job's record, its wrapper, its runner's manifest, its event stream and its
@@ -1151,8 +1152,16 @@ def _download(command, request, path, frame, *, timeout=180):
     for reader in readers:
         reader.start()
     try:
-        process.stdin.write(_encoded(request) + b"\n")
-        process.stdin.close()
+        try:
+            process.stdin.write(_encoded(request) + b"\n")
+            process.stdin.flush()
+        except (OSError, ValueError):
+            pass  # a remote that exits before reading its request: its stream, exit and diagnostics decide
+        finally:
+            try:
+                process.stdin.close()
+            except (OSError, ValueError):
+                pass  # the same early exit, met again when the buffered request flushes on close
         deadline = time.monotonic() + timeout
         while process.poll() is None or not finished.is_set():
             if failure:

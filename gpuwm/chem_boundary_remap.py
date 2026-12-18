@@ -35,7 +35,12 @@ same order WRF-Chem's boundary preprocessors apply them:
    the surface slot at the source's surface pressure, extrapolation below it
    is constant, and the window is linear at every level (as the WIF
    climatology call; a quadratic window can undershoot a tracer below
-   zero).
+   zero).  A source on model levels keeps every level above the surface, as
+   the start's own columns do (:func:`gpuwm.ingest.real.
+   source_column_assembly`): real.exe's rule for isobaric input drops the
+   levels within 500 Pa of the surface, which are HRRR's two lowest and most
+   of a composition model's surface layer.  An isobaric source, and every
+   source in ``physics.mode = "exact"``, keeps real.exe's 1 / 500 Pa.
 
 NOTHING HERE NAMES A SOURCE OR A SPECIES.  Variables, selectors, the
 vertical coordinate, the cadence and every conversion are row data; the only
@@ -63,12 +68,6 @@ __all__ = [
 #: (share/module_model_constants.F:34), the value WRF-Chem's own PM sums and
 #: the mass ledger convert ppmv with.
 MWDRY_G_MOL = 28.966
-
-#: real.exe's zap_close_levels default in Pa (Registry.EM_COMMON), the value
-#: the WIF climatology ingest also uses.
-ZAP_CLOSE_LEVELS_PA = 500.0
-#: real.exe's force_sfc_in_vinterp default.
-FORCE_SFC_IN_VINTERP = 1
 
 #: conversion -> (scale, divide by dry air).  ``ppmv`` scales need the row's
 #: molar mass and are built in :func:`_conversion`.
@@ -142,19 +141,23 @@ def _require(backend, method: str):
     return call
 
 
-def boundary_rows(table, source_name: str, available=None) -> tuple:
+def boundary_rows(table, source_name: str, available=None, frame=None) -> tuple:
     """Active rows whose FIRST available boundary entry is ``source_name``.
 
     The first entry of a row's ``boundary`` list whose source is available
     wins (DESIGN 1.2); a row whose earlier entry names another available
     source is not this source's to fill.  ``available`` is the run's enabled
     sources (``cfg.chem_sources``); by default every source the table
-    references.
+    references.  ``frame`` (``"initial"`` for the start state,
+    ``"boundary"`` for a later forcing time, None for either) skips an
+    entry whose ``frames`` names the other role: operational HRRR starts
+    from its own cycled smoke and takes RAP's at its edges.
     """
     available = set(table.sources if available is None else available)
     rows = []
     for row in table.rows:
-        entries = [b for b in row.boundary if b["source"] in available]
+        entries = [b for b in row.boundary if b["source"] in available
+                   and (frame is None or b.get("frames", "all") in ("all", frame))]
         if entries and entries[0]["source"] == source_name:
             rows.append(row)
     return tuple(rows)
@@ -395,6 +398,13 @@ def _grid_of(fields: Iterable[object]):
     return lat, lon, coords
 
 
+#: How far past a Lambert source's outer row (in cells) a target point may
+#: sit and still be that row's own point: the static file's float32
+#: latitude/longitude alone moves a corner by up to ~1.5e-4 cell (0.5 m), so
+#: one hundredth of a cell (30 m on HRRR's grid) is round-off, not territory.
+_EDGE_ROUNDOFF_CELLS = 1.0e-2
+
+
 def _horizontal_plan(backend, source_row, fields, lat_axis, lon_axis, target):
     """One bilinear plan from the source grid to the target mass points.
 
@@ -436,22 +446,81 @@ def _horizontal_plan(backend, source_row, fields, lat_axis, lon_axis, target):
     x, y = grid.latlon_to_ij(target_lat, target_lon)
     x = np.asarray(x, dtype=np.float64) - 1.0
     y = np.asarray(y, dtype=np.float64) - 1.0
+    # A target that IS the source grid (the HRRR recipe on HRRR's own
+    # 1799 x 1059 lattice) lands its outer rows on the source's outer rows
+    # up to round-off (the projection, and the static file's float32
+    # latitude/longitude), a hair past the edge.
+    # Those points are the edge points themselves, so they are snapped onto
+    # it; anything farther out is still refused.  Breakage this prevents:
+    # the full-grid HRRR smoke run refused its start state, "source
+    # 'hrrr-native-smoke': the domain reaches outside its 1799 x 1059 grid".
+    # The identity route.  A target with the source's own shape whose every
+    # point projects within half a cell of its own lattice position IS the
+    # source grid: HRRR integrates on WPS's 6370 km sphere and its GRIB
+    # header declares 6371229 m, so the two descriptions of one lattice
+    # drift apart with distance from the south-west corner (measured 0.35
+    # cell at the north-east corner; gpuwm.ingest.hrrr.
+    # IDENTITY_SNAP_LIMIT_CELLS, the met route's same rule).  Every point
+    # then copies its own source cell, index for index, as the met fields
+    # of the same run do.  Breakage this prevents: the full-grid HRRR smoke
+    # run refused its start state, "the domain reaches outside its 1799 x
+    # 1059 grid (target x 0..1798.35, y 0..1058.2)".
+    # The same holds for an index-aligned window of the lattice (an event
+    # crop of HRRR's grid): its points are the source's own cells i0.., j0..
+    if x.ndim == 2 and x.size:
+        from gpuwm.ingest.hrrr import IDENTITY_SNAP_LIMIT_CELLS
+        ty, tx = x.shape
+        i0, j0 = int(np.rint(x[0, 0])), int(np.rint(y[0, 0]))
+        if 0 <= i0 and 0 <= j0 and i0 + tx <= nx and j0 + ty <= ny:
+            lattice_y, lattice_x = np.meshgrid(
+                np.arange(j0, j0 + ty, dtype=np.float64),
+                np.arange(i0, i0 + tx, dtype=np.float64), indexing="ij")
+            if (np.abs(x - lattice_x).max() < IDENTITY_SNAP_LIMIT_CELLS
+                    and np.abs(y - lattice_y).max() < IDENTITY_SNAP_LIMIT_CELLS):
+                x, y = lattice_x, lattice_y
+    edge = _EDGE_ROUNDOFF_CELLS
+    x = np.where((x < 0.0) & (x >= -edge), 0.0, x)
+    y = np.where((y < 0.0) & (y >= -edge), 0.0, y)
+    x = np.where((x > nx - 1) & (x <= nx - 1 + edge), float(nx - 1), x)
+    y = np.where((y > ny - 1) & (y <= ny - 1 + edge), float(ny - 1), y)
     if x.min() < 0 or y.min() < 0 or x.max() > nx - 1 or y.max() > ny - 1:
         raise BoundaryRemapError(
             f"source {source_row.name!r}: the domain reaches outside its "
-            f"{nx} x {ny} grid; values there would be invented")
+            f"{nx} x {ny} grid (target x {x.min():.6g}..{x.max():.6g}, y "
+            f"{y.min():.6g}..{y.max():.6g} in 0-based source cells); values "
+            "there would be invented")
     return backend.indexed_plan((ny, nx), y, x)
+
+
+def _epoch_scale(source_row, key, cycle) -> float:
+    """The source variable's units-epoch factor for files of ``cycle``."""
+    from gpuwm.chem_conversions import UnitsEpochError, units_epoch_scale
+    try:
+        return units_epoch_scale(source_row.variables[key], cycle,
+                                 source=f"source {source_row.name!r}", variable=key)
+    except UnitsEpochError as error:
+        raise BoundaryRemapError(str(error)) from error
 
 
 def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
                              target: TargetGrid, valid_time: datetime, *,
-                             backend=None, available=None
+                             backend=None, available=None, frame=None,
+                             cycle=None, cfg=None
                              ) -> tuple[dict[str, np.ndarray], dict]:
     """``{species: (nz, ny, nx) float32}`` of every row this source fills.
 
     Returns the fields and a receipt naming the frames, weights and
     operators.  Raises :class:`BoundaryRemapError` for anything that cannot
     be done as the rows say.
+
+    ``cycle`` is the cycle of the files ``frames`` were decoded from
+    (:func:`gpuwm.chem_source_init.files_cycle`).  A source variable with
+    ``units_epochs`` rows is brought to its declared units by its epoch's
+    scale, folded into the row weights; read without a cycle it is refused.
+
+    ``cfg`` is the run's :class:`gpuwm.config.RunConfig`; its physics mode
+    decides how a model-level column is assembled (None: this process's
+    default mode).
     """
     backend = _backend(backend)
     combine = _require(backend, "weighted_combination")
@@ -469,7 +538,7 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
         raise BoundaryRemapError(
             f"source {source_row.name!r}: a pressure_field source must name its "
             "pressure_variable, or its levels could not be placed in the vertical")
-    rows = boundary_rows(table, source_row.name, available)
+    rows = boundary_rows(table, source_row.name, available, frame)
     if not rows:
         return {}, {"source": source_row.name, "rows": []}
     variables = _needed_variables(source_row, rows)
@@ -505,6 +574,8 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
             src = [_field(frame, key, moment, source_row.name)
                    for key in entry["fields"]]
             grid_fields.extend(src)
+            field_weights = [float(w) * _epoch_scale(source_row, key, cycle)
+                       for key, w in zip(entry["fields"], entry["weights"])]
             if entry["conversion"] == "kg_m3_to_ug_kg_dry":
                 # A mass density (HRRR-Smoke's MASSDEN): weighted on the
                 # source levels, then divided by each level's own density
@@ -520,8 +591,7 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
                     raise BoundaryRemapError(
                         f"{row.name}: boundary terms use different density "
                         "conventions; one conversion cannot serve them")
-                combined = combine([_array(f) for f in src],
-                                   [float(w) for w in entry["weights"]],
+                combined = combine([_array(f) for f in src], field_weights,
                                    scale=1.0, humidity=None)
                 per_frame[row.name].append(convert_source(
                     "kg_m3_to_ug_kg_dry", combined,
@@ -535,7 +605,7 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
                     f"{row.name}: a dry-air conversion needs the source's "
                     "humidity_variable, which the row does not declare")
             per_frame[row.name].append(combine(
-                [_array(f) for f in src], [float(w) for w in entry["weights"]],
+                [_array(f) for f in src], field_weights,
                 scale=scale, humidity=q if dry else None))
         if pressure_key:
             p_frames.append(_array(_field(frame, pressure_key, moment, source_row.name)))
@@ -595,6 +665,19 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
     p_h = plan.apply(p_src, method="bilinear")
     ps_h = plan.apply(ps_src, method="bilinear")
     nz = int(np.asarray(target.pressure).shape[0])
+    # The start's own rule: a model-level source keeps its lowest levels, an
+    # isobaric one (and exact mode) takes real.exe's assembly.  Read on the
+    # source's own grid, so a small or level target cannot hide the terrain
+    # in the levels.
+    from gpuwm.ingest.real import (
+        assembled_surface_pressure, column_assembly_options,
+        source_column_assembly)
+    assembly = source_column_assembly(
+        p_src, cfg, source_levels=("model" if kind == "hybrid_sigma_pressure" else None),
+        surface_pressure=ps_src)
+    # The surface slot stays off the lowest level, as the start's does.
+    ps_h = np.ascontiguousarray(
+        assembled_surface_pressure(ps_h, p_h[-1], assembly), dtype=np.float32)
     out: dict[str, np.ndarray] = {}
     for name, stack in species_src.items():
         field_h = plan.apply(stack, method="bilinear")
@@ -605,9 +688,8 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
         out[name] = backend.wrf_vertical_interpolate(
             field_h, field_h[bottom], p_h, ps_h,
             np.asarray(target.pressure, dtype=np.float32),
-            interp_in_logp=True, extrap="constant",
-            force_sfc_in_vinterp=FORCE_SFC_IN_VINTERP,
-            zap_close_levels=ZAP_CLOSE_LEVELS_PA, vboundb=nz)
+            interp_in_logp=True, extrap="constant", vboundb=nz,
+            **column_assembly_options(assembly))
     receipt = {
         "schema": "gpuwm.chem.boundary-remap.v1",
         "source": source_row.name,
@@ -633,6 +715,7 @@ def boundary_fields_for_grid(table, source_row, frames: SourceFrames,
                          "hydrostatic half-level pressure, lowest level at the "
                          "source surface pressure, constant below"),
         },
+        "vertical_column_assembly": assembly,
         "mwdry_g_mol": MWDRY_G_MOL,
     }
     return out, receipt

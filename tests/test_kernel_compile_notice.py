@@ -15,7 +15,6 @@ silently inside step 1's wall clock.
 
 import json
 import struct
-import time
 from pathlib import Path
 
 import pytest
@@ -277,6 +276,44 @@ def test_the_reading_is_taken_before_the_run_fills_the_cache(tmp_path):
         ARCHITECTURE_MISSING
 
 
+class _CompileLog:
+    def __init__(self):
+        self.announced = None
+
+    def announce_kernel_compile(self, **fields):
+        self.announced = fields
+
+
+def _stall_watch(tmp_path, *, census, step_log, road=None, now=None,
+                 delay=0.05):
+    # The same named card, input and timer for every stall scenario.
+    from types import SimpleNamespace
+    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
+
+    options = {} if road is None else {"road": road}
+    return _FirstStepStallWatch(
+        progress_path=tmp_path / "progress.json",
+        inputs=SimpleNamespace(source="gfs"),
+        exp=SimpleNamespace(run_seconds=21600.0),
+        step_log=step_log, census=census, capability="86",
+        cache_census_now=lambda: census if now is None else now,
+        delay=delay, **options)
+
+
+def _said(watch):
+    """Wait until the armed stall timer has finished what it does.
+
+    The notice is said on the timer's own thread.  A fixed sleep after
+    arming raced it on a loaded host: the line was printed and the receipt
+    not yet announced when the test looked.  A timer that was disarmed
+    ends at once; one that fires is waited for to the end of its notice.
+    """
+    timer = watch._timer
+    assert timer is not None, "the stall watch was never armed"
+    timer.join(60)
+    assert not timer.is_alive(), "the stall notice did not finish in 60 s"
+
+
 def test_a_stalled_first_step_announces_itself_and_a_fast_one_does_not(
         tmp_path, capsys):
     """THE THIRD AND LAST HALF.  Prediction is not enough, so the run
@@ -294,35 +331,20 @@ def test_a_stalled_first_step_announces_itself_and_a_fast_one_does_not(
     wrong about whether a reader is waiting.
     """
 
-    import types
-
-    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
-
-    class _Log:
-        def __init__(self):
-            self.announced = None
-
-        def announce_kernel_compile(self, **fields):
-            self.announced = fields
-
     # The card and the cache are named, not borrowed from the host: left
     # to ask, the watch read the host's real card and real kernel cache,
     # so this passed on an sm_86 card and failed on the sm_120 node, where
     # 200 sm_120 entries are that card's own and rightly read as warm.
-    def _watch(log, census):
-        return _FirstStepStallWatch(
-            progress_path=tmp_path / "progress.json",
-            inputs=types.SimpleNamespace(source="gfs"),
-            exp=types.SimpleNamespace(run_seconds=21600.0),
-            step_log=log, census=census, capability="86",
-            cache_census_now=lambda: census, delay=0.05)
+    def _watch(log, census, delay=0.05):
+        return _stall_watch(
+            tmp_path, census=census, step_log=log, delay=delay)
 
     # A stall: it says so, names what the cache looked like at launch,
     # and publishes the status `gpuwm go`'s heartbeat relays verbatim.
-    log = _Log()
+    log = _CompileLog()
     watch = _watch(log, (200, 0, {"120": 200}))
     watch.arm()
-    time.sleep(0.4)
+    _said(watch)
     printed = capsys.readouterr().out
     assert "model step 1 has been running" in printed
     assert "compile" in printed
@@ -332,13 +354,18 @@ def test_a_stalled_first_step_announces_itself_and_a_fast_one_does_not(
         (tmp_path / "progress.json").read_text(encoding="utf-8"))
     assert published["status"] == COMPILING_STATUS
 
-    # A fast first step: the observer disarms it and nothing is said.
-    quiet = _Log()
-    fast = _watch(quiet, (200, 0, {"120": 200}))
+    # A fast first step: the observer disarms it and nothing is said.  The
+    # step lands well inside the delay however slow the host is, and the
+    # timer is then waited for: a watch the observer failed to disarm says
+    # its line when the delay runs out, and the wait sees it.
+    quiet = _CompileLog()
+    fast = _watch(quiet, (200, 0, {"120": 200}), delay=5.0)
     fast.arm()
+    timer = fast._timer
     fast.observe(grid_id=1, step_count=1, model_seconds=6.0,
                  step_wall_seconds=1.2)
-    time.sleep(0.3)
+    timer.join(60)
+    assert not timer.is_alive()
     assert quiet.announced is None
     assert "model step 1 has been running" not in capsys.readouterr().out
 
@@ -355,27 +382,11 @@ def test_a_stalled_step_on_a_warm_cache_names_the_road_not_a_compile(
     reader is waiting; it does not say what for.
     """
 
-    import types
-
-    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
-
-    class _Log:
-        def __init__(self):
-            self.announced = None
-
-        def announce_kernel_compile(self, **fields):
-            self.announced = fields
-
-    log = _Log()
-    watch = _FirstStepStallWatch(
-        progress_path=tmp_path / "progress.json",
-        inputs=types.SimpleNamespace(source="gfs"),
-        exp=types.SimpleNamespace(run_seconds=21600.0),
-        step_log=log, census=(388, 0, {"86": 388}), capability="86",
-        road="store", cache_census_now=lambda: (388, 0, {"86": 388}),
-        delay=0.05)
+    log = _CompileLog()
+    watch = _stall_watch(
+        tmp_path, census=(388, 0, {'86': 388}), step_log=log, road='store')
     watch.arm()
-    time.sleep(0.4)
+    _said(watch)
     printed = capsys.readouterr().out
 
     assert "first model step still running" in printed
@@ -396,19 +407,10 @@ def test_a_stalled_step_on_a_warm_cache_off_the_store_road_claims_nothing(
         tmp_path, capsys):
     """No road to name is not licence to invent a cause."""
 
-    import types
-
-    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
-
-    watch = _FirstStepStallWatch(
-        progress_path=tmp_path / "progress.json",
-        inputs=types.SimpleNamespace(source="gfs"),
-        exp=types.SimpleNamespace(run_seconds=21600.0),
-        step_log=None, census=(388, 0, {"86": 388}), capability="86",
-        road="resident", cache_census_now=lambda: (388, 0, {"86": 388}),
-        delay=0.05)
+    watch = _stall_watch(
+        tmp_path, census=(388, 0, {'86': 388}), step_log=None, road='resident')
     watch.arm()
-    time.sleep(0.4)
+    _said(watch)
     printed = capsys.readouterr().out
 
     assert "first model step still running" in printed
@@ -421,26 +423,11 @@ def test_a_cold_census_still_says_the_compile_is_what_is_happening(
         tmp_path, capsys):
     """The notice this class exists for is not weakened, only evidenced."""
 
-    import types
-
-    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
-
-    class _Log:
-        def __init__(self):
-            self.announced = None
-
-        def announce_kernel_compile(self, **fields):
-            self.announced = fields
-
-    log = _Log()
-    watch = _FirstStepStallWatch(
-        progress_path=tmp_path / "progress.json",
-        inputs=types.SimpleNamespace(source="gfs"),
-        exp=types.SimpleNamespace(run_seconds=21600.0),
-        step_log=log, census=(0, 0, {}), capability="86",
-        road="store", cache_census_now=lambda: (0, 0, {}), delay=0.05)
+    log = _CompileLog()
+    watch = _stall_watch(
+        tmp_path, census=(0, 0, {}), step_log=log, road='store')
     watch.arm()
-    time.sleep(0.4)
+    _said(watch)
     printed = capsys.readouterr().out
 
     assert "one-time NVRTC compile" in printed
@@ -463,28 +450,12 @@ def test_a_cache_that_grew_during_the_stall_is_a_compile_on_any_census(
     stalls can, and that is positive evidence rather than a timer.
     """
 
-    import types
-
-    from gpuwm.prepared_single_domain_forecast import _FirstStepStallWatch
-
-    class _Log:
-        def __init__(self):
-            self.announced = None
-
-        def announce_kernel_compile(self, **fields):
-            self.announced = fields
-
-    log = _Log()
-    watch = _FirstStepStallWatch(
-        progress_path=tmp_path / "progress.json",
-        inputs=types.SimpleNamespace(source="gfs"),
-        exp=types.SimpleNamespace(run_seconds=21600.0),
-        step_log=log, census=(200, 0, {"86": 200}), capability="86",
-        road="store",
-        # 37 cubins that did not exist when the run started.
-        cache_census_now=lambda: (237, 0, {"86": 237}), delay=0.05)
+    log = _CompileLog()
+    watch = _stall_watch(
+        tmp_path, census=(200, 0, {'86': 200}), step_log=log, road='store',
+        now=(237, 0, {'86': 237}))
     watch.arm()
-    time.sleep(0.4)
+    _said(watch)
     printed = capsys.readouterr().out
 
     assert "one-time NVRTC compile" in printed

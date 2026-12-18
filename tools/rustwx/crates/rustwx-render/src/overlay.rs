@@ -65,6 +65,7 @@ pub struct ProjectedPointOverlay {
     pub radius_px: u32,
     pub width_px: u32,
     pub shape: ProjectedMarkerShape,
+    pub fill: Option<Rgba>,
 }
 
 /// A filled polygon in projected map coordinates. The first ring is the outer
@@ -91,6 +92,7 @@ pub struct ProjectedPlaceLabelStyle {
     pub label_offset_y_px: i32,
     pub label_placement: ProjectedLabelPlacement,
     pub label_bold: bool,
+    pub label_size_permille: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +102,17 @@ pub struct ProjectedPlaceLabelOverlay {
     pub label: Option<String>,
     pub priority: ProjectedPlaceLabelPriority,
     pub style: ProjectedPlaceLabelStyle,
+}
+
+/// A translucent banded fill under the contour lines (see
+/// [`crate::request::ContourFillLayer`]): `cmap` maps each value to its
+/// band colour, clear below the first band.
+#[derive(Clone, Debug)]
+pub struct ContourFillOverlay {
+    pub data: Vec<f64>,
+    pub ny: usize,
+    pub nx: usize,
+    pub cmap: crate::colormap::LeveledColormap,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +132,16 @@ pub struct ContourOverlay {
 }
 
 #[derive(Clone, Debug)]
+pub struct DirectionProjection {
+    pub projection: crate::georeference::ResolvedProjection,
+    pub extent: MapExtent,
+    pub lat_lon: Vec<(f32, f32)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct BarbOverlay {
+    pub direction_projection: Option<std::sync::Arc<DirectionProjection>>,
+    pub direction_arrows: bool,
     pub u: Vec<f32>,
     pub v: Vec<f32>,
     pub ny: usize,

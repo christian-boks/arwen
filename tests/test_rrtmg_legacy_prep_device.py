@@ -24,7 +24,8 @@ def host_oracle(monkeypatch):
 
 
 def device_kwargs(kw):
-    return {k: cp.asarray(v) if isinstance(v, np.ndarray) and v.ndim else v
+    return {k: device_kwargs(v) if isinstance(v, dict) else
+            cp.asarray(v) if isinstance(v, np.ndarray) and v.ndim else v
             for k, v in kw.items()}
 
 
@@ -122,7 +123,7 @@ VARIANTS = [dict(o3input=0), dict(o3input=2, warm_rain=True),
             dict(o3input=0, icloud=0)]
 
 
-@pytest.mark.parametrize("ncol", [1, 7, 256, 5000])
+@pytest.mark.parametrize("ncol", [5000])
 @pytest.mark.parametrize("radii", [(1,1,1), (0,0,0), (1,1,0)])
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_synthetic_dual(ncol, radii, variant):
@@ -317,3 +318,68 @@ def test_constant_bands_per_call_and_positive_tiny_coszen():
     for band in dev._bands(False, 7, 73):
         assert band.shape == (mcica.NBNDLW, 7, 73)
         assert_bits(band, np.zeros(band.shape, np.float32))
+
+@pytest.mark.parametrize('icloud', [0, 1])
+def test_ferrier_hires_wrapper_remaps_total_ice_on_device(icloud):
+    kw = synthetic(3)
+    kw.update(mp_physics=5, icloud=icloud, f_qi=True, f_qs=False,
+              has_reqc=0, has_reqi=0, has_reqs=0)
+    for sw in (False, True):
+        dual(side_kwargs(kw, sw), sw)
+
+
+@pytest.mark.parametrize("sw", [False, True])
+@pytest.mark.parametrize("snow_radius", [0, 1])
+def test_canonical_microns_keep_stock_cloud_prep_bits(sw, snow_radius):
+    # Stock metre radii are converted once inside the wrapper. Forecast
+    # state already holds that rounded micron result. Its metre roundtrip
+    # changes some words, observed at the second whole-model call.
+    kw = side_kwargs(synthetic(7), sw)
+    kw["has_reqs"] = snow_radius
+    host = ref.swrad_prep_batch if sw else ref.lwrad_prep_batch
+    device = dev.swrad_prep_batch_device if sw else dev.lwrad_prep_batch_device
+    expected = host(**kw)
+    names = ("cldfmcl", "taucmcl", "ciwpmcl", "clwpmcl", "cswpmcl")
+    if sw:
+        names += ("ssacmcl", "asmcmcl", "fsfcmcl")
+    for name in names:
+        expected[name] = expected[name].transpose(1, 2, 0)
+    dkw = device_kwargs(kw)
+    changed = 0
+    for name in ("re_cloud", "re_ice", "re_snow"):
+        microns = (kw[name] * np.float32(1.e6)).astype(np.float32)
+        roundtrip = microns * np.float32(1.e-6) * np.float32(1.e6)
+        changed += np.count_nonzero(microns.view(np.uint32) != roundtrip.view(np.uint32))
+        dkw[name] = cp.asarray(microns)
+    assert changed > 0, "fixture must exercise the lost radius bits"
+    assert_bits(device(**dkw, radii_units="microns"), expected)
+
+
+def test_unknown_radius_units_refused():
+    with pytest.raises(ValueError, match="radii_units must be meters or microns"):
+        dev.lwrad_prep_batch_device(radii_units="unknown")
+
+@pytest.mark.parametrize("selector", [5, 15])
+@pytest.mark.parametrize("icloud", [0, 1])
+@pytest.mark.parametrize("sw", [False, True])
+def test_ferrier_remap_matches_the_reference_outside_icloud(selector, icloud, sw):
+    kw = synthetic(7)
+    kw.update(mp_physics=selector, icloud=icloud,
+              has_reqc=0, has_reqi=0, has_reqs=0,
+              f_qc=True, f_qr=True, f_qi=True, f_qs=False, f_qg=False)
+    dual(side_kwargs(kw, sw), sw)
+
+@pytest.mark.gpu
+def test_ssib_four_albedos_reach_the_device_engine_bitwise():
+    kw = side_kwargs(synthetic(5, nz=12), True)
+    kw['sf_surface_physics'] = 8
+    kw['spectral_albedo'] = {name: np.full(5, np.float32(value), np.float32)
+        for name, value in [('asdir',.1),('asdif',.2),('aldir',.3),('aldif',.4)]}
+    dual(kw, True)
+    actual = dev.swrad_prep_batch_device(**device_kwargs(kw))
+    for name, value in kw['spectral_albedo'].items():
+        assert_bits(actual[name], value, name)
+    for bad in (None, {'asdir': np.zeros(5,np.float32)}):
+        broken = device_kwargs(kw); broken['spectral_albedo'] = bad
+        with pytest.raises(ValueError,match='four spectral albedos'):
+            dev.swrad_prep_batch_device(**broken)

@@ -103,8 +103,9 @@ def test_reference_three_hour_inventory_and_no_eu_levels(spec):
     levels = {o.level for o in objects if o.kind == "pressure-level"}
     assert len(levels) == 18 and levels == set(spec.levels_for("T"))
     assert not levels.intersection({775, 825, 875})
-    assert all("/icon/grib/" in obj.url for obj in plan.objects)
-    assert all("icosahedral" in obj.url for obj in plan.objects)
+    assert all(obj.url.startswith("https://opendata.dwd.de/weather/nwp/v1/m/icon/p/")
+               for obj in plan.objects)
+    assert all("icosahedral" in obj.relpath for obj in plan.objects)
 
 
 @pytest.mark.parametrize("hour,limit", [(0, 180), (6, 120), (12, 180), (18, 120)])
@@ -134,8 +135,9 @@ def test_pinned_profile_contains_real_sea_ice_not_missing_policy(spec):
     authorities = source_authorities.packaged_authorities(spec.profile)
     profile = source_authorities.packaged_profile(spec.profile)
     assert profile["input_normalizer"] == NORMALIZER
-    assert "input_normalizer" not in source_authorities.packaged_profile(
-        "icon-eu-regular-grib2-v1")
+    # ICON-EU is native (grid 62) from 2026-12-01 and has its own document.
+    assert source_authorities.packaged_profile(
+        "icon-eu-regular-grib2-v1")["input_normalizer"] == "icon-eu-gdt101-pressure-v1"
     mapping = json.loads(authorities["mapping"].read_text())
     assert (mapping["coordinates"]["vertical"]["levels"]
             == [100 * p for p in spec.levels_for("T")])
@@ -308,12 +310,16 @@ def test_snapshot_refuses_changed_source_before_any_native_decode(tmp_path, spec
     assert not dest.exists() and not dest.with_suffix(".transport").exists()
 
 
-def test_native_timeout_is_an_actionable_runtime_error(monkeypatch, spec):
-    def timedout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0], 600)
-    monkeypatch.setattr(norm.subprocess, "run", timedout)
-    with pytest.raises(RuntimeError, match="600-second"):
+def test_native_stage_has_no_timeout_and_a_failure_is_a_runtime_error(monkeypatch, spec):
+    seen = {}
+
+    def failed(*args, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args[0], 3, "", "bridge said no")
+    monkeypatch.setattr(norm.subprocess, "run", failed)
+    with pytest.raises(RuntimeError, match=r"native normalization failed \(3\): bridge said no"):
         norm._run(spec, ["not-executed"])
+    assert "timeout" not in seen
 
 
 @pytest.fixture

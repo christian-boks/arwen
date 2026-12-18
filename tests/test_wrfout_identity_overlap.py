@@ -50,8 +50,14 @@ def test_native_completion_preserves_bytes_and_avoids_final_payload_read(
         _queue_cpu_ticket(writer, path, fields=fields)
         writer.close()
         assert path.read_bytes() == reference.read_bytes()
+        # History is lossless-compressed NetCDF-4 by default since
+        # 4ed5a3d471 (2026-10-28); `--history-compression none` keeps the
+        # classic CDF-2 frame.  Either way it is the Rust writer's file.
+        from gpuwm.io.wrfout import resolve_history_compression
         with netCDF4.Dataset(path) as dataset:
-            assert dataset.data_model == "NETCDF3_64BIT_OFFSET"
+            assert dataset.data_model == {
+                "deflate": "NETCDF4_CLASSIC",
+                "none": "NETCDF3_64BIT_OFFSET"}[resolve_history_compression()]
         expected = hashlib.sha256(path.read_bytes()).hexdigest()
         opening = Path.open
         reads = []
@@ -126,7 +132,11 @@ def test_staging_is_released_while_identity_waits_and_callback_waits_for_hash(
         waiter.start()
         assert consumed.wait(2), "staging drain waited for payload hashing"
         assert not landed.is_set()
-        assert writer._queue.maxsize == 1
+        # Admission is bounded by bytes, not by a one-ticket queue (597dcda409:
+        # the one-ticket queue stalled the step loop on V61), so the drain
+        # above returning proves staging waits on neither hash nor a slot.
+        assert writer._queue.maxsize == 0
+        assert writer._pending_budget_bytes() > 0
     finally:
         release.set()
         if waiter is not None:
@@ -176,6 +186,12 @@ def test_retired_domain_and_member_paths_keep_all_completed_records(tmp_path):
     group._metadata_by_grid_id = {1: {}, 2: {}}
     group._episode_by_grid_id = {1: 1, 2: 2}
     group.last_durable_wrfout = None
+    # Every group owns its level-output (auxhist 22/23) writers since they
+    # joined history; a run without p_lev_diags or z_lev_diags has none.
+    from gpuwm.io.level_output import LevelOutputWriters
+    group._auxiliary = object.__new__(LevelOutputWriters)
+    group._auxiliary.parent = group
+    group._auxiliary.streams, group._auxiliary.archived = {}, []
     try:
         for index, (writer, path) in enumerate(zip(writers, paths, strict=True)):
             _queue_cpu_ticket(writer, path, fields={
@@ -463,3 +479,38 @@ def test_writer_failure_shows_the_cause_and_its_remedy(tmp_path, monkeypatch):
     assert "changed" in str(error.value) and "injected" in str(error.value)
     assert error.value.remedy == output_identity.OutputChangedError.remedy
     assert runplan._remedy(error.value) == output_identity.OutputChangedError.remedy
+
+
+def test_staging_reuse_does_not_wait_for_native_finish(tmp_path, monkeypatch):
+    """A streamed next step may overwrite its store while history fsync waits."""
+    finishing, release, consumed = Event(), Event(), Event()
+    close = WrfoutWriter.close
+
+    def delayed(tape):
+        finishing.set()
+        assert release.wait(10)
+        return close(tape)
+
+    monkeypatch.setattr(WrfoutWriter, "close", delayed)
+    writer = _manual_async_writer(Event())
+    owner = np.full((1, 1, 1), 272., np.float32)
+    path = tmp_path / "frame"
+    landed = []
+    writer.landing_observer = lambda **event: landed.append(event)
+    _queue_cpu_ticket(writer, path, fields={"T": owner}, pinned_refs=(owner,))
+    waiter = None
+    try:
+        assert finishing.wait(5)
+        waiter = Thread(target=lambda: (writer.drain_staging(), consumed.set()))
+        waiter.start()
+        assert consumed.wait(2), "native finish/fsync still holds the streamed store"
+        assert not path.exists() and not landed
+        owner[:] = 999.
+    finally:
+        release.set()
+        if waiter is not None:
+            waiter.join(5)
+        writer.close()
+    assert len(landed) == 1
+    with netCDF4.Dataset(path) as dataset:
+        assert float(dataset['T'][0, 0, 0, 0]) == 272.

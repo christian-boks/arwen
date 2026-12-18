@@ -22,6 +22,22 @@ from gpuwm.experiment import build_experiment
 from test_namelist_gaps import _import, _with
 
 
+class _NumpyCuPy:
+    """NumPy standing in for CuPy, with the one runtime attribute the driver reads.
+
+    The AMD fold (c896f599e11) made _couple_pbl_slot ask
+    ``cp.cuda.runtime.is_hip``; bare NumPy has no ``cuda``.
+    """
+
+    cuda = SimpleNamespace(runtime=SimpleNamespace(is_hip=False))
+
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+
+_NP_CUPY = _NumpyCuPy()
+
+
 def _cfg(**over) -> RunConfig:
     base = dict(nx=10, ny=10, nz=10, dx=3000.0, dy=3000.0, ztop=20000.0,
                 dt=12.0, run_seconds=3600.0)
@@ -40,7 +56,7 @@ def _ysu(text):
 
 def test_the_fields_are_appended_last_at_wrfs_defaults():
     names = [f.name for f in dataclasses.fields(RunConfig)]
-    # The drag pair was the tail until lane/sol-hrrr-zadvect (37a99fcd4,
+    # The drag pair was the tail until development branch (37a99fcd4,
     # merged at dd5ded73f) appended zadvect_implicit_variant after it,
     # default "wrf_471"; the pair keeps its positional place and WRF's 0.
     # 2.8.5 appends further fields after zadvect_implicit_variant
@@ -56,7 +72,7 @@ def test_the_fields_are_appended_last_at_wrfs_defaults():
     (dict(topo_wind=3, gwd_opt=0, bl_pbl_physics=1), "topo_wind = 3"),
     (dict(topo_wind=0, gwd_opt=2, bl_pbl_physics=1), "gwd_opt = 2"),
     (dict(topo_wind=True, gwd_opt=0, bl_pbl_physics=1), "topo_wind = True"),
-    (dict(topo_wind=1, gwd_opt=0, bl_pbl_physics=5), "not YSU"),
+    (dict(topo_wind=1, gwd_opt=0, bl_pbl_physics=5), "is neither"),
     (dict(topo_wind=2, gwd_opt=0, bl_pbl_physics=1, sf_urban_physics=2),
      "BEP"),
     (dict(topo_wind=0, gwd_opt=3, bl_pbl_physics=0), "PBL driver"),
@@ -72,6 +88,10 @@ def test_each_refusal_names_what_would_break(kwargs, needle):
     dict(topo_wind=2, gwd_opt=3, bl_pbl_physics=1),
     dict(topo_wind=0, gwd_opt=1, bl_pbl_physics=5),
     dict(topo_wind=0, gwd_opt=3, bl_pbl_physics=11),
+    # WRF v4.6.1's Shin-Hong reads CTOPO/CTOPO2 (module_bl_shinhong.F:1387,
+    # :1472-1473); refused here until development branch.
+    dict(topo_wind=1, gwd_opt=0, bl_pbl_physics=11),
+    dict(topo_wind=2, gwd_opt=1, bl_pbl_physics=11),
 ])
 def test_the_ported_combinations_pass(kwargs):
     assert terrain_drag_refusal(**kwargs) is None
@@ -79,7 +99,7 @@ def test_the_ported_combinations_pass(kwargs):
 
 def test_validate_run_config_refuses_topo_wind_without_ysu():
     cfg = _cfg(bl_pbl_physics=5, sf_sfclay_physics=5, topo_wind=1)
-    with pytest.raises(ValueError, match="not YSU"):
+    with pytest.raises(ValueError, match="is neither"):
         validate_run_config(cfg)
 
 
@@ -87,7 +107,7 @@ def test_direct_physics_initialization_has_the_same_terrain_refusal():
     from gpuwm.core.physics import initialize_physics
 
     cfg = _cfg(bl_pbl_physics=5, sf_sfclay_physics=5, topo_wind=1)
-    with pytest.raises(ValueError, match="not YSU"):
+    with pytest.raises(ValueError, match="is neither"):
         initialize_physics(SimpleNamespace(), cfg)
 
 
@@ -130,7 +150,7 @@ def test_drag_uses_the_pbl_boundary_inputs_without_changing_scalars(
         du[...] += 5.0
         dv[...] -= 6.0
 
-    monkeypatch.setattr(physics, "cp", np)
+    monkeypatch.setattr(physics, "cp", _NP_CUPY)
     monkeypatch.setattr(physics, "launch_bulk_richardson_zi", diagnose)
     monkeypatch.setattr(terrain_drag, "pbl_top_from_height", top)
     driver = physics.PhysicsDriver.__new__(physics.PhysicsDriver)
@@ -208,6 +228,27 @@ def test_topo_wind_and_gwd_opt_translate_per_domain(tmp_path):
     exp = build_experiment(raw, source="test")
     assert [d.run.topo_wind for d in exp.domains] == [1, 0]
     assert [d.run.gwd_opt for d in exp.domains] == [3, 0]
+
+
+def test_wrf480_gwd_keys_translate_and_refuse(tmp_path):
+    """WRF v4.8.0's gwd_dx_factor / gwd_if_nonhyd reach gwdo_version
+    "wrf_480"; inert without gwd_opt = 1; a non-positive factor refused."""
+    text, _ = _import(tmp_path, _ysu(_with(dynamics=(
+        " gwd_opt = 1, 0,\n gwd_dx_factor = 1.5, 2.,\n"
+        " gwd_if_nonhyd = .false., .true.,\n"))))
+    raw = tomllib.loads(text)
+    assert (raw["shared"]["gwd_dx_factor"],
+            raw["shared"]["gwd_if_nonhyd"]) == (1.5, False)
+    exp = build_experiment(raw, source="test")
+    run = exp.domains[0].run
+    assert (run.gwdo_version, run.gwd_dx_factor, run.gwd_if_nonhyd) == (
+        "wrf_480", 1.5, False)
+    text, _ = _import(tmp_path, _ysu(_with(dynamics=(
+        " gwd_opt = 3, 0,\n gwd_dx_factor = 1.5, 2.,\n"))))
+    assert "gwd_dx_factor" not in tomllib.loads(text)["shared"]
+    with pytest.raises(ValueError, match="gwd_dx_factor"):
+        _import(tmp_path, _ysu(_with(dynamics=(
+            " gwd_opt = 1, 0,\n gwd_dx_factor = 0., 2.,\n"))))
 
 
 def test_the_v3_physics_placement_of_gwd_opt_imports(tmp_path):
@@ -400,12 +441,15 @@ def test_standalone_static_command_builds_the_requested_drag_fields(
         assert len(built.files) == 21 and "VAR_SSO" in built.files
 
 
-@pytest.mark.parametrize("topo, gwd, resident_planes, directional_planes", [
-    (0, 0, 0, 0), (1, 0, 2, 0), (2, 0, 2, 0),
-    (0, 1, 10, 8), (0, 3, 20, 16), (1, 3, 22, 16),
+# gwd_opt = 1 under WRF v4.8.0 (the default gwdo_version) holds ELVMAX
+# beside the ten statistics; under "wrf_471" it holds the ten.
+@pytest.mark.parametrize("topo, gwd, resident_planes, directional_planes, version", [
+    (0, 0, 0, 0, "wrf_480"), (1, 0, 2, 0, "wrf_480"), (2, 0, 2, 0, "wrf_480"),
+    (0, 1, 11, 8, "wrf_480"), (0, 1, 10, 8, "wrf_471"),
+    (0, 3, 20, 16, "wrf_480"), (1, 3, 22, 16, "wrf_480"),
 ])
 def test_terrain_drag_has_resident_workspace_and_kernel_memory_prices(
-        topo, gwd, resident_planes, directional_planes):
+        topo, gwd, resident_planes, directional_planes, version):
     from gpuwm.core import preflight as pf
     from gpuwm.core.physics_inventory import (
         terrain_drag_array_shapes, terrain_drag_transient_shapes)
@@ -413,7 +457,7 @@ def test_terrain_drag_has_resident_workspace_and_kernel_memory_prices(
     from datetime import datetime, timezone
 
     cfg = _cfg(bl_pbl_physics=1, sf_sfclay_physics=1,
-               topo_wind=topo, gwd_opt=gwd)
+               topo_wind=topo, gwd_opt=gwd, gwdo_version=version)
     resident = terrain_drag_array_shapes(cfg)
     assert len(resident) == resident_planes
     assert all(shape == (cfg.ny, cfg.nx) for shape in resident.values())
@@ -433,6 +477,8 @@ def test_terrain_drag_has_resident_workspace_and_kernel_memory_prices(
             2, cfg.nz, cfg.ny, cfg.nx)
     modules = pf.domain_kernel_modules(dc, prices_refl=False)
     assert ("terrain_drag_composed" in modules) is bool(topo or gwd)
+    assert ("terrain_drag_gwdo480_composed" in modules) is (
+        gwd == 1 and version == "wrf_480")
     assert pf.CHAINED_TRANSLATION_UNIT_FRAMES[
         "terrain_drag_composed"].max_local_size_bytes == 1184
     if not topo and not gwd:
@@ -449,3 +495,42 @@ def test_sase_gsl_prices_its_live_boundary_inputs():
     assert shapes["terrain_drag/sase_boundary"] == (2, cfg.ny, cfg.nx)
     assert "terrain_drag/sase_boundary" not in terrain_drag_transient_shapes(
         dataclasses.replace(cfg, gwd_opt=1))
+
+
+@pytest.mark.parametrize("option, spp_pbl", [(3, 1), (3, 0), (1, 1)])
+def test_gsl_drag_receives_the_spp_pbl_pattern_wrf_hands_it(
+        monkeypatch, option, spp_pbl):
+    """module_pbl_driver.F passes spp_pbl and pattern_spp_pbl to gwdo_gsl,
+    which perturbs VAR, VARSS and both variance caps by the pattern's lowest
+    level (rstoch1D = pattern_spp_pbl(i,kts,j)).  The port launched the GSL
+    drag with rstoch = 0 under spp_pbl = 1 until development branch, which
+    the WRF v4.6.1 oracle's spp cases measured (A/dx3000_spp,
+    A/dx5000_spp, A/dx13000_spp, B/dx9000_spp; tests/
+    test_gsl_drag_wrf461_column_oracle.py).  gwd_opt = 1 takes no pattern.
+    """
+    import gpuwm.core.physics as physics
+
+    monkeypatch.setattr(physics, "cp", np)
+    shape = (4, 2, 3)
+    plane = np.ones(shape[1:], np.float32)
+    pattern = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    driver = physics.PhysicsDriver.__new__(physics.PhysicsDriver)
+    driver.state = SimpleNamespace(sina=plane, cosa=plane)
+    driver.fields = {"pblh": plane, "kpbl": np.ones(shape[1:], np.int32),
+                     "xland": plane, "br": plane}
+    driver.sase_active = False
+    driver.bldt_seconds = 24.0
+    driver.spp_patterns = {"pbl": pattern} if spp_pbl else {}
+    called = {}
+
+    def apply(atmosphere, du, dv, **kwargs):
+        called.update(kwargs)
+
+    drag = SimpleNamespace(gwd_opt=option, apply_gwd=apply)
+    rates = {name: np.zeros(shape, np.float32) for name in ("du", "dv")}
+    driver._apply_gwd(drag, _cfg(spp_pbl=spp_pbl), rates, {"u": rates["du"]})
+    if option == 3 and spp_pbl:
+        assert called["rstoch"] is not None
+        np.testing.assert_array_equal(called["rstoch"], pattern[0])
+    else:
+        assert called["rstoch"] is None

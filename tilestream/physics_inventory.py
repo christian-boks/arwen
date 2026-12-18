@@ -70,7 +70,7 @@ config previously surveyed.  ``mp_physics=28`` cannot be measured here --
 repository --
 but its ALLOCATION is 271.65 B/cell in the MYNN+Noah-MP stack, below mp18.
 
-FOUR THINGS THAT ARE NOT ARRAYS
+FIVE THINGS THAT ARE NOT ARRAYS
 -------------------------------
 1. ``state.elapsed_seconds`` decides every physics cadence.
    ``PhysicsDriver.compute`` (gpuwm/core/physics.py:3399) computes
@@ -96,7 +96,12 @@ FOUR THINGS THAT ARE NOT ARRAYS
    step of its second frame).  :func:`carrier_scalars` carries the
    records with the clock; :func:`set_carrier_scalars` restores them
    through :func:`merge_carrier_records`.
-4. ``refl_10cm_due``, threaded into ``step()`` by the model's own caller.
+4. The step counter a microphysics adapter keeps on the state itself
+   (:data:`SCHEME_STEP_COUNTERS`): P3's ``p3_itimestep`` and the spectral
+   bin scheme's ``fast_sbm_itimestep``.  Both schemes do something on the
+   first step alone, and a buffer that served tile 1 of the first sweep
+   would call tile 2's first step its second.
+5. ``refl_10cm_due``, threaded into ``step()`` by the model's own caller.
    MEASURED trajectory-inert (four steps, True vs False, identical carrier
    digest ``492581bfa65bdd2b``) -- but it must still be uniform across
    tiles, and the stash raises ``REFL_10CM stash was not consumed before
@@ -152,6 +157,7 @@ __all__ = [
     "carrier_manifest",
     "carrier_scalars",
     "checkpointed_carriers",
+    "is_absent_tolerant",
     "is_checkpointed",
     "default_builder",
     "field_digests",
@@ -271,12 +277,20 @@ def carrier_manifest(state) -> dict[str, object]:
     from gpuwm.io import restart
 
     manifest: dict[str, object] = {}
-    manifest.update(restart.state_manifest(state))
+    # Evolved Registry-u setup is owned by geography, serialized separately
+    # at a checkpoint. It must never become a tile-scattered prognostic.
+    manifest.update({key: value for key, value in restart.state_manifest(state).items()
+                     if not key.startswith(("feedback_base/", "feedback_geography/"))})
     manifest.update(restart._scratch_manifest(state))
     manifest.update(restart.carried_scratch_manifest(state))
+    # A fixed-frame nest archive is restart state but is not a tile field.
+    # Sweeping it would both crop its Earth coordinates and copy it per step.
+    from gpuwm.core.nest_accumulation import is_archive_slot
+    manifest = {k: v for k, v in manifest.items()
+                if not (k.startswith('scratch/') and is_archive_slot(k[8:]))}
     driver = getattr(state, "physics", None)
     if driver is not None:
-        manifest.update(restart._driver_manifest(driver))
+        manifest.update(restart._driver_manifest(driver,streaming=True,state_shape=state.p.shape))
     # A standalone adapter's host ozone output is restart-only; a tree's
     # explicit device owner is a swept field under the same checkpoint key.
     for slot in restart.RESTART_ONLY_DRIVER_SLOTS:
@@ -329,7 +343,7 @@ def carrier_inventory(obj, names=None) -> dict[str, object]:
 #: it and the post-step hook that clears each tile's one-frame stash -- and
 #: this package re-exports its name rather than typing the string again.
 #: Audit R-052 found the string typed out in two more modules of this
-#: package (``case_hrrr``, ``case_wrfout``) beside the one that owns it, and
+#: package beside the one that owns it, and
 #: a store built by one of them while the sweep was configured by another is
 #: how a computed field came to be thrown away.
 REFL_KEY = _streaming.REFL_STORE_KEY
@@ -383,7 +397,13 @@ def is_checkpointed(key: str) -> bool:
     """
     head, _, rest = key.partition("/")
     if head == 'diag':
-        return False
+        # The driver's checkpoint-only carriers (restart.
+        # DRIVER_CHECKPOINT_ONLY_ATTRS: OLR, CLDFRA, the history_extension
+        # stack with its AC* accumulations, ...) are in every resident
+        # checkpoint under diag/<attr>; a streamed one writes them too, or a
+        # resumed streamed run restarts the accumulations from zero.  Every
+        # other diag/ member is a scattered output-only row, never saved.
+        return is_absent_tolerant(key)
     if head == 'transport':
         from tilestream.sfire_smoke import OLD_MU_KEY
         from gpuwm.state_serialization_contract import CHEM_TIME_PREFIX
@@ -394,7 +414,35 @@ def is_checkpointed(key: str) -> bool:
         return True
     from gpuwm.io import restart
 
-    return restart.classify_scratch_slot(rest) == "serialize"
+    # The held reflectivity volume rides in every checkpoint the store holds
+    # it in (restart.HELD_OUTPUT_SCRATCH_SLOTS): the native NWP REFD_MAX
+    # window reads it on the first step after a frame.
+    return (restart.classify_scratch_slot(rest) == "serialize"
+            or rest in restart.CHECKPOINTED_CARRIED_SCRATCH_SLOTS
+            or rest in restart.HELD_OUTPUT_SCRATCH_SLOTS)
+
+
+def is_absent_tolerant(key: str) -> bool:
+    """A checkpointed member a restart file may lack or carry unasked.
+
+    The streamed mirror of the resident reader's rule for
+    ``restart.DRIVER_CHECKPOINT_ONLY_ATTRS`` (tolerant in both directions):
+    a checkpoint written before the member existed restores the store's own
+    value, and a member the store has no slot for is not restored.
+    """
+    head, _, rest = key.partition("/")
+    if head == "scratch":
+        # A checkpoint written before the held reflectivity was carried has
+        # none; it resumes as it always did (restart.
+        # held_reflectivity_absence_note says when that changes a frame).
+        from gpuwm.io import restart
+
+        return rest in restart.HELD_OUTPUT_SCRATCH_SLOTS
+    if head != "diag":
+        return False
+    from gpuwm.io import restart
+
+    return rest in restart.DRIVER_CHECKPOINT_ONLY_ATTRS
 
 
 def checkpointed_carriers(arrays: Mapping) -> dict:
@@ -454,7 +502,8 @@ def carried_only_carriers(arrays: Mapping) -> dict:
 #: same conclusion by three routes -- so it is derived rather than restated,
 #: for the reason the alias above gives.
 STREAMING_ONLY_SLOTS: tuple[str, ...] = tuple(
-    sorted(_restart_module().CARRIED_SCRATCH_SLOTS))
+    sorted(_restart_module().CARRIED_SCRATCH_SLOTS
+           - _restart_module().CHECKPOINTED_CARRIED_SCRATCH_SLOTS))
 
 
 def streaming_only_members(state=None) -> tuple[str, ...]:
@@ -468,6 +517,10 @@ def streaming_only_members(state=None) -> tuple[str, ...]:
     keys = tuple(f"scratch/{slot}" for slot in STREAMING_ONLY_SLOTS)
     if state is None:
         return keys
+    # 2.9.1 (a9fe8de9f, follower windows through streamed lifecycle transport):
+    # the carried scratch manifest, which names each declared follower's own
+    # window (scratch/uh_follow_window.dNN); the fixed slot list does not.  The
+    # exact-chain merge had taken the chain line's older body here.
     return tuple(sorted(_restart_module().carried_scratch_manifest(state)))
 
 
@@ -499,6 +552,95 @@ def streaming_inventory(obj, names=None) -> dict[str, object]:
     return {key: source[key] for key in keys if source.get(key) is not None}
 
 
+def _scratch_slot(state, slot):
+    return getattr(state, "_scratch", {}).get(slot)
+
+
+def _carrier_reads(key):
+    """The reads restart's manifest builders make for one key, as callables.
+
+    The four homes in the module docstring, each read with the expression
+    ``gpuwm/io/restart.py`` uses for that member family: ``state/<attr>``
+    and ``acoustic/<attr>`` (state_manifest), ``scratch/<slot>`` (the
+    scratch manifests), ``fields/<name>`` and ``driver/<tendencies>/<comp>``
+    (_driver_manifest), ``driver/<attr>``, ``diag/<attr>`` and
+    ``held/<attr>`` on the driver (``driver/pending_rainbl`` is the
+    underscored ``_pending_rainbl``), and ``cumulus/<attr>`` on the cumulus
+    callable.  Any other family yields nothing, so it is never located.
+    """
+    head, _, rest = key.partition("/")
+    if not rest:
+        return ()
+    parts = rest.split("/")
+    if len(parts) == 1:
+        name = parts[0]
+        if head in ("state", "acoustic"):
+            return (lambda s: getattr(s, name, None),)
+        if head == "scratch":
+            return (lambda s: _scratch_slot(s, name),)
+        if head == "fields":
+            return (lambda s: s.physics.fields.get(name),)
+        if head in ("driver", "diag", "held"):
+            hidden = "_" + name
+            return (lambda s: getattr(s.physics, name, None),
+                    lambda s: getattr(s.physics, hidden, None))
+        if head == "cumulus":
+            return (lambda s: getattr(s.physics.cumulus_callable, name, None),)
+    elif len(parts) == 2 and head == "driver":
+        group, component = parts
+        return (lambda s: getattr(getattr(s.physics, group, None), component, None),)
+    return ()
+
+
+def carrier_locators(state, inventory) -> tuple[dict, list]:
+    """``({key: read}, unlocated)`` for an inventory taken from ``state``.
+
+    ``read(state)`` returns the array that key names NOW, without the walk.
+    WHY: a split run refreshes every rank's inventory after each step,
+    because the driver re-binds some carriers every step (the six
+    ``driver/pbl_tendencies/*`` among them; see ``MultiGPUDomain.
+    refresh_arrays``).  The walk that does it, :func:`streaming_inventory`,
+    classifies every attribute and scratch slot again, which cost 1.5 to
+    4.0 ms per rank per step on the 3 km cases, on the stepping thread, while
+    a re-bind only ever replaces the array at the same place.
+
+    A key is located only when one of :func:`_carrier_reads` returns the
+    very object ``inventory`` holds for it.  A key no read reaches -- chem
+    transport fields, output-only diagnostics, anything from a manifest
+    family not listed there -- is returned in ``unlocated``, and the caller
+    keeps the walk for that state.
+    """
+    located, unlocated = {}, []
+    for key, value in inventory.items():
+        for read in _carrier_reads(key):
+            try:
+                found = read(state)
+            except (AttributeError, KeyError, TypeError):
+                continue
+            if found is value:
+                located[key] = read
+                break
+        else:
+            unlocated.append(key)
+    return located, unlocated
+
+
+#: Step counters a microphysics adapter keeps on the ``DomainState`` itself:
+#: WRF's ITIMESTEP as the scheme was last called, ``None`` before its first
+#: call.  ``gpuwm/io/restart.py`` files them as clock-derived, because a
+#: resumed state has no counter and the adapter then starts from the model
+#: clock.  A tile buffer is not resumed, it is REUSED: it keeps the counter
+#: the previous tile left, so it needs the domain's before every tile.
+#:
+#: THE DEFECT.  P3's saturation adjustment at ``it <= 1``
+#: (module_mp_p3.F:3348) ran in the first tile each buffer served in the
+#: first step and in no other, so a ``[tiles]`` P3 run left the resident one
+#: at step 1.  On a 3 km Plains storm case 10 m wind differed by up to
+#: 4.5 m/s at 1 h.  The spectral bin scheme fills its bins from the
+#: analysis at the same step and lost that fill in the same tiles.
+SCHEME_STEP_COUNTERS: tuple[str, ...] = ("p3_itimestep", "fast_sbm_itimestep")
+
+
 def carrier_scalars(state) -> dict[str, object]:
     """The non-array carriers -- exactly restart's JSON header fields.
 
@@ -521,11 +663,41 @@ def carrier_scalars(state) -> dict[str, object]:
     """
     out: dict[str, object] = {
         "elapsed_seconds": float(state.elapsed_seconds)}
+    if hasattr(state, "_wrf_mass_carriers_cold"):
+        out["wrf_mass_carriers_cold"] = bool(state._wrf_mass_carriers_cold)
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+    if wrf_exact:
+        out["wrf_mass_carriers_ready"] = bool(getattr(
+            state, "_wrf_mass_carriers_ready",
+            state.existing_scratch("wrf_exact_muts") is not None))
+        out["wrf_start_diagnostics_carried"] = bool(getattr(
+            state, "_wrf_start_diagnostics_carried", False))
+
+
+    if getattr(state, "_scratch", {}).get("ltng_ltngacttime") is not None:
+        from gpuwm.core.lightning import host_clock
+        clock = host_clock(state)
+        out["lightning_clock"] = {"activation": clock["activation"],
+                                  "calendar": list(clock["calendar"])}
+    for name in ("_nwp_itimestep", "_native_nwp_prepared"):
+        if hasattr(state, name):
+            out[name] = getattr(state, name)
+    for name in SCHEME_STEP_COUNTERS:
+        if getattr(state, name, None) is not None:
+            out[name] = int(getattr(state, name))
     driver = getattr(state, "physics", None)
     if driver is not None:
+        from gpuwm.core.radiation_composition import radiation_adapters
+        radiation={str(i):a.streaming_scalars() for i,a in enumerate(
+            radiation_adapters(driver.radiation_callable))
+            if callable(getattr(a,'streaming_scalars',None))}
+        if radiation:out['radiation_owned']=radiation
+        if wrf_exact and getattr(driver, "_wrf_rthraten", None) is not None:
+            out["wrf_rthraten_coupled"] = bool(driver._wrf_rthraten_coupled)
         out["call_counts"] = dict(driver.call_counts)
         out["ysu_nan_guard_fires"] = int(driver.ysu_nan_guard_fires)
         out["microphysics_updates"] = int(driver.microphysics_updates)
+        out["swdd_from_scheme"] = bool(getattr(driver, "_swdd_from_scheme", False))
         fire = getattr(driver, "fire", None)
         if fire is not None:
             from tilestream.sfire import clock_values
@@ -607,12 +779,52 @@ def set_carrier_scalars(state, values) -> None:
     restart.py's own legacy remedy, one off-cadence radiation call.
     """
     state.elapsed_seconds = float(values["elapsed_seconds"])
+    if "domain_start_offset" in values:
+        # When the DOMAIN started, imposed with its clock by the model loop:
+        # a buffer that counted its steps from the run's start took a late
+        # nest's first step for one in the middle of every physics cadence.
+        state.domain_start_offset = float(values["domain_start_offset"])
+    if "wrf_mass_carriers_cold" in values:
+        state._wrf_mass_carriers_cold = bool(values["wrf_mass_carriers_cold"])
+    elif hasattr(state, "_wrf_mass_carriers_cold"):
+        state._wrf_mass_carriers_cold = False
+    if "wrf_mass_carriers_ready" in values:
+        state._wrf_mass_carriers_ready = bool(values["wrf_mass_carriers_ready"])
+        state._wrf_start_diagnostics_carried = bool(
+            values.get("wrf_start_diagnostics_carried", False))
+
+
+    incoming = values.get("lightning_clock")
+    # An old restart has only array carriers. One resumed read rebuilds
+    # the mirror; later sweeps carry it without any device scalar reads.
+    if incoming is not None or getattr(state, "_lightning_host_clock", None) is not None:
+        state._lightning_host_clock = (None if incoming is None else
+            {"activation": incoming["activation"], "calendar": list(incoming["calendar"])})
+    for name in ("_nwp_itimestep", "_native_nwp_prepared"):
+        if name in values:
+            setattr(state, name, values[name])
+    for name in SCHEME_STEP_COUNTERS:
+        # Absent means the domain has not called the scheme yet, or resumed
+        # without a counter: the adapter starts from the clock, so the one
+        # the buffer kept from its previous tile has to go.
+        if name in values:
+            setattr(state, name, int(values[name]))
+        elif getattr(state, name, None) is not None:
+            setattr(state, name, None)
     driver = getattr(state, "physics", None)
+    if driver is not None and "wrf_rthraten_coupled" in values:
+        driver._wrf_rthraten_coupled = bool(values["wrf_rthraten_coupled"])
     if driver is not None and "call_counts" in values:
+        if 'radiation_owned' in values:
+            from gpuwm.core.radiation_composition import radiation_adapters
+            adapters=radiation_adapters(driver.radiation_callable)
+            for index,payload in values['radiation_owned'].items():
+                adapters[int(index)].streaming_restore_scalars(payload)
         driver.call_counts.clear()
         driver.call_counts.update(values["call_counts"])
         driver.ysu_nan_guard_fires = int(values["ysu_nan_guard_fires"])
         driver.microphysics_updates = int(values["microphysics_updates"])
+        driver._swdd_from_scheme = bool(values.get("swdd_from_scheme", False))
         if "fire_clocks" in values:
             from tilestream.sfire import restore_clocks
             restore_clocks(driver.fire, values["fire_clocks"])
@@ -658,6 +870,11 @@ def set_carrier_scalars(state, values) -> None:
 #: surprise.
 OUTPUT_ONLY_DRIVER_ATTRS: tuple[str, ...] = (
     "olr", "cldfra", "hmix_k_diag", "sase_flux_diag", "last_sase_ledger",
+    # The exact chain's RTHRATEN rows (restart.DRIVER_CHECKPOINT_ONLY_ATTRS):
+    # the output-only total, and the strict coupled producer that exists
+    # only under GPUWM_WRF_EXACT=1.  Swept so each tile's window reaches
+    # the store and a checkpoint's diag/ member has a slot to restore into.
+    "rthraten", "_wrf_rthraten",
 )
 
 

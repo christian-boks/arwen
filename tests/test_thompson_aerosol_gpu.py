@@ -137,7 +137,7 @@ G3_GATE = 2.0e-6
 #: (module_mp_thompson.F:465, :607-615, :2527-2545) and WOOF reads the slab
 #: the tables hold; with WRF's read emulated in a measurement copy of the
 #: tree the fixture clears the gate.  Measured on an RTX PRO 6000 Blackwell
-#: (sm_120).  Re-measured by lane/mp28-exact after WRF's snow and graupel
+#: (sm_120).  Re-measured by development branch after WRF's snow and graupel
 #: accumulators (:4054-4059): qs 2.2658e-06 -> 1.9259e-06 (inside the gate),
 #: qg 8.7700e-05 -> 8.7763e-05, effs_m 4.6974e-06 -> 6.5743e-06.
 _PUBLISHED_G3: dict[str, dict[str, float]] = {
@@ -556,8 +556,21 @@ _SKIP_SITES = frozenset({
      "test_non_aerosol_int_define_source_is_byte_identical", "call:skip"),
     # Opt-in empirical mp=8 gate: needs gfortran, the pristine WRF tree and
     # ~380 MB of regenerated tables.  WP-12b RAN it; see the document.
+    # One launcher-shape test per arithmetic leg (2.9.1 intake of the WRF
+    # exact chain): a default process runs 2.9.1's mp=8 adapter, which
+    # still calls the reused thompson.cu launchers, so _default compares
+    # live; under GPUWM_WRF_EXACT=1 mp=8 is the classic unit and _strict
+    # holds the pinned shape.  Exactly one of the two runs on every leg.
+    ("test_thompson_aerosol_adapter.py",
+     "test_reused_classic_launchers_receive_the_mp8_argument_shape_default",
+     "marker:skipif"),
+    ("test_thompson_aerosol_adapter.py",
+     "test_reused_classic_launchers_receive_the_mp8_argument_shape_strict",
+     "marker:skipif"),
+    # Renamed by the WRF exact chain (2.9.1 intake): it reproduces the
+    # committed oracle on the receipt's libc, bounded on another.
     ("test_mp8_frozen.py",
-     "test_clean_oracle_rebuild_matches_except_the_four_documented_files",
+     "test_clean_oracle_rebuild_reproduces_the_committed_oracle",
      "marker:skipif"),
     # CCN_ACTIVATE.BIN ships as of 2026-08-01, so on a clean checkout these
     # do NOT fire.  They are kept as defence: a tree where the asset was

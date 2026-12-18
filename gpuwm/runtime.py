@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Mapping
 
 from gpuwm.core.restart_request import RESTART_REQUEST_ENV, RestartRequest
+from gpuwm.core.streaming import tile_pool_scope
 
 import numpy as np
 
@@ -75,6 +76,7 @@ from gpuwm.ingest.preprocess_backend import (
     release_backend_memory,
 )
 from gpuwm.ingest.real import initialize_real, surface_fields_to_device
+from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
 from gpuwm.moisture_floor_receipt import (
     MOISTURE_FLOOR_BY_DOMAIN_KEY, moisture_floor_block,
@@ -213,6 +215,12 @@ class RealCaseRunSummary:
     #: after the forecast had finished, so a single-domain config-driven run
     #: wrote every frame and then failed before rendering.
     moisture_floor_receipts: Mapping[str, object] | None = None
+    hydro_receipt: Mapping[str, object] | None = None
+    #: The capsule ``receipts`` fragment naming the hydro decision, cost and
+    #: products (:func:`_hydro_run_receipts`), carried to the supervisor's
+    #: success capsule for the reason ``moisture_floor_receipts`` is.
+    hydro_receipts: Mapping[str, object] | None = None
+    devices_receipt: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -245,8 +253,14 @@ class ExperimentRunSummary:
     #: AFTER this one, so what the run route recorded and did not hand
     #: back was replaced rather than kept.
     moisture_floor_receipts: Mapping[str, object] | None = None
+    hydro_receipt: Mapping[str, object] | None = None
+    #: The capsule ``receipts`` fragment naming the hydro decision, cost and
+    #: products (:func:`_hydro_run_receipts`), carried to the supervisor's
+    #: success capsule for the reason ``moisture_floor_receipts`` is.
+    hydro_receipts: Mapping[str, object] | None = None
     ensemble_manifest: Path | None = None
     ensemble_manifest_sha256: str | None = None
+    devices_receipt: Mapping[str, object] | None = None
 
 
 #: Environment switch that turns the trajectory-digest instrumentation off.
@@ -423,6 +437,84 @@ def _emit_front_door_capsule(outdir, *, emission_site: str, exp,
         run_shape=run_shape, output=output,
         receipts=run_receipts or None)
     return capsule, floors
+
+
+def _hydro_run_receipts(hydro_receipt) -> dict[str, object]:
+    """The hydro decision, cost and products this route's receipts state.
+
+    ``hydro_receipt`` is one :func:`gpuwm.hydro.forecast_products.finalize_forecast`
+    block (single domain) or a ``{"dNN": block}`` map (tree).  The top-level
+    cost and products are the root domain's, as the prepared tree reporter
+    states them; a multi-domain tree also carries every domain's block.
+    Without this the ERA5/[case_data] route wrote no hydro_activation,
+    hydro_cost or hydro_products anywhere (OKC 2024-05-06T18, 2026-10-20).
+    """
+    from gpuwm.hydro.runtime import activation_receipt, current_settings
+    fragment: dict[str, object] = {
+        "hydro_activation": activation_receipt(current_settings())}
+    blocks = hydro_receipt or {}
+    if blocks and all(str(key).startswith("d") and isinstance(value, Mapping)
+                      for key, value in blocks.items()) \
+            and "hydro_cost" not in blocks:
+        root = blocks[sorted(blocks)[0]]
+        if len(blocks) > 1:
+            fragment["hydro_by_domain"] = dict(blocks)
+        blocks = root
+    for key in ("hydro_cost", "hydro_products", "wave_cost", "wave_products"):
+        if isinstance(blocks, Mapping) and key in blocks:
+            fragment[key] = blocks[key]
+    return fragment
+
+
+RUNTIME_REPORT_SCHEMA = "gpuwm-runtime-run-report.v1"
+
+
+def _write_runtime_report(outdir: Path, exp: ExperimentConfig, summary, *,
+                          wall_seconds: float) -> Path:
+    """``report.json`` for the config-driven route.
+
+    The prepared runners write ``report.json`` (status, timing_seconds,
+    health, hydro_*); this route wrote none, so the doors and
+    ``runplan._chain_summary`` read no status, timing or hydro record from
+    an ERA5 forecast.  Same file name and the same top-level keys.
+    """
+    from gpuwm.surface_ocean import domains_ocean_receipt
+    nan_free = bool(getattr(summary, "nan_free", False))
+    health = {"nan_free": nan_free}
+    for key in ("w_max_ms", "boundary_w_max_ms", "interior_w_max_ms",
+                "boundary_zone_blowup", "ysu_nan_guard_fires"):
+        value = getattr(summary, key, None)
+        if value is not None:
+            health[key] = value.item() if hasattr(value, "item") else value
+    report = {
+        "schema": RUNTIME_REPORT_SCHEMA,
+        "status": "PASS" if nan_free else "FAIL",
+        "route": "runtime.run_experiment",
+        "experiment": exp.name,
+        "start_time": exp.start_time.isoformat(),
+        "run_seconds": float(exp.run_seconds),
+        "completed_seconds": float(summary.completed_seconds),
+        "domain_count": len(exp.domains),
+        "wrfout_count": len(summary.wrfout_paths),
+        "timing_seconds": {"total": float(wall_seconds)},
+        "health": health,
+        **(dict(summary.hydro_receipts) if summary.hydro_receipts else {}),
+        **({"devices": summary.devices_receipt}
+           if getattr(summary, "devices_receipt", None) else {}),
+        # The ocean each domain ran, in words, every run (door item 6).
+        "ocean": domains_ocean_receipt(domain.run for domain in exp.domains),
+    }
+    # The opt-in step timer's table (GPUWM_STEP_TIMING).  None, and no key,
+    # unless the switch was on for this run.
+    from gpuwm.core.step_timer import run_receipt as _step_timing_receipt
+    step_timing = _step_timing_receipt()
+    if step_timing is not None:
+        report["step_timing"] = step_timing
+    path = Path(outdir) / "report.json"
+    tmp = path.with_name(f".report.json.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(report, indent=2, default=str) + "\n")
+    os.replace(tmp, path)
+    return path
 
 
 def feedback_provenance(exp: ExperimentConfig) -> Mapping[str, object] | None:
@@ -701,8 +793,6 @@ def _forcing_snapshots(data: CaseDataConfig, input_catalog=None) -> dict:
     schedule from records in the raw files.
     """
     if input_catalog is None:
-        from gpuwm.ingest.preflight import build_input_catalog
-
         input_catalog = _runtime_input_catalog(data)
 
     forcing_hashes = {
@@ -971,6 +1061,10 @@ def _initialize_real_case_physics(
     from gpuwm.core.landuse import surface_leaf_area
     lai = surface_leaf_area(cfg, static["LAI12M"], start_time)
     state = initial_result.state
+    if cfg.dfi_opt and cfg.dfi_write_filtered_input:
+        from gpuwm.wrf_direct import runtime_wrfinput_fields
+        state._dfi_input_snapshot = runtime_wrfinput_fields(
+            initial_result, initial_met, soil, static, grid, cfg, start_time)
     # initialize_real loads prognostics but does not launch the EOS kernel.
     # Diagnose the time-zero atmosphere before the first RRTMGP call.
     update_diagnostics(state, cfg.hypsometric_opt)
@@ -979,7 +1073,10 @@ def _initialize_real_case_physics(
     radiation = make_radiation(
         cfg, start_time, lat, lon, p_top=vertical.p_top,
         trace_gas_overrides=trace_gas_overrides,
-        column_chunk=radiation_column_chunk)
+        column_chunk=radiation_column_chunk,
+        **({"center_lat": (float(getattr(grid, "cen_lat", np.mean(lat)))
+                           if center_lat is None else float(center_lat))}
+           if int(cfg.ra_sw_physics) == 2 else {}))
     landuse = initialize_landuse(
         static["LU_INDEX"], urban_legend=int(getattr(cfg, "sf_urban_physics", 0)) > 0,
         soil_type=reconciled_soil_type,
@@ -995,9 +1092,12 @@ def _initialize_real_case_physics(
         # disagreeing column from its soil temperature, then its SST.
         soil_temperature=soil.soil_temperature,
         fractional_seaice=ruc_fractional_seaice(cfg),
+        # The cells the soil ingest made sea ice (XICE or seaice_threshold).
+        sea_ice_cells=getattr(soil, "sea_ice_cells", None),
         **usemonalb_landuse_inputs(cfg, static, start_time))
     driver = initialize_physics(
         state, cfg, landuse=landuse, tsk=soil.tsk,
+        hydro_parent_geometry=grid,
         soil_temperature=soil.soil_temperature,
         soil_moisture=soil.soil_moisture,
         liquid_moisture=soil.liquid_moisture,
@@ -1045,6 +1145,8 @@ def _initialize_real_case_physics(
                                         + met0["U10"][:, 1:])
     driver.fields["v10"][...] = 0.5 * (met0["V10"][:-1]
                                         + met0["V10"][1:])
+    from gpuwm.core.myjsfc import seed_eta_family_10m_winds
+    seed_eta_family_10m_winds(driver.fields, cfg.sf_sfclay_physics)
 
     if getattr(cfg, "sf_surface_mosaic", 0) == 1:
         from gpuwm.core.noah_mosaic_door import attach_noah_mosaic_to_driver
@@ -1353,7 +1455,8 @@ def prepare_real_case(cfg: RunConfig, *, grid, geog_root,
     reconciled_soil_type = door_reconciled_soil_category(
         static, soil_fields, landuse_attrs)
     from gpuwm.core.landuse import (
-        ruc_fractional_seaice as _ruc_fractional_seaice)
+        ruc_fractional_seaice as _ruc_fractional_seaice,
+        seaice_threshold_of as _seaice_threshold_of)
     soil = preprocess_land_surface_soil(
         soil_fields, sf_surface_physics=int(cfg.sf_surface_physics),
         num_soil_layers=soil_layer_count(cfg),
@@ -1362,6 +1465,7 @@ def prepare_real_case(cfg: RunConfig, *, grid, geog_root,
         # otherwise (module_soil_pre.F:216-219, :337-343, :392-393 of the HRRR
         # v4.1.21 fork).
         fractional_seaice=_ruc_fractional_seaice(cfg),
+        seaice_threshold=_seaice_threshold_of(cfg),
         soil_type=reconciled_soil_type,
         deep_soil_temperature=static["TMN"],
         landmask=static["LANDMASK"],
@@ -1393,7 +1497,27 @@ def prepare_real_case(cfg: RunConfig, *, grid, geog_root,
         # arrived on.
         soil_mesh=soil_mesh_plan_from_case(
             initial_source, grid, enabled=bool(soil_texture_downscale)),
+        # Where and when, for a same-model soil donor (gpuwm/ingest/
+        # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
+        land_state=land_state_context(
+            grid, getattr(initial_met, "valid_time", times[0])),
         route=_WATER_ROUTE)
+    # The model's SST carrier: the forcing's SST, with TSK on every water
+    # cell the source leaves without one (real.exe's no-SST rule), for
+    # every forcing source through this one seam.  Set here, before the
+    # case store, the ensemble capture and the physics initialization read
+    # soil_fields, so all three see the same carrier.  ``wrf_compat`` keeps
+    # stock real.exe's carrier (flag_sst = 1 leaves the mapped value) for
+    # byte-for-byte certification.
+    if water_temperature_policy != "wrf_compat" and "SST" in soil_fields:
+        from gpuwm.ingest.water_temperature import model_sst_with_skin_fill
+        soil_fields["SST"], sst_receipt = model_sst_with_skin_fill(
+            soil_fields["SST"], skin=soil.tsk, landmask=static["LANDMASK"])
+        if sst_receipt["filled_from_tsk"]:
+            print(f"[surface] sst: {sst_receipt['filled_from_tsk']} of "
+                  f"{sst_receipt['filled_from_tsk'] + sst_receipt['source_cells']}"
+                  " water cells have no source SST; filled from TSK "
+                  "(real.exe's no-SST rule)", flush=True)
     if store_request is not None:
         from types import SimpleNamespace
         from gpuwm.ingest.case_store import write_case_store_input
@@ -1469,18 +1593,51 @@ def prepare_root_experiment_case(exp: ExperimentConfig,
                                  ) -> PreparedRealCase:
     source = _runtime_preparation_source()
     if source is None:
-        return _prepare_root_experiment_case(exp, data, input_catalog=input_catalog,
+        prepared = _prepare_root_experiment_case(exp, data, input_catalog=input_catalog,
             forcing_by_time=forcing_by_time, scratch_arena=scratch_arena,
             dycore_state_workspace=dycore_state_workspace, store_request=store_request)
+        return _hold_strict_theta_carrier(prepared)
     catalog = _runtime_input_catalog(data) if input_catalog is None else input_catalog
     grid = (experiment_grid(exp, data) if len(exp.domains) == 1 else grids_from_projection_config(exp)[0])
     selection = GeogSelection.from_case_data(data, domain_id=exp.root.grid_id)
-    return source.prepare_root(exp, data, grid=grid, selection=selection, catalog=catalog,
+    prepared = source.prepare_root(exp, data, grid=grid, selection=selection, catalog=catalog,
         scratch_arena=scratch_arena, dycore_state_workspace=dycore_state_workspace,
         store_request=store_request,
         build=lambda: _prepare_root_experiment_case(exp, data, input_catalog=catalog,
             forcing_by_time=forcing_by_time, scratch_arena=scratch_arena,
             dycore_state_workspace=dycore_state_workspace, store_request=store_request))
+    return _hold_strict_theta_carrier(prepared)
+
+
+def _hold_strict_theta_carrier(prepared: PreparedRealCase) -> PreparedRealCase:
+    """Strict mode: the in-process prepared root holds theta as WRF's ``t = theta - 300``.
+
+    THE BREAKAGE THIS PREVENTS (2.9.2): every strict kernel reads ``thp`` as
+    WRF's ``t_2`` with ``thb == 300`` (gpuwm.core.state.adopt_wrf_theta_carrier).
+    2.9.1 re-expressed the prepared state that way only where a prepared cache
+    is restored (gpuwm.ingest.prepared_cache.restore_prepared_cache), which the
+    chained GFS-series preparation passes through.  The route that builds its
+    forcing in the forecast's own process (the experiment route ``gpuwm go``
+    takes on the keyless ERA5 default, SEALED_REASONS["experiment_run"]) runs
+    ``prepare_real_case``'s state as built, with the preparation's 290-464 K
+    base in ``thb``, so strict mode read theta up to 164 K low and stopped at
+    its first step: "microphysics RAINNC contains a non-finite value" on the
+    default ``gpuwm go`` config (500x400 at 12 km, 2026-10-11T12 ERA5).
+
+    This is the one door every in-process root passes (the single-domain
+    arm, the tree root in gpuwm.core.model, ensemble members), reached after
+    every store or capture of the prepared words was written, so the caches
+    keep the preparation's base.  A host-store preparation returns no state
+    (its strict refusal stands: prepared_store.refuse_strict_streamed_base);
+    a root restored from a cache is already re-expressed, and the adoption is
+    a no-op on it.  Default mode is untouched: adopt_wrf_theta_carrier returns
+    at once outside GPUWM_WRF_EXACT=1.
+    """
+    state = getattr(getattr(prepared, "initial_result", None), "state", None)
+    if state is not None:
+        from gpuwm.core.state import adopt_wrf_theta_carrier
+        adopt_wrf_theta_carrier(state)
+    return prepared
 
 
 def _prepare_root_experiment_case(exp: ExperimentConfig,
@@ -1501,8 +1658,6 @@ def _prepare_root_experiment_case(exp: ExperimentConfig,
         grid = grids_from_projection_config(exp)[0]
     geog_selection = GeogSelection.from_case_data(
         data, domain_id=dc.grid_id)
-    from gpuwm.ingest.preflight import build_input_catalog
-
     catalog = (_runtime_input_catalog(data) if input_catalog is None
                else input_catalog)
     snapshots = (forcing_snapshots(data, catalog)
@@ -1590,7 +1745,7 @@ def prepare_experiment_case(exp: ExperimentConfig,
 def _child_radiation_adapter(exp: ExperimentConfig, data: CaseDataConfig,
                              dc, state, lat, lon, *,
                              radiation_workspace=None,
-                             radiation_parent=None):
+                             radiation_parent=None, center_lat=None):
     """Construct one child domain's radiation adapter (shared by the
     t=0 preparer and the relocation preparer, so a relocated child's
     radiation is wired by exactly the code that wired it at start)."""
@@ -1625,7 +1780,8 @@ def _child_radiation_adapter(exp: ExperimentConfig, data: CaseDataConfig,
         cfg, exp.start_time, lat, lon, p_top=float(state.p_top),
         trace_gas_overrides=({"co2": data.co2_vmr}
                              if data.co2_vmr is not None else None),
-        column_chunk=exp.column_chunk, ozone_parent=ozone_parent)
+        column_chunk=exp.column_chunk, ozone_parent=ozone_parent,
+        **({"center_lat": center_lat} if int(cfg.ra_sw_physics) == 2 else {}))
     attach_modern_workspace(radiation, radiation_workspace)
     return radiation
 
@@ -1633,7 +1789,7 @@ def _child_radiation_adapter(exp: ExperimentConfig, data: CaseDataConfig,
 def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
                        data: CaseDataConfig, forcing_times,
                        radiation_workspace=None,
-                       radiation_parent=None) -> PreparedRealCase:
+                       radiation_parent=None, center_lat=None) -> PreparedRealCase:
     """Attach one child's per-domain physics driver after T12 init.
 
     T12 returns the WRF-order atmospheric/static/Noah setup products.  This
@@ -1653,7 +1809,6 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.landuse import initialize_landuse
     from gpuwm.core.physics import initialize_physics
-    from gpuwm.core.rrtmgp import RRTMGPRadiation
 
     if (initialized.real is None or initialized.static_fields is None
             or initialized.horizontal is None or initialized.soil is None):
@@ -1672,16 +1827,24 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
 
     update_diagnostics(state, cfg.hypsometric_opt)
     domain_start_time = exp.domain_start_time(dc.grid_id)
+    if cfg.dfi_opt and cfg.dfi_write_filtered_input:
+        from gpuwm.wrf_direct import runtime_wrfinput_fields
+        state._dfi_input_snapshot = runtime_wrfinput_fields(
+            real, initialized.horizontal, soil, static, initialized.grid,
+            cfg, domain_start_time)
     from gpuwm.ingest.vegetation import initial_vegetation_fraction
     vegfra = initial_vegetation_fraction(
         initialized.horizontal, static, domain_start_time)
     from gpuwm.core.landuse import surface_leaf_area
     lai = surface_leaf_area(cfg, static["LAI12M"], domain_start_time)
     lat, lon = initialized.grid.latlon_mass()
+    if center_lat is None:
+        center_lat = getattr(initialized.grid, "cen_lat", None)
     radiation = _child_radiation_adapter(
         exp, data, dc, state, lat, lon,
         radiation_workspace=radiation_workspace,
-        radiation_parent=radiation_parent)
+        radiation_parent=radiation_parent,
+        center_lat=center_lat)
     geog_selection = GeogSelection.from_case_data(
         data, domain_id=dc.grid_id)
     if getattr(state, "chem", None) is not None:
@@ -1696,7 +1859,7 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
         soil_type=static["SCT_DOM"],
         landmask=static["LANDMASK"], snow=soil.snow_water, xice=soil.xice,
         valid_time=domain_start_time,
-        cen_lat=float(getattr(initialized.grid, "cen_lat", np.mean(lat))),
+        cen_lat=float(np.mean(lat) if center_lat is None else center_lat),
         mminlu=str(landuse_attrs["MMINLU"]),
         iswater=int(landuse_attrs["ISWATER"]),
         islake=int(landuse_attrs["ISLAKE"]),
@@ -1705,6 +1868,8 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
         # disagreeing column from its soil temperature, then its SST.
         soil_temperature=soil.soil_temperature,
         fractional_seaice=ruc_fractional_seaice(cfg),
+        # The cells the soil ingest made sea ice (XICE or seaice_threshold).
+        sea_ice_cells=getattr(soil, "sea_ice_cells", None),
         **usemonalb_landuse_inputs(cfg, static, domain_start_time))
     from gpuwm.core.cam_ozone import cam_ozone_setup
     from gpuwm.ingest.ruc_mosaic import ruc_mosaic_physics_inputs
@@ -1712,6 +1877,7 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
     from gpuwm.ingest.lake_physics import lake_physics_inputs
     driver = initialize_physics(
         state, cfg, cam_ozone=cam, landuse=landuse, tsk=soil.tsk,
+        hydro_parent_geometry=initialized.grid,
         soil_temperature=soil.soil_temperature,
         soil_moisture=soil.soil_moisture,
         liquid_moisture=soil.liquid_moisture,
@@ -1748,6 +1914,8 @@ def prepare_child_case(initialized, child_dc, *, exp: ExperimentConfig,
                                          + met0["U10"][:, 1:])
     driver.fields["v10"][...] = 0.5 * (met0["V10"][:-1]
                                          + met0["V10"][1:])
+    from gpuwm.core.myjsfc import seed_eta_family_10m_winds
+    seed_eta_family_10m_winds(driver.fields, cfg.sf_sfclay_physics)
     if getattr(cfg, "sf_surface_mosaic", 0) == 1:
         from gpuwm.core.noah_mosaic_door import attach_noah_mosaic_to_driver
         # initialize_landuse above runs at its own default,
@@ -1782,7 +1950,8 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
                                          data: CaseDataConfig, model,
                                          initialized, child_dc, parent_node,
                                          land, landuse_attrs=None,
-                                         radiation_factory=None, center_lat=None) -> float:
+                                         radiation_factory=None, center_lat=None,
+                                         shared_radiation_workspace=True) -> float:
     """Rebuild one child's physics driver over a supplied land state.
 
     The operation both mid-run child events need, and the reason they can
@@ -1796,7 +1965,7 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
     (:func:`prepare_child_case`) performs.
 
     ``land`` maps :data:`~gpuwm.ingest.relocation_init
-    .LAND_SURFACE_CONTINUATION_FIELDS` names to host arrays; a name the
+    .LAND_SURFACE_CONTINUATION_FIELDS` names to arrays; a name the
     caller does not supply falls back to the cold-start default, exactly
     as it did when this lived inside the relocation preparer.
     Accumulators are NOT here: they are re-initialised at the new
@@ -1846,10 +2015,22 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
         parent_physics = getattr(parent_node.state, "physics", None)
         radiation = _child_radiation_adapter(
             exp, data, child_dc, state, lat, lon,
+            # One split slab of a newborn steps on its own card, in its
+            # own rank thread, at the same time as the other slabs.  The
+            # tree's one chunk workspace lives on the first card and is
+            # shared only because resident domains step one after another:
+            # two slabs radiating at once wrote into each other's chunks
+            # across the bridge (a 1505 x 1135 x 118 d04 split over two
+            # RTX PRO 6000 reached a 407 K skin after its first step and a
+            # non-finite surface by its third minute).  A slab's adapter
+            # allocates its own chunk buffers on its own card.
             radiation_workspace=(
-                model._activation_context or {}).get("radiation_workspace"),
+                (model._activation_context or {}).get("radiation_workspace")
+                if shared_radiation_workspace else None),
             radiation_parent=(None if parent_physics is None
-                              else parent_physics.radiation_callable))
+                              else parent_physics.radiation_callable),
+            center_lat=(getattr(grid, "cen_lat", None)
+                        if center_lat is None else center_lat))
     else:
         radiation = radiation_factory(child_dc, state, lat, lon)
     if landuse_attrs is None:
@@ -1864,7 +2045,8 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
         static["LU_INDEX"], urban_legend=int(getattr(cfg, "sf_urban_physics", 0)) > 0,
         soil_type=static["SCT_DOM"],
         landmask=static["LANDMASK"],
-        snow=land.get("snow", 0.0), xice=land.get("xice", 0.0),
+        snow=_relocation_host(land.get("snow", 0.0)),
+        xice=_relocation_host(land.get("xice", 0.0)),
         valid_time=now,
         cen_lat=(float(getattr(grid, "cen_lat", np.mean(lat)))
                  if center_lat is None else float(center_lat)),
@@ -1872,15 +2054,21 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
         iswater=int(attrs["ISWATER"]),
         islake=int(attrs["ISLAKE"]),
         isice=int(attrs["ISICE"]),
-        soil_temperature=land.get("tslb"),
+        soil_temperature=(None if land.get("tslb") is None else
+                          _relocation_host(land["tslb"])),
         fractional_seaice=ruc_fractional_seaice(cfg),
         **usemonalb_landuse_inputs(cfg, static, now))
     from gpuwm.core.cam_ozone import cam_ozone_setup
     from gpuwm.ingest.ruc_mosaic import ruc_mosaic_physics_inputs
     cam = cam_ozone_setup(exp=exp, dc=child_dc, grid=grid)
     from gpuwm.ingest.lake_physics import lake_physics_inputs
+    from gpuwm.ocean.mixed_layer import STATE_FIELDS as pwp_fields
     driver = initialize_physics(
-        state, cfg, landuse=landuse,
+        state, cfg, landuse=landuse, hydro_parent_geometry=grid,
+        ocean_initial=({name: land[name] for name in
+            pwp_fields
+            if name in land} if "om_tmp" in land else None),
+        ocean_continuation="om_tmp" in land,
         tsk=land.get("tsk", 300.0),
         soil_temperature=land.get("tslb", 285.0),
         soil_moisture=land.get("smois", 0.30),
@@ -1911,12 +2099,22 @@ def rebuild_child_driver_from_land_state(*, exp: ExperimentConfig,
         100.0 * static["GREENFRAC"].max(axis=0), dtype=cp.float32)
     # Continuation fields the constructor does not take arrive by
     # direct overwrite -- the supplied arrays, on the whole child.
-    for name in ("canwat", "snowc", "snotime", "qsfc", "ust",
-                 "smcrel", "psfc", "t2", "q2", "th2", "u10", "v10"):
+    from gpuwm.ingest.relocation_init import (
+        LAND_SURFACE_CONTINUATION_FIELDS, surface_continuation_fields)
+    for name in dict.fromkeys(("canwat", "snowc", "snotime", "qsfc", "ust",
+                 "smcrel", "psfc", "t2", "q2", "th2", "u10", "v10")
+                 + tuple(name for name in surface_continuation_fields(cfg)
+                         if name not in LAND_SURFACE_CONTINUATION_FIELDS)):
         target = driver.fields.get(name)
         value = land.get(name)
         if target is not None and value is not None:
             target[...] = cp.asarray(value, dtype=target.dtype)
+    # A rebuilt driver has no radiation call of its own yet: its shortwave
+    # interpolation (swint_opt = 1) holds no fit and its held fluxes are
+    # the cold driver's zeros, while the nest keeps its model time, so the
+    # cadence predicate would wait a whole radt.  It calls radiation on its
+    # first step instead, as a nest born at t = 0 does (itimestep == 1).
+    driver.force_radiation_next_step = True
     return _time.perf_counter() - started
 
 
@@ -1962,6 +2160,27 @@ class RealRelocationChildPreparer:
     # this was caught.  A class attribute is inherited whatever a
     # subclass's __init__ does or does not do.
     _plan_override = None
+    _restoring_checkpoint = False
+
+    def for_checkpoint_restore(self):
+        """Rebuild physics/geometry; the caller then loads all checkpoint state."""
+        from copy import copy
+        preparer = copy(self)
+        preparer._restoring_checkpoint = True
+        preparer._captured = None
+        preparer._plan_override = None
+        return preparer
+
+    def _prepare_checkpoint(self, initialized, new_dc, parent_node, *, center_lat=None):
+        seconds = self._rebuild_driver(
+            initialized, new_dc, parent_node, {}, center_lat=center_lat)
+        self._pending_refresh = (int(new_dc.grid_id), initialized.grid,
+                                 initialized.static_fields)
+        self.last_receipt = {
+            "checkpoint_reconstruction": True,
+            "continuation_source": "complete checkpoint loaded after geometry rebuild",
+            "fields_moved": [], "driver_rebuild_seconds": seconds,
+        }
 
     def __init__(self, *, exp: ExperimentConfig, data: CaseDataConfig,
                  model):
@@ -1978,12 +2197,15 @@ class RealRelocationChildPreparer:
         self.writers = writers
 
     def capture_outgoing(self, node) -> None:
+        if self._restoring_checkpoint:
+            self._captured = None
+            return
         from copy import deepcopy
         from tilestream.physics_inventory import carrier_scalars
-        from gpuwm.core.physics_continuation import (capture_carriers,
+        from gpuwm.core.physics_continuation import (_capture, capture_carriers,
                                                      capture_continuation)
-        from gpuwm.ingest.relocation_init import (
-            LAND_SURFACE_CONTINUATION_FIELDS)
+        from gpuwm.ingest.relocation_init import surface_continuation_fields
+        from gpuwm.core import nest_accumulation
 
         stream = getattr(node.state, "_streamed_domain", None)
         store = None if stream is None else stream.store
@@ -1992,7 +2214,7 @@ class RealRelocationChildPreparer:
         driver = getattr(source_state, "physics", None)
         fields: dict[str, np.ndarray] = {}
         if driver is not None:
-            for name in LAND_SURFACE_CONTINUATION_FIELDS:
+            for name in surface_continuation_fields(node.cfg.run):
                 value = driver.fields.get(name)
                 if value is not None:
                     if store is not None:
@@ -2000,33 +2222,14 @@ class RealRelocationChildPreparer:
                         if key not in store:
                             raise ValueError(f"streamed land state is missing canonical carrier {key}")
                         value = store[key]
-                    fields[name] = _relocation_host(value)
-        # THE CUMULUS TRIGGER MEMORY, which a move was throwing away.
-        # Kain-Fritsch triggers off `w0avg`, a running mean of vertical
-        # velocity kept on the cumulus callable rather than on the state
-        # (gpuwm/core/kf.py; the restart path carries it as
-        # `cumulus/w0avg`).  `ensure_trigger_history` re-allocates it to
-        # ZEROS whenever the state object changes -- "a driver moved to a
-        # new state still gets a fresh mean" -- and a relocation replaces
-        # the state object, so every move wiped the memory and KF stopped
-        # triggering until it rebuilt over one or two cudt intervals.
-        #
-        # MEASURED: d02 at 4.5 km with cu_physics = 1 and cudt = 10 min
-        # lost 12% of its rain and gained 10% cloud after a move, with
-        # rain NUMBER conserved, recovering in about 17 minutes -- and
-        # the rendered echo showed new convective blobs appearing exactly
-        # every 600 s, then dying back after each relocation.  The
-        # descendant d03 runs cu_physics = 0 and moved 0.5%.
-        trigger = None
-        cumulus = getattr(driver, "cumulus_callable", None)
-        w0avg = getattr(cumulus, "w0avg", None)
-        if w0avg is not None:
-            trigger = _relocation_host(
-                w0avg if store is None else store["cumulus/w0avg"])
+                    fields[name] = _capture(value)
         case = self.model._prepared_by_grid_id.get(int(node.cfg.grid_id))
         self._captured = {
             "grid_id": int(node.cfg.grid_id),
-            "cumulus_w0avg": trigger,
+            # Timing events belong to the full forecast, not one footprint.
+            "tc_cost": getattr(getattr(driver, "tc_surface", None), "cost", None),
+            "device": hasattr(getattr(source_state, "p", None),
+                              "__cuda_array_interface__"),
             "i_parent_start": int(node.cfg.i_parent_start),
             "j_parent_start": int(node.cfg.j_parent_start),
             "fields": fields,
@@ -2038,13 +2241,14 @@ class RealRelocationChildPreparer:
             # cold-restarting on the whole child (the 2026-08-16 moving-
             # nest KF artifact report).
             "continuation": capture_continuation(source_state, driver, store=store),
+            "precipitation_archive": nest_accumulation.capture(source_state, store),
             # THE SURFACE-RADIATION CARRIERS and their ledger.  A carrier
             # is consumed on every surface step but produced only on the
             # radiation cadence, so a child rebuilt from cold between two
             # radiation calls holds allocation fill under a ledger that
             # says nothing ever wrote it -- and the carrier contract
             # refuses, correctly, at the first move (the 2026-08-24
-            # node-2 campaign's GLW refusal).  See
+            # test host B campaign's GLW refusal).  See
             # gpuwm/core/physics_continuation.py.
             "carriers": capture_carriers(driver, store=store,
                                           scalars=None if stream is None else stream.scalars),
@@ -2055,8 +2259,12 @@ class RealRelocationChildPreparer:
     def __call__(self, initialized, new_dc, parent_node) -> None:
         import time as _time
 
-        from gpuwm.ingest.relocation_init import LAND_SURFACE_CONTINUATION_FIELDS
+        from gpuwm.ingest.relocation_init import surface_continuation_fields
 
+        if self._restoring_checkpoint:
+            self._captured = self._plan_override = None
+            self._prepare_checkpoint(initialized, new_dc, parent_node)
+            return
         started = _time.perf_counter()
         from gpuwm.ingest.relocation_continuation import stage_relocation_continuation
         captured = self._captured
@@ -2064,7 +2272,7 @@ class RealRelocationChildPreparer:
         plan = self._plan_override
         self._plan_override = None
         static = initialized.static_fields
-        staged = stage_relocation_continuation(captured, new_dc, static, plan=plan)
+        staged = stage_relocation_continuation(captured, new_dc, static, plan=plan, parent_node=parent_node)
         plan, statics_verdict, fill, moved = (
             staged.plan, staged.statics_verdict, staged.fill, staged.land)
 
@@ -2082,17 +2290,21 @@ class RealRelocationChildPreparer:
             restore_continuation, shift_carriers, shift_continuation)
 
         continuation_capture = captured.get("continuation", {}) or {}
-        strip, strip_receipt = parent_strip_accumulations(
-            parent_node, new_dc, continuation_capture)
         ring = accumulation_ring(getattr(new_dc, "run", None))
-        strip_receipt["old_ring_cells"] = ring
+        from gpuwm.core import nest_accumulation
+        archive, strip, strip_receipt = nest_accumulation.relocate(
+            captured.get("precipitation_archive") or {}, continuation_capture,
+            plan, ring, parent_node, new_dc)
         shifted = shift_continuation(continuation_capture, plan, strip=strip,
                                      ring=ring)
         new_state = getattr(initialized, "state", None)
         new_driver = getattr(new_state, "physics", None)
+        from gpuwm.tc.receipt import restore_cost
+        restore_cost(new_driver, captured.get("tc_cost"))
         if new_state is not None and new_driver is not None:
             continuation = restore_continuation(
                 new_state, new_driver, shifted)
+            nest_accumulation.install(new_state, archive)
             continuation["restored"] = True
         else:
             continuation = {
@@ -2137,7 +2349,7 @@ class RealRelocationChildPreparer:
             "donor_fill": dict(fill.counts),
             "fields_moved": sorted(moved),
             "fields_absent": sorted(
-                set(LAND_SURFACE_CONTINUATION_FIELDS)
+                set(surface_continuation_fields(new_dc.run))
                 - set(captured["fields"])),
             "accumulators_reinitialized": not continuation["restored"],
             "physics_continuation": continuation,
@@ -2164,16 +2376,27 @@ class RealRelocationChildPreparer:
 
         captured, self._captured = self._captured, None
         override, self._plan_override = self._plan_override, None
+        if self._restoring_checkpoint:
+            lat, _ = footprint.grid.latlon_mass()
+            center_lat = float(getattr(footprint.grid, "cen_lat", np.mean(lat)))
+            def prepare(initialized, slab_domain, window):
+                self._prepare_checkpoint(initialized, slab_domain, parent_node,
+                                         center_lat=center_lat)
+                self._pending_refresh = (int(new_dc.grid_id), footprint.grid,
+                                         footprint.static_fields)
+            prepare.precipitation_archive = {}
+            return prepare
         staged = stage_relocation_continuation(
-            captured, new_dc, footprint.static_fields, plan=override)
+            captured, new_dc, footprint.static_fields, plan=override, parent_node=parent_node)
         scalars = captured.get("scalar_carriers")
         if scalars is None:
             raise RelocationRefusal("window reconstruction requires canonical streamed scalar carriers")
         continuation_capture = captured.get("continuation") or {}
-        strip, strip_receipt = parent_strip_accumulations(
-            parent_node, new_dc, continuation_capture)
         ring = accumulation_ring(getattr(new_dc, "run", None))
-        strip_receipt["old_ring_cells"] = ring
+        from gpuwm.core import nest_accumulation
+        archive, strip, strip_receipt = nest_accumulation.relocate(
+            captured.get("precipitation_archive") or {}, continuation_capture,
+            staged.plan, ring, parent_node, new_dc)
         shifted = shift_continuation(continuation_capture, staged.plan,
                                      strip=strip, ring=ring)
         radiation = captured.get("carriers") or {}
@@ -2186,10 +2409,15 @@ class RealRelocationChildPreparer:
             sy, sx = window
             result = {}
             for name, value in values.items():
+                if value.ndim < 2:
+                    # Every slab restores the same domain clock or calendar.
+                    result[name] = value
+                    continue
                 ny, nx = value.shape[-2:]
                 if ny not in (cfg.ny, cfg.ny+1) or nx not in (cfg.nx, cfg.nx+1):
                     raise RelocationRefusal(f"continuation {name} has unsupported window shape {value.shape}")
-                result[name] = np.ascontiguousarray(
+                from gpuwm.core.physics_continuation import _array_module
+                result[name] = _array_module(value).ascontiguousarray(
                     value[..., sy.start:sy.stop+(ny-cfg.ny), sx.start:sx.stop+(nx-cfg.nx)])
             return result
 
@@ -2200,6 +2428,8 @@ class RealRelocationChildPreparer:
                 initialized, slab_domain, parent_node, crop(staged.land, window),
                 center_lat=center_lat)
             state, driver = initialized.state, initialized.state.physics
+            from gpuwm.tc.receipt import restore_cost
+            restore_cost(driver, captured.get("tc_cost"))
             continuation = restore_continuation(state, driver, crop(shifted, window))
             carriers = restore_carriers(driver, crop(radiative_fields, window), radiation.get("contract"))
             set_carrier_scalars(state, scalars)
@@ -2212,10 +2442,11 @@ class RealRelocationChildPreparer:
                 "strip_accumulations": strip_receipt,
                 "radiation_carriers": carriers,
                 "driver_rebuild_seconds": driver_seconds,
-                "preparation": "global host donors followed by bounded device windows",
+                "preparation": "global donors followed by bounded device windows",
             }
 
         prepare.staged = staged
+        prepare.precipitation_archive = archive
         self._pending_refresh = (int(new_dc.grid_id), footprint.grid, footprint.static_fields)
         return prepare
 
@@ -2461,14 +2692,20 @@ class PreparedTreeRelocationChildPreparer(RealRelocationChildPreparer):
 
     def _rebuild_driver(self, initialized, new_dc, parent_node,
                         moved, *, center_lat=None) -> float:
-        from gpuwm.native_wrf_contract import NATIVE_LANDUSE_IDENTITY
+        from gpuwm.native_wrf_contract import native_landuse_identity
 
+        # The footprint's own static decides the land-use identity, as the
+        # t=0 tree and single-domain paths do: a 20-category static (the
+        # 15 arc-second MODIS set) has no lake class, and handing it the
+        # constant's ISLAKE = 21 made RUC's mosaic land use index
+        # LANDUSEF[20] of a 20-plane static.
         seconds = rebuild_child_driver_from_land_state(
             exp=self.exp, data=None, model=self.model,
             initialized=initialized, child_dc=new_dc,
             parent_node=parent_node, land=moved,
             center_lat=center_lat,
-            landuse_attrs=dict(NATIVE_LANDUSE_IDENTITY),
+            landuse_attrs=native_landuse_identity(
+                getattr(initialized, "static_fields", None)),
             radiation_factory=lambda _dc, _state, _lat, _lon: None)
         driver = getattr(initialized.state, "physics", None)
         radiation = (None if driver is None
@@ -2793,10 +3030,12 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
     root_id = next(int(d.grid_id) for d in exp.domains
                    if int(d.parent_id) in (0, int(d.grid_id)))
 
-    def reground(*, node, plan, delta_parent_cells):
+    def reground(*, node, plan, delta_parent_cells, restoring_checkpoint=False):
         grid_id = int(node.cfg.grid_id)
         corridor = corridors[grid_id]
         preparer = preparers[grid_id]
+        if restoring_checkpoint:
+            preparer = preparer.for_checkpoint_restore()
 
         def statics_builder(grid, new_dc):
             del grid
@@ -2864,32 +3103,35 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
 
         frame_width = int(
             getattr(initializer, "donor_alignment_frame_width", 0) or 0)
-        alignment = donor_alignment_check(
-            source_state=source_state, target_state=initialized.state,
-            plan=plan, frame_width=frame_width)
-        if not alignment["pass"]:
+        alignment = ({"pass": None, "reason": "checkpoint reconstruction; no state carried"}
+                     if restoring_checkpoint else donor_alignment_check(
+                         source_state=source_state, target_state=initialized.state,
+                         plan=plan, frame_width=frame_width))
+        if not restoring_checkpoint and not alignment["pass"]:
             raise RelocationRefusal(
                 f"descendant d{grid_id:02d}'s re-grounded base state does "
                 f"not match its outgoing one on the overlap, so the two "
                 f"footprints do not share donor cells: {alignment}. The "
                 "ground displacement carried down from the mover is wrong, "
                 "or its corridor is anchored to a frame that moved.")
-        transplant = transplant_overlap(
-            source_state=source_state, target_state=initialized.state,
-            plan=plan)
+        transplant = ({"checkpoint_reconstruction": True, "fields": {}}
+                      if restoring_checkpoint else transplant_overlap(
+                          source_state=source_state, target_state=initialized.state,
+                          plan=plan))
         # The same two-point probe the mover gets; a descendant is the
         # control that made the mover's deficit legible in the first
         # place, so it has to be measurable the same way.
         from gpuwm.core.nest_relocation import (
             overlap_prognostic_mismatches, relocation_probe_enabled)
         probe = None
-        if relocation_probe_enabled():
+        if not restoring_checkpoint and relocation_probe_enabled():
             probe = {"after_transplant": overlap_prognostic_mismatches(
                 source_state, initialized.state, plan)}
         post_transplant = getattr(reconstruction if reconstruction is not None else initializer,
                                   "post_transplant", None)
         post_receipt = (
-            None if post_transplant is None else post_transplant(
+            None if post_transplant is None or (restoring_checkpoint and reconstruction is None)
+            else post_transplant(
                 source_state=source_state, target_state=initialized.state,
                 plan=plan))
         if probe is not None:
@@ -2950,6 +3192,8 @@ def build_prepared_tree_descendant_regrounder(exp, *, model, corridors,
             "rebuild": getattr(initialized, "preprocess_receipt", None),
         }
 
+    from functools import partial
+    reground.restore_checkpoint = partial(reground, restoring_checkpoint=True)
     reground.attach_writers = attach_writers
     return reground
 
@@ -2999,8 +3243,34 @@ class RealSpawnChildPreparer:
         self.model = model
         self.prepared_by_grid_id: dict[int, object] = {}
         self.last_receipt = None
+        self._slab_snow: dict[int, list] = {}
 
     def __call__(self, initialized, child_dc, parent_node) -> None:
+        self._prepare(initialized, child_dc, parent_node)
+
+    def prepare(self, initialized, child_dc, parent_node, *,
+                full_domain=None, full_statics=None, window=None,
+                center_lat=None):
+        """One split newborn slab (gpuwm.ingest.ranked_spawn): land and driver."""
+        return self._prepare(initialized, child_dc, parent_node,
+                             full_domain=full_domain, full_statics=full_statics,
+                             window=window, center_lat=center_lat)
+
+    def publish(self, initialized, child_dc, parent_node) -> None:
+        """The split newborn's prepared case, over the assembled host mirror."""
+        grid_id = int(child_dc.grid_id)
+        snow = None
+        pieces = self._slab_snow.pop(grid_id, ())
+        if pieces and all(piece is not None for _, piece in pieces):
+            shape = tuple(initialized.grid.latlon_mass()[0].shape)
+            snow = np.zeros(shape, dtype=np.float64)
+            for (sy, sx), piece in pieces:
+                snow[sy, sx] = np.asarray(piece.get() if hasattr(piece, "get") else piece,
+                                          dtype=np.float64)
+        self._publish(initialized, child_dc, initialized.static_fields, snow)
+
+    def _prepare(self, initialized, child_dc, parent_node, *, full_domain=None,
+                 full_statics=None, window=None, center_lat=None):
         import time as _time
 
         from gpuwm.ingest.nest_spawn_init import (SpawnInitRefusal,
@@ -3027,19 +3297,44 @@ class RealSpawnChildPreparer:
         geog_selection = GeogSelection.from_case_data(
             self.data, domain_id=grid_id)
         land = spawn_land_state_from_parent(
-            child_dc, parent_node, static_fields=static,
+            child_dc if full_domain is None else full_domain, parent_node,
+            static_fields=static if full_statics is None else full_statics,
             parent_static_fields=parent_static,
-            landuse_attrs=geog_selection.landuse_global_attrs())
+            landuse_attrs=geog_selection.landuse_global_attrs(),
+            **({"window": window} if window is not None else {}))
         driver_seconds = rebuild_child_driver_from_land_state(
             exp=self.exp, data=self.data, model=self.model,
             initialized=initialized, child_dc=child_dc,
-            parent_node=parent_node, land=land["fields"])
+            parent_node=parent_node, land=land["fields"],
+            shared_radiation_workspace=window is None,
+            **({"center_lat": center_lat} if center_lat is not None else {}))
         from gpuwm.core.physics_continuation import seed_birth_accumulations
 
         precipitation = seed_birth_accumulations(
-            initialized.state, parent_node, child_dc)
+            initialized.state, parent_node,
+            child_dc if full_domain is None else full_domain,
+            **({"window": window} if window is not None else {}))
+        receipt = {
+            "land_surface": land["receipt"],
+            "accumulators_reinitialized": True,
+            "precipitation_accumulations": precipitation,
+            "driver_rebuild_seconds": driver_seconds,
+            "preparer_seconds": _time.perf_counter() - started,
+        }
+        if window is not None:
+            self._slab_snow.setdefault(grid_id, []).append(
+                (window, land["fields"].get("snow")))
+            return receipt
+        self._publish(initialized, child_dc, static, land["fields"].get("snow"))
+        receipt["preparer_seconds"] = _time.perf_counter() - started
+        self.last_receipt = receipt
+        return receipt
+
+    def _publish(self, initialized, child_dc, static, snow) -> None:
+        grid_id = int(child_dc.grid_id)
+        geog_selection = GeogSelection.from_case_data(
+            self.data, domain_id=grid_id)
         context = self.model._activation_context or {}
-        snow = land["fields"].get("snow")
         # The newborn's own "initial result" IS the materialized child:
         # the wrfout writers read `initial_result.coord` off the prepared
         # case, and the parent-frame coordinate the SINT fill produced is
@@ -3057,17 +3352,10 @@ class RealSpawnChildPreparer:
             forcing_times=tuple(context.get("forcing_times", ())),
             geog_selection=geog_selection)
         self.prepared_by_grid_id[grid_id] = prepared
-        self.last_receipt = {
-            "land_surface": land["receipt"],
-            "accumulators_reinitialized": True,
-            "precipitation_accumulations": precipitation,
-            "driver_rebuild_seconds": driver_seconds,
-            "preparer_seconds": _time.perf_counter() - started,
-        }
 
 
 def build_real_spawn_runner(exp: ExperimentConfig, data: CaseDataConfig,
-                            model, outdir):
+                            model, outdir, ranks=None):
     """Wire the real-data route's SpawnRunner, or ``None``.
 
     ``None`` when no ``[[domain]]`` declares ``spawn``.  This is what
@@ -3088,8 +3376,157 @@ def build_real_spawn_runner(exp: ExperimentConfig, data: CaseDataConfig,
             child_dc, parent_node, model._input_catalog,
             valid_date=exp.start_time)
 
+    materializer = None if ranks is None else ranks.spawn_materializer(preparer)
     return SpawnRunner.from_experiment(
         exp, on_child_built=preparer, statics_provider=statics_provider,
+        receipts_path=Path(outdir) / f"spawn_receipts{RECEIPTS_SUFFIX}",
+        **({"child_materializer": materializer} if materializer is not None else {}))
+
+
+class PreparedTreeSpawnChildPreparer:
+    """Physics/land attachment for a NEWBORN nest on the prepared tree route.
+
+    The prepared-tree twin of :class:`RealSpawnChildPreparer`, differing
+    only in the seams the case route derives from its ``CaseDataConfig``,
+    exactly as :class:`PreparedTreeRelocationChildPreparer` differs from
+    its case-route parent: the land-use identity is the native one the
+    prepared route binds at t = 0, radiation is built from the RunConfig
+    and the shared radiation workspace re-attached, and the prepared-case
+    bookkeeping is the tree runner's SimpleNamespace.
+    """
+
+    def __init__(self, *, exp: ExperimentConfig, model,
+                 radiation_workspace=None):
+        self.exp = exp
+        self.model = model
+        self.prepared_by_grid_id: dict[int, object] = {}
+        self.last_receipt = None
+        self._radiation_workspace = radiation_workspace
+
+    def __call__(self, initialized, child_dc, parent_node) -> None:
+        self.last_receipt = self.prepare(initialized, child_dc, parent_node)
+        self.publish(initialized, child_dc, parent_node)
+
+    def publish(self, initialized, child_dc, parent_node) -> None:
+        from types import MappingProxyType, SimpleNamespace
+
+        parent_case = self.model._prepared_by_grid_id[int(parent_node.cfg.grid_id)]
+        wrf_file_grid = getattr(parent_case, "wrf_file_grid", None)
+        self.prepared_by_grid_id[int(child_dc.grid_id)] = SimpleNamespace(
+            static_fields=dict(initialized.static_fields), geog_selection=None,
+            initial_result=initialized, streamed_store=None,
+            wrf_file_grid=(MappingProxyType({}) if wrf_file_grid is None
+                           else wrf_file_grid))
+
+    def prepare(self, initialized, child_dc, parent_node, *,
+                full_domain=None, full_statics=None, window=None, center_lat=None):
+        import time as _time
+
+        from gpuwm.ingest.nest_spawn_init import (SpawnInitRefusal,
+                                                  spawn_land_state_from_parent)
+        from gpuwm.native_wrf_contract import native_landuse_identity
+
+        started = _time.perf_counter()
+        grid_id = int(child_dc.grid_id)
+        static = initialized.static_fields
+        if static is None:
+            raise SpawnInitRefusal(
+                f"the spawn initializer produced no static fields for "
+                f"d{grid_id:02d}; the prepared tree route crops a newborn's "
+                "statics from its sealed corridor, and the masked land "
+                "interpolator has no destination land-use categories "
+                "without them")
+        parent_grid_id = int(parent_node.cfg.grid_id)
+        parent_case = self.model._prepared_by_grid_id.get(parent_grid_id)
+        parent_static = getattr(parent_case, "static_fields", None)
+        if parent_static is None:
+            raise SpawnInitRefusal(
+                f"the parent d{parent_grid_id:02d} has no statics on "
+                "record, so its land-use categories -- the SOURCE mask of "
+                "WRF's masked surface interpolator -- are unavailable")
+        landuse_attrs = native_landuse_identity(static)
+        land = spawn_land_state_from_parent(
+            child_dc if full_domain is None else full_domain, parent_node,
+            static_fields=static if full_statics is None else full_statics,
+            parent_static_fields=parent_static, landuse_attrs=landuse_attrs,
+            window=window)
+        driver_seconds = rebuild_child_driver_from_land_state(
+            exp=self.exp, data=None, model=self.model,
+            initialized=initialized, child_dc=child_dc,
+            parent_node=parent_node, land=land["fields"],
+            landuse_attrs=landuse_attrs,
+            radiation_factory=lambda _dc, _state, _lat, _lon: None,
+            center_lat=center_lat)
+        driver = getattr(initialized.state, "physics", None)
+        radiation = None if driver is None else driver.radiation_callable
+        from gpuwm.core.radiation_composition import attach_modern_workspace
+        if window is None:
+            attach_modern_workspace(radiation, self._radiation_workspace)
+        from gpuwm.core.physics_continuation import seed_birth_accumulations
+
+        precipitation = seed_birth_accumulations(
+            initialized.state, parent_node,
+            child_dc if full_domain is None else full_domain, window=window)
+        return {
+            "land_surface": land["receipt"],
+            "accumulators_reinitialized": True,
+            "precipitation_accumulations": precipitation,
+            "driver_rebuild_seconds": driver_seconds,
+            "preparer_seconds": _time.perf_counter() - started,
+        }
+
+
+def build_prepared_tree_spawn_runner(exp: ExperimentConfig, *,
+                                     statics_corridor, model, outdir,
+                                     radiation_workspace=None,
+                                     child_materializer=None):
+    """Wire the prepared tree route's SpawnRunner, or ``None``.
+
+    ``None`` when no ``[[domain]]`` declares ``spawn``.  A newborn's
+    own-grid statics are the crop of its sealed statics corridor at the
+    fired placement: a dormant slot's corridor reaches the whole parent
+    frame (:func:`gpuwm.static.corridor.corridor_reach`), so every
+    placement the watch can choose has sealed ground.  A dormant slot
+    with no corridor refuses here, by name, before the first step.
+    """
+    from gpuwm.core.spawn_runner import RECEIPTS_SUFFIX, SpawnRunner
+    from gpuwm.experiment import dormant_domain_ids
+
+    dormant = tuple(int(gid) for gid in dormant_domain_ids(exp))
+    if not dormant:
+        return None
+    corridors = dict(statics_corridor or {})
+    missing = [gid for gid in dormant if gid not in corridors]
+    if missing:
+        named = ", ".join(f"d{gid:02d}" for gid in missing)
+        raise ValueError(
+            f"{named} declare(s) spawn but this prepared bundle carries no "
+            "statics corridor for them: the prepared tree route has no "
+            "GEOG source at runtime, so a nest born at a placement chosen "
+            "mid-run has no ground.  Re-prepare with --statics-corridor "
+            "(gpuwm go passes it for any config with a follow source).")
+    preparer = PreparedTreeSpawnChildPreparer(
+        exp=exp, model=model, radiation_workspace=radiation_workspace)
+
+    def statics_provider(child_dc, parent_node):
+        corridor = corridors[int(child_dc.grid_id)]
+        fields = corridor.crop(int(child_dc.i_parent_start),
+                               int(child_dc.j_parent_start))
+        from gpuwm.native_wrf_contract import native_landuse_identity
+        return {"static_fields": {name: np.array(value, copy=True)
+                                  for name, value in fields.items()},
+                "landuse_attrs": native_landuse_identity(fields),
+                "receipt": {
+                    "static_source": (
+                        f"statics-corridor d{int(child_dc.grid_id):02d} "
+                        f"sha256:{corridor.cache_sha256[:12]}"),
+                    "highres_overlay": bool(corridor.highres_applied),
+                    "placement": [int(child_dc.i_parent_start),
+                                  int(child_dc.j_parent_start)]}}
+
+    return SpawnRunner.from_experiment(
+        exp, on_child_built=preparer, statics_provider=statics_provider,
+        child_materializer=child_materializer,
         receipts_path=Path(outdir) / f"spawn_receipts{RECEIPTS_SUFFIX}")
 
 
@@ -3114,11 +3551,20 @@ def _spawn_leg_seconds(exp: ExperimentConfig) -> float:
     instant the tracker is already consulted, and already validated as a
     whole number of root steps), else the root's history interval, which
     is also where the reflectivity signal is stashed.
+
+    This is the lattice FIELD signals are read on.  A ``time`` trigger is
+    not read off it: :func:`spawn_leg_boundary` ends a leg on its instant.
     """
     cadence = getattr(getattr(exp, "relocation", None),
                       "cadence_seconds", None)
     if cadence:
         return float(cadence)
+    # A dormant slot that says how often to look sets the leg (the shortest
+    # one wins); slots that say nothing keep the history-interval leg.
+    looks = [float(dc.spawn.cadence_s) for dc in exp.domains
+             if getattr(getattr(dc, "spawn", None), "cadence_s", None)]
+    if looks:
+        return min(looks)
     history = float(getattr(exp.root, "history_interval_s", 0.0) or 0.0)
     return history if history > 0.0 else float(exp.run_seconds)
 
@@ -3150,12 +3596,12 @@ def _retarget_tree_schedule(model, active_exp: ExperimentConfig,
                             end_seconds: float, lbc_interval_s) -> None:
     """Re-aim the live tree at ``end_seconds`` over ``active_exp``.
 
-    The leg-boundary schedule surgery.  Clocks are minted fresh from the
-    new domain set and then carried to the tick the tree is actually at,
-    exactly as ``restore_tree_restart`` does across a checkpoint -- the
-    executor derives its resume period from the root clock, so a tree
-    whose clocks read the boundary resumes there rather than replaying.
-    A node with no clock is a newborn: it joins at the boundary.
+    The leg-boundary schedule surgery.  Each domain's calendar is resolved
+    over the new domain set and put into the clock the domain has, which
+    stays at the tick it is at -- the executor derives its resume period
+    from the root clock, so a tree whose clocks read the boundary resumes
+    there rather than replaying.  A node with no clock is a newborn: it
+    joins at the boundary.
     """
     from dataclasses import replace as _replace
 
@@ -3167,7 +3613,20 @@ def _retarget_tree_schedule(model, active_exp: ExperimentConfig,
         domains=tuple(
             _replace(dc, run=_replace(dc.run, run_seconds=float(end_seconds)))
             for dc in active_exp.domains))
-    tick_clock = resolve_clock(leg_exp, lbc_interval_s=lbc_interval_s)
+    schedule_now = getattr(model, "schedule", None)
+    previous_den = (None if schedule_now is None
+                    else int(schedule_now.clock.tick_den))
+    tick_clock = resolve_clock(leg_exp, lbc_interval_s=lbc_interval_s,
+                               tick_den_floor=previous_den)
+    if previous_den is not None and int(tick_clock.tick_den) != previous_den:
+        # The live clocks count in the previous tick; carrying their integer
+        # ticks into a finer one would re-mean every one of them (a newborn
+        # born at 1800 s read 600 s).  The startup tree takes the declared
+        # tree's tick so this cannot arise; refused by name if it does.
+        raise RuntimeError(
+            f"spawn leg needs tick 1/{tick_clock.tick_den} s but the live tree "
+            f"counts in 1/{previous_den} s; the startup clock must be resolved "
+            "over the declared tree (resolve_clock tick_den_floor)")
     schedule = build_schedule(leg_exp, tick_clock)
     fresh = tick_clock.clocks()
     boundary_ticks = (0 if model.root.clock is None
@@ -3176,13 +3635,32 @@ def _retarget_tree_schedule(model, active_exp: ExperimentConfig,
         gid = int(node.cfg.grid_id)
         old = node.clock
         new = fresh[gid]
-        ticks = boundary_ticks if old is None else int(old.ticks)  # noqa: E501
-        new.ticks = ticks
-        new.step_count = max(
-            0, (ticks - new.spec.start_ticks) // new.spec.step_ticks)
-        if old is not None and getattr(old, "dtbc_fp32", None) is not None:
-            new.dtbc_fp32 = old.dtbc_fp32
-        node.clock = new
+        if old is None:
+            new.ticks = boundary_ticks
+            new.step_count = max(
+                0, (boundary_ticks - new.spec.start_ticks) // new.spec.step_ticks)
+            node.clock = new
+        else:
+            # THE DOMAIN KEEPS ITS CLOCK OBJECT.  Others hold it and read the
+            # model time off it: the root's lateral boundary
+            # (lateral_bc.bind_lateral_boundary_clock) and the tile and slab
+            # hooks of a tiled or split domain.  THE BREAKAGE THIS PREVENTS:
+            # the walk gave the node a new clock and left them the old one,
+            # which nothing advanced, so a run with a dormant nest kept the
+            # outermost domain's boundary at its first value for the whole
+            # forecast (3 km HRRR case: dry mass off by 71 Pa after 465 s and
+            # 213 Pa after 1395 s, 2 m temperature by 1.5 K), and one resumed
+            # from a checkpoint held the boundary of that instant instead.
+            if getattr(old, "adaptive_state", None) is None:
+                old.step_count = max(
+                    0, (int(old.ticks) - new.spec.start_ticks) // new.spec.step_ticks)
+                old.step_ticks, old.dt_fp32 = new.step_ticks, new.dt_fp32
+            # An adaptive clock's step and count and its controller's memory
+            # stay as they are, as restore_tree_restart carries them through
+            # a checkpoint.  Without them every leg took its first step at
+            # the configured time_step and climbed back at 5 % a step: on a
+            # 3 km HRRR parent a 24 s step fell to 15 s at each one.
+            old.spec, old.tick_den, old.run_ticks = new.spec, new.tick_den, new.run_ticks
         if old is None:
             refresh_model_time(node.state, new)
         from gpuwm.ensemble.runtime_context import bind_reconstructed_member_node
@@ -3211,7 +3689,11 @@ def _attach_spawned_children(model, active_exp, record, writers,
         from gpuwm.core.nest import NestCoupler as coupler_factory
 
     boundary_ticks = int(model.root.clock.ticks)
-    fresh = resolve_clock(active_exp, lbc_interval_s=lbc_interval_s).clocks()
+    schedule_now = getattr(model, "schedule", None)
+    fresh = resolve_clock(
+        active_exp, lbc_interval_s=lbc_interval_s,
+        tick_den_floor=(None if schedule_now is None
+                        else int(schedule_now.clock.tick_den))).clocks()
     nodes = dict(model.nodes_by_grid_id)
     attached: list[int] = []
     for gid, child_result in sorted(record["child_results"].items()):
@@ -3228,6 +3710,9 @@ def _attach_spawned_children(model, active_exp, record, writers,
             clock=clock, parent=parent, children=[], coupler=None)
         node.coupler = coupler_factory(node, feedback=active_exp.feedback)
         node._started = True
+        # The birth instant, so a follower does not move a nest in the same
+        # boundary that spawned it (relocation_runner.on_period_begin).
+        node._born_at_ticks = boundary_ticks
         node.state._nest_restart_classification = "REBUILT"
         refresh_model_time(node.state, clock)
         parent.children.append(node)
@@ -3318,7 +3803,8 @@ def restore_nest_lifecycle(model, exp: ExperimentConfig, peek, *,
             dycore_state_workspace=getattr(
                 model, "_dycore_state_workspace", None),
             array_module=spawn_runner.array_module,
-            on_child_built=spawn_runner.on_child_built)
+            on_child_built=spawn_runner.on_child_built,
+            vertical=getattr(exp, "vertical", None))
         # The live object the NEXT leg boundary adopts.  Without it the
         # runner's ``refresh_from_model`` has nothing to carry forward
         # and the resumed episode is invisible to its own retire watch.
@@ -3639,13 +4125,11 @@ def _adjudicate_newborn_steppers(steppers, model, attached, factory):
     run then certifies a spawn path that has never once been exercised
     under the mode its config says it is in.
 
-    So: with streaming engaged (a non-empty mapping is the only thing that
-    says so -- ``steppers_for_tree`` returns ``{}`` when ``[tiles]`` is
-    absent AND when ``auto`` decides every domain fits), a newborn either
-    gets an adjudicated stepper from the route's factory, or the run
-    refuses HERE, naming the grid.  Never a silent fallthrough.
+    A route with active streaming needs a newborn factory. A factory can
+    also be present before any grids stream, when the first split grid is
+    still dormant. The factory chooses the newborn's stepper at attachment.
     """
-    if not steppers or not attached:
+    if not attached or (not steppers and factory is None):
         return steppers
     if factory is None:
         named = ", ".join(f"d{int(gid):02d}" for gid in sorted(attached))
@@ -3660,7 +4144,7 @@ def _adjudicate_newborn_steppers(steppers, model, attached, factory):
             "nothing in the log to say so.  This route must pass "
             "spawned_stepper_factory (grid_id, node) -> stepper | None so a "
             "newborn is adjudicated the same way its siblings were.")
-    out = dict(steppers)
+    out = dict(steppers or {})
     for gid in sorted(int(g) for g in attached):
         stepper = factory(gid, model.node(gid))
         if stepper is not None:
@@ -3701,14 +4185,20 @@ def _leg_boundary_pass(model, spawn_runner, *, elapsed, writers,
     # its state stopped changing at attach.  Publishing here -- once per
     # leg boundary, only the planes a consumer reads -- is what makes the
     # watch see the running domain instead of the attach-time zeros.
-    planes = _spawn_consumer_planes()
-    _publish_consumer_planes(model, execute_kwargs.get("steppers"), planes)
-    record = spawn_runner.on_leg_boundary(model, t=elapsed)
+    # A boundary between two lattice ticks exists for a ``time`` trigger and
+    # reads no plane, so none is published and none is zeroed.
+    timed_only = not _on_leg_lattice(elapsed, leg)
+    planes = () if timed_only else _spawn_consumer_planes()
+    if planes:
+        _publish_consumer_planes(model, execute_kwargs.get("steppers"), planes)
+    record = spawn_runner.on_leg_boundary(
+        model, t=elapsed, **({"timed_only": True} if timed_only else {}))
     # The runner zeroed each parent's window on the STATE (its
     # "max since I last looked" reset).  The domain is the store, so the
     # zeroing has to reach it or the next fold accumulates on top of a
     # window the consumer already believes it spent.
-    _adopt_consumer_planes(model, execute_kwargs.get("steppers"), planes)
+    if planes:
+        _adopt_consumer_planes(model, execute_kwargs.get("steppers"), planes)
     if record is not None:
         retired_ids = record.get("retired_grid_ids", ())
         if retired_ids:
@@ -3764,12 +4254,21 @@ def _leg_boundary_pass(model, spawn_runner, *, elapsed, writers,
     return relocation_runner
 
 
+def _on_leg_lattice(elapsed: float, leg: float, *, tol: float = 1.0e-9) -> bool:
+    """Is ``elapsed`` a whole number of legs?"""
+    elapsed, leg = float(elapsed), float(leg)
+    if not math.isfinite(leg) or leg <= 0.0:
+        return False
+    return abs(elapsed - round(elapsed / leg) * leg) <= tol * max(1.0, abs(elapsed))
+
+
 def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
                         tol: float = 1.0e-9) -> bool:
     """Does this resume land ON a leg boundary the run has yet to evaluate?
 
     Checkpoints are written at PERIOD_BEGIN, always BEFORE the boundary
-    evaluation.  A checkpoint taken exactly on the leg lattice therefore
+    evaluation.  A checkpoint taken exactly on the leg lattice, or on the
+    instant of a ``time`` trigger that has not acted yet, therefore
     captures the state the straight run held when it reached
     :func:`_leg_boundary_pass` -- and a resume that skips straight into
     the next leg skips that evaluation FOREVER: the nest that would have
@@ -3778,10 +4277,10 @@ def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
 
     Four conditions, each of which makes the replay wrong if dropped:
     this must be a resume (a fresh run at t = 0 sits on the lattice too,
-    and the straight run does not evaluate there); the lattice must
-    actually be hit; there must be run left, because the last boundary of
-    a completed run was already taken; and the runner must still have
-    boundaries that can change the tree.
+    and the straight run does not evaluate there); the lattice or an
+    owed ``time`` trigger must actually be hit; there must be run left,
+    because the last boundary of a completed run was already taken; and the
+    runner must still have boundaries that can change the tree.
     """
     if not bool(getattr(model, "_resumed", False)):
         return False
@@ -3790,11 +4289,8 @@ def resume_boundary_due(model, spawn_runner, *, leg: float, total: float,
     elapsed = float(model.root.clock.elapsed_seconds)
     if elapsed <= tol or elapsed + tol >= float(total):
         return False
-    leg = float(leg)
-    if not math.isfinite(leg) or leg <= 0.0:
-        return False
-    offset = elapsed - round(elapsed / leg) * leg
-    return abs(offset) <= tol * max(1.0, abs(elapsed))
+    return (_on_leg_lattice(elapsed, leg, tol=tol)
+            or spawn_runner.timed_action_owed(elapsed, tol=tol))
 
 
 def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
@@ -3820,9 +4316,13 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
       .next_decision_time`) -- take the next tick of the leg lattice,
       unchanged.
 
-    The returned boundary always lands ON the leg lattice: a leg length
-    is validated as a whole number of root steps and the schedule builder
-    needs one, so a horizon between two ticks rounds UP to the next.
+    A boundary a FIELD is read at always lands on the leg lattice: a leg
+    length is validated as a whole number of root steps and the schedule
+    builder needs one, so a horizon between two ticks rounds UP to the next.
+    A ``time`` trigger reads no field, so its instant is taken where it was
+    declared, on its own root step (:meth:`~gpuwm.core.spawn_runner
+    .SpawnRunner.next_timed_instant`), and the walk then returns to the
+    lattice.
 
     ``relocation_cadence_s`` pins the boundary to a live follower's own
     cadence.  The leg length already IS that cadence when the config sets
@@ -3835,8 +4335,11 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
         return total
     if not spawn_runner.needs_boundaries:
         return total
+    timed = spawn_runner.next_timed_instant(elapsed)
+    if timed is None or timed + tol >= total:
+        timed = total
     if not math.isfinite(leg) or leg <= 0.0:
-        return total
+        return timed
     lattice = min(total, (math.floor(elapsed / leg) + 1) * leg)
     horizon = spawn_runner.next_decision_time(elapsed)
     if horizon is None:
@@ -3851,7 +4354,23 @@ def spawn_leg_boundary(spawn_runner, elapsed, *, leg, total,
             boundary = min(
                 boundary,
                 min(total, (math.floor(elapsed / cadence) + 1) * cadence))
-    return boundary
+    return min(boundary, timed)
+
+
+def _accumulate_leg_report(total, leg):
+    """Sum one leg's executor counters into the run's (the walk's report)."""
+    if total is None or leg is None or not hasattr(leg, "steps"):
+        return leg if leg is not None else total
+    for name in ("steps", "forces", "feedback_calls", "restarts", "lbc_resets"):
+        if hasattr(leg, name) and hasattr(total, name):
+            setattr(leg, name, int(getattr(total, name)) + int(getattr(leg, name)))
+    histories = getattr(leg, "histories", None)
+    if isinstance(histories, dict):
+        merged = dict(getattr(total, "histories", {}) or {})
+        for gid, count in histories.items():
+            merged[gid] = int(merged.get(gid, 0)) + int(count)
+        leg.histories = merged
+    return leg
 
 
 def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
@@ -3864,7 +4383,8 @@ def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
     The production consumer of
     :meth:`gpuwm.core.spawn_runner.SpawnRunner.on_leg_boundary`.  While
     a watch is still pending the walk stops every
-    :func:`_spawn_leg_seconds`, asks, and either continues or activates;
+    :func:`_spawn_leg_seconds`, and on every ``time`` trigger's own
+    instant, asks, and either continues or activates;
     once nothing is pending it runs straight to the end in one leg, so
     the common shape is "a few cheap root-only legs, then the whole rest
     of the forecast".
@@ -3910,6 +4430,12 @@ def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
             relocation_runner_factory=relocation_runner_factory,
             coupler_factory=coupler_factory,
             spawned_stepper_factory=spawned_stepper_factory, leg=leg)
+    result = None
+    # A cycle stop (gpuwm.core.restart_boundary.dispatch_at_restart) ends the
+    # walk at its restart boundary; run_prepared_tree admits one only when no
+    # dormant slot can open at or before it.
+    cycle_stop = getattr(execute_kwargs.get("schedule_dispatch"),
+                         "stop_seconds", None)
     while True:
         elapsed = float(model.root.clock.elapsed_seconds)
         boundary = spawn_leg_boundary(
@@ -3934,11 +4460,20 @@ def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
             target = getattr(runner.config, "grid_id", None)
             if target is not None and int(target) not in model.nodes_by_grid_id:
                 runner = None
-        execute_experiment(
+        # The stop belongs to the leg whose horizon reaches it: earlier legs
+        # end at their own boundary (the stop lies past their schedule).
+        leg_kwargs = execute_kwargs
+        if cycle_stop is not None and float(boundary) + tol < float(cycle_stop):
+            leg_kwargs = {key: value for key, value in execute_kwargs.items()
+                          if key != "schedule_dispatch"}
+        leg_report = execute_experiment(
             model, relocation_runner=runner, experiment=exp,
-            **execute_kwargs)
+            **leg_kwargs)
+        result = _accumulate_leg_report(result, leg_report)
         elapsed = float(model.root.clock.elapsed_seconds)
         if elapsed + tol >= total:
+            break
+        if cycle_stop is not None and elapsed + tol >= float(cycle_stop):
             break
         relocation_runner = _leg_boundary_pass(
             model, spawn_runner, elapsed=elapsed, writers=writers,
@@ -3948,6 +4483,9 @@ def walk_spawn_legs(model, exp: ExperimentConfig, data: CaseDataConfig, *,
             coupler_factory=coupler_factory,
             spawned_stepper_factory=spawned_stepper_factory, leg=leg)
     spawn_runner.close_receipt(model)
+    # The last leg's execution report: a route that receipts the executor's
+    # report (the prepared tree) reads the run's final period from it.
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -4006,13 +4544,18 @@ def restart_outer_steps(
 def history_output_due(outer_step: int, output_outer_steps: int, *,
                        final_outer_step: int | None = None,
                        history_begin_outer_step: int = 0,
-                       history_end_outer_step: int | None = None) -> bool:
+                       history_end_outer_step: int | None = None,
+                       history_interval2_steps: int | None = None,
+                       history_interval_change_step: int = 0) -> bool:
     """Keep the cadence and optionally publish the completed terminal state."""
     completed = outer_step + 1
     if (completed < history_begin_outer_step
             or (history_end_outer_step is not None
                 and completed > history_end_outer_step)):
         return False
+    if history_interval2_steps is not None and completed > history_interval_change_step:
+        return ((completed - history_interval_change_step) % history_interval2_steps == 0
+                or completed == final_outer_step)
     return ((completed - history_begin_outer_step) % output_outer_steps == 0
             or completed == final_outer_step)
 
@@ -4022,7 +4565,9 @@ def refl_10cm_due(outer_step: int, substep: int,
                   dynamics_substeps: int, *,
                   final_outer_step: int | None = None,
                   history_begin_outer_step: int = 0,
-                  history_end_outer_step: int | None = None) -> bool:
+                  history_end_outer_step: int | None = None,
+                  history_interval2_steps: int | None = None,
+                  history_interval_change_step: int = 0) -> bool:
     """True only for the microphysics call immediately before an output.
 
     The final internal step owns the outer-step history frame.  Keeping this
@@ -4032,7 +4577,9 @@ def refl_10cm_due(outer_step: int, substep: int,
     return (history_output_due(outer_step, output_outer_steps,
                                final_outer_step=final_outer_step,
                                history_begin_outer_step=history_begin_outer_step,
-                               history_end_outer_step=history_end_outer_step)
+                               history_end_outer_step=history_end_outer_step,
+                               history_interval2_steps=history_interval2_steps,
+                               history_interval_change_step=history_interval_change_step)
             and substep + 1 == dynamics_substeps)
 
 
@@ -4068,8 +4615,15 @@ def _global_wrf_attrs(
         coord=None, feedback=None, initial_condition=None,
         configured_dt: float | None = None,
         source: str | None = None,
-        simulation_start_time: datetime | None = None) -> dict[str, object]:
+        simulation_start_time: datetime | None = None,
+        static_fields=None) -> dict[str, object]:
     """Assemble one domain's wrfout global attributes.
+
+    ``static_fields`` (the domain's prepared static) states the land-use
+    identity when no GEOG selection does: a 20-category MODIS static (the
+    15 arc-second set, with no lake class) stamps NUM_LAND_CAT = 20 and
+    ISLAKE = -1, as geogrid and wrf.exe do, instead of the default table's
+    21 and 21.
 
     ``initial_condition`` is the preparation receipt's provenance block
     (see :func:`gpuwm.io.wrfout.initial_condition_global_attrs`).  It
@@ -4090,6 +4644,20 @@ def _global_wrf_attrs(
 
     landuse_attrs = (None if geog_selection is None
                      else geog_selection.landuse_global_attrs())
+    if landuse_attrs is None and static_fields is not None:
+        landusef = static_fields.get("LANDUSEF") if hasattr(
+            static_fields, "get") else None
+        if landusef is not None:
+            from gpuwm.native_wrf_contract import native_landuse_identity
+            from gpuwm.static.geog import DEFAULT_LANDUSE_ATTRS
+            categories = int(np.shape(landusef)[0])
+            # Only the MODIS set without its lake class (20 planes) is
+            # re-stated; any other static keeps the attributes it always had.
+            if categories == 20:
+                landuse_attrs = {
+                    **DEFAULT_LANDUSE_ATTRS,
+                    **native_landuse_identity(static_fields),
+                    "NUM_LAND_CAT": categories}
     identity = {}
     if domain is not None:
         run = getattr(domain, "run", domain)
@@ -4141,7 +4709,100 @@ def _global_wrf_attrs(
                 feedback["stock_wrf_certification"]))
     attrs.update(initial_condition_global_attrs(
         initial_condition, source=source))
+    from gpuwm.ensemble.runtime_context import current_capture
+    capture = current_capture()
+    if capture is not None and capture.provenance:
+        from gpuwm.ensemble.wofs_recipe import provenance_label
+        attrs["GPUWM_ENSEMBLE_PROVENANCE"] = provenance_label(capture.provenance)
+    name = grid_name_for(identity.get("grid_id", 1))
+    if name:
+        attrs[GRID_NAME_ATTR] = name
+    attrs.update(model_label_attrs())
     return attrs
+
+
+#: What made a run's frames when a driver other than the engine's own doors
+#: ran it, read from the environment by :func:`model_label_attrs` and stamped
+#: as the ``GPUWM_MODEL_LABEL`` (and ``GPUWM_MODEL_VERSION``) global
+#: attributes.  Both renderers already read them: ``rw_wrfbatch`` prints the
+#: label as the map's model token, and :func:`gpuwm.render.source_label_for`
+#: prints ``label version`` as the source line.  Unset, nothing is written and
+#: the maps say ``WOOF`` and ``source: WOOF <the executing version>`` as before.
+#:
+#: THE BREAKAGE THIS PREVENTS (hex 0.7.6 walk, 8 Dec 2026): a nest added to a
+#: hex run (``gpuwm-hex add-nest``) drew maps saying ``WOOF`` and ``source:
+#: WOOF 3.0.13`` beside a parent whose maps said ``hex`` and ``source: Hex
+#: forecast``; the driver had no way to name the run it drove.
+MODEL_LABEL_ENV = "GPUWM_MODEL_LABEL"
+MODEL_VERSION_ENV = "GPUWM_MODEL_VERSION"
+MODEL_LABEL_ATTR = "GPUWM_MODEL_LABEL"
+MODEL_VERSION_ATTR = "GPUWM_MODEL_VERSION"
+
+
+def model_label_attrs() -> dict[str, str]:
+    """The ``GPUWM_MODEL_LABEL`` / ``GPUWM_MODEL_VERSION`` attributes every
+    frame of this run carries, or ``{}`` when the environment names none.
+
+    Whitespace is collapsed.  A label the metadata row would not print (over
+    32 characters, a control character or ``|``) or a version holding one of
+    those is refused by name rather than written and silently dropped there.
+    A version with no label is refused too: the renderers read the version
+    only beside a label.
+    """
+
+    raw_label = os.environ.get(MODEL_LABEL_ENV, "")
+    raw_version = os.environ.get(MODEL_VERSION_ENV, "")
+    label = " ".join(raw_label.split())
+    version = " ".join(raw_version.split())
+    if not label:
+        if version:
+            raise ValueError(f"{MODEL_VERSION_ENV}={raw_version!r} names a version and "
+                             f"{MODEL_LABEL_ENV} names no model; set both or neither")
+        return {}
+    if len(label) > 32 or "|" in label or any(not ch.isprintable() for ch in label):
+        raise ValueError(f"{MODEL_LABEL_ENV}={raw_label!r}: a model label is at most 32 printable "
+                         "characters and no '|' (the map metadata row's rule)")
+    if "|" in version or any(not ch.isprintable() for ch in version):
+        raise ValueError(f"{MODEL_VERSION_ENV}={raw_version!r}: a model version is printable "
+                         "text with no '|'")
+    attrs = {MODEL_LABEL_ATTR: label}
+    if version:
+        attrs[MODEL_VERSION_ATTR] = version
+    return attrs
+
+
+#: What a run's maps call its OUTERMOST domain in place of WRF's ``d01``
+#: (``nest`` -> headline ``nest 3 km``), read from the environment by
+#: :func:`grid_name_for` and stamped as the ``GPUWM_GRID_NAME`` global
+#: attribute, which ``rw_wrfbatch`` reads for the headline only (the domain
+#: folder and the filename keep ``d01``).
+#:
+#: THE BREAKAGE THIS PREVENTS (WOOF Hex with Regional, 2026-10-28): a nest
+#: added to a hex run (``gpuwm-hex add-nest``) is its own one-domain run, so
+#: its frames say ``GRID_ID = 1`` and every nest map was headlined
+#: ``d01 3 km`` while the site files the nest as d05.  The add-nest door sets
+#: ``GPUWM_GRID_NAME=nest`` for its ``gpuwm sim``.  Only d01 takes it: in a
+#: run with nests of its own, d02 and beyond keep their WRF names.
+GRID_NAME_ENV = "GPUWM_GRID_NAME"
+GRID_NAME_ATTR = "GPUWM_GRID_NAME"
+
+
+def grid_name_for(grid_id) -> str | None:
+    """The ``GPUWM_GRID_NAME`` a domain's frames carry, or ``None``.
+
+    Whitespace is collapsed; a name the renderer would not draw (over 32
+    characters, a control character or ``|``) is refused by name rather
+    than written and silently ignored there.
+    """
+
+    raw = os.environ.get(GRID_NAME_ENV, "")
+    name = " ".join(raw.split())
+    if not name or int(grid_id) != 1:
+        return None
+    if len(name) > 32 or "|" in name or any(not ch.isprintable() for ch in name):
+        raise ValueError(f"{GRID_NAME_ENV}={raw!r}: a grid name is at most 32 printable "
+                         "characters and no '|' (rw_wrfbatch's headline label rule)")
+    return name
 
 
 def write_case_output(prepared, output_dir: Path, valid_time: datetime, *,
@@ -4163,7 +4824,7 @@ def write_case_output(prepared, output_dir: Path, valid_time: datetime, *,
     if analysis_refl:
         from gpuwm.core.refl import analysis_refl_10cm
         captured_refl = analysis_refl_10cm(
-            state, shape=(prepared.cfg.nz, prepared.cfg.ny, prepared.cfg.nx),
+            state, prepared.cfg, shape=(prepared.cfg.nz, prepared.cfg.ny, prepared.cfg.nx),
             array_module=np if streamed is not None else None)
     if capture is not None:
         if (expect_refl_10cm
@@ -4184,15 +4845,16 @@ def write_case_output(prepared, output_dir: Path, valid_time: datetime, *,
         # The same StoreFrame used by the tree writer. Its arrays remain
         # valid until the next sweep; this writer closes synchronously.
         frame = streamed.history_fields()
+        if getattr(frame, "deferred", False):
+            frame = frame.materialize()
         if (capture is None and expect_refl_10cm
                 and prepared.cfg.mp_physics in REFL_10CM_MICROPHYSICS
                 and state.qv is not None):
-            # The field is already in StoreFrame. Retire the domain handoff
-            # once, just as the tree route does, before the next due sweep.
             from gpuwm.core.refl import consume_refl_10cm
-            consume_refl_10cm(state)
+            captured_refl = consume_refl_10cm(state)
     frame.update(_metadata_frame(prepared.grid, prepared.static_fields))
-    if analysis_refl:
+    if analysis_refl or (streamed is not None and captured_refl is not None
+                         and "REFL_10CM" not in frame):
         if isinstance(captured_refl, np.ndarray):
             frame["REFL_10CM"] = captured_refl
         else:
@@ -4218,7 +4880,9 @@ def write_case_output(prepared, output_dir: Path, valid_time: datetime, *,
                              getattr(prepared, "geog_selection", None),
                              domain=prepared.cfg,
                              coord=prepared.initial_result.coord,
-                             feedback=feedback)
+                             feedback=feedback,
+                             static_fields=getattr(prepared, "static_fields",
+                                                   None))
     attrs.update(history_attrs)
     attrs.update(fire_history_attrs(getattr(state, "physics", None)))
     path = output_dir / wrfout_filename(valid_time, domain_id)
@@ -4338,6 +5002,23 @@ def _drain_progress(progress_callback):
     return before_domain
 
 
+def _digest_stepper(steppers, grid_id, node):
+    """The stepper that owns a domain's state at the end-of-run digest.
+
+    A nest born split mid-run is stepped by the stream its birth built, which
+    the spawn walk's legs hold and the run's own ``steppers`` dict does not.
+    Without it the digest read the canonical view the stream left on the
+    node as if it were a resident driver and refused the run after every
+    frame was written. The stream marks the state it took over
+    (``state._streamed_domain``, the marker the history writers follow), so
+    the digest follows the same marker.
+    """
+    stepper = steppers.get(int(grid_id)) if steppers else None
+    if stepper is None:
+        stepper = getattr(getattr(node, "state", None), "_streamed_domain", None)
+    return stepper
+
+
 def _final_health_reports(model, progress_callback) -> list:
     """Every domain's end-of-run health report, one beat per domain.
 
@@ -4394,7 +5075,8 @@ def _restart_is_complete(restart_info) -> bool:
 
 
 def _output_committed(progress_callback, *, domain_id: int,
-                      valid_time: datetime, path: Path) -> None:
+                      valid_time: datetime, path: Path,
+                      step_log=None) -> None:
     """Tell an interested callback that one wrfout is durable.
 
     Same optional-hook convention as :func:`_preparation_progress`
@@ -4413,6 +5095,64 @@ def _output_committed(progress_callback, *, domain_id: int,
     reporter = getattr(progress_callback, "output_committed", None)
     if reporter is not None:
         reporter(domain=domain_id, valid_time=valid_time, path=path)
+    if step_log is not None:
+        # The run step log (progress.jsonl) records the frame the same
+        # way the prepared runners record theirs: an ``output_written``
+        # line.  Telemetry never fails a run.
+        try:
+            step_log.output_committed(
+                domain=domain_id, valid_time=valid_time, path=path)
+        except Exception:  # noqa: BLE001 - telemetry never fails a run
+            pass
+
+
+def _restart_written(step_log, *, domain_id: int, valid_time: datetime,
+                     path, wall_seconds: float) -> None:
+    """Record one durable checkpoint in the run step log.
+
+    The prepared single-domain and prepared tree runners raise
+    ``restart_written`` themselves; the scheduled ERA5/case-data route
+    wrote its hourly checkpoints without a line in ``progress.jsonl``,
+    so the log read as if no checkpoint existed.  ``None`` (an ensemble
+    session, or a caller without a log) does nothing.
+    """
+    if step_log is None or path is None:
+        return
+    try:
+        step_log.restart_written(domain=int(domain_id), valid_time=valid_time,
+                                 path=path, wall_seconds=float(wall_seconds))
+    except Exception:  # noqa: BLE001 - telemetry never fails a run
+        pass
+
+
+class _StepLogLanding:
+    """The writers' single landing slot, shared by the run's progress
+    callback and its step log (``attach_progress_callback`` reads ONE
+    ``output_committed`` / ``frame_submitted`` pair, so both consumers
+    go behind one object).  A sink that raises is dropped for that frame.
+    """
+
+    def __init__(self, progress_callback, step_log):
+        self._landed = tuple(sink for sink in (
+            getattr(progress_callback, "output_committed", None),
+            step_log.output_committed) if sink is not None)
+        self._submitted = tuple(sink for sink in (
+            getattr(progress_callback, "frame_submitted", None),
+            getattr(step_log, "frame_submitted", None)) if sink is not None)
+
+    def output_committed(self, **event) -> None:
+        for sink in self._landed:
+            try:
+                sink(**event)
+            except Exception:  # noqa: BLE001 - telemetry never fails a run
+                pass
+
+    def frame_submitted(self, **event) -> None:
+        for sink in self._submitted:
+            try:
+                sink(**event)
+            except Exception:  # noqa: BLE001 - telemetry never fails a run
+                pass
 
 
 def apply_single_domain_pbl_cadence(physics, cfg) -> None:
@@ -4470,11 +5210,12 @@ def integrate_prepared_case(
         history_selection=None, history_begin_s: float = 0.0,
         history_end_s: float | None = None,
         restart_interval_s: float | None = None, progress_callback=None,
-        auto_epssm=None,
+        auto_epssm=None, exact_step=None,
         write_final_output: bool = False,
         preserved_forcing_prefix: bool = False,
         health_debug: bool = False,
-        feedback=None, stepper=None) -> RealCaseRunSummary:
+        feedback=None, stepper=None,
+        step_observer=None, step_log=None) -> RealCaseRunSummary:
     """Integrate a prepared real case and write its configured outputs.
 
     Extraction of the frozen reference integration loop: intentionally free
@@ -4506,6 +5247,16 @@ def integrate_prepared_case(
     ``write_final_output`` publishes the actual terminal state when a
     member leg ends between history times. The final microphysics call
     produces its output diagnostics through the ordinary history path.
+
+    ``step_observer`` is the same per-step seam
+    :func:`gpuwm.core.model.execute_experiment` offers (the step log's
+    ``domain_step``): called once per committed outer step with
+    ``grid_id``, ``step_count``, ``model_seconds``, ``step_wall_seconds``
+    and ``dt``, after any due wrfout or checkpoint is durable.  Until it
+    was threaded here, a single-domain fixed-step runtime-route run (ERA5
+    ``gpuwm go`` or ``gpuwm run``, one domain) opened progress.jsonl and
+    wrote run_start and run_end with no step records between them, so a
+    consumer billing committed step time off that log read nothing.
 
     ``stepper`` is what one dynamics substep is taken with.  ``None`` binds
     ``gpuwm.core.dycore.step`` ITSELF -- not a wrapper around it -- so a run
@@ -4709,7 +5460,8 @@ def integrate_prepared_case(
         if output_path is not None:
             outputs.append(output_path)
             _output_committed(progress_callback, domain_id=domain_id,
-                              valid_time=start_time, path=output_path)
+                              valid_time=start_time, path=output_path,
+                              step_log=step_log)
         # WRF resets the nwp_diagnostics running maxima each history
         # interval (module_diag_nwp.F:246-269); gpuwm's ratified placement
         # is immediately after the frame is durable.
@@ -4781,6 +5533,20 @@ def integrate_prepared_case(
             step_wall_seconds=0.0)
     dynamics_substeps = int(round(cfg.dt / integration_cfg.dt))
     final_output_step = outer_steps if write_final_output else None
+    cadence_change = {}
+    if cfg.history_interval2_s:
+        cadence_change = dict(
+            history_interval2_steps=whole_step_count(cfg.history_interval2_s, cfg.dt, "history_interval2_s"),
+            history_interval_change_step=round(cfg.history_interval_change_s / cfg.dt))
+    from gpuwm.parent_strip import strip_output
+    strip_cfg = dataclass_replace(cfg, dt=cfg.dt if exact_step is None else exact_step,
+                                  run_seconds=run_seconds)
+    strips = strip_output(output_dir, strip_cfg, start_time, lambda: prepared.grid.latlon_mass(),
+                          resume_step=start_outer_step if restart_path is not None else None,
+                          restart_path=restart_path)
+    if strips is not None:
+        strips.capture(start_outer_step, state, stepper)
+    hydro_forecast_started = time.perf_counter()
     for outer_step in range(start_outer_step, outer_steps):
         outer_started = time.perf_counter()
         forcing_time = start_time + timedelta(seconds=outer_step * cfg.dt)
@@ -4790,17 +5556,22 @@ def integrate_prepared_case(
                             outer_step, substep, output_outer_steps,
                             dynamics_substeps, final_outer_step=final_output_step,
                             history_begin_outer_step=history_begin_step,
-                            history_end_outer_step=history_end_step))
+                            history_end_outer_step=history_end_step, **cadence_change))
             phase = f"outer-{outer_step + 1}.substep-{substep + 1}"
             if health_debug and not phase_hook_supported and health_armed:
                 health.require_healthy(phase=phase + ".pre-step")
             step_kwargs = {"refl_10cm_due": refl_due}
+            if cfg.do_avgflx_em and outer_step < history_begin_step:
+                # Native's initial HISTORY_ALARM previous ring time is
+                # history_begin, even before the first frame is written.
+                from gpuwm.core.avgflx import history_written
+                history_written(state)
             if int(getattr(cfg, "ifire", 0)) == 2:
                 step_kwargs["fire_history_due"] = refl_10cm_due(
                     outer_step, substep, output_outer_steps,
                     dynamics_substeps, final_outer_step=final_output_step,
                     history_begin_outer_step=history_begin_step,
-                    history_end_outer_step=history_end_step)
+                    history_end_outer_step=history_end_step, **cadence_change)
             if health_debug and phase_hook_supported:
                 step_kwargs["phase_observer"] = health.phase_observer
             stepper(state, integration_cfg, **step_kwargs)
@@ -4912,10 +5683,12 @@ def integrate_prepared_case(
         if step_swdown_peak > swdown_peak:
             swdown_peak = step_swdown_peak
             swdown_peak_time = forcing_time
+        if strips is not None:
+            strips.capture(outer_step + 1, state, stepper)
         if history_output_due(outer_step, output_outer_steps,
                               final_outer_step=final_output_step,
                               history_begin_outer_step=history_begin_step,
-                              history_end_outer_step=history_end_step):
+                              history_end_outer_step=history_end_step, **cadence_change):
             valid = start_time + timedelta(seconds=(outer_step + 1) * cfg.dt)
             output_path = write_case_output(
                 prepared, output_dir, valid, start_time=start_time,
@@ -4925,7 +5698,8 @@ def integrate_prepared_case(
             if output_path is not None:
                 outputs.append(output_path)
                 _output_committed(progress_callback, domain_id=domain_id,
-                                  valid_time=valid, path=output_path)
+                                  valid_time=valid, path=output_path,
+                                  step_log=step_log)
             # History-interval reset of the UP_HELI_MAX window (the frame
             # above snapshotted the accumulator synchronously).
             from gpuwm.core.uh_diag import reset_up_heli_max
@@ -4939,6 +5713,12 @@ def integrate_prepared_case(
             valid = start_time + timedelta(seconds=(outer_step + 1) * cfg.dt)
             checkpoint_path = (
                 output_dir / restart_filename(valid, f"d{domain_id:02d}"))
+            checkpoint_header = auto_epssm_header(domain_id, auto_epssm)
+            if exact_step is not None and (strips is not None or exact_step.denominator != 1):
+                checkpoint_header.update(step_num=exact_step.numerator, step_den=exact_step.denominator)
+            if strips is not None:
+                checkpoint_header["parent_strips"] = strips.checkpoint()
+            checkpoint_started = time.perf_counter()
             trackers = {
                 "nan_free": nan_free,
                 "w_max_ms": float(w_max),
@@ -4956,12 +5736,16 @@ def integrate_prepared_case(
                 # forgery that passes every check in the reader.
                 last_checkpoint = stepper.write_restart(
                     checkpoint_path, cfg, run_trackers=trackers,
-                    tree_header=auto_epssm_header(domain_id, auto_epssm) or None).path
+                    tree_header=checkpoint_header or None).path
             else:
                 last_checkpoint = write_restart(
                     checkpoint_path, state, cfg, run_trackers=trackers,
-                    tree_header=auto_epssm_header(domain_id, auto_epssm) or None,
+                    tree_header=checkpoint_header or None,
                     **({'preserved_forcing_prefix': True} if preserved_forcing_prefix else {}))
+            _restart_written(
+                step_log, domain_id=domain_id, valid_time=valid,
+                path=last_checkpoint,
+                wall_seconds=time.perf_counter() - checkpoint_started)
             from gpuwm.resume import retire_superseded_checkpoints
             retire_superseded_checkpoints(output_dir)
             if requested_restart:
@@ -4976,8 +5760,35 @@ def integrate_prepared_case(
                 last_durable_wrfout=(outputs[-1] if outputs else None),
                 last_checkpoint=last_checkpoint, phase="post-d01-sync",
                 step_wall_seconds=time.perf_counter() - outer_started)
+        if step_observer is not None:
+            # The committed step, numbered and stamped exactly as the
+            # domain-tree executor numbers it (gpuwm/core/model.py): the
+            # step just taken is outer_step + 1 at its post-step model
+            # time, on this run's fixed dt.  Telemetry never fails a run,
+            # so a sink that raises is dropped for that one line.
+            try:
+                step_observer(
+                    grid_id=int(domain_id), step_count=outer_step + 1,
+                    model_seconds=(outer_step + 1) * float(cfg.dt),
+                    step_wall_seconds=time.perf_counter() - outer_started,
+                    dt=float(cfg.dt))
+            except Exception:  # noqa: BLE001 - telemetry never fails a run
+                pass
+    if strips is not None:
+        strips.close()
     _finalizing_progress(progress_callback, "synchronize-device")
     cp.cuda.runtime.deviceSynchronize()
+    from gpuwm.hydro.forecast_products import finalize_forecast as finalize_hydro
+    hydro_receipt = finalize_hydro(
+        state.physics, outdir=output_dir, dx_m=float(cfg.dx),
+        forecast_seconds=time.perf_counter() - hydro_forecast_started,
+        atmosphere_steps=(outer_steps - start_outer_step) * dynamics_substeps)
+    from gpuwm.ocean.cost import receipt as wave_cost_receipt
+    hydro_receipt["wave_cost"] = wave_cost_receipt(
+        state.physics, forecast_seconds=time.perf_counter()-hydro_forecast_started,
+        atmosphere_steps=(outer_steps-start_outer_step)*dynamics_substeps)
+    from gpuwm.ocean.products import publish as wave_products
+    hydro_receipt["wave_products"] = wave_products(state.physics,outdir=output_dir,domain=f"d{domain_id:02d}")
 
     # After the final device synchronization and after every history frame is
     # durable, so the digest observes the trajectory and cannot join it.
@@ -5002,8 +5813,10 @@ def integrate_prepared_case(
     rainc_lat = None
     rainc_lon = None
     if state.physics.rainc is not None:
-        rainc_host = (np.asarray(stepper.store["scratch/cu_rainc"])
-                      if streamed else cp.asnumpy(state.physics.rainc))
+        # A ``store = "device"`` member is a device array: copied, not
+        # ``np.asarray``-ed (which refuses one).
+        rainc_host = (cp.asnumpy(stepper.store["scratch/cu_rainc"]) if streamed
+                      else cp.asnumpy(state.physics.rainc))
         j, i = np.unravel_index(int(np.argmax(rainc_host)),
                                 rainc_host.shape)
         rainc_max = float(rainc_host[j, i])
@@ -5045,6 +5858,7 @@ def integrate_prepared_case(
         completed_seconds=float(stepper.scalars["elapsed_seconds"] if streamed else state.elapsed_seconds),
         rainc_max_mm=rainc_max, rainc_max_ji=rainc_ji,
         rainc_max_lat=rainc_lat, rainc_max_lon=rainc_lon,
+        hydro_receipt=hydro_receipt,
     )
 
 
@@ -5339,7 +6153,6 @@ def _terrain_clock_for_case(exp, data, acoustic, terrain, grids, reach):
     ``(experiment, adaptations)``.
     """
 
-    from gpuwm.ingest.preflight import build_input_catalog
     from gpuwm.terrain_clock import (SnapshotWinds, clock_for_domains,
                                      forcing_window)
 
@@ -5412,27 +6225,111 @@ def _publish_receipt(outdir, name: str, document) -> Path:
     return path
 
 
+@tile_pool_scope()
 def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
                    restart=None, progress_callback=None,
                    health_debug: bool = False
                    ) -> RealCaseRunSummary | ExperimentRunSummary:
     """Prepare and integrate a single domain or a complete domain tree.
 
+    Opens the step log the prepared runners keep beside their outputs
+    (``<outdir>/progress.jsonl``: one ``step`` record per domain per
+    committed step, ``run_start``/``run_end`` around them) and hands its
+    observer to the executor.  This route never did, so a consumer that
+    bills committed step time off that log (WOOF's worker) read nothing
+    from a finished ERA5 forecast and reported it failed: three Zhengzhou
+    ERA5 27-9-3-1 runs of 2026-10-18, every frame drawn.  Inside an
+    ensemble session the session wires its own log, so nothing is opened
+    here.
+    """
+    if getattr(exp, "nudging", None) is not None:
+        raise ValueError("NUDGING_ANALYSES_UNBOUND: use gpuwm go to prepare the source analyses before integration")
+    from gpuwm.ensemble.runtime_context import current_capture, current_session
+    if current_session() is not None:
+        return _run_experiment(exp, data, outdir, restart=restart,
+                               progress_callback=progress_callback,
+                               health_debug=health_debug)
+    from gpuwm.progress_log import ProgressOptions, StepLogResume
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    # A member run under an ensemble capture writes transient histories that
+    # the ensemble retires once its products are captured, so it publishes no
+    # frame markers: a marker promises a complete, readable frame, and one
+    # left beside a retired history names a deleted file.  Breakage (2.9.4
+    # R6, 2026-10-20): members/member-0001/ready/wrfout_*.json outlived the
+    # retired member histories (test_ensemble_simulated_radar_forecast_gpu).
+    step_log = ProgressOptions(progress_format="jsonl",
+                               frame_markers=current_capture() is None).open(
+        outdir=outdir, start_time=exp.start_time,
+        run_seconds=float(exp.run_seconds),
+        # One scalar for the whole run (Registry scope 1), read off the
+        # root exactly as the tree runner reads it.
+        adaptive_dt=bool(exp.root.run.use_adaptive_time_step),
+        resume=StepLogResume.from_checkpoint(restart))
+    started = time.perf_counter()
+    try:
+        from contextlib import ExitStack
+        with ExitStack() as resources:
+            ranks = None
+            if getattr(getattr(exp, "devices", None), "enabled", False):
+                from gpuwm.core.devices_runtime import RuntimeRanks
+                ranks = resources.enter_context(RuntimeRanks(exp, outdir, restart=restart))
+            summary = _run_experiment(
+                exp, data, outdir, restart=restart,
+                progress_callback=progress_callback, health_debug=health_debug,
+                step_observer=step_log.step_observer, step_log=step_log,
+                **({"ranks": ranks} if ranks is not None else {}))
+    except BaseException as error:
+        step_log.close(status="FAIL",
+                       error=f"{type(error).__name__}: {error}")
+        raise
+    step_log.close(status="SUCCESS")
+    _write_runtime_report(outdir, exp, summary,
+                          wall_seconds=time.perf_counter() - started)
+    return summary
+
+
+def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
+                    restart=None, progress_callback=None,
+                    health_debug: bool = False, step_observer=None,
+                    step_log=None, ranks=None
+                    ) -> RealCaseRunSummary | ExperimentRunSummary:
+    """The body of :func:`run_experiment`; ``step_observer`` reaches every
+    :func:`execute_experiment` call of the run (the whole-run executor and
+    each leg of a spawn walk).
+
     Prints the resolved-config report (G2) before any device work, then
     runs the extracted prepare/integrate pipeline with every input and
     policy drawn from the config pair.
     """
+    from gpuwm.core.storm_scale_fast import validate_experiment_door
+    validate_experiment_door(exp)
+    from gpuwm.core import arwen_plus
+    arwen_plus.activate()
+    arwen_plus.validate_experiment(exp)
     from gpuwm.experiment import _bind_physics_params
     exp = _bind_physics_params(exp, "gpuwm.runtime.run_experiment")
+    if restart is not None:
+        # A resume continues its checkpoint's TEMPO generation.
+        from gpuwm.core.tempo import adopt_checkpoint_generation
+        exp = adopt_checkpoint_generation(exp, restart)
     from gpuwm.ensemble.runtime_context import current_session
     ensemble = current_session()
     if ensemble is not None:
+        from gpuwm.core.devices import refuse_unrouted_devices
+        refuse_unrouted_devices(exp, "gpuwm run with an ensemble")
         return ensemble.run_experiment(run_experiment, exp, data,
             output_directory=outdir, restart=restart,
             progress_callback=progress_callback, health_debug=health_debug)
+    if exp.root.run.dfi_opt:
+        # Signed startup passes own the complete device state, just as on
+        # the prepared-input route. Price that resident road before ingest.
+        from gpuwm.core import streaming as _dfi_streaming
+        exp = dataclass_replace(exp, tiles=_dfi_streaming.OFF,
+            domains=tuple(dataclass_replace(dc, tiles=None) for dc in exp.domains))
+    from gpuwm import kernel_prewarm
+    kernel_prewarm.start_plan(exp)
     from gpuwm.io.wrfout import quarantine_orphan_wrfouts
-    from gpuwm.core.devices import refuse_unrouted_devices
-    refuse_unrouted_devices(exp, "gpuwm run")
 
     # THE REFUSAL THAT USED TO STAND HERE IS LIFTED.  It said this route
     # "wires no streamed-domain builder", and for two releases that was
@@ -5544,8 +6441,6 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         # output order, and single-file v3/v2 restart shims.
         _preparation_progress(progress_callback, "resolve-schedule")
         dc = single_domain(exp)
-        from gpuwm.ingest.preflight import build_input_catalog
-
         from gpuwm.core import streaming as _streaming
         from gpuwm.experiment import refuse_unrouted_spectral_numerics
 
@@ -5555,7 +6450,10 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         single_tiles = _streaming.options_for_domain(dc, exp.tiles)
         # Resolve once on the cold device. Allocation during preparation
         # must not turn a domain that fits into a different plan afterwards.
-        planning_machine = _streaming.cold_planning_machine(exp)
+        if ranks is not None:
+            single_decision = ranks.decision(dc.run, grid=experiment_grid(exp, data))
+        else:
+            planning_machine = _streaming.cold_planning_machine(exp)
         # THIS ARM'S ONE ADMISSION, TAKEN BEFORE THE FETCH, from the same
         # function the plan review calls
         # (:func:`gpuwm.core.streaming.cold_single_domain_decision`).  It
@@ -5573,38 +6471,30 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         # asked at all is the admission function's own guard, not a
         # second copy spelled here, and the estimate is handed to the
         # decision so the route that uses it prices it once.
-        resident_estimate = _streaming.cold_single_domain_admission(
-            exp, machine=planning_machine, options=single_tiles)
-        # The card a resident or a pinned road is admitted on, read before
-        # the fetch: the planning machine when the planner already read it.
-        admission_machine = _streaming.cold_admission_machine(
-            planning_machine, options=single_tiles)
-        single_decision = _streaming.cold_single_domain_decision(
-            exp, machine=planning_machine, cfg=dc.run, options=single_tiles,
-            estimate=resident_estimate)
-        # A pinned tiling, priced on this card before the fetch: the
-        # decision takes it from the configuration alone, and buffers that
-        # cannot fit stopped in a CUDA out-of-memory while being built.
-        _streaming.admit_pinned_road(dc.run, single_tiles, single_decision,
-                                     machine=admission_machine)
-        if not (single_decision.stream and single_decision.store == "host"):
-            # THE FORECAST THIS ARM HOLDS ON THE CARD, admitted before the
-            # fetch.  The preparation price admits the transforms and the
-            # state; the physics driver attaches after it, and with no
-            # [tiles] block nothing priced the two together, so a case whose
-            # state fitted and whose physics did not (7.8 GiB more at
-            # 1792x1024x55 mp=8) died in CUDA at the physics attach after
-            # its download.  Same estimate the review prices.
-            _streaming.admit_resident_road(
-                exp, single_decision, machine=admission_machine,
-                what="this run, held resident on the card")
+        if ranks is None:
+            resident_estimate = _streaming.cold_single_domain_admission(
+                exp, machine=planning_machine, options=single_tiles)
+            admission_machine = _streaming.cold_admission_machine(
+                planning_machine, options=single_tiles)
+            single_decision = _streaming.cold_single_domain_decision(
+                exp, machine=planning_machine, cfg=dc.run, options=single_tiles,
+                estimate=resident_estimate)
+            _streaming.admit_pinned_road(dc.run, single_tiles, single_decision,
+                                         machine=admission_machine)
+            _streaming.limit_tile_pool(single_tiles, single_decision)
+            if not (single_decision.stream and single_decision.store == "host"):
+                _streaming.admit_resident_road(
+                    exp, single_decision, machine=admission_machine,
+                    what="this run, held resident on the card")
         catalog = _runtime_input_catalog(data)
         snapshots = forcing_snapshots(data, catalog)
         times = forcing_schedule(exp, data, snapshots)
+        if ranks is not None:
+            ranks.admit_single(exp, dc.run, experiment_grid(exp, data), times)
         store_direct = single_decision.stream and single_decision.store == "host"
         adaptive_clock = None
         adaptive_fingerprint = None
-        if dc.run.use_adaptive_time_step:
+        if dc.run.use_adaptive_time_step or dc.run.dfi_opt:
             from gpuwm.core.clock import resolve_clock
             from gpuwm.core.model import experiment_fingerprint
             adaptive_clock = resolve_clock(
@@ -5621,16 +6511,22 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
             # This cache is internal and create-only. The context removes only
             # its own temporary files after the loader has closed every map.
             with TemporaryDirectory(prefix="initialization-", dir=outdir) as staging:
+                cache_path = Path(staging) / "prepared"
+                if ranks is None:
+                    request = CaseStoreRequest(
+                        cache_path, resources=initialization_resources(single_tiles))
+                else:
+                    request = ranks.case_request(
+                        cache_path, single_domain_pbl_cadence=adaptive_clock is None)
                 prepared = prepare_experiment_case(
                     exp, data, input_catalog=catalog, forcing_by_time=snapshots,
-                    store_request=CaseStoreRequest(
-                        Path(staging) / "prepared",
-                        resources=initialization_resources(single_tiles)))
+                    store_request=request)
                 del snapshots, catalog
                 clear_forcing_caches()
                 release_backend_memory(CudaPreprocessBackend())
-                single_tiles, single_decision = _refine_single_streaming_plan(
-                    prepared, single_tiles, single_decision, planning_machine, resident_estimate)
+                if ranks is None:
+                    single_tiles, single_decision = _refine_single_streaming_plan(
+                        prepared, single_tiles, single_decision, planning_machine, resident_estimate)
                 prepared, store_bundle = build_case_store(
                     prepared, valid_time=exp.start_time,
                     decision=single_decision, options=single_tiles)
@@ -5666,26 +6562,35 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         if adaptive_clock is not None:
             adaptive_model = _model_from_prepared_single(
                 exp, prepared, adaptive_clock, adaptive_fingerprint)
-        builder = (_streaming.store_domain_builder(
-                       store_bundle, clock=(None if adaptive_model is None
-                                            else adaptive_model.root.clock))
-                   if store_direct else _streaming.standalone_domain_builder(
-                       grid_id=int(dc.grid_id)))
-        single_stepper = _streaming.make_stepper(
-            prepared.initial_result.state, prepared.cfg, single_tiles,
-            decision=single_decision, build=builder)
+        if ranks is None:
+            builder = (_streaming.store_domain_builder(
+                           store_bundle, clock=(None if adaptive_model is None
+                                                else adaptive_model.root.clock))
+                       if store_direct else _streaming.standalone_domain_builder(
+                           grid_id=int(dc.grid_id)))
+            single_stepper = _streaming.make_stepper(
+                prepared.initial_result.state, prepared.cfg, single_tiles,
+                decision=single_decision, build=builder)
+        else:
+            single_stepper = ranks.build_single(
+                exp, prepared, clock=(None if adaptive_model is None
+                                     else adaptive_model.root.clock))
+            single_decision = ranks.decisions[dc.grid_id]
+            step_observer = ranks.observe(step_observer)
         if store_direct:
             prepared.initial_result.state._streamed_domain = single_stepper
         if single_tiles.enabled:
             print(single_decision.explain())
         if adaptive_model is not None:
-            # Initialization above is the same resident or bounded host-store
-            # route. Only the configured adaptive calendar selects this executor.
+            # Adaptive clocks and signed DFI startup share the scheduled
+            # executor; an ordinary fixed-step run keeps its existing loop.
             return _run_built_experiment(
                 exp, data, outdir, adaptive_model, restart=restart,
                 progress_callback=progress_callback, health_debug=health_debug,
                 prepared_steppers={int(dc.grid_id): single_stepper},
-                prepared_decisions={int(dc.grid_id): single_decision})
+                prepared_decisions={int(dc.grid_id): single_decision},
+                step_observer=step_observer, step_log=step_log,
+                **({"ranks": ranks} if ranks is not None else {}))
         from gpuwm.io.history_selection import resolve
 
         from gpuwm.simulated_radar import run_with_radar
@@ -5698,10 +6603,11 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
             history_selection=resolve(exp.output, dc.output),
             history_begin_s=dc.history_begin_s, history_end_s=dc.history_end_s,
             restart_interval_s=exp.restart_interval_s,
-            auto_epssm=exp.auto_epssm,
+            auto_epssm=exp.auto_epssm, exact_step=exp.dt_exact(dc.grid_id),
             restart_path=restart, progress_callback=progress_callback,
             health_debug=health_debug, feedback=experimental_feedback,
-            stepper=single_stepper)
+            stepper=single_stepper, step_observer=step_observer,
+            step_log=step_log)
         _finalizing_progress(progress_callback, "provenance-receipts")
         _write_feedback_provenance_receipt(
             outdir, exp, resumed=restart is not None)
@@ -5710,18 +6616,33 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
                          _frame_records(summary.wrfout_paths,
                                         progress_callback=progress_callback))
         _finalizing_progress(progress_callback, "run-capsule")
+        hydro_receipts = _hydro_run_receipts(summary.hydro_receipt)
+        devices_receipt = ranks.receipt(exp) if ranks is not None else None
         _, floor_receipts = _emit_front_door_capsule(
             outdir, emission_site="runtime.run_experiment:single-domain",
             exp=exp, data=data, wrfout_paths=summary.wrfout_paths,
             trajectory_digest=summary.trajectory_digest, io_mode="history",
             frame_records=frame_records,
-            prepared_cases={int(dc.grid_id): prepared})
+            prepared_cases={int(dc.grid_id): prepared},
+            receipts=({**hydro_receipts, "devices": devices_receipt}
+                      if devices_receipt is not None else hydro_receipts))
         return dataclass_replace(
             summary, frame_records=tuple(frame_records),
-            moisture_floor_receipts=floor_receipts or None)
+            moisture_floor_receipts=floor_receipts or None,
+            hydro_receipts=hydro_receipts,
+            **({"devices_receipt": devices_receipt} if devices_receipt is not None else {}))
 
     _preparation_progress(progress_callback, "build-domain-tree")
     from gpuwm.core.model import build_experiment
+
+    if ranks is not None:
+        model = build_experiment(exp, data, ranks=ranks)
+        print(resolved_tree_config_report(exp, data, model._input_catalog))
+        return _run_built_experiment(
+            exp, data, outdir, model, restart=restart, progress_callback=progress_callback,
+            health_debug=health_debug, prepared_steppers=ranks.steppers,
+            prepared_decisions=ranks.decisions, step_observer=ranks.observe(step_observer),
+            step_log=step_log, ranks=ranks)
 
     from gpuwm.core import streaming as _streaming
     planning_machine = _streaming.cold_planning_machine(exp)
@@ -5765,7 +6686,8 @@ def run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
         exp, data, outdir, model, restart=restart,
         progress_callback=progress_callback, health_debug=health_debug,
         planning_machine=planning_machine, tree_decision=cold_tree,
-        tree_decisions=cold_decisions)
+        tree_decisions=cold_decisions, step_observer=step_observer,
+        step_log=step_log)
 
 
 def _refine_single_streaming_plan(prepared, options, decision, machine,
@@ -5833,8 +6755,14 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
                           progress_callback=None, health_debug=False,
                           prepared_steppers=None, prepared_decisions=None,
                           planning_machine=None, tree_decision=None,
-                          tree_decisions=None):
-    """The shared scheduled runtime, independent of initialization storage."""
+                          tree_decisions=None, step_observer=None,
+                          step_log=None, ranks=None):
+    """The shared scheduled runtime, independent of initialization storage.
+
+    ``step_observer`` reaches every :func:`execute_experiment` call (the
+    whole-run executor and each leg of a spawn walk): the step log
+    :func:`run_experiment` opened.
+    """
     from gpuwm.core.model import execute_experiment
     from gpuwm.io.restart import (read_tree_lifecycle_header,
                                   restore_tree_restart, write_tree_restart)
@@ -5851,7 +6779,7 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
     # catalog (own-grid statics at the fired footprint) and the case data
     # and forcing calendar (the newborn's physics driver), so it can
     # activate a dormant nest instead of refusing it.
-    spawn_runner = build_real_spawn_runner(exp, data, model, outdir)
+    spawn_runner = build_real_spawn_runner(exp, data, model, outdir, ranks=ranks)
     # The checkpoint writer reads the lifecycle state off the tree; this
     # route's runners are locals, and restart_handler below is handed
     # only the tree.  Published before the first checkpoint can fire.
@@ -5909,9 +6837,14 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
         remark_relocation_fingerprint(model, lifecycle)
         _preparation_progress(progress_callback, "restore-tree-checkpoint")
         restart_info = restore_tree_restart(restart, model)
+    if model.root.cfg.run.dfi_opt and restart is None:
+        from gpuwm.core.dfi_initialization import initialize_tree
+        initialize_tree(model, start_time=exp.start_time, output_directory=outdir)
     # A restore whose point IS the stop tick is a finished run, not an
     # error and not an integration: the executor refuses a start period
     # at the end of the schedule, so this decides here, once.
+    hydro_start_seconds = model.root.clock.elapsed_seconds
+    hydro_forecast_started = time.perf_counter()
     already_complete = _restart_is_complete(restart_info)
 
     for node in model.walk_parent_first():
@@ -5937,6 +6870,12 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
             episodes_by_grid_id=lifecycle_episodes,
             progress_callback=progress_callback) as writers:
         model._io_manager = writers
+        if step_log is not None:
+            # One landing slot (attach_progress_callback overwrites it), so
+            # the run's callback and its step log share it: every hourly
+            # wrfout gets its ``output_written`` line in progress.jsonl.
+            writers.attach_progress_callback(
+                _StepLogLanding(progress_callback, step_log))
         if relocation_runner is not None:
             attach_many = getattr(relocation_runner, "attach_writers", None)
             if callable(attach_many):
@@ -5973,11 +6912,16 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
                 seconds=ticks / tree.schedule.clock.tick_den)
             # Between two model steps: its own record, sized from the
             # state it writes (see _writing_progress).
+            checkpoint_started = time.perf_counter()
             with _writing_progress(
                     progress_callback, "checkpoint",
                     work_bytes=_checkpoint_work_bytes(tree)):
                 tree._last_checkpoint = write_tree_restart(
                     outdir, tree, valid)
+            _restart_written(
+                step_log, domain_id=exp.root.grid_id, valid_time=valid,
+                path=tree._last_checkpoint,
+                wall_seconds=time.perf_counter() - checkpoint_started)
 
         # [tiles], on the SAME terms as the prepared domain-tree route
         # (gpuwm/prepared_domain_tree_forecast.py) and for the same reason.
@@ -6025,9 +6969,11 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
             # "prepared forecast: "), so the receipt's own tag is the one
             # thing not to repeat.
             print(f"  {streaming_report['summary']}")
-        from gpuwm.ensemble.runtime_context import current_capture, observe_current_counters
+        from gpuwm.ensemble.runtime_context import (current_capture,
+            observe_current_counters, observe_initial_diagnostics)
         committed_progress = progress_callback
         if current_capture() is not None:
+            observe_initial_diagnostics(model)
             observe_current_counters(model, start_time=exp.start_time)
             def committed_progress(**event):
                 observe_current_counters(model, start_time=exp.start_time)
@@ -6045,17 +6991,20 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
                 "already complete, finalizing without integrating")
         elif spawn_runner is None:
             execute_experiment(
-                model, history_handler=history_handler,
+                model, output_directory=outdir, history_handler=history_handler,
                 restart_handler=restart_handler,
                 progress_callback=committed_progress,
                 health_debug=health_debug,
                 relocation_runner=relocation_runner,
-                steppers=steppers, experiment=exp)
+                steppers=steppers, experiment=exp,
+                step_observer=step_observer)
         else:
+            if ranks is not None:
+                ranks.progress_callback = committed_progress
             # The leg walk: dormant nests are born mid-run and integrate
             # from their birth boundary onward.
             walk_spawn_legs(
-                model, exp, data,
+                model, exp, data, output_directory=outdir,
                 spawn_runner=spawn_runner, writers=writers,
                 lbc_interval_s=_tree_forcing_cadence_seconds(
                     model._input_catalog),
@@ -6067,13 +7016,36 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
                 restart_handler=restart_handler,
                 progress_callback=committed_progress,
                 health_debug=health_debug,
-                steppers=steppers)
+                steppers=steppers, step_observer=step_observer,
+                **({"spawned_stepper_factory": ranks.newborn_stepper}
+                   if ranks is not None and ranks.spawn_split_ids else {}))
         _finalizing_progress(progress_callback, "drain-history-writers")
         writers.drain(before_domain=_drain_progress(progress_callback))
         paths = writers.paths
     _finalizing_progress(progress_callback, "synchronize-device")
     import cupy as cp
     cp.cuda.runtime.deviceSynchronize()
+    from gpuwm.hydro.forecast_products import finalize_forecast as finalize_hydro
+    hydro_wall = time.perf_counter() - hydro_forecast_started
+    hydro_receipts = {}
+    for grid_id, node in sorted(model.nodes_by_grid_id.items()):
+        hydro_receipts[f"d{grid_id:02d}"] = finalize_hydro(
+            node.state.physics,
+            outdir=(outdir if len(model.nodes_by_grid_id) == 1 else
+                    outdir / f"d{grid_id:02d}"),
+            # node.cfg is the DomainConfig: its spacing and step live on .run
+            # (every other reader here says dc.run.dx).  `.dx` raised
+            # AttributeError at the end of every runtime-route forecast
+            # (ERA5 Zhengzhou 27-9-3-1, 2026-10-19, after all 2400 steps).
+            dx_m=float(node.cfg.run.dx), forecast_seconds=hydro_wall,
+            atmosphere_steps=round((node.clock.elapsed_seconds - hydro_start_seconds)
+                                   / float(node.cfg.run.dt)))
+        from gpuwm.ocean.cost import receipt as wave_cost_receipt
+        hydro_receipts[f"d{grid_id:02d}"]["wave_cost"] = wave_cost_receipt(
+            node.state.physics, forecast_seconds=hydro_wall,
+            atmosphere_steps=round((node.clock.elapsed_seconds-hydro_start_seconds)/float(node.cfg.run.dt)))
+        from gpuwm.ocean.products import publish as wave_products
+        hydro_receipts[f"d{grid_id:02d}"]["wave_products"] = wave_products(node.state.physics,outdir=outdir,domain=f"d{grid_id:02d}")
     # After the writer drain above and after the final device synchronization,
     # so the digest observes the trajectory and cannot participate in it.
     # A completed summary reports an observed final state, including a resume
@@ -6093,7 +7065,7 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
         # thing a digest exists to catch.  Zero and a getattr when resident.
         trajectory_digest = {}
         for grid_id, node in sorted(model.nodes_by_grid_id.items()):
-            stepper = steppers.get(int(grid_id))
+            stepper = _digest_stepper(steppers, grid_id, node)
             declare = _digest_progress(progress_callback, grid_id)
             if _streaming.is_streaming(stepper):
                 digest = stepper.canonical_digest(node.clock, scope="trajectory",
@@ -6119,16 +7091,20 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
     # Spectral run receipts bind into the capsule; a completed apply run
     # with missing step receipts refuses a clean capsule here.
     from gpuwm.spectral_seam import seam_capsule_receipts
+    hydro_run_receipts = _hydro_run_receipts(hydro_receipts)
+    devices_receipt = ranks.receipt(exp) if ranks is not None else None
     _, floor_receipts = _emit_front_door_capsule(
         outdir, emission_site=("runtime.run_experiment:single-domain"
-                              if prepared_steppers is not None else
+                              if len(exp.domains) == 1 else
                               "runtime.run_experiment:domain-tree"),
         exp=exp, data=data, wrfout_paths=paths,
         trajectory_digest=trajectory_digest, io_mode="history",
         frame_records=frame_records,
         prepared_cases=getattr(model, "_prepared_by_grid_id", None),
         receipts={**seam_capsule_receipts(model),
-                  "pool_trim": model._pool_trim_policy})
+                  "pool_trim": model._pool_trim_policy,
+                  **({"devices": devices_receipt} if devices_receipt is not None else {}),
+                  **hydro_run_receipts})
     return ExperimentRunSummary(
         wrfout_paths=paths,
         completed_seconds=model.root.clock.elapsed_seconds,
@@ -6142,7 +7118,9 @@ def _run_built_experiment(exp, data, outdir, model, *, restart=None,
         feedback_provenance_receipt_sha256=feedback_sha,
         trajectory_digest=trajectory_digest,
         frame_records=tuple(frame_records),
-        moisture_floor_receipts=floor_receipts or None)
+        moisture_floor_receipts=floor_receipts or None,
+        hydro_receipt=hydro_receipts,
+        hydro_receipts=hydro_run_receipts, devices_receipt=devices_receipt)
 
 
 def _submit_tree_history_frame(writers, node, ticks: int) -> None:
@@ -6176,16 +7154,43 @@ def _submit_tree_history_frame(writers, node, ticks: int) -> None:
                 ticks, domain_start_ticks=domain_start_ticks_of(node)):
             from gpuwm.core.refl import consume_refl_10cm
             refl_field = consume_refl_10cm(node.state)
-        elif domain_start_ticks_of(node) == 0:
-            # A run's analysis frame writes WRF's initial array, not nothing.
+        else:
+            # The domain's own analysis frame (tick 0 for the root, the
+            # activation epoch for a spawned or delayed nest) writes WRF's
+            # initial array, not nothing.  A newborn's birth frame used to
+            # carry no REFL_10CM at all (box D 2026-10-21, storm nests d02/d03
+            # at 18:15Z and 18:30Z), so its first picture had no reflectivity.
+            # This also covers HRRR's GSD initial-reflectivity helper, which
+            # analysis_refl_10cm consults for every domain's first frame.
             from gpuwm.core.refl import analysis_refl_10cm
             refl_field = analysis_refl_10cm(
                 node.state, shape=(node.cfg.run.nz, node.cfg.run.ny, node.cfg.run.nx))
+    if os.environ.get("WOOF_TC_TRACKER"):
+        from woof_tools_tc_tracker.adapters import arwen_history
+        arwen_history(node, node.clock.elapsed_seconds)
     writers.submit(node, ticks, refl_field=refl_field)
     # History-interval reset of this domain's UP_HELI_MAX window.  Safe
     # ordering: submit's producer-stream wait_event fences the side-stream
     # D2H snapshot ahead of any later default-stream mutation, so zeroing
     # here can never race the staged copy.
+    reset_history_windows_after_frame(node, ticks)
+
+
+def reset_history_windows_after_frame(node, ticks: int) -> None:
+    """Zero the domain's history-window maxima (UP_HELI_MAX and the hail
+    window, ``uh_diag.reset_up_heli_max``) after a FULL history frame.
+
+    A quick-look frame (``quicklook = {...}`` on the domain, so the history
+    alarm rings at the quick-look cadence) does not close the window: it
+    reports the running maximum and leaves it running, so the next full
+    frame's maxima cover the whole full interval.  Resetting at every
+    alarm made a full frame's UH and hail maxima cover only the last
+    quick-look interval (release review 2.9.7 HIGH 5).  With no quick-look
+    stream every frame is full and this is the reset it always was.
+    """
+    from gpuwm.io.wrfout import quicklook_selection
+    if quicklook_selection(node, ticks) is not None:
+        return
     from gpuwm.core.uh_diag import reset_up_heli_max
     reset_up_heli_max(node.state)
 

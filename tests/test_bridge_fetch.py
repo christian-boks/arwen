@@ -33,6 +33,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_TOOL = REPO_ROOT / "tools" / "build_bridge_bundle.py"
 
 
+def test_intermediate_producer_is_reachable_from_the_release_bridge_roster(tmp_path):
+    artifact = next(row for row in bridge_assets.BUNDLED_ARTIFACTS
+                    if row.name == "met_intermediate")
+    assert artifact.crate == bridges.CRATE_RELATIVE
+    assert artifact.env_var == bridges.BRIDGE_ENV[artifact.name]
+    binary = tmp_path / artifact.name
+    binary.write_bytes(bridges.BRIDGE_ABI_MARKERS[artifact.name])
+    bridge_assets.verify_contract_marker(artifact.name, binary)
+    binary.write_bytes(b'old producer without the declared request contract')
+    with pytest.raises(bridge_assets.BridgeAssetError):
+        bridge_assets.verify_contract_marker(artifact.name, binary)
+
+
 def _args(**kwargs) -> argparse.Namespace:
     return argparse.Namespace(**{"from_dir": None, "dest": None,
                                  "keep_bundle": False, "list": False,
@@ -113,18 +126,6 @@ def _install_pins(monkeypatch, bundle: bridge_assets.BundlePin,
 # ---------------------------------------------------------------------------
 # Staging semantics, with synthetic artifacts
 # ---------------------------------------------------------------------------
-
-def test_stage_from_bundle_verifies_then_installs(tmp_path):
-    archive, bundle = _synthetic_bundle(tmp_path)
-    dest = tmp_path / "dest"
-
-    installed = bridge_assets.stage_from_bundle(
-        archive, bundle, dest, progress=lambda _line: None)
-
-    assert [p.name for p in installed] == ["alpha.bin", "beta.bin"]
-    for pin in bundle.binaries:
-        assert bridge_assets.matches_pin(dest / pin.filename, pin)
-
 
 def test_staging_returns_the_assets_it_staged_as_well_as_the_binaries(
         tmp_path):
@@ -328,6 +329,26 @@ def test_from_dir_stages_the_verified_subset_with_a_warning(
                                      progress=lambda _line: None)
 
 
+def test_from_takes_the_bundle_archive_path_itself(tmp_path):
+    """``--from <zip>``: the path a user has after downloading the bundle.
+
+    3.0.5 read it as a folder and refused with every pinned name missing.
+    """
+
+    archive, bundle = _synthetic_bundle(tmp_path)
+    dest = tmp_path / "dest"
+    installed = bridge_assets.stage_from_dir(archive, bundle, dest,
+                                             progress=lambda _line: None)
+    assert len(installed) >= len(bundle.binaries)
+    for pin in bundle.binaries:
+        assert bridge_assets.matches_pin(dest / pin.filename, pin)
+
+    archive.write_bytes(archive.read_bytes() + b"appended")
+    with pytest.raises(bridge_assets.BridgeAssetError, match="bytes"):
+        bridge_assets.stage_from_dir(archive, bundle, tmp_path / "dest2",
+                                     progress=lambda _line: None)
+
+
 def test_from_dir_refuses_a_bundle_whose_own_bytes_drifted(tmp_path):
     """``--from`` verifies the archive itself, not only its members."""
 
@@ -442,6 +463,47 @@ def test_a_short_download_is_removed_and_refused(tmp_path):
             "https://example.invalid/bundle.zip", dest,
             expected_bytes=len(payload), progress=lambda _l: None,
             urlopen_fn=server)
+    assert not dest.exists()
+
+
+class _DeclaredResponse(_Response):
+    """A response that states its length, as GitHub's asset store does."""
+
+    def __init__(self, payload: bytes, status: int, declared: int):
+        super().__init__(payload, status)
+        self.headers = {"Content-Length": str(declared)}
+
+
+def test_a_complete_file_of_another_size_is_not_called_incomplete(tmp_path):
+    """THE BREAKAGE: every first run of the 3.0.12 candidate fetched the
+    published v3.0.11 whole kernel pack (55,198,092 B, sent whole) against a
+    pin of 55,255,504 B, and was told "the incomplete file was removed --
+    re-run to fetch it again": a re-run fetches the same file."""
+    payload = os.urandom(4096)
+    other = os.urandom(3000)
+    dest = tmp_path / "bundle.zip"
+    with pytest.raises(bridge_assets.BridgeAssetError) as caught:
+        bridge_assets.download_bundle(
+            "https://example.invalid/bundle.zip", dest,
+            expected_bytes=len(payload), progress=lambda _l: None,
+            urlopen_fn=lambda request: _DeclaredResponse(other, 200, len(other)))
+    message = str(caught.value)
+    assert "holds a complete file of 3,000 B, not the pinned 4,096 B" in message
+    assert "not an incomplete download" in message
+    assert "incomplete file was removed" not in message
+    assert not dest.exists()
+
+
+def test_a_transfer_shorter_than_its_declared_length_is_incomplete(tmp_path):
+    payload = os.urandom(4096)
+    dest = tmp_path / "bundle.zip"
+    with pytest.raises(bridge_assets.BridgeAssetError) as caught:
+        bridge_assets.download_bundle(
+            "https://example.invalid/bundle.zip", dest,
+            expected_bytes=len(payload), progress=lambda _l: None,
+            urlopen_fn=lambda request: _DeclaredResponse(payload[:100], 200, len(payload)))
+    message = str(caught.value)
+    assert "downloaded 100 B" in message and "the incomplete file was removed" in message
     assert not dest.exists()
 
 
@@ -695,18 +757,54 @@ def test_artifact_filenames_agree_with_the_resolvers_on_this_host():
     from gpuwm.obs_score_bridge import library_names as obsscore_names
     from gpuwm.isobaric_bridge import library_names as isobaric_names
     from gpuwm.obs.superob_bridge import library_name as superob_name
+    from gpuwm.core.tempo_rust import library_name as tempo_name
+    from gpuwm.core.p3_rust import library_name as p3_name
+    from gpuwm.core.cam3_tables import library_name as cam_name
+
+    from gpuwm.core.cam3_tables import library_name as cam_tables_name
+    from gpuwm.core.dfi_runtime import library_name as dfi_name
+    from gpuwm.tslist_bridge import library_name as tslist_name
+    from gpuwm.core.cu99_launch import library_name as cu99_launch_name
+    from gpuwm.tc.mapped_vortex import library_name as tc_frames_name
+    from gpuwm.core.dfi_runtime import library_name as dfi_name
+    from gpuwm.tslist_bridge import library_name as tslist_name
+    from gpuwm.hydrofabric import library_names as hydrofabric_names
+    from gpuwm.hydro.forcing_inputs import library_names as forcing_names
 
     # One expected filename per library, from the resolver that actually
     # searches for it: libraries with one shared expectation would
     # pass while a bundle staged a file nothing looks for.
-    libraries = {"gpuwm_preprocess_cpu": cpu_bridge_candidates()[-1].name,
+    libraries = {"arwen_dfi": dfi_name(), "gpuwm_tslist": tslist_name(),
+                 "nextgen_hydrofabric": hydrofabric_names()[0],
+                 "arwen_nextgen_forcing": forcing_names()[0],
+                 "gpuwm_preprocess_cpu": cpu_bridge_candidates()[-1].name,
                  "region_global_dealias": region_library_name(),
                  "netcdf_writer": ncwrite_names()[0],
                  "static_fields": static_names()[0],
                  "obs_regrid": obsregrid_names()[0],
                  "obs_score": obsscore_names()[0],
                  "rw_isobaric": isobaric_names()[0],
-                 "rw_superob": superob_name()}
+                 "rw_superob": superob_name(),
+                 "rw_tempo": tempo_name(),
+                 "rw_p3": p3_name(),
+                 "rw_cam_tables": cam_name(),
+
+                 "rw_cam_tables": cam_tables_name(),
+                 "arwen_dfi": dfi_name(),
+                 "gpuwm_tslist": tslist_name(),
+                 "rw_cu99_launch": cu99_launch_name(),
+                 "tc_frames_io": tc_frames_name(),
+                 # Resolved by gpuwm-hex (hexcore.hrrr_intermediate), which
+                 # spells it this way on each platform.
+                 "rw_projected_intermediate": (
+                     "rw_projected_intermediate.dll" if os.name == "nt" else
+                     "librw_projected_intermediate.dylib" if sys.platform == "darwin" else
+                     "librw_projected_intermediate.so"),
+                 # gpuwm.hydro.output._library_path spells it this way.
+                 "rw_nextgen_output": (
+                     "rw_nextgen_output.dll" if os.name == "nt" else
+                     "librw_nextgen_output.dylib" if sys.platform == "darwin" else
+                     "librw_nextgen_output.so")}
     for artifact in bridge_assets.BUNDLED_ARTIFACTS:
         produced = bridge_assets.artifact_filename(artifact, host)
         if artifact.kind == "library":
@@ -786,6 +884,10 @@ def test_ensemble_bundle_contract_matches_the_default_cpu_reducer():
     assert artifact.env_var == "GPUWM_ENSEMBLE_RENDERER"
     assert bridges.BRIDGE_ABI_MARKERS[artifact.name] == (
         rustwx.CPU_ENSEMBLE_REDUCTION_ABI.encode("ascii"))
+    # The thin launcher must reject the same old reducer as staging does.
+    contracts = Path("tools/rustwx/crates/rw-wrfbatch/src/cli_contracts.rs").read_text()
+    marker = rustwx.CPU_ENSEMBLE_REDUCTION_ABI.replace("\t", r"\t")
+    assert f'pub const ENSBATCH_STATIC: &str = "{marker}";' in contracts
     assert bridge_assets.artifact_filename(artifact, "linux-x86_64") == "rw_ensbatch"
     assert bridge_assets.artifact_filename(artifact, "win-x86_64") == "rw_ensbatch.exe"
 
@@ -1089,7 +1191,9 @@ def test_the_bundle_tool_names_the_artifact_it_cannot_find(tmp_path, monkeypatch
          "--out", str(tmp_path / "out")],
         capture_output=True, text=True)
     assert result.returncode != 0
-    assert "grib1_bridge" in (result.stderr + result.stdout)
+    first = bridge_assets.BUNDLED_ARTIFACTS[0]
+    assert bridge_assets.artifact_filename(first, "linux-x86_64") in (
+        result.stderr + result.stdout)
 
     # Fixture discovery must find every crate the registry now bundles,
     # and a missing file must still make that set incomplete. Keep the
@@ -1265,8 +1369,11 @@ def test_a_real_bundle_stages_and_the_binaries_execute(real_bundle, tmp_path,
     bundle = pins.bundle_for(real_bundle["platform"])
     for pin in bundle.binaries:
         assert bridge_assets.matches_pin(dest / pin.filename, pin)
+    # The first EXECUTABLE: the hydro libraries now lead BUNDLED_ARTIFACTS, and a
+    # shared library run as a program dies with SIGSEGV instead of a usage line.
     probe_name = bridge_assets.artifact_filename(
-        bridge_assets.BUNDLED_ARTIFACTS[0], real_bundle["platform"])
+        next(a for a in bridge_assets.BUNDLED_ARTIFACTS if a.kind == "executable"),
+        real_bundle["platform"])
     ok, evidence = doctor._exec_probe(dest / probe_name)
     assert ok, evidence
 
@@ -1444,10 +1551,10 @@ def test_the_nowcast_frames_bundle_entry_matches_its_resolver_and_source(
             == lanes.NOWCAST_FRAMES_ABI_MARKER.encode())
 
     source = (REPO_ROOT / bridges.RUSTWX_CRATE_RELATIVE / "crates"
-              / "rw-wrfbatch" / "src" / "bin" / "nowcast_frames.rs")
+              / "rw-wrfbatch" / "src" / "cli_contracts.rs")
     if not source.is_file():
         pytest.skip("the Rust source is not in this install")
-    match = re.search(r'const ABI_MARKER: &str = "((?:[^"\\]|\\.)*)";',
+    match = re.search(r'const NOWCAST_FRAMES: &str = "((?:[^"\\]|\\.)*)";',
                       source.read_text(encoding="utf-8"), re.S)
     assert match, "rw_nowcast_frames ABI_MARKER not found"
     # Rust's string continuation: a backslash before a newline drops the

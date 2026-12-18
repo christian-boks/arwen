@@ -3,24 +3,26 @@
   "artifacts": [
     {
       "architecture": "sm_100",
-      "bytes": 1961824,
+      "bytes": 1969472,
       "file": "woof_post_sm100.cubin",
-      "sha256": "974a384936cc7b4fe54e9ded57b8f4bd94c183683ed1c4f3dd0dbab0ad3503db"
+      "generator": "NVIDIA NVRTC 13.4",
+      "sha256": "4923054640665dc097a11df647fd2e99bec0720d71e3afea530865b9073aea18"
     },
     {
       "architecture": "sm_120",
-      "bytes": 1916584,
+      "bytes": 1927176,
       "file": "woof_post_sm120.cubin",
-      "sha256": "f78a573e51d1f3208fd40adb58ed4e69e9e53f0163748d9fa24b6fdd218cdc24"
+      "generator": "NVIDIA NVRTC 13.4",
+      "sha256": "11581dfdc31685658275a1e7d7e3358c1f14328aab7dce0ed06031c128741d9c"
     },
     {
-      "architecture": "compute_75 PTX fallback",
-      "bytes": 1245489,
+      "architecture": "compute_60 PTX fallback",
+      "bytes": 1256565,
       "file": "woof_post.ptx",
-      "sha256": "02c9f8754271c5f735c12f4c2e9e38ccea7f4837a2f7c1aa91e37abc4b84ab56"
+      "generator": "NVIDIA NVRTC 12.0",
+      "sha256": "8efbfd651f3c106bc937612c3f35842cb108756e5379ed5d5a5de52b8d94aba0"
     }
   ],
-  "generator": "NVIDIA NVRTC 13.4",
   "kernel_set": "woof_post",
   "kernels": [
     "woof_post_state_v1",
@@ -52,7 +54,7 @@
     "--fmad=false",
     "--std=c++17"
   ],
-  "ptx_virtual_architecture": "compute_75",
+  "ptx_virtual_architecture": "compute_60",
   "sources": [
     {
       "file": "woof_post.cu",
@@ -60,7 +62,7 @@
     },
     {
       "file": "woof_math.cuh",
-      "sha256": "fa8b5dc3779271b9fca059eae589a5272cd89866eba676acc387acb481ebec3b"
+      "sha256": "9baf385ffe543a28d34b252092a28eef45ac029b21b3805a38f3af256bb4fc55"
     },
     {
       "file": "post_group_a.cu",
@@ -72,7 +74,7 @@
     },
     {
       "file": "severe_c.cu",
-      "sha256": "695360c47042e39bc13fbd87824672708a1ce139cf0b5bf28c66ace8c5b66750"
+      "sha256": "a4cb20f9f70366a9a73fc3474b962d1e936d79ce811fb5e9b76c9b8ca4402994"
     },
     {
       "file": "group_e.cu",
@@ -87,5 +89,5 @@
       "sha256": "00b46819077a7f887c7ee40d5c28e4801f9ff675c64aca9ebd0bed2c26677678"
     }
   ],
-  "translation_unit_sha256": "dc42c56783bf91aa8091e89d3e754dba0597aa6fabc885016e4615553803b591"
+  "translation_unit_sha256": "9cb6c6e5553ca04d05b76b2bc721e8994411c6ebd47d5800512447643bda9e24"
 }

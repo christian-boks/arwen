@@ -31,15 +31,54 @@ def test_address_twin_preserves_float_statements():
     kdir = Path(lw.__file__).parent / "kernels"
     chain = (kdir / "rrtmg_lw_chain.cu").read_text(encoding="utf-8")
     twin = lw._lw_coalesced_source(chain)
-    # The committed twin is exactly the generator's output after its header,
-    # so an edit to the chain that is not regenerated here fails.
-    committed = (kdir / "rrtmg_lw_chain_coalesced.cu").read_text(
-        encoding="utf-8")
-    assert committed.startswith(lw._LW_COALESCED_HEADER)
-    assert committed[committed.index("\n\n") + 2:] == twin
+    # The generated twin occupies the historical sorted-glob position, with
+    # the batched engine's inline march (rlw_rtrn_march_inline, derived from
+    # the twin's march) appended after the coalesced march.
+    source = lw._gpu_source()
+    generated = lw._with_march_inline(lw._LW_COALESCED_HEADER + twin)
+    assert source.count(generated) == 1
+    assert source.index(chain) < source.index(generated)
     # Intrinsic arithmetic statements retain their exact source order.
     assert re.findall(r"RLW_\w+\([^;]+", chain) == re.findall(r"RLW_\w+\([^;]+", twin)
     assert "#define PRO(a, l) a[((long long)col * nl + ((l) - 1)) * NGPTLW + (igc - 1)]" in twin
+
+
+def test_ordered_march_keeps_the_inline_march_statements_in_order():
+    """rlw_rtrn_march_accum_ordered is derived from rlw_rtrn_march_inline's
+    text: every arithmetic statement of the inline march, in its order, and
+    no slab store left; and the flush sums are rlw_rtrn_accum_rows' sums
+    (band g-points in order, the clear sum following the total where the
+    flag is 0; bands in order, scaled by wtdiff then delwave)."""
+    import re
+    source = lw._gpu_source()
+    def body(name):
+        start = source.index('extern "C" __global__ void %s(' % name)
+        brace = source.index("{", start)
+        depth, end = 1, brace + 1
+        while depth:
+            depth += (source[end] == "{") - (source[end] == "}")
+            end += 1
+        return source[start:end]
+    inline, ordered = body("rlw_rtrn_march_inline"), body("rlw_rtrn_march_accum_ordered")
+    arith = r"RLW_(?:AD|SU|MU|DV|REC6)\b[^;]*"
+    assert re.findall(arith, inline) == re.findall(arith, ordered)
+    assert ordered == lw._march_ordered_source(inline)
+    for slab in ("radld_p", "radclrd_p", "radlu_p", "radclru_p", "iclddn_p",
+                 "radlu_sfc", "radclru_sfc"):
+        assert slab not in ordered
+    # Two radiance stores and one level per down level, per up level and for
+    # the surface and the zero top level.
+    assert ordered.count("RLW_ORD_LEVEL(") == 4
+    rows = body("rlw_rtrn_accum_rows")
+    assert "drad = RLW_AD(drad, down[r][lane - g_lo]);" in rows
+    assert "totd = RLW_AD(totd, RLW_MU(RLW_MU(drad, wtdiff), dw));" in rows
+    flush = source[source.index("void rlw_ord_flush("):source.index("#define RLW_ORD_PUT")]
+    assert "rad = RLW_AD(rad, s_rad[slot][g]);" in flush
+    assert "radc = RLW_AD(radc, s_radc[slot][g]);" in flush
+    assert "radc = rad;" in flush
+    assert "sum = RLW_AD(sum, RLW_MU(RLW_MU(band[ib], wtdiff), delwave[ib]));" in flush
+    with pytest.raises(RuntimeError, match="changed shape"):
+        lw._march_ordered_source(inline.replace("PRO(radlu_p, lev) = radlu;", "", 1))
 
 
 @pytest.mark.parametrize("chunk", [1, 256, 1536, 4096])

@@ -1,4 +1,4 @@
-//! A moving nest's earlier frames, re-indexed onto the nest's latest place.
+//! A moving nest's frames, embedded on their fixed native union lattice.
 //!
 //! A following nest moves by whole parent cells, and every history frame
 //! records where it sat: WRF's `I_PARENT_START`, `J_PARENT_START` and
@@ -15,8 +15,11 @@
 //! following nest was drawn only at the hours in which the nest did not move
 //! (4 of 12 on a live tropical storm), and the render step ended failed.
 //!
-//! Here an earlier frame is moved onto the grid of the series' LAST frame
-//! (the frame the pictures are drawn for) by the move the two frames record:
+//! Compatible recorded placements use a bounding grid covering every frame.
+//! Coordinates are checked before embedding, and departed strips survive.
+//! For moving ancestors whose parent-relative placements cannot define that
+//! fixed Earth frame, the coordinate-verified last-frame fallback remains.
+//! In that fallback an earlier frame moves onto the series' LAST frame:
 //! the cell that sits on the same ground takes its value, and a cell the
 //! earlier place did not cover holds NaN, the store's missing value.  A
 //! window folded from it is missing there for that window, never zero and
@@ -59,6 +62,10 @@ pub(crate) struct NestShift {
 }
 
 impl NestShift {
+    /// A move that leaves no cell of any grid on the target: the frame is
+    /// stored missing everywhere ([`shift_plane`]).
+    pub(crate) const NOWHERE: Self = Self { dx: i64::MAX / 4, dy: 0 };
+
     /// The move from `from` to `to`, or `None` when they are not two places
     /// of one nest (another grid, or another refinement ratio).
     ///
@@ -111,6 +118,38 @@ pub(crate) fn shift_plane(values: &[f32], nx: usize, ny: usize, shift: NestShift
         }
     }
     shifted
+}
+
+/// Copy a native placement onto the bounding fixed frame of all placements.
+/// No interpolation and no cropped departure footprint. Holes stay missing.
+pub(crate) fn embed_plane(values: &[f32], source: (usize, usize), target: (usize, usize),
+                          offset: (usize, usize)) -> Result<Vec<f32>, String> {
+    let (nx, ny) = source;
+    let (tx, ty) = target;
+    let (x, y) = offset;
+    if values.len() != nx.checked_mul(ny).ok_or("source grid overflow")?
+        || x.checked_add(nx).is_none_or(|n| n > tx)
+        || y.checked_add(ny).is_none_or(|n| n > ty) {
+        return Err("nest footprint lies outside its fixed frame".into());
+    }
+    let mut result = vec![f32::NAN; tx.checked_mul(ty).ok_or("fixed grid overflow")?];
+    for row in 0..ny {
+        result[(row+y)*tx+x..(row+y)*tx+x+nx].copy_from_slice(&values[row*nx..(row+1)*nx]);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod swath_tests {
+    use super::embed_plane;
+    #[test]
+    fn departed_and_exposed_strips_survive_fixed_frame_embedding() {
+        let first = embed_plane(&[25., 20., 25., 20.], (2, 2), (3, 2), (0, 0)).unwrap();
+        let last = embed_plane(&[30., 35., 30., 35.], (2, 2), (3, 2), (1, 0)).unwrap();
+        let maxima: Vec<_> = first.iter().zip(&last).map(|(a,b)| a.max(*b)).collect();
+        assert_eq!(maxima, vec![25., 30., 35., 25., 30., 35.]);
+        assert!(first[2].is_nan() && last[0].is_nan());
+    }
 }
 
 /// How far two coordinates of one cell may differ and still be the same
@@ -249,6 +288,65 @@ pub(crate) fn locate_shift(
     None
 }
 
+/// The ground under a raw wrfout's first and last mass cells, `(lat, lon)`
+/// each, at its first time; `None` when the file has no coordinates.
+pub(crate) fn corner_ground(file: &WrfFile) -> Option<[(f32, f32); 2]> {
+    let lat = file.xlat(0).ok()?;
+    let lon = file.xlong(0).ok()?;
+    let (first_lat, last_lat) = (*lat.first()?, *lat.last()?);
+    let (first_lon, last_lon) = (*lon.first()?, *lon.last()?);
+    Some([
+        (first_lat as f32, first_lon as f32),
+        (last_lat as f32, last_lon as f32),
+    ])
+}
+
+/// Whether two frames that record one place sit on different ground: their
+/// corner cells are more than [`coordinate_tolerance_deg`] apart.  Unknown
+/// ground (no coordinates read) is not a difference.
+pub(crate) fn ground_differs(
+    ground: Option<[(f32, f32); 2]>,
+    other: Option<[(f32, f32); 2]>,
+    dx_m: Option<f64>,
+) -> bool {
+    let (Some(ground), Some(other)) = (ground, other) else {
+        return false;
+    };
+    let tolerance = coordinate_tolerance_deg(dx_m.unwrap_or(f64::NAN));
+    ground.iter().zip(other.iter()).any(|(&(lat, lon), &(lat_o, lon_o))| {
+        let dlat = f64::from(lat) - f64::from(lat_o);
+        let dlon = (f64::from(lon) - f64::from(lon_o) + 540.0).rem_euclid(360.0) - 180.0;
+        !(dlat.abs() <= tolerance && dlon.abs() <= tolerance)
+    })
+}
+
+/// Whether two grids' latitude and longitude spans have nothing in common,
+/// so no cell of one lies on the other's ground.
+pub(crate) fn grids_disjoint(one: &LatLonGrid, other: &LatLonGrid) -> bool {
+    fn spans(grid: &LatLonGrid) -> Option<(f64, f64, f64, f64)> {
+        let anchor = f64::from(*grid.lon_deg.iter().find(|v| v.is_finite())?);
+        let (mut south, mut north, mut west, mut east) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for (&lat, &lon) in grid.lat_deg.iter().zip(&grid.lon_deg) {
+            if !(lat.is_finite() && lon.is_finite()) {
+                continue;
+            }
+            let lon = (f64::from(lon) - anchor + 540.0).rem_euclid(360.0) - 180.0 + anchor;
+            south = south.min(f64::from(lat));
+            north = north.max(f64::from(lat));
+            west = west.min(lon);
+            east = east.max(lon);
+        }
+        Some((south, north, west, east))
+    }
+    let (Some((s1, n1, w1, e1)), Some((s2, n2, w2, e2))) = (spans(one), spans(other)) else {
+        return false;
+    };
+    let offset = (((w1 + e1) - (w2 + e2)) / 720.0).round() * 360.0;
+    let (w2, e2) = (w2 + offset, e2 + offset);
+    !(s1 < n2 && s2 < n1 && w1 < e2 && w2 < e1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +473,29 @@ mod tests {
             locate_shift(&earlier, &later, coordinate_tolerance_deg(3000.0)).unwrap();
         assert_eq!(found, NestShift { dx: -12, dy: 8 });
         assert_eq!(shared, 4 * 4);
+    }
+
+    #[test]
+    fn a_nest_fixed_in_a_moving_parent_is_another_place_on_the_ground() {
+        // One recorded place, ground two parent cells (8 nest cells) west.
+        let (earlier, later) = (grid(81, 61, 20, 16), grid(79, 61, 20, 16));
+        let corners = |g: &LatLonGrid| {
+            let n = g.lat_deg.len() - 1;
+            Some([(g.lat_deg[0], g.lon_deg[0]), (g.lat_deg[n], g.lon_deg[n])])
+        };
+        assert!(ground_differs(corners(&earlier), corners(&later), Some(3000.0)));
+        assert!(!ground_differs(corners(&later), corners(&later), Some(3000.0)));
+        assert!(!ground_differs(None, corners(&later), Some(3000.0)));
+        let recorded = NestShift::between(place(80, 60), place(80, 60)).unwrap();
+        assert!(recorded.is_null());
+        assert!(verify_shift(&earlier, &later, recorded, coordinate_tolerance_deg(3000.0)).is_err());
+        let (found, _) = locate_shift(&earlier, &later, coordinate_tolerance_deg(3000.0)).unwrap();
+        assert_eq!(found, NestShift { dx: -8, dy: 0 });
+        assert!(!grids_disjoint(&earlier, &later));
+        // A whole width away: nothing in common, stored missing.
+        let far = grid(90, 61, 20, 16);
+        assert!(grids_disjoint(&earlier, &far));
+        assert!(shift_plane(&[1.0; 20 * 16], 20, 16, NestShift::NOWHERE).iter().all(|v| v.is_nan()));
     }
 
     #[test]

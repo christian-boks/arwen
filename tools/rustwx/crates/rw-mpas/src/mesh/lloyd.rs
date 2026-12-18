@@ -17,23 +17,8 @@ use crate::mesh::density::{DensityField, MeshSpec};
 use crate::mesh::derive::Rings;
 use crate::mesh::geom::{V3, add, arc, circumcenter, scale, tri_area, unit};
 use crate::mesh::hull::{
-    TriangulationMode, delaunay_rings, delaunay_triangulation, repair_or_rebuild,
+    SplitMix, TriangulationMode, delaunay_rings, delaunay_triangulation, repair_rings,
 };
-
-/// Counter-based PRNG so a mesh is reproducible on every machine without a
-/// crate dependency or global state.
-struct SplitMix(u64);
-
-impl SplitMix {
-    fn unit(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
 
 /// Place `n_target` generators so their number density already follows the
 /// spec, before any relaxation.
@@ -157,8 +142,7 @@ pub struct LloydOptions {
     /// near-converged the floor is legitimately in flux.
     pub monitor_arm_mean: f64,
     /// Which arm keeps the triangulation between sweeps. Defaults to
-    /// [`TriangulationMode::Rebuild`], the class-A arm; see that type for why
-    /// the fast arm cannot be the default.
+    /// [`TriangulationMode::Maintained`]; both arms write the same bytes.
     pub triangulation: TriangulationMode,
 }
 
@@ -177,7 +161,7 @@ impl Default for LloydOptions {
             monitor_floor: 0.03,
             monitor_consecutive: 5,
             monitor_arm_mean: 3e-3,
-            triangulation: TriangulationMode::Rebuild,
+            triangulation: TriangulationMode::Maintained,
         }
     }
 }
@@ -197,6 +181,9 @@ pub struct LloydOutcome {
     pub min_dv_over_dc: f64,
     pub min_dv_over_dc_edge: (u32, u32),
     pub wall_seconds: f64,
+    /// The sweep at which the over-relaxed steps were found to be cycling and
+    /// the rest of the run went on in plain ones; `None` where they converged.
+    pub eased_to_plain_at: Option<usize>,
     pub rings: Rings,
 }
 
@@ -310,6 +297,10 @@ pub fn relax<F: DensityField + Sync>(
     let mut armed = false;
     let mut consecutive_degrading = 0usize;
     let mut previous_mq = f64::INFINITY;
+    // The step in use, and the sweep the detectors look back to: both change
+    // once, if the over-relaxed steps are found to cycle (D2 below).
+    let mut omega = opts.omega;
+    let mut eased_at: Option<usize> = None;
 
     for sweep in 1..=opts.max_sweeps {
         let step: Vec<(V3, f64)> = crate::mesh::profile::timed(
@@ -318,7 +309,10 @@ pub fn relax<F: DensityField + Sync>(
             || {
                 (0..points.len())
                     .into_par_iter()
-                    .map(|i| cell_step(points, &rings, spec, i))
+                    .map_init(
+                        || (Vec::<V3>::with_capacity(16), Vec::<Option<(V3, f64)>>::with_capacity(16)),
+                        |(verts, radial), i| cell_step_with_scratch(points, &rings, spec, i, verts, radial),
+                    )
                     .collect()
             },
         );
@@ -327,15 +321,20 @@ pub fn relax<F: DensityField + Sync>(
         history.push(mean);
         worst_history.push(worst);
 
-        for (i, (c, _)) in step.iter().enumerate() {
-            let moved = if opts.omega == 1.0 {
-                *c
-            } else {
-                let d = crate::mesh::geom::sub(*c, points[i]);
-                unit(add(points[i], scale(d, opts.omega))).unwrap_or(*c)
-            };
-            points[i] = moved;
-        }
+        // Every generator moves independently: a parallel update, same
+        // arithmetic per point, so the same bits on any thread count.
+        points
+            .par_iter_mut()
+            .zip(step.par_iter())
+            .for_each(|(p, (c, _))| {
+                let moved = if omega == 1.0 {
+                    *c
+                } else {
+                    let d = crate::mesh::geom::sub(*c, *p);
+                    unit(add(*p, scale(d, omega))).unwrap_or(*c)
+                };
+                *p = moved;
+            });
         if crate::mesh::profile::on() {
             lawson_pass_probe(points, &rings);
         }
@@ -344,13 +343,12 @@ pub fn relax<F: DensityField + Sync>(
         } else {
             None
         };
-        rings = match &mut tri {
+        match &mut tri {
             Some(t) => {
-                repair_or_rebuild(points, t)?;
-                t.rings()?
+                repair_rings(points, t, &mut rings)?;
             }
-            None => delaunay_rings(points)?,
-        };
+            None => rings = delaunay_rings(points)?,
+        }
         if let Some(prev) = previous_rings {
             let (changed, rotated) = ring_churn(&prev, &rings);
             crate::mesh::profile::RING_CHURN.add(rotated, changed);
@@ -381,6 +379,7 @@ pub fn relax<F: DensityField + Sync>(
                 min_dv_over_dc: mq,
                 min_dv_over_dc_edge: medge,
                 wall_seconds: started.elapsed().as_secs_f64(),
+                eased_to_plain_at: eased_at,
                 rings,
             });
         }
@@ -420,7 +419,8 @@ pub fn relax<F: DensityField + Sync>(
         // uniform relaxation (density surplus migrates one cell width per
         // sweep across the annulus), and refusing a run whose own arithmetic
         // says it will finish was this detector's measured false positive.
-        if history.len() > opts.stall_window {
+        let judged = history.len() - eased_at.unwrap_or(0);
+        if judged > opts.stall_window {
             let recent = &history[history.len() - opts.stall_window..];
             let ratios: Vec<f64> = recent
                 .windows(2)
@@ -454,9 +454,23 @@ pub fn relax<F: DensityField + Sync>(
 
         // D2 OSCILLATION: a limit cycle, which on a variable mesh is nearly
         // always the density field asking for too steep a ramp.
-        if history.len() > opts.oscillation_window {
+        //
+        // Nearly always, and not here (2026-12-15): the 24-to-3 km globe of
+        // 2.38 million cells, at half the published mesh's gradient, was
+        // refused at 1.29e-3 against a 1.0e-3 target after two and a half
+        // minutes. What cycled was the over-relaxed step, flipping a few
+        // near-cocircular quads back and forth. A plain Lloyd step lowers the
+        // tessellation's energy every time and cannot cycle, so the run goes
+        // on in plain steps, and only a run that cycles in those is refused.
+        // A relaxation that never trips this takes the steps it always took.
+        if judged > opts.oscillation_window {
             let recent = &history[history.len() - opts.oscillation_window..];
             let ups = recent.windows(2).filter(|w| w[1] > w[0] * 1.03).count();
+            if ups >= opts.oscillation_increases && omega > 1.0 {
+                omega = 1.0;
+                eased_at = Some(sweep);
+                continue;
+            }
             if ups >= opts.oscillation_increases {
                 return Err(MpasError::Refusal(format!(
                     "the relaxation is in a limit cycle: mean(delta/h) rose in {ups} of the last {} sweeps and sits at {mean:.4e} (worst cell {worst:.4e}) against a target of {:.1e}. The steepest per-cell spacing change this field asks for is {:.2}%, against 1.53% in the published variable-resolution mesh; generators cannot settle across a ramp that steep, and a mesh emitted from a cycling relaxation is not centroidal anywhere near it",
@@ -490,12 +504,31 @@ pub fn relax<F: DensityField + Sync>(
     )))
 }
 
-/// One cell's density-weighted centroid and its normalised displacement.
-fn cell_step<F: DensityField>(points: &[V3], rings: &Rings, spec: &F, i: usize) -> (V3, f64) {
+/// One cell's density-weighted centroid and its normalised displacement, for
+/// callers outside the sweep (the geometry-2 multigrid levels and polish). The
+/// same arithmetic as the sweep's scratch form, with fresh buffers.
+pub(crate) fn cell_step<F: DensityField>(points: &[V3], rings: &Rings, spec: &F, i: usize) -> (V3, f64) {
+    let deg = rings.ring(i).len();
+    let mut verts: Vec<V3> = Vec::with_capacity(deg);
+    let mut radial: Vec<Option<(V3, f64)>> = Vec::with_capacity(deg);
+    cell_step_with_scratch(points, rings, spec, i, &mut verts, &mut radial)
+}
+
+/// One cell's density-weighted centroid and its normalised displacement,
+/// reusing worker-local `verts` and `radial` buffers across cells.
+fn cell_step_with_scratch<F: DensityField>(
+    points: &[V3],
+    rings: &Rings,
+    spec: &F,
+    i: usize,
+    verts: &mut Vec<V3>,
+    radial: &mut Vec<Option<(V3, f64)>>,
+) -> (V3, f64) {
     let ring = rings.ring(i);
     let deg = ring.len();
     let centre = points[i];
-    let mut verts: Vec<V3> = Vec::with_capacity(deg);
+    verts.clear();
+    radial.clear();
     for j in 0..deg {
         let prev = ring[(j + deg - 1) % deg] as usize;
         let cur = ring[j] as usize;
@@ -520,9 +553,9 @@ fn cell_step<F: DensityField>(points: &[V3], rings: &Rings, spec: &F, i: usize) 
     // This is a MEMO, not a rewrite: the same points, the same values, the
     // same accumulation order into `moment`. Nothing about the arithmetic
     // moves, which is what lets the class-A arm keep it.
-    let radial: Vec<Option<(V3, f64)>> = (0..deg)
-        .map(|j| unit(add(centre, verts[j])).map(|m| (m, spec.density(m))))
-        .collect();
+    for j in 0..deg {
+        radial.push(unit(add(centre, verts[j])).map(|m| (m, spec.density(m))));
+    }
     let mut moment: V3 = [0.0; 3];
     let mut area = 0.0f64;
     for j in 0..deg {
@@ -751,62 +784,22 @@ mod tests {
         );
     }
 
+    /// THE DEFECT: an over-relaxed run that cycled was refused, at full size
+    /// minutes into the build, though plain steps converge. A step of omega 2.3
+    /// overshoots every centroid and cycles; the run now finishes, says where it changed step,
+    /// and the default step, which does not cycle here, is left alone.
     #[test]
-    #[ignore]
-    fn measure_the_convergence_curve() {
-        for (label, spec, n) in [
-            ("uniform 1200", MeshSpec::uniform(600.0), 1200usize),
-            (
-                "cap 4x 1200",
-                MeshSpec {
-                    background_km: 600.0,
-                    regions: vec![Region {
-                        shape: Shape::Cap {
-                            center_deg: [39.0, -98.0],
-                            radius_km: 2500.0,
-                        },
-                        spacing_km: 150.0,
-                        transition: TransitionField::Km(2000.0),
-                    }],
-                    name: None,
-                },
-                1200usize,
-            ),
-        ] {
-            for &omega in &[1.0f64, 1.4, 1.8] {
-                let mut pts = seed_points(&spec, n).unwrap();
-                let opts = LloydOptions {
-                    tolerance: 1e-12,
-                    max_sweeps: 400,
-                    omega,
-                    stall_window: 1_000_000,
-                    oscillation_window: 1_000_000,
-                    ..Default::default()
-                };
-                let err = relax(&mut pts, &spec, &opts).unwrap_err();
-                let _ = err;
-                // rerun capturing history via a direct loop
-                let mut pts = seed_points(&spec, n).unwrap();
-                let mut rings = delaunay_rings(&pts).unwrap();
-                let mut marks: Vec<String> = Vec::new();
-                for s in 1..=400usize {
-                    let step: Vec<(V3, f64)> = (0..pts.len())
-                        .map(|i| cell_step(&pts, &rings, &spec, i))
-                        .collect();
-                    let worst = step.iter().map(|(_, r)| *r).fold(0.0f64, f64::max);
-                    let mean = step.iter().map(|(_, r)| *r).sum::<f64>() / step.len() as f64;
-                    for (i, (c, _)) in step.iter().enumerate() {
-                        let d = crate::mesh::geom::sub(*c, pts[i]);
-                        pts[i] = unit(add(pts[i], scale(d, omega))).unwrap_or(*c);
-                    }
-                    if s % 50 == 0 || s <= 3 {
-                        marks.push(format!("{s}:{worst:.2e}/{mean:.2e}"));
-                    }
-                    rings = delaunay_rings(&pts).unwrap();
-                }
-                eprintln!("{label} omega={omega}: {}", marks.join("  "));
-            }
-        }
+    fn a_cycling_over_relaxation_goes_on_in_plain_steps() {
+        let spec = MeshSpec::uniform(400.0);
+        let run = |omega: f64| {
+            let mut pts = seed_points(&spec, 1_500).unwrap();
+            let opts = LloydOptions { omega, max_sweeps: 900, monitor_floor: 0.0, ..Default::default() };
+            relax(&mut pts, &spec, &opts)
+        };
+        let out = run(2.3).unwrap_or_else(|e| panic!("{e}"));
+        let at = out.eased_to_plain_at.expect("omega 2.3 did not cycle, so this exercised nothing");
+        assert!(at < out.sweeps && out.mean_delta_over_h < 1e-3);
+        assert_eq!(run(1.4).unwrap_or_else(|e| panic!("{e}")).eased_to_plain_at, None);
     }
 
     #[test]

@@ -85,7 +85,7 @@
 # OFFLINE ONLY
 #   Every invocation is `cargo test --locked --offline`.  Both workspaces
 #   vendor their dependencies (tools/rustwx/vendor/crates-io,
-#   tools/grib1_bridge/vendor/crates-io) with a .cargo/config.toml that
+#   shared by all sixteen consumer workspaces) with a .cargo/config.toml that
 #   replaces the crates.io source, so a green leg proves the vendored
 #   closure is complete.  Dropping --offline would let a leg pass on a
 #   box with a warm registry cache and fail on the release box, which is
@@ -119,6 +119,14 @@
 # correct.  Floor is its first green run on the merged 2.5.0 tree:
 # 12 lib + 19 round-trip + 1 doctest.
 cpu  tools/rustwx  netcdf-writer  32
+
+# The cu_physics=99 launch planner library behind
+# gpuwm/core/cu99_launch.py: it tiles the cumulus columns and plans each
+# step's launches, so a regression mis-sizes or skips cumulus work on every
+# cu_physics=99 forecast. A 3.0.0 workspace member with no row, so the
+# battery never compiled or tested it. Floor is its first green run on
+# rel/3.0.0 (4 unit tests).
+cpu  tools/rustwx  rw-cu99-launch  4
 
 # The observation battery's REMAP.  `gpuwm/verify/obs/regrid.py` puts a
 # scattered observation swath and a model field on one grid, and every
@@ -185,6 +193,18 @@ cpu  tools/rustwx  rustwx-products  295
 # the six radar colour table tests (radar_tables.rs), 2026-10-03.
 cpu  tools/rustwx  rustwx-render  165
 
+# Data tiles written beside the PNG from the same finished request (the render
+# sink), their cube-sphere texel maps, cell-for-cell maps of a mesh, the packer
+# and the parity check against the PNG's own pixels.  3.0.7.
+cpu  tools/rustwx  rw-wxtiles  9
+
+# The column files behind cross sections and native soundings of a hex globe
+# (rw_mpas_columns: levels kept per cell, read back by byte range), and the
+# hex path a section follows across the cells.  3.0.8, written only when a run
+# asks for columns.
+cpu  tools/rustwx  rw-columns  21
+cpu  tools/rustwx  rw-hexpath  5
+
 # The library half of the project's top-level crate (the eleven command-line
 # bins and their 9.8 MB of fixtures are deliberately not vendored --
 # VENDOR.md), which is why this floor is small next to the crate's name.
@@ -229,6 +249,15 @@ cpu  tools/rustwx  rw-ingest  61
 # gate in this tree that compiles it at all.
 cpu  tools/rustwx  rw-nexrad  125
 
+# The HTTP layer every ureq front door (rw_asos, rw_mrms, rw_nexrad,
+# rw_goes, rw-obs) sends through: bounded backoff on 429/5xx honouring
+# Retry-After, the cross-process per-host gap, the URL body cache.  Its
+# tests run against a loopback server, so this gate needs no network.
+# Breakage it prevents: rw_asos dropping ASOS on 4 of 5 scored frames
+# on the first HTTP 429 (2026-11-09).  Floor = the crate's 9 tests (the
+# lane wrote 30; 3.0.0 pass 5 R8 UNDER-RAN at 9 passed).
+cpu  tools/rustwx  rw-http  9
+
 # NetCDF: THE decoder for every NetCDF source the product accepts, since
 # that decode moved off the netCDF4 C library and onto the vendored
 # netcrust reader.  There is deliberately no Python decoder behind it, so
@@ -251,6 +280,12 @@ cpu  tools/rustwx  rw-nexrad  125
 # the writer-path round trip each pin what the old refusal left silent
 # (31 lib + 12 in tests/cli.rs).
 cpu  tools/rustwx  rw-netcdf  43
+
+# Soundings: native profile validation and real PNG rendering, plus the
+# CLI library's input/store unit conversions. First green run 2026-10-18:
+# rustwx-sounding = 2 lib + 16 integration; rw-soundings = 2 lib.
+cpu  tools/rustwx  rustwx-sounding  18
+cpu  tools/rustwx  rw-soundings  2
 
 # Surface and upper-air observations.
 cpu  tools/rustwx  rw-obs  115
@@ -279,6 +314,12 @@ cpu  tools/rustwx  rw-atms  5
 # is exactly the class of defect only its own tests catch.
 cpu  tools/rustwx  rw-odim  52
 
+# National radar-volume feed listings (rw_radar_feeds, `gpuwm obs radar-feeds`):
+# the dated URL rows and the FMI/DMI archive lookup that feed rw-odim. A listing
+# that cut a window wrongly still prints plausible rows, so only its own tests
+# catch it. Floor is its first green run, 8 (Linux, cargo 1.94.0, 2.9.2 compose).
+cpu  tools/rustwx  rw-radar-feeds  8
+
 # Satellite: the GOES ABI ingest and the L2 cloud products.  --lib is
 # the whole crate EXCEPT tests/cloud_products.rs, which is the entry
 # below; the split is by target, not by subject, so nothing is dropped
@@ -306,18 +347,29 @@ cpu  tools/rustwx  rw-wrfbatch  115
 # sample arrays after accepting a CLI request, and (since 2.8.4's review
 # fixes) loops re-encoded whole on every history, superseded generations and
 # loops left on disk, and an output-size bound that misses a format or image.
-# Floor measured on node-2 (Ubuntu, Rust 1.94.0): 27 passed; 31 on node-1
+# Floor measured on a test host (Ubuntu, Rust 1.94.0): 27 passed; 31 on a test host
 # with the dual-pol PPI field and echo mask tests, 2026-10-03.
 cpu  tools/rustwx  rw-simradar  31
+
+# rw-awips: THIS project's crate, the radar-display export behind
+# `export-awips` (3.0.16, experimental).  Its files are read by an office's
+# own decoders, so a wrong code, level, projection or missing-value rule
+# draws a false echo there and nothing here.  The suite decodes every catalog
+# row back from GRIB2 (code, level, centre, window, values within half the
+# packing step, missing cells), compares both formats on every level of a
+# whole P3 export, refuses each missing input and each scheme by name, holds
+# interpolation in additive moments, MESH against a hand-worked column, the
+# Lambert plane against Snyder's printed example, and P3 ice's shape rule.
+# Floor: its green run of 2026-12-15: 25 lib + 8 in tests/end_to_end.rs.
+cpu  tools/rustwx  rw-awips  33
 
 # rw-mpas: THIS project's crate too, and the DEFAULT route from an MPAS
 # history frame to a picture -- `rw_mpas_convert` gathers an unstructured
 # mesh onto a structured render window and writes the wrfout-shaped
 # classic netCDF frame the pinned renderer opens, and `rw_mpas_init`
-# builds the mesh side.  It replaced tools/mpas_render_bridge's Python,
-# which stays only as the reference the parity record
-# (evidence/rw-mpas-converter-parity.json: 127 of 127 PNGs
-# byte-identical) is about, so this crate is the only thing between a
+# builds the mesh side.  Its parity with the retired Python reference bridge
+# is recorded in evidence/rw-mpas-converter-parity.json: 127 of 127 PNGs
+# byte-identical.  This crate is the only thing between a
 # wrong resample weight and an MPAS product plot that is plausible and
 # in the wrong place -- a mesh-to-grid gather that picks the wrong cell
 # does not crash, it draws the storm somewhere else.  Floor was its
@@ -339,6 +391,16 @@ cpu  tools/rustwx  rw-mpas  418
 # different wind basis or scheme. Keep this target visible independently of
 # the larger mesh suite so its three controls cannot disappear under its floor.
 cpu  tools/rustwx  rw-mpas  3  --test radar_history_contract
+
+# The stored-word stream comparator (`rw_mpas_static verify`, formerly the
+# rw_mpas_verify binary) driven through the gpuwm-hex CLI on synthetic
+# tapes. The CLI is another repository's, so in the cpu shard these three
+# could only panic for want of it, and they turned this crate's leg red
+# the day they merged. Run them where gpuwm-hex is installed, with
+# MPAS_VERIFY_TEST_ROOT naming a scratch folder (and MPAS_VERIFY_CLI or
+# MPAS_VERIFY_PYTHON if `python3 -m hexcore.cli` is not the CLI):
+#     python tools/battery/run_cargo_gates.py --shard fixtures
+fixtures  tools/rustwx  rw-mpas  3  --test verify_mpas_cli -- --ignored
 
 # rw-tempo: the Rust port of NCAR/TEMPO 9adf9ef's table builders
 # (params/utils), loaded through librw_tempo by gpuwm/tempo_assets.py when
@@ -452,9 +514,9 @@ cpu  tools/rustwx  static-fields  1  --test lane1_goldens -- portable_sampling_s
 cpu  tools/rustwx  static-fields  1  --test lane1_goldens -- sampling_surfaces_bit_equal --exact
 cpu  tools/rustwx  static-fields  1  --test lane1_goldens -- portable_arrays_remain_bounded_by_numpy --exact
 cpu  tools/rustwx  static-fields  1  --test lane1_goldens -- corridor_crop_bit_equal_and_refuses_off_corridor --exact
-# Complete unchanged Windows-reference lane1 comparisons, including both
-# functional controls above. The dedicated CI qualification job runs these
-# on Windows and Linux, retains every result, and labels Linux UNQUALIFIED.
+# Complete native-platform lane1 comparisons, including the functional
+# controls above. The dedicated CI job first runs the independent Python
+# extractor, retains every result, and requires every comparison to pass.
 qualification  tools/rustwx  static-fields  16  --test lane1_goldens -- --test-threads=1 --show-output
 
 # THE FIXTURE-DEPENDENT HALF OF rw-sat, LISTED AND NOT RUN BY DEFAULT.
@@ -554,11 +616,22 @@ cpu  tools/rw_wps  mapped-engine  121
 # integration), which is also what it reports here.
 cpu  tools/rw_wps  rw-wps  65
 
+# projected-intermediate: THIS project's crate, the projected MET library
+# gpuwm-hex loads for HRRR and every other projected source.  It joined
+# this list the day it joined the release bundle (2.9.1).  Its suite needs
+# no engine library: the exact-donor entry is a recording stub, and the
+# crop and geometry tests use the HRRR grid's own projection constants,
+# checked against the engine's latlon_to_ij at one point.  Whole-MET byte
+# identity against the engine's operator is gpuwm-hex's native test.
+# Floor is its first green run, 8 (Windows, cargo 1.94.0).
+cpu  tools/rw_wps  projected-intermediate  8
+
 # Local interfaces: exact TOML editing, request origins, saved-file ownership,
 # and actual worker process groups/Windows Job Objects. @python is the battery
 # interpreter path, resolved as one environment value without shell expansion.
 # Cold Windows/Linux: 7 visual + 2 geography builder; 14 terminal + 4 worker controls.
-cpu  tools/arwen-launchpad  arwen-launchpad  9
+# slimtest-s10 2026-10-20: floor lowered from 9 to 8 (1 duplicate tests removed; llvm-cov regions not lower)
+cpu  tools/arwen-launchpad  arwen-launchpad  8
 cpu  tools/arwen-tui  arwen-tui  18  GPUWM_TUI_TEST_PYTHON=@python
 
 # The regular-grid Zarr reader ships with the bundle. The real CLI reads a
@@ -566,3 +639,44 @@ cpu  tools/arwen-tui  arwen-tui  18  GPUWM_TUI_TEST_PYTHON=@python
 # time/level selection and decoded record bytes; units and no-clobber controls
 # prevent a plausible mislabeled field or overwritten output from passing.
 cpu  tools/zarr_bridge  rw-zarr  3
+
+# Fire danger (cap-fire-indices, 2026-10-20): FWI, KBDI and NFDRS 2016 with carried state,
+# rw_fire_indices. Unit tests plus tests/restart.rs (state carried across a restart) and tests/land_mask.rs (the
+# land mask carried to the output and the state, with no index changed).
+cpu  tools/rustwx  fire-indices  13
+
+# History-field projections and IEEE packing.
+cpu  tools/rustwx  rw-history-grib2  1
+
+
+# P3 startup must retain Fortran table column order and float words, refuse
+# damaged records and reject invalid C ABI buffers before writing any output.
+cpu  tools/rustwx  rw-p3  3
+
+# The active surface helper must keep soil-layer state and flux conversion
+# coherent with its WRF contract; omission left all three controls unrun.
+cpu  tools/rw_wps  wrf-surface  3
+
+# ------------------------------------------------------ tools/ad/cuda-ad-gen
+# The generator of gpuwm.ad's tangent-linear and adjoint kernels (a developer
+# and CI tool, never shipped): refusals, provenance banner, golden files.
+cpu  tools/ad/cuda-ad-gen  cuda-ad-gen  15
+
+# ------------------------------------------------------ tools/rw_icechunk
+# The Icechunk native history writer (--output-format icechunk).  A NetCDF-4
+# history stores NC_CHAR as a one-byte HDF5 string; refusing that type stopped
+# every gpuwm-hex frame (NETCDF4_CLASSIC, xtime).  Floor is its first green
+# run, 3.0.12: 2 unit tests on a NETCDF4_CLASSIC fixture.
+cpu  tools/rw_icechunk  rw-icechunk  2
+
+# rw-href: THIS project's crate, the HREF v3-style CONUS and SREF grid 212
+# ensemble products (opt-in, 3.0.10; back in 3.0.14).  The suite checks the
+# localized probability-matched mean written from Ebert (2001), Clark (2017)
+# and Snook et al. (2019): patch layout, rank matching, zero below the mean
+# threshold, smoothing.  Floor is its green run of 2026-12-08.
+cpu  tools/rustwx  rw-href  17
+
+# rw-ncep-products: THIS project's crate, the HiresW ARW product-file writer
+# behind python -m gpuwm.ncep_suite.hiresw post (opt-in, 3.0.10; back in
+# 3.0.14).  Floor is its green run of 2026-12-08.
+cpu  tools/rustwx  rw-ncep-products  3

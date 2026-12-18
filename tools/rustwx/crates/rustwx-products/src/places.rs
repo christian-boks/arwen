@@ -605,14 +605,6 @@ pub fn major_us_city_places() -> &'static [PlacePreset] {
     MAJOR_US_CITY_PRESETS
 }
 
-pub fn aux_us_city_places() -> &'static [PlacePreset] {
-    AUX_US_CITY_PRESETS
-}
-
-pub fn micro_us_place_presets() -> &'static [PlacePreset] {
-    MICRO_US_PLACE_PRESETS
-}
-
 pub fn major_us_city_domains() -> Vec<DomainSpec> {
     MAJOR_US_CITY_PRESETS
         .iter()
@@ -628,16 +620,6 @@ pub fn select_major_us_city_places(
     select_places_for_bounds(MAJOR_US_CITY_PRESETS, bounds, options)
 }
 
-pub fn select_major_us_city_domains(
-    bounds: (f64, f64, f64, f64),
-    options: PlaceSelectionOptions,
-) -> Vec<DomainSpec> {
-    select_major_us_city_places(bounds, options)
-        .into_iter()
-        .map(|place| place.domain())
-        .collect()
-}
-
 pub fn apply_place_label_overlay(
     request: &mut MapRenderRequest,
     overlay: &PlaceLabelOverlay,
@@ -646,7 +628,11 @@ pub fn apply_place_label_overlay(
     grid_lon_deg: &[f32],
     projection: Option<&GridProjection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if request.projected_domain.is_none() {
+    // A Cartesian model plane has no places: its "degrees" are kilometres,
+    // and a city projected onto it would be a made-up place on the map.
+    let plane = rustwx_core::is_cartesian_projection(projection)
+        || request.resolved_projection.is_some_and(|resolved| resolved.is_cartesian());
+    if plane || request.projected_domain.is_none() {
         return Ok(());
     }
 
@@ -663,8 +649,23 @@ pub fn apply_place_label_overlay(
         .iter()
         .map(|place| (place.center_lat, place.center_lon))
         .collect::<Vec<_>>();
-    let projected =
-        project_geographic_points(&geographic_points, grid_lat_deg, grid_lon_deg, projection)?;
+    // The labels go in the frame the fill was drawn in.  A regular lat-lon
+    // grid (MAP_PROJ 6, e.g. a hex export window) is drawn in a regional
+    // presentation projection (Lambert, metres) while its native projection
+    // is plate carree (degrees); projecting the places with the native one
+    // put every city within a few metres of the cone's origin, so all the
+    // labels piled at one point (hex-regional box G sheet, 2026-10-23: six
+    // cities stacked in central Kansas).  The panel's published transform is
+    // the exact frame, so it wins whenever the caller set it.
+    let projected = match request.resolved_projection {
+        Some(resolved) => geographic_points
+            .iter()
+            .map(|&(lat, lon)| resolved.project(lat, lon))
+            .collect::<Vec<_>>(),
+        None => {
+            project_geographic_points(&geographic_points, grid_lat_deg, grid_lon_deg, projection)?
+        }
+    };
     let center_lon = (domain.bounds.0 + domain.bounds.1) * 0.5;
     let center_lat = (domain.bounds.2 + domain.bounds.3) * 0.5;
 
@@ -700,35 +701,12 @@ pub fn apply_place_label_overlay(
     Ok(())
 }
 
-pub fn apply_major_place_labels(
-    request: &mut MapRenderRequest,
-    domain: &DomainSpec,
-    grid_lat_deg: &[f32],
-    grid_lon_deg: &[f32],
-    projection: Option<&GridProjection>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    apply_place_label_overlay(
-        request,
-        &PlaceLabelOverlay::major_us_cities(),
-        domain,
-        grid_lat_deg,
-        grid_lon_deg,
-        projection,
-    )
-}
-
 pub fn default_place_label_overlay_for_domain(
     domain: &DomainSpec,
     density: PlaceLabelDensityTier,
 ) -> Option<PlaceLabelOverlay> {
     place_label_plan_for_domain(domain)
         .map(|_| PlaceLabelOverlay::major_us_cities().with_density(density))
-}
-
-pub fn default_major_place_label_overlay_for_domain(
-    domain: &DomainSpec,
-) -> Option<PlaceLabelOverlay> {
-    default_place_label_overlay_for_domain(domain, PlaceLabelDensityTier::Major)
 }
 
 pub fn select_places_for_bounds(
@@ -1042,6 +1020,7 @@ fn place_label_style(
             label_offset_y_px: -4,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: true,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::CityCrop, false) => city_crop_place_style(catalog_tier),
         (PlaceLabelDomainKind::Conus, _) => {
@@ -1068,6 +1047,7 @@ fn city_crop_place_style(catalog_tier: PlaceCatalogTier) -> ProjectedPlaceLabelS
             label_offset_y_px: -3,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         PlaceCatalogTier::Aux => ProjectedPlaceLabelStyle {
             marker_radius_px: 2,
@@ -1082,6 +1062,7 @@ fn city_crop_place_style(catalog_tier: PlaceCatalogTier) -> ProjectedPlaceLabelS
             label_offset_y_px: -2,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         PlaceCatalogTier::Micro => ProjectedPlaceLabelStyle {
             marker_radius_px: 1,
@@ -1096,6 +1077,7 @@ fn city_crop_place_style(catalog_tier: PlaceCatalogTier) -> ProjectedPlaceLabelS
             label_offset_y_px: -1,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
     }
 }
@@ -1118,6 +1100,7 @@ fn broad_domain_place_style(
             label_offset_y_px: -2,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::Conus, PlaceCatalogTier::Aux) => ProjectedPlaceLabelStyle {
             marker_radius_px: 1,
@@ -1132,6 +1115,7 @@ fn broad_domain_place_style(
             label_offset_y_px: -1,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::Conus, PlaceCatalogTier::Micro) => ProjectedPlaceLabelStyle {
             marker_radius_px: 0,
@@ -1146,6 +1130,7 @@ fn broad_domain_place_style(
             label_offset_y_px: 0,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::Region, PlaceCatalogTier::Major) => ProjectedPlaceLabelStyle {
             marker_radius_px: 3,
@@ -1160,6 +1145,7 @@ fn broad_domain_place_style(
             label_offset_y_px: -2,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::Region, PlaceCatalogTier::Aux) => ProjectedPlaceLabelStyle {
             marker_radius_px: 2,
@@ -1174,6 +1160,7 @@ fn broad_domain_place_style(
             label_offset_y_px: -1,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::Region, PlaceCatalogTier::Micro) => ProjectedPlaceLabelStyle {
             marker_radius_px: 1,
@@ -1188,6 +1175,7 @@ fn broad_domain_place_style(
             label_offset_y_px: 0,
             label_placement: ProjectedLabelPlacement::AboveRight,
             label_bold: false,
+            label_size_permille: 1000,
         },
         (PlaceLabelDomainKind::CityCrop, _) => unreachable!(),
     }

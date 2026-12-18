@@ -9,7 +9,7 @@ Two CSVs live in ``gpuwm/data/ysu/oracle/``:
     per-level word it wrote, plus ``rthblten``, which is
     ``module_bl_ysu.F:452``'s ``ttnp/pi2d`` -- the potential-temperature
     tendency the WRF driver actually hands the solver, and therefore the
-    quantity ``kernels/ysu.cu``'s ``dtheta`` has to be compared against.
+    quantity ``kernels/ysu_480.cu``'s ``dtheta`` has to be compared against.
 ``ysu-surface.csv``
     one row per case: the surface-coupling inputs and ``hpbl``/``kpbl``/
     ``wstar``/``delta``.
@@ -17,8 +17,8 @@ Two CSVs live in ``gpuwm/data/ysu/oracle/``:
 Both CSVs also carry the momentum tendencies from a *second* call made with
 ``ctopo = ctopo2 = 1``.  That second call is not an alternative -- it is what
 WRF's own driver does on every column of every default run
-(``module_bl_ysu.F:404``), and since lane/parity-286 it is the arm every
-entry point of ``kernels/ysu.cu`` takes, so the port's ``du``/``dv`` are
+(``module_bl_ysu.F:404``), and since development branch it is the arm every
+entry point of ``kernels/ysu_480.cu`` takes, so the port's ``du``/``dv`` are
 graded against it.  The first, ctopo-absent call (``utnp``/``vtnp``) is
 kept as the WRF-against-WRF control that shows the two arms differ.
 
@@ -31,6 +31,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from pathlib import Path
+from gpuwm import data_assets
 
 import numpy as np
 
@@ -45,7 +46,7 @@ __all__ = [
 ]
 
 #: Where the packaged fixture lives.
-YSU_ORACLE_DIR = Path(__file__).resolve().parents[1] / "data" / "ysu" / "oracle"
+YSU_ORACLE_DIR = data_assets.verify_oracle_path("ysu/oracle")
 
 #: port output name -> oracle column name, for the per-level fields.
 LEVEL_FIELD_MAP = {
@@ -68,7 +69,7 @@ SURFACE_FIELD_MAP = {
 
 #: The ctopo-absent call (bl_ysu.F90:1315, ``ad(1) = 1+fric``), which no WRF
 #: run reaches because module_bl_ysu.F:404 always passes ctopo.  The port
-#: stopped taking it in lane/parity-286; measured against it only to show
+#: stopped taking it in development branch; measured against it only to show
 #: the port now sits on WRF's default arm and not on this one.
 NOCTOPO_FIELD_MAP = {"du": "utnp", "dv": "vtnp"}
 
@@ -98,10 +99,6 @@ class YsuOracleFixture:
         return len(self.cases)
 
 
-def _f32(rows, key) -> np.ndarray:
-    return np.asarray([np.float32(row[key]) for row in rows], dtype=np.float32)
-
-
 def load_ysu_oracle(directory: Path | None = None) -> YsuOracleFixture:
     """Load the two CSVs into the port's ``(nz, 1, ncase)`` layout.
 
@@ -114,6 +111,7 @@ def load_ysu_oracle(directory: Path | None = None) -> YsuOracleFixture:
     how the comparison was set up.
     """
     directory = Path(directory) if directory is not None else YSU_ORACLE_DIR
+    data_assets.require_verify_oracle(directory)
     with (directory / "ysu-levels.csv").open(newline="", encoding="ascii") as fh:
         level_rows = list(csv.DictReader(fh))
     with (directory / "ysu-surface.csv").open(newline="", encoding="ascii") as fh:
@@ -200,7 +198,7 @@ def load_ysu_oracle(directory: Path | None = None) -> YsuOracleFixture:
     )
 
 
-def ysu_port_outputs(fixture: YsuOracleFixture) -> dict[str, np.ndarray]:
+def ysu_port_outputs(fixture: YsuOracleFixture, *, ysu_version="wrf_461") -> dict[str, np.ndarray]:
     """Run ``launch_ysu`` on the fixture and bring the results back to host.
 
     ``ysu_topdown_pblmix`` is a launch-wide integer while the fixture varies it
@@ -224,6 +222,7 @@ def ysu_port_outputs(fixture: YsuOracleFixture) -> dict[str, np.ndarray]:
             br=device["br"], psim=device["psim"], psih=device["psih"],
             xland=device["xland"], u10=device["u10"], v10=device["v10"],
             dt=fixture.dt, ysu_topdown_pblmix=flag,
+            ysu_version=ysu_version,
         )
         host = {name: cp.asnumpy(value) for name, value in out.items()}
         take = flags == flag

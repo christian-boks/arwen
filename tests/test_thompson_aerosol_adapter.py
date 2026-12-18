@@ -141,6 +141,7 @@ That behaviour is documented here and pinned by
 absorbed into a loose global tolerance, and no bound in
 :data:`_END_TO_END_BOUNDS` exists to accommodate it.
 """
+# Replaced in 2.9.1 (the WRF exact chain): test_reused_classic_launchers_receive_the_mp8_argument_shape -> test_reused_classic_launchers_receive_the_mp8_argument_shape_strict and _default.
 
 from __future__ import annotations
 
@@ -232,7 +233,8 @@ class _HostState:
 def _record_adapter_call(monkeypatch, *, refl_due: bool = False,
                          state: _HostState | None = None,
                          delegate: tuple[str, ...] = (
-                             "zero_aerosol_accumulators",)):
+                             "zero_aerosol_accumulators",),
+                         version: str = "wrf_461"):
     """Run the real adapter with every launcher replaced by a recorder.
 
     ``delegate`` names launchers that are recorded AND actually executed;
@@ -278,10 +280,10 @@ def _record_adapter_call(monkeypatch, *, refl_due: bool = False,
     monkeypatch.setattr(
         classic_runtime, "load_classic_device_tables",
         spy("load_classic_device_tables",
-            lambda _root: classic_owner))
+            lambda _root, **_version: classic_owner))
     monkeypatch.setattr(
         aerosol_runtime, "load_aerosol_device_tables",
-        spy("load_aerosol_device_tables", lambda _root: aerosol_owner))
+        spy("load_aerosol_device_tables", lambda _root, **_kw: aerosol_owner))
     monkeypatch.setattr(
         aerosol_runtime, "device_drop_evaporation_number_table",
         spy("device_drop_evaporation_number_table",
@@ -314,9 +316,18 @@ def _record_adapter_call(monkeypatch, *, refl_due: bool = False,
     monkeypatch.setattr(
         adapter, "_thompson_table_root", lambda: "host-call-graph-fixture")
 
+    if version == "wrf_39_noaa":
+        # The fork's own fallout and graupel-intercept launchers, recorded
+        # like the rest; its table root stands in like the classic one.
+        import gpuwm.core.thompson_aerosol_sed as sed
+        for module in (sed, aerosol_state):
+            for name in [n for n in dir(module) if n.startswith("launch_wrf39_")]:
+                monkeypatch.setattr(module, name, spy(name))
+        monkeypatch.setattr(adapter, "_wrf39_table_root",
+                            lambda: "host-call-graph-fixture-fork")
     state = _HostState() if state is None else state
     cfg = SimpleNamespace(mp_physics=28, no_mp_heating=0, mp_tend_lim=10.0,
-                          thompson_version="wrf_461", thompson_fork_snow_fall="blend")
+                          thompson_version=version, thompson_fork_snow_fall="blend")
     diagnostics = adapter._apply_thompson_aerosol(
         state, cfg, 10.0, refl_10cm_due=refl_due)
     return calls, state, diagnostics, classic_owner, aerosol_owner
@@ -409,6 +420,9 @@ _EXPECTED_ORDER = (
     "launch_terminal_rain_ice",
     "launch_aerosol_state_finalize",
     "launch_aerosol_effective_radius",
+    # mp_gt_driver :1436-1445, the negative-vapour fill: after the radii
+    # (which read the unfilled qv1d), before the finish (which reads qv).
+    "launch_aerosol_vapour_fill",
     "launch_aerosol_surface_emission",
     "moist_physics_finish",
 )
@@ -424,6 +438,23 @@ def test_launcher_call_order_is_exactly_the_wrf_driver_order(monkeypatch):
     """
     calls, _, _, _, _ = _record_adapter_call(monkeypatch)
     assert _names(calls) == list(_EXPECTED_ORDER)
+
+
+def test_the_default_fork_call_fills_negative_vapour_where_wrf_39_does(
+        monkeypatch):
+    """The WRFV3.9 fork's mp_gt_driver carries the v4.6.1 fill word for word
+    (NOAA-EMC/HRRR v4.1.21 module_mp_thompson.F:1440-1453), after the radii
+    and before moist_physics_finish.  The breakage this prevents: a
+    default-mode ``thompson_version = "wrf_39_noaa"`` run skipped it and kept
+    negative dry levels the fork sets to about 1e-3 (the strict fork column,
+    kernels/thompson_fork.cu, always ran it)."""
+    calls, _, _, _, _ = _record_adapter_call(monkeypatch,
+                                             version="wrf_39_noaa")
+    names = _names(calls)
+    assert names.count("launch_aerosol_vapour_fill") == 1
+    assert (names.index("launch_aerosol_effective_radius")
+            < names.index("launch_aerosol_vapour_fill")
+            < names.index("moist_physics_finish"))
 
 
 def test_reflectivity_is_issued_only_when_due_and_never_reorders_the_call(
@@ -935,7 +966,199 @@ def test_entry_hydrometeors_at_or_below_r1_are_zeroed_mass_and_number(
         "launch_aa_graupel_number_init")
 
 
-def test_reused_classic_launchers_receive_the_mp8_argument_shape(monkeypatch):
+#: The argument shape mp=8's adapter gave the four thompson.cu launchers
+#: mp=28 reuses, as it stood at development branch 91de806e2, the last tree
+#: in which mp=8 called them: there this test compared the two adapters
+#: call for call and passed, so the shape below is mp=8's own, recorded by
+#: this file's ``label`` (position by position, and which state array or
+#: scratch slot each position holds).  development branch moved mp=8 onto
+#: its own unit (kernels/thompson_classic.cu, the column transcription of
+#: WRF v4.6.1 mp_thompson), so mp=8 no longer makes these calls and a live
+#: comparison would compare mp=28 with nothing.  The shape is pinned
+#: instead: mp=28's reuse of the thompson.cu launchers must keep receiving
+#: it.  ``launch_snow_sedimentation`` is pinned without its two working-rain
+#: slots (mp=28 hands the blend WRF's qr1d + qrten*DT there; asserted
+#: separately below), and ``launch_hydrometeor_column_mask`` as its one
+#: cloud-column call with the carrier slot written ``L_qc``.
+_MP8_REUSED_LAUNCHER_SHAPE = {
+    "launch_classic_graupel_number_finalize": [
+        (("state.qg", "scratch.mp_thompson_temperature", "state.p",
+          "state.qv", "scratch.mp_thompson_graupel_number_shadow"), {}),
+    ],
+    "launch_hydrometeor_column_mask": [
+        (("L_qc", "scratch.mp_snowncv"), {}),
+    ],
+    "launch_snow_sedimentation": [
+        (("state.qs", "scratch.mp_thompson_temperature", "state.p",
+          "state.qv", "scratch.mp_dz8w", "scratch.mp_rainnc",
+          "scratch.mp_rainncv", "scratch.mp_snownc", "scratch.mp_snowncv",
+          "10.0"),
+         {"reference_density": "scratch.mp_thompson_frozen_reference_density",
+          "reference_temperature":
+              "scratch.mp_thompson_frozen_reference_temperature",
+          "snow_melt_marker": "scratch.mp_thompson_snow_melt_marker",
+          "velocity_boost": "scratch.mp_thompson_snow_velocity_boost",
+          "melt_rain_density": "scratch.mp_thompson_rain_reference_density",
+          "melt_rain_density_carries_presence": "True",
+          "accumulate_surface": "True"}),
+    ],
+    "launch_graupel_sedimentation": [
+        (("state.qg", "scratch.mp_thompson_temperature", "state.p",
+          "state.qv", "scratch.mp_dz8w", "scratch.mp_rainnc",
+          "scratch.mp_rainncv", "scratch.mp_graupelnc",
+          "scratch.mp_graupelncv", "10.0"),
+         {"reference_density": "scratch.mp_thompson_frozen_reference_density",
+          "active_columns": "scratch.mp_sr",
+          "graupel_number_shadow":
+              "scratch.mp_thompson_graupel_number_shadow",
+          "accumulate_surface": "True"}),
+    ],
+}
+
+
+@pytest.mark.skipif(not __import__("gpuwm.wrf_exact", fromlist=["ENABLED"]).ENABLED,
+                    reason="a default process runs 2.9.1's mp=8 adapter, which still calls these launchers (the _default test compares live)")
+def test_reused_classic_launchers_receive_the_mp8_argument_shape_strict(monkeypatch):
+    """The frozen launchers mp=28 reuses get the arguments mp=8 gave them.
+
+    module_mp_thompson.F:3790-3936 has no ``is_aerosol_aware`` branch and no
+    nc/nwfa/nifa reference, so "reused unchanged" has to mean the argument
+    tuples too.  This compares the mp=28 adapter's calls, launcher by
+    launcher, by POSITION and by which state array or scratch slot each
+    position holds, with ``_MP8_REUSED_LAUNCHER_SHAPE``: the shape mp=8's
+    adapter gave the same launchers in the last tree that called them
+    (that constant's comment says why it is pinned rather than recorded).
+
+    It also proves the premise of the pin: mp=8's adapter no longer calls
+    any thompson.cu launcher.  If it ever does again, this test must go back
+    to the live comparison.
+    """
+    import gpuwm.core.microphysics as microphysics
+    import gpuwm.core.thompson as thompson
+    import gpuwm.core.thompson_classic as classic_unit
+    import gpuwm.core.thompson_runtime as classic_runtime
+
+    # mp=8 makes its post-source rain and graupel fallout column masks in
+    # its fused launch_adapter_masks, which writes exactly what
+    # launch_hydrometeor_column_mask and launch_graupel_fallout_column_mask
+    # write (tests/test_thompson_speed_glue.py); mp=28 still calls those, and
+    # the comparison below covers the launcher both adapters call.  The
+    # v4.6.1 generation's rain, ice, snow and graupel fallout and its
+    # graupel-number entry and exit are mp=28's own kernels
+    # (tests/test_thompson_aerosol_sedim_refl.py), so they are no longer
+    # compared here.
+    reused = (
+        "launch_hydrometeor_column_mask",
+    )
+
+    def label(state, value):
+        for name in ("qv", "qc", "qr", "qi", "ni", "qs", "qg", "nr", "nc",
+                     "nwfa", "nifa", "p", "effc", "effi", "effs"):
+            if getattr(state, name, None) is value:
+                return f"state.{name}"
+        for slot, buf in state._scratch.items():
+            if buf is value:
+                return f"scratch.{slot}"
+        if isinstance(value, np.ndarray):
+            return f"array{value.shape}"
+        return repr(value)
+
+    aerosol_calls, aerosol_state, _, _, _ = _record_adapter_call(monkeypatch)
+
+    def profile(name):
+        return [(tuple(label(aerosol_state, a) for a in args),
+                 {k: label(aerosol_state, v) for k, v in kwargs.items()})
+                for call_name, args, kwargs in aerosol_calls
+                if call_name == name]
+
+    for name in reused:
+        got = profile(name)
+        if name == "launch_snow_sedimentation":
+            # mp=28 hands the blend WRF's working rain, qr1d + qrten*DT, in
+            # the two slots spent by then; mp=8 handed its in-place state.
+            for _args, kwargs in got:
+                assert kwargs["melt_rain_qr"] == (
+                    "scratch.mp_thompson_aero_condensation_rate"), kwargs
+                assert kwargs["melt_rain_nr"] == (
+                    "scratch.mp_thompson_aero_tau1_density"), kwargs
+            got = [(args, {k: v for k, v in kwargs.items()
+                           if k not in ("melt_rain_qr", "melt_rain_nr")})
+                   for args, kwargs in got]
+        if name == "launch_hydrometeor_column_mask":
+            # WRF's cloud fallout gate reads ANY(L_qc) as the adjustment
+            # left it (:3485, :3645); mp=28 takes the cloud column's mask
+            # from the L_qc(k) its adjustment exports into the TAU+1
+            # density's spent slot.  mp=28's post-source rain mask is left
+            # out, as it was when mp=8 fused that twin into its own launch.
+            carrier = "scratch.mp_thompson_aero_tau1_density"
+            assert [a[0] for a, _k in got].count(carrier) == 1, got
+            got = [(("L_qc",) + args[1:], kwargs)
+                   for args, kwargs in got if args[0] == carrier]
+        assert got == _MP8_REUSED_LAUNCHER_SHAPE[name], name
+
+    # The pin's premise: mp=8 runs its own unit and calls no thompson.cu
+    # launcher.  Every thompson.cu launcher and the classic unit's entry
+    # are recorders here, so nothing compiles or launches.
+    classic_calls: list = []
+
+    class _Stop(Exception):
+        pass
+
+    def spy(name):
+        def launch(*args, **kwargs):
+            classic_calls.append(name)
+            if name == "apply_classic":
+                raise _Stop
+        return launch
+
+    for name in thompson.__all__:
+        if callable(getattr(thompson, name, None)):
+            monkeypatch.setattr(thompson, name, spy(name))
+    monkeypatch.setattr(classic_unit, "apply_classic", spy("apply_classic"))
+    monkeypatch.setattr(
+        classic_runtime, "load_classic_device_tables", lambda _root: object())
+    monkeypatch.setattr(microphysics, "cp", np)
+    monkeypatch.setattr(microphysics, "save_pre_mp_theta",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(microphysics, "moist_physics_finish",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(
+        microphysics, "_thompson_table_root", lambda: "host-fixture")
+    classic_state = _HostState()
+    microphysics._apply_thompson(
+        classic_state, SimpleNamespace(no_mp_heating=0, mp_tend_lim=10.0),
+        10.0)
+
+    def profile(calls, state, name):
+        return [(tuple(label(state, a) for a in args),
+                 {k: label(state, v) for k, v in kwargs.items()})
+                for call_name, args, kwargs in calls if call_name == name]
+
+    for name in reused:
+        got = profile(aerosol_calls, aerosol_state, name)
+        want = profile(classic_calls, classic_state, name)
+        if name == "launch_hydrometeor_column_mask":
+            # WRF's cloud fallout gate reads ANY(L_qc) as the adjustment
+            # left it (:3485, :3645), so both adapters take the cloud
+            # column's mask from the L_qc(k) their adjustment exports, each
+            # into a buffer it has spent or not yet filled: the TAU+1
+            # density's slot for mp=28, the rain evaporation's density output for
+            # mp=8.  Same launcher, same mask buffer, same order.
+            # The cloud call is compared; mp=28's post-source rain mask
+            # (the mp=8 twin of which is fused into launch_adapter_masks) is
+            # left out.
+            def carried(calls, carrier):
+                assert [a[0] for a, _k in calls].count(carrier) == 1, calls
+                return [(("L_qc",) + args[1:], kwargs)
+                        for args, kwargs in calls if args[0] == carrier]
+            got = carried(got, "scratch.mp_thompson_aero_tau1_density")
+            want = carried(want, "scratch.mp_thompson_rain_reference_density")
+        assert got == want, name
+
+
+@pytest.mark.skipif(__import__("gpuwm.wrf_exact", fromlist=["ENABLED"]).ENABLED,
+                    reason="a strict process runs mp=8 on the classic unit")
+def test_reused_classic_launchers_receive_the_mp8_argument_shape_default(monkeypatch):
     """The frozen launchers mp=28 reuses get the arguments mp=8 gives them.
 
     module_mp_thompson.F:3790-3936 has no ``is_aerosol_aware`` branch and no
@@ -1063,9 +1286,20 @@ def test_init_fill_is_not_a_per_step_call_and_refuses_other_schemes():
 
     source = (_REPO / "gpuwm" / "core" / "microphysics_aerosol.py").read_text(
         encoding="utf-8")
-    body = source.split("def _apply_thompson_aerosol", 1)[1].split(
-        "def thompson_aerosol_init_fill", 1)[0]
-    assert "init_profile" not in body and "init_fill" not in body, (
+    import ast
+    tree = ast.parse(source)
+    step_functions = {
+        "_apply_thompson_aerosol", "_apply_thompson_aerosol_call"}
+    forbidden = {
+        "aerosol_profile_fill", "thompson_aerosol_init_fill",
+        "launch_aerosol_init_profile"}
+    bodies = [node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name in step_functions]
+    assert {node.name for node in bodies} == step_functions
+    calls = {node.func.id for body in bodies for node in ast.walk(body)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert not calls.intersection(forbidden), (
         "the per-step adapter must never run thompson_init's profile fill")
 
 
@@ -2396,7 +2630,7 @@ _G3_ALLOWANCE_ONLY_CLEAN: tuple[str, ...] = ()
 #: contract shape (``_run_g3(widened=False)``), measured on an RTX PRO 6000
 #: Blackwell (sm_120).
 #:
-#: RE-MEASURED 2026-10-07 by lane/mp28-exact, after WRF's qsten/qgten/ngten
+#: RE-MEASURED 2026-10-07 by development branch, after WRF's qsten/qgten/ngten
 #: accumulators (snow and graupel applied once, :4054-4059): ``qs`` fell
 #: inside the gate (2.266e-06 -> 1.926e-06) and left the row, ``qg`` read
 #: 8.776e-05 (was 8.770e-05) and ``effs_m`` 6.574e-06 (was 4.697e-06).  Both
@@ -4328,16 +4562,9 @@ def test_preflight_module_inventory_covers_every_launched_module():
     from gpuwm.core import preflight
 
     del cp
-    listed = None
-    for attribute in dir(preflight):
-        value = getattr(preflight, attribute)
-        if isinstance(value, dict) and 28 in value and isinstance(
-                value.get(28), tuple):
-            listed = set(value[28])
-            break
-    assert listed == set(
-        preflight._MICROPHYSICS_KERNEL_MODULES[28])
-    assert listed is not None, "preflight has no mp=28 kernel-module row"
+    row = preflight._MICROPHYSICS_KERNEL_MODULES[28]
+    assert isinstance(row, tuple)
+    listed = set(row)
     assert listed == {
         "thompson", "thompson_aerosol_state", "thompson_aerosol_sat",
         "thompson_aerosol_cold", "thompson_aerosol_warm",
@@ -4556,3 +4783,23 @@ def test_activation_bin_edge_policy_is_documented_not_absorbed():
         offset = np.abs(((t - f32(243.15)) / f32(10.0)) % f32(1.0) - f32(0.5))
         assert float(offset.min()) > 1.0e-3, (
             f"{name} has a level within 0.01 K of an activ_ncloud bin edge")
+
+
+@requires_gpu
+def test_thompson_init_preserves_supplied_zero_aerosol_profiles():
+    """A source zero must survive initialization and repeated initialization."""
+    import cupy as cp
+    _require_device()
+    from gpuwm.core.microphysics_aerosol import thompson_aerosol_init_fill
+    state, cfg = _real_domain_state(cp, aerosol_present=False)
+    state._external_scalar_boundary_fields = ("qv", "nwfa", "nifa")
+    for _ in range(2):
+        assert thompson_aerosol_init_fill(state, cfg) == {"ccn": False, "in": False}
+        assert cp.count_nonzero(state.nwfa).item() == 0
+        assert cp.count_nonzero(state.nifa).item() == 0
+    # A dust-only source supplies IN; the missing CCN still gets its declared
+    # fallback rather than pretending a source supplied both number fields.
+    state._external_scalar_boundary_fields = ("qv", "nifa")
+    assert thompson_aerosol_init_fill(state, cfg) == {"ccn": True, "in": False}
+    assert cp.count_nonzero(state.nwfa).item() > 0
+    assert cp.count_nonzero(state.nifa).item() == 0

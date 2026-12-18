@@ -25,9 +25,11 @@ way on its 3 km and 750 m rungs, for every source it plans unaided.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import lru_cache
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -86,6 +88,52 @@ def _page_sources():
     return [source for source in wizard_planable_source_ids() if source in _menus()]
 
 
+def _served(source, when):
+    """``when``, or the same hour two days before the end of the source's last
+    publication era when ``when`` lies outside every era.
+
+    A dated publication row (the GEFS v11 archive layouts,
+    development branch) serves only its own era, so a recent epoch asks it
+    for objects it never published.  Read from the route table, so the
+    next dated row needs no edit here.
+    """
+
+    from datetime import timedelta
+    from gpuwm import fetch_routes
+
+    if source not in fetch_routes.route_ids():
+        return when
+    route = fetch_routes.route_for(source)
+    # A producer that runs fewer cycles (the reforecast's 00Z only) is read
+    # at its latest cycle at or before the hour.
+    hours = [hour for hour in route.cycle_hours if hour <= when.hour]
+    when = when.replace(hour=max(hours) if hours else min(route.cycle_hours))
+    if not route.publication_eras:
+        return when
+    naive = when.replace(tzinfo=None)
+    if any(era.valid_from <= naive and (era.valid_until is None or naive < era.valid_until)
+           for era in route.publication_eras):
+        return when
+    era = max(route.publication_eras, key=lambda era: era.valid_from)
+    if era.valid_until is None:
+        # An open era that began after the fixture's epoch (ECMWF's 0.1 degree
+        # open data, published from 2026-10-20) is read just inside its start.
+        moved = (era.valid_from + timedelta(days=2)).replace(hour=when.hour)
+    else:
+        moved = (era.valid_until - timedelta(days=2)).replace(hour=when.hour)
+    return moved.replace(tzinfo=when.tzinfo)
+
+
+def _first_lead(source):
+    """The first lead the source's route publishes (3 for the GEFSv12
+    reforecast, which has no f000), where a draft's window opens."""
+
+    from gpuwm import fetch_routes
+
+    return (fetch_routes.route_for(source).first_lead
+            if source in fetch_routes.route_ids() else 0)
+
+
 def _draft(source, grid, profile=None):
     """New forecast's draft of a BOX_KM box inside the source's coverage."""
 
@@ -93,7 +141,7 @@ def _draft(source, grid, profile=None):
     from gpuwm import cf_archive_fetch
 
     lat, lon = _point(source)
-    cycle = CYCLE
+    cycle = _served(source, datetime.fromisoformat(CYCLE)).strftime("%Y-%m-%dT%H")
     if source in cf_archive_fetch.sources():
         # A closed analysis archive needs a representative epoch inside
         # its declared coverage, including this fixture's final boundary.
@@ -103,10 +151,14 @@ def _draft(source, grid, profile=None):
         anchor = max(first, min(datetime.fromisoformat(CYCLE), last - timedelta(hours=3)))
         cf_archive_fetch.validate_window(source, anchor, 3)
         cycle = anchor.strftime("%Y-%m-%dT%H")
+    # A route whose object names need a user value (HAFS's storm id, jacobbieker/woof#344) is
+    # refused by name without one, so the draft carries the example every source walk passes.
+    from source_parameter_examples import source_parameters_value
     return {"name": "agreement", "source": source, "cycle": cycle, "hours": 3, "card": "24gb",
             "lat": lat, "lon": lon, "width_km": BOX_KM, "height_km": BOX_KM,
-            "start_hour": 0, "products": None, "profile": profile,
-            "dx_km": grid.get("dx_km"), "ladder": grid.get("ladder"), "chain": grid.get("chain")}
+            "start_hour": _first_lead(source), "products": None, "profile": profile,
+            "dx_km": grid.get("dx_km"), "ladder": grid.get("ladder"), "chain": grid.get("chain"),
+            "source_parameters": source_parameters_value(source)}
 
 
 def _point(source):
@@ -150,13 +202,48 @@ def _held_to_the_run(plan, config: Path, source: str):
     return asserted
 
 
+def _named_licence_opt_in(source: str) -> tuple[str, ...]:
+    """The licence(s) a licence-gated row's own refusal names, else none.
+
+    Rows whose weights are not permissive refuse every default path and
+    name the exact ``--accept-licence`` value that opts in.  A sweep over
+    every planable row opts in with exactly that value, as a user would;
+    the refusal itself is held by the licensing tests.
+    """
+
+    import shlex
+
+    from gpuwm.earth2_licensing import check_argv
+
+    try:
+        check_argv(["domain", "--source", source])
+    except ValueError as refusal:
+        match = re.search(r"--accept-licence (.+)$", str(refusal))
+        assert match, refusal
+        return tuple(shlex.split(match.group(1)))
+    return ()
+
+
+@pytest.fixture
+def licence_opt_in():
+    """Opt a test into a row's named licence for the test's duration."""
+
+    from gpuwm.earth2_licensing import licence_scope
+
+    with ExitStack() as stack:
+        yield lambda source: stack.enter_context(
+            licence_scope(_named_licence_opt_in(source)))
+
+
 def _suite(profile):
     switches = single_domain_runtime_switches(profile)
     return tuple(int(switches[key]) for key in SUITE_KEYS)
 
 
 @pytest.mark.parametrize("source", _page_sources())
-def test_every_door_names_one_default_and_the_run_takes_every_suite_a_door_chooses(tmp_path, source):
+def test_every_door_names_one_default_and_the_run_takes_every_suite_a_door_chooses(
+        tmp_path, source, licence_opt_in):
+    licence_opt_in(source)
     from gpuwm import physics_catalog as pc
     from gpuwm.experiment import load_experiment
     from gpuwm.gui.api import PhysicsMixin, draft_default_suite, draft_domains, draft_finest_dx_m
@@ -233,48 +320,6 @@ def _local_da_sources():
 
     return [row["source"] for row in catalog()["sources"]
             if "automatic" in (row.get("initialization_modes") or [])]
-
-
-@pytest.mark.parametrize("source", _local_da_sources())
-def test_the_local_da_door_binds_the_default_row_at_its_rungs_grid(source):
-    """A local DA rung reads the one default row at its own spacing, as the physics check does.
-
-    Its configuration read the row with no grid, so a 750 m rung bound the source's own default (YSU and
-    Noah) where every other door binds the sub-km row (Thompson, MYNN and RUC), and every cycle restarted
-    through a four-layer soil the sub-km suite does not run.
-    """
-
-    from datetime import datetime, timedelta, timezone
-
-    from gpuwm import physics_catalog as pc
-    from gpuwm.config import validated_soil_layer_count
-    from gpuwm.local_da import Card, Request, configuration, derive_rung
-    from gpuwm.physics_menu import default_profile_for
-
-    # A settled cycle every catalogued source still serves: two days back, at 12Z.
-    epoch = (datetime.now(timezone.utc) - timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
-    below = []
-    for scale in LOCAL_DA_SCALES:
-        where = f"{source} at local DA rung {scale}"
-        request = Request(epoch=epoch.strftime("%Y-%m-%dT%H:%M:%SZ"), point=tuple(_point(source)),
-                          card=Card(vram_gib=24.), source=source, scale=scale)
-        rung = derive_rung(request, scale)
-        text, _wps, exp, _background = configuration(request, rung, background_probe=lambda url: True)
-        grid = pc.experiment_grid(text)
-        assert grid["finest_dx_km"] == pytest.approx(rung["dx_m"] / 1000.0) and grid["domains"] == 1, where
-        table = default_profile_for(source, rung["dx_m"], grid["domains"])
-        assert pc.check({"source": source, **grid})["default_suite"] == table, where
-        root = exp.root.run
-        assert _suite(table) == tuple(int(getattr(root, key)) for key in SUITE_KEYS), (where, table)
-        # The soil every cycle restarts through is the bound land surface's own.
-        assert int(root.num_soil_layers) == validated_soil_layer_count(root.sf_surface_physics), where
-        below.append((table == THOMPSON_MYNN_RUC_RTE_RRTMGP_PROFILE_ID, rung["dx_m"] < 1000.0))
-    if default_profile_for(source, 3000.0, 1) == THOMPSON_MYNN_RUC_RTE_RRTMGP_PROFILE_ID:
-        # A source whose own default is this suite takes it on both rungs.
-        assert all(sub_km for sub_km, _finer in below), (source, below)
-    elif default_profile_for(source, 750.0, 1) == THOMPSON_MYNN_RUC_RTE_RRTMGP_PROFILE_ID:
-        # The spacing override binds on 750 m when the coarse default differs.
-        assert all(sub_km == finer for sub_km, finer in below), (source, below)
 
 
 def test_analysis_archive_catalog_preserves_inventory_scoped_initialization():

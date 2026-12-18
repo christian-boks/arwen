@@ -25,6 +25,7 @@ from gpuwm.core.device_cache import cuda_cache
 import cupy as cp
 import numpy as np
 
+from gpuwm.core import arwen_plus
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.mynn_pbl_scratch import (
     MYNN_PBL_COLUMN_CHUNK,
@@ -35,6 +36,8 @@ from gpuwm.core.mynn_pbl_scratch import (
     SLOT_EXCHANGE,
     SLOT_GSD41_CONDENSATION_WORK,
     SLOT_GSD41_THVL,
+    SLOT_GSD41_DIAGNOSTICS,
+    GSD41_DIAGNOSTICS,
     SLOT_INITIALIZE,
     SLOT_INITIALIZE_WORK,
     SLOT_LEVEL2_FULL,
@@ -173,6 +176,8 @@ class MynnDmpMfResult:
     ktop: cp.ndarray
     ztop: cp.ndarray
     maxmf: cp.ndarray
+    #: Plume ice flux, written only under GPUWM_MYNN_W30=1 (gpuwm/core/mynn_w30.py).
+    s_awqi: cp.ndarray | None = None
 
 
 @dataclass
@@ -513,6 +518,10 @@ def _first_refusal(checks, flags, site: str | None = None) -> str | None:
     return None
 
 
+#: GPUWM_REGIONAL_MYNN_SCRATCH's held plume buffers of the DMP sibling, per card, stream and shape.
+_DMP_AUX_SCRATCH: dict[tuple[int, int, int, int, int], tuple] = {}
+
+
 def dmp_registers_per_thread() -> int:
     """Registers per thread nvcc gave the DMP kernel on this card.
 
@@ -565,10 +574,7 @@ def _pair_array(value, shape, name: str, out=None):
         return out
     if array.flags.f_contiguous:
         return array
-    if out is None:
-        return cp.asfortranarray(array)
-    out[...] = array
-    return out
+    return cp.asfortranarray(array)
 
 
 def launch_mynn_level2_pairs(
@@ -638,6 +644,7 @@ def mynn_pblh_scale_columns_cuda(
     *,
     scratch=None,
     bl_mynn_version: str = "wrf_461",
+    mynn_fixes_v61: bool = False,
 ) -> MynnPblhScaleResult:
     """Evaluate WRF ``GET_PBLH`` and ``SCALE_AWARE`` on device columns."""
 
@@ -661,7 +668,8 @@ def mynn_pblh_scale_columns_cuda(
         psig_shcu=scaled["psig_shcu"],
     )
     blocks = (ncol + _TPB - 1) // _TPB
-    kernel = mynn_pbl_kernel("mynn_pblh_scale_columns", bl_mynn_version)
+    kernel = mynn_pbl_kernel("mynn_pblh_scale_columns", bl_mynn_version,
+                             mynn_fixes_v61=mynn_fixes_v61)
     kernel(
         (blocks,), (_TPB,),
         (theta, energy, interface, depth, sea, spacing,
@@ -678,8 +686,14 @@ def mynn_mixlength_default_cuda(
     bl_mynn_version: str = "wrf_461",
     bl_mynn_gsd41_unsquared_qtke: bool = False,
     scratch=None,
+    mynn_boulac_down_sign: bool = False,
 ) -> MynnMixlengthResult:
-    """Evaluate WRF ``mym_length`` options 1 and 2 on device columns."""
+    """Evaluate WRF ``mym_length`` options 1 and 2 on device columns.
+
+    ``mynn_boulac_down_sign`` is correct-mode ML1 (the BouLac downward
+    length's linear branch with NCAR/MYNN-EDMF 399f50f's sign); option 2
+    never runs BouLac, so it reaches option 1 only.
+    """
 
     if type(bl_mynn_mixlength) is not int or bl_mynn_mixlength not in (1, 2):
         raise ValueError("MYNN mixing length requires bl_mynn_mixlength=1 or 2")
@@ -714,7 +728,8 @@ def mynn_mixlength_default_cuda(
                          tuple(f"w{k}" for k in range(5)), (ncol, nz))
     blocks = (ncol + _TPB - 1) // _TPB
     _mynn_version_check(bl_mynn_version)
-    kernel = mynn_pbl_kernel("mynn_mixlength_default_columns", bl_mynn_version)
+    kernel = mynn_pbl_kernel("mynn_mixlength_default_columns", bl_mynn_version,
+                             mynn_boulac_down_sign=mynn_boulac_down_sign)
     # gsd_41 builds both options' buoyancy flux from flt, flq and the lowest
     # level's vt and vq (GSD MYNN v4.1 module_bl_mynn.F:920,1015); wrf_461 takes
     # fltv, so its argument list is the one it always had.
@@ -751,6 +766,7 @@ def mynn_turbulence_default_cuda(
     scratch=None,
     bl_mynn_version: str = "wrf_461",
     bl_mynn_gsd41_unsquared_qtke: bool = False,
+    mynn_boulac_down_sign: bool = False,
 ) -> MynnTurbulenceResult:
     """Evaluate default WRF ``mym_turbulence`` on complete GPU columns."""
 
@@ -821,7 +837,8 @@ def mynn_turbulence_default_cuda(
         **scalars,
     }, bl_mynn_mixlength=bl_mynn_mixlength, scratch=work,
         bl_mynn_version=bl_mynn_version,
-        bl_mynn_gsd41_unsquared_qtke=bl_mynn_gsd41_unsquared_qtke)
+        bl_mynn_gsd41_unsquared_qtke=bl_mynn_gsd41_unsquared_qtke,
+        mynn_boulac_down_sign=mynn_boulac_down_sign)
     # mynn_turbulence_default_interfaces returns before k == 0, so the surface element of all
     # nine products keeps the zero WRF gave them.  Same reasoning as above.
     products = work.one(SLOT_TURBULENCE,
@@ -866,6 +883,7 @@ def mynn_predict_default_cuda(
     tke_budget: int = 0,
     scratch=None,
     bl_mynn_version: str = "wrf_461",
+    mynn_column_mass: bool = False,
 ) -> MynnPredictResult:
     """Evaluate default WRF ``mym_predict`` with one GPU thread per column."""
 
@@ -905,7 +923,8 @@ def mynn_predict_default_cuda(
     vectors = work.group(SLOT_PREDICT_WORK,
                          tuple(f"w{k}" for k in range(10)), (ncol, nz))
     blocks = (ncol + _TPB - 1) // _TPB
-    kernel = mynn_pbl_kernel("mynn_predict_default_columns", bl_mynn_version)
+    kernel = mynn_pbl_kernel("mynn_predict_default_columns", bl_mynn_version,
+                             **({"mynn_column_mass": True} if mynn_column_mass else {}))
     kernel(
         (blocks,), (_TPB,),
         (
@@ -1003,7 +1022,7 @@ def mynn_condensation_default_cuda(
         from gpuwm.core.spp_kernel_sources import load_spp_module
         kernel = load_spp_module("mynn_pbl").get_function("mynn_condensation_default_columns")
     else:
-        kernel = get_kernel("mynn_pbl", "mynn_condensation_default_columns")
+        kernel = mynn_pbl_kernel("mynn_condensation_default_columns", "wrf_461")
     kernel(
         (blocks,), (_TPB,),
         (
@@ -1034,51 +1053,6 @@ _TENDENCIES_LAYER_SCRATCH = (
 )
 
 
-def _tendency_flag_identity_cuda(
-    flag_qc: bool,
-    flag_qi: bool,
-    flag_qs: bool,
-    flag_qnc: bool,
-    flag_qni: bool,
-    flag_qnwfa: bool,
-    flag_qnifa: bool,
-    flag_qnbca: bool,
-    flag_ozone: bool,
-    bl_mynn_mixscalars: int = 0,
-) -> None:
-    """Device-side twin of :func:`gpuwm.core.mynn_pbl._tendency_flag_identity`."""
-
-    if flag_qc is not True or flag_qi is not True:
-        raise ValueError("MYNN tendency lane requires FLAG_QC and FLAG_QI")
-    if type(flag_qs) is not bool:
-        raise TypeError("MYNN tendency lane requires FLAG_QS boolean")
-    # W4 mixscalars GPU admission (this wave; CPU twin admitted the same
-    # combo): with bl_mynn_mixscalars=1 the five qn-family flags are
-    # REQUIRED true — the anchored fixture family pins exactly that combo,
-    # and a false flag names a column the solve would read and the
-    # state does not allocate.
-    qn_flags = (
-        ("FLAG_QNC", flag_qnc), ("FLAG_QNI", flag_qni),
-        ("FLAG_QNWFA", flag_qnwfa), ("FLAG_QNIFA", flag_qnifa),
-        ("FLAG_QNBCA", flag_qnbca),
-    )
-    if bl_mynn_mixscalars == 1:
-        for name, flag in qn_flags:
-            if flag is not True:
-                raise ValueError(
-                    f"MYNN bl_mynn_mixscalars=1 mixes all five qn "
-                    f"columns and {name} says its column is absent. "
-                    "Select mp_physics=28, which carries the family, or "
-                    "bl_mynn_mixscalars=0."
-                )
-    else:
-        for name, flag in qn_flags:
-            if flag is not False:
-                raise ValueError(f"MYNN tendency lane requires {name} false")
-    if flag_ozone is not False:
-        raise ValueError("MYNN tendency lane requires FLAG_OZONE false")
-
-
 #: The MYNN generations the column solver carries, by source
 #: (RunConfig.bl_mynn_version).  ``wrf_461`` compiles mynn_pbl.cu as
 #: written; ``gsd_41`` compiles the same file with MYNN_GSD41 defined, which
@@ -1095,13 +1069,88 @@ def _mynn_version_check(bl_mynn_version: str) -> None:
             f"this solver carries ({', '.join(MYNN_VERSIONS)}).")
 
 
-def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461"):
-    """The ``mynn_pbl.cu`` kernel ``func`` compiled for one MYNN generation."""
+#: The define that compiles correct-mode ML1 (the BouLac downward length's
+#: linear branch with the sign of NCAR/MYNN-EDMF 399f50f,
+#: RunConfig.mynn_boulac_down_sign) into the two kernels that run
+#: ``mynn_boulac_elblavg``.  Every other kernel compiles without it.
+MYNN_BOULAC_DOWN_SIGN_DEFINE = (("MYNN_BOULAC_DOWN_SIGN", 1),)
+MYNN_BOULAC_DOWN_SIGN_FUNCS = frozenset({
+    "mynn_mixlength_default_columns", "mynn_initialize_default_columns"})
+#: The generations whose length kernels are this unit's (wrf_471 and wrf_480
+#: are their own sources and do not read ML1).
+MYNN_BOULAC_DOWN_SIGN_VERSIONS = ("wrf_461", "gsd_41")
+
+#: The define that compiles correct-mode MY2 (RunConfig.mynn_column_mass:
+#: density-weighted vertical transport) into the three gsd_41 kernels that
+#: move TKE, heat, water and momentum between layers.  wrf_461 is density
+#: weighted as WRF wrote it; wrf_471 and wrf_480 take MY2 in their wrapper's
+#: mixing-ratio conversion (mynn471_gpu.post_run, mynn480_gpu.post_run).
+MYNN_COLUMN_MASS_DEFINE = (("MYNN_COLUMN_MASS", 1),)
+MYNN_COLUMN_MASS_FUNCS = frozenset({
+    "mynn_predict_default_columns", "mynn_tendencies_columns",
+    "mynn_dmp_mf_columns"})
+MYNN_COLUMN_MASS_VERSIONS = ("gsd_41", "wrf_471", "wrf_480")
+
+
+def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
+                    mynn_fixes_v61: bool = False,
+                    mynn_boulac_down_sign: bool = False,
+                    mynn_column_mass: bool = False):
+    """The ``mynn_pbl.cu`` kernel ``func`` compiled for one MYNN generation.
+
+    ``mynn_fixes_v61`` (RunConfig.mynn_fixes_v61) loads the kernels the
+    upstream MYNN v6.1 fixes edit from the ``mynn_pbl_v61`` unit
+    (gpuwm/core/mynn_pbl_v61.py); it is a wrf_461 option only.
+
+    ``mynn_boulac_down_sign`` (correct-mode ML1) compiles the two mixing
+    length kernels with ``MYNN_BOULAC_DOWN_SIGN``: the BouLac downward
+    length's linear branch with NCAR/MYNN-EDMF 399f50f's sign.  Off, every
+    kernel is the WRF v4.6.1 (or gsd_41) build as before.
+
+    ``mynn_column_mass`` (correct-mode MY2) compiles the gsd_41 transport
+    kernels with ``MYNN_COLUMN_MASS``: the fork's vertical fluxes carry the
+    air density.  Off, they are the fork's as before.
+    """
 
     _mynn_version_check(bl_mynn_version)
-    if bl_mynn_version == "wrf_461":
-        return get_kernel("mynn_pbl", func)
-    return get_kernel_int_defines("mynn_pbl", func, (("MYNN_GSD41", 1),))
+    from gpuwm.core import mynn_w30
+    w30 = mynn_w30.enabled()
+    if w30:
+        mynn_column_mass = False   # its own solve is in dry-air mass already
+    if mynn_fixes_v61:
+        if bl_mynn_version != "wrf_461":
+            raise ValueError("mynn_fixes_v61 edits the wrf_461 unit; "
+                             f"bl_mynn_version={bl_mynn_version!r} is another source")
+        from gpuwm.core.mynn_pbl_v61 import MYNN_V61_FUNCS
+        if func in MYNN_V61_FUNCS and not (w30 and func == "mynn_tendencies_columns"):
+            from gpuwm.core import regional_speed
+            if regional_speed.fast_libm_enabled():
+                return get_kernel_int_defines("mynn_pbl_v61", func, (("MYNN_FAST_MATH", 1),), shape)
+            return get_kernel("mynn_pbl_v61", func, shape)
+    from gpuwm.core import regional_speed
+    defines = () if bl_mynn_version == "wrf_461" else (("MYNN_GSD41", 1),)
+    if regional_speed.fast_libm_enabled():
+        # GPUWM_REGIONAL_FAST_LIBM (3.0.12): kernels/fast/mynn_pbl.cu.diff's binary32 forms.
+        defines = defines + (("MYNN_FAST_MATH", 1),)
+        if bl_mynn_version == "gsd_41" and arwen_plus.on("ARWEN_PLUS_MYNN"):
+            # ARWEN_PLUS (experimental, opt-in): gpuwm.core.arwen_plus_mynn's bodies.
+            defines = defines + (("ARWEN_PLUS_MYNN", 1),)
+    if mynn_boulac_down_sign and func in MYNN_BOULAC_DOWN_SIGN_FUNCS:
+        if bl_mynn_version not in MYNN_BOULAC_DOWN_SIGN_VERSIONS:
+            raise ValueError("mynn_boulac_down_sign is compiled into the "
+                             "wrf_461 and gsd_41 length kernels only, not "
+                             f"bl_mynn_version={bl_mynn_version!r}")
+        defines = defines + MYNN_BOULAC_DOWN_SIGN_DEFINE
+    if mynn_column_mass and (func in MYNN_COLUMN_MASS_FUNCS or (
+            # ARWEN_PLUS (experimental, opt-in): its fused tendency solve carries the same correction.
+            ("ARWEN_PLUS_MYNN", 1) in defines and func == "mynn_gsd41_tendencies_fast")):
+        if bl_mynn_version != "gsd_41":
+            raise ValueError("mynn_column_mass is compiled into the gsd_41 "
+                             f"transport kernels only, not {bl_mynn_version!r}")
+        defines = defines + MYNN_COLUMN_MASS_DEFINE
+    if not defines:
+        return get_kernel("mynn_pbl", func, shape)
+    return get_kernel_int_defines("mynn_pbl", func, defines, shape)
 
 
 _TENDENCIES_SOLVED = (
@@ -1129,6 +1178,8 @@ def _tendency_device_arrays(values: Mapping[str, object], work):
         name: _pair_array(values[name], (ncol, nz + 1), name)
         for name in MYNN_TENDENCIES_INTERFACE_INPUTS
     }
+    if "s_awqi" in values:
+        interfaces["s_awqi"] = _pair_array(values["s_awqi"], (ncol, nz + 1), "s_awqi")
     scalars = {
         name: _pair_array(values[name], (ncol,), name)
         for name in MYNN_TENDENCIES_SCALAR_INPUTS
@@ -1161,6 +1212,8 @@ def _tendency_launch(
     work,
     bl_mynn_version: str = "wrf_461",
     bl_mynn_cloud_tendency_form: str = "wrf_461",
+    mynn_fixes_v61: bool = False,
+    mynn_column_mass: bool = False,
 ) -> MynnTendenciesResult:
     """Launch ``mynn_tendencies_columns`` for one already-validated batch."""
 
@@ -1177,12 +1230,18 @@ def _tendency_launch(
     blocks = (ncol + _TPB - 1) // _TPB
     gsd41_args = () if bl_mynn_version == "wrf_461" else (
         columns["qc"], columns["qi"], np.int32(bl_mynn_cloud_tendency_form == "gsd_41"))
-    kernel = mynn_pbl_kernel("mynn_tendencies_columns", bl_mynn_version)
+    # GPUWM_MYNN_W30=1: the plume ice flux, or a null pointer where a caller has none.
+    from gpuwm.core import mynn_w30
+    ice_args = ((interfaces.get("s_awqi", np.uint64(0)),) if mynn_w30.enabled() else ())
+    kernel = mynn_pbl_kernel("mynn_tendencies_columns", bl_mynn_version, (nz, 1, ncol),
+                             mynn_fixes_v61=mynn_fixes_v61,
+                             mynn_column_mass=mynn_column_mass)
     kernel(
         (blocks,), (_TPB,),
         (
             *(columns[name] for name in MYNN_TENDENCIES_LAYER_INPUTS),
             *(interfaces[name] for name in MYNN_TENDENCIES_INTERFACE_INPUTS),
+            *ice_args,
             *(scalars[name] for name in MYNN_TENDENCIES_SCALAR_INPUTS),
             *(solved[name] for name in _TENDENCIES_SOLVED),
             *(scratch[name] for name in (
@@ -1246,7 +1305,7 @@ def mynn_tendencies_nomf_cuda(
             "bl_mynn_mixscalars=1 has nothing to mix here. Run the "
             "mass-flux lane (bl_mynn_edmf=1) or set "
             "bl_mynn_mixscalars=0.")
-    _tendency_flag_identity_cuda(
+    _tendency_flag_identity(
         flag_qc, flag_qi, flag_qs, flag_qnc, flag_qni,
         flag_qnwfa, flag_qnifa, flag_qnbca, flag_ozone,
     )
@@ -1290,6 +1349,8 @@ def mynn_tendencies_default_cuda(
     scratch=None,
     bl_mynn_version: str = "wrf_461",
     bl_mynn_cloud_tendency_form: str = "wrf_461",
+    mynn_fixes_v61: bool = False,
+    mynn_column_mass: bool = False,
 ) -> MynnTendenciesResult:
     """Evaluate WRF ``mynn_tendencies`` with the mass flux admitted on device.
 
@@ -1320,7 +1381,7 @@ def mynn_tendencies_default_cuda(
         raise ValueError(
             "MYNN tendency lane requires bl_mynn_mixscalars in {0,1}"
         )
-    _tendency_flag_identity_cuda(
+    _tendency_flag_identity(
         flag_qc, flag_qi, flag_qs, flag_qnc, flag_qni,
         flag_qnwfa, flag_qnifa, flag_qnbca, flag_ozone,
         bl_mynn_mixscalars,
@@ -1359,7 +1420,9 @@ def mynn_tendencies_default_cuda(
     onoff = 0.0 if bl_mynn_edmf_mom == 0 else 1.0
     _mynn_version_check(bl_mynn_version)
     result = _tendency_launch(columns, interfaces, scalars, ncol, nz, onoff,
-                              work, bl_mynn_version, bl_mynn_cloud_tendency_form)
+                              work, bl_mynn_version, bl_mynn_cloud_tendency_form,
+                              mynn_fixes_v61=mynn_fixes_v61,
+                              mynn_column_mass=mynn_column_mass)
     if bl_mynn_mixscalars == 1:
         # The five stock qn solves (module_bl_mynn.F:4654-4860) in WRF's
         # solve order, launched from the scalar translation unit. The
@@ -1406,6 +1469,7 @@ def mynn_initialize_default_cuda(
     scratch=None,
     bl_mynn_version: str = "wrf_461",
     bl_mynn_gsd41_unsquared_qtke: bool = False,
+    mynn_boulac_down_sign: bool = False,
 ) -> MynnInitializeResult:
     """Evaluate WRF ``mym_initialize`` on complete device columns.
 
@@ -1463,7 +1527,8 @@ def mynn_initialize_default_cuda(
     blocks = (ncol + _TPB - 1) // _TPB
     _mynn_version_check(bl_mynn_version)
     kernel = mynn_pbl_kernel("mynn_initialize_default_columns",
-                             bl_mynn_version)
+                             bl_mynn_version,
+                             mynn_boulac_down_sign=mynn_boulac_down_sign)
     gsd41_args = () if bl_mynn_version == "wrf_461" else (
         np.int32(1 if bl_mynn_gsd41_unsquared_qtke else 0),)
     kernel(
@@ -1496,6 +1561,7 @@ def mynn_dmp_mf_cuda(
     scratch=None,
     export_sink: dict | None = None,
     bl_mynn_version: str = "wrf_461",
+    mynn_column_mass: bool = False,
 ) -> MynnDmpMfResult:
     """Evaluate WRF ``DMP_mf`` on complete device columns.
 
@@ -1591,6 +1657,10 @@ def mynn_dmp_mf_cuda(
                             (ncol, nz + 1))
     plume_columns = work.group(SLOT_PLUME_COLUMN,
                                ("maxwidth", "ztop", "maxmf"), (ncol,))
+    if bl_mynn_version == "gsd_41" and export_sink is None:
+        export_sink = work.group(SLOT_GSD41_DIAGNOSTICS, GSD41_DIAGNOSTICS, (ncol,))
+        for name in ("kbot_shallow", "nupdraft"):
+            export_sink[name] = export_sink[name].view(cp.int32)
     result = MynnDmpMfResult(
         **layers, **interfaces,
         **work.group(SLOT_PLUME_ZERO_LAYER, MYNN_DMP_MF_ZERO_OUTPUTS,
@@ -1602,14 +1672,30 @@ def mynn_dmp_mf_cuda(
         ztop=plume_columns["ztop"],
         maxmf=plume_columns["maxmf"],
     )
+    from gpuwm.core import mynn_w30
+    w30_args = ()
+    if mynn_w30.enabled():
+        # GPUWM_MYNN_W30=1: the plumes' ice flux, one more interface output.
+        result.s_awqi = cp.empty((ncol, nz + 1), dtype=DTYPE, order="F")
+        w30_args = (result.s_awqi,)
     _mynn_version_check(bl_mynn_version)
     nup = 10 if bl_mynn_version == "gsd_41" else _DMP_NUP
-    plume_scratch = work.one(
-        SLOT_PLUME_WORK,
-        (ncol, _DMP_PLUME_VECTORS * nup * (nz + 1)))
-    work_scratch = work.one(
-        SLOT_PLUME_SCRATCH,
-        (ncol, _DMP_WORK_VECTORS * nz + nup * nz))
+    from gpuwm.core import regional_speed
+    registers = bl_mynn_version == "wrf_461" or (
+        bl_mynn_version == "gsd_41" and arwen_plus.on("ARWEN_PLUS_MYNN"))
+    if (regional_speed.fast_libm_enabled() and registers and bl_mynn_mixscalars == 0
+            and not w30_args):
+        # The fast-libm mass-flux kernel (kernels/fast/mynn_pbl.cu.diff) marches each plume in
+        # registers and reads neither scratch: one word each keeps the argument list.
+        plume_scratch = work.one(SLOT_PLUME_WORK, (1,))
+        work_scratch = work.one(SLOT_PLUME_SCRATCH, (1,))
+    else:
+        plume_scratch = work.one(
+            SLOT_PLUME_WORK,
+            (ncol, _DMP_PLUME_VECTORS * nup * (nz + 1)))
+        work_scratch = work.one(
+            SLOT_PLUME_SCRATCH,
+            (ncol, _DMP_WORK_VECTORS * nz + nup * nz))
     blocks = (ncol + _TPB - 1) // _TPB
     _mynn_version_check(bl_mynn_version)
     if bl_mynn_version != "wrf_461" and bl_mynn_mixscalars != 0:
@@ -1619,9 +1705,11 @@ def mynn_dmp_mf_cuda(
         raise ValueError(
             "MYNN gsd_41 mass flux does not run with bl_mynn_mixscalars=1")
     if bl_mynn_mixscalars == 0:
-        kernel = mynn_pbl_kernel("mynn_dmp_mf_columns", bl_mynn_version)
+        kernel = mynn_pbl_kernel("mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),
+                                 mynn_column_mass=mynn_column_mass)
         gsd41_args = () if bl_mynn_version == "wrf_461" else (
-            _pair_array(values["sgm"], (ncol, nz), "sgm"),)
+            _pair_array(values["sgm"], (ncol, nz), "sgm"),
+            *(export_sink[name] for name in ("mf_at_base", "kbot_shallow", "nupdraft")),)
         kernel(
             (blocks,), (_TPB,),
             (
@@ -1631,6 +1719,7 @@ def mynn_dmp_mf_cuda(
                 *(layers[name] for name in MYNN_DMP_MF_LAYER_OUTPUTS),
                 *(interfaces[name]
                   for name in MYNN_DMP_MF_INTERFACE_OUTPUTS),
+                *w30_args,
                 result.maxwidth, result.ktop, result.ztop, result.maxmf,
                 plume_scratch, work_scratch, np.int32(nz), np.int32(ncol),
                 *gsd41_args,
@@ -1638,22 +1727,37 @@ def mynn_dmp_mf_cuda(
         )
         return result
 
-    # bl_mynn_mixscalars == 1: the SIBLING unit (kernels/
-    # mynn_dmp_sibling.cu) — a normalized-diff-proven byte copy of the
-    # frozen kernel whose only additions export the four plume-edge terms
-    # the flux kernel needs.  Local imports so the mixscalars=0 lane
-    # never loads either module.
+    # The logical sibling compiles mynn_pbl.cu with MYNN_EXPORT_PLUME_EDGE.
+    # Keep its loader name: it has its own FTZ policy and registered literals.
+    # Local imports keep scalar-mixing modules off the default path.
     import dataclasses
 
     from gpuwm.core.mynn_pbl import MYNN_DMP_MF_QN_COLUMN_INPUTS
     from gpuwm.core.mynn_scalar_mix_gpu import mynn_dmp_qn_flux_columns_cuda
 
     nup = _DMP_NUP
-    up_a_pre = cp.empty((ncol, nz + 1, nup), dtype=DTYPE)
-    psig_w = cp.empty((ncol,), dtype=DTYPE)
-    plume_active = cp.empty((ncol,), dtype=np.int32)
-    limiter_adjustment = cp.empty((ncol,), dtype=DTYPE)
-    kernel = get_kernel("mynn_dmp_sibling", "mynn_dmp_mf_columns")
+    from gpuwm.core import regional_speed
+    if regional_speed.mynn_scratch_enabled():
+        # GPUWM_REGIONAL_MYNN_SCRATCH (3.0.12): the four plume buffers held per card, stream
+        # and shape instead of allocated per call; every element is written before it is read.
+        key = (int(cp.cuda.runtime.getDevice()), int(cp.cuda.get_current_stream().ptr),
+               ncol, nz, nup)
+        bufs = _DMP_AUX_SCRATCH.get(key)
+        if bufs is None:
+            bufs = (
+                cp.empty((ncol, nz + 1, nup), dtype=DTYPE),
+                cp.empty((ncol,), dtype=DTYPE),
+                cp.empty((ncol,), dtype=np.int32),
+                cp.empty((ncol,), dtype=DTYPE),
+            )
+            _DMP_AUX_SCRATCH[key] = bufs
+        up_a_pre, psig_w, plume_active, limiter_adjustment = bufs
+    else:
+        up_a_pre = cp.empty((ncol, nz + 1, nup), dtype=DTYPE)
+        psig_w = cp.empty((ncol,), dtype=DTYPE)
+        plume_active = cp.empty((ncol,), dtype=np.int32)
+        limiter_adjustment = cp.empty((ncol,), dtype=DTYPE)
+    kernel = get_kernel("mynn_dmp_sibling", "mynn_dmp_mf_columns", (nz, 1, ncol))
     kernel(
         (blocks,), (_TPB,),
         (
@@ -1662,6 +1766,7 @@ def mynn_dmp_mf_cuda(
             *(scalars[name] for name in MYNN_DMP_MF_SCALAR_INPUTS),
             *(layers[name] for name in MYNN_DMP_MF_LAYER_OUTPUTS),
             *(interfaces[name] for name in MYNN_DMP_MF_INTERFACE_OUTPUTS),
+            *w30_args,
             result.maxwidth, result.ktop, result.ztop, result.maxmf,
             plume_scratch, up_a_pre, psig_w, plume_active,
             limiter_adjustment, work_scratch, np.int32(nz), np.int32(ncol),
@@ -1726,7 +1831,8 @@ def _driver_prep_cuda(layers, ust, ncol: int, nz: int, work,
 
 
 def _driver_surface_cuda(layers, qv1, scalars, ncol: int, nz: int, work,
-                         bl_mynn_version: str = "wrf_461"):
+                         bl_mynn_version: str = "wrf_461",
+                         mynn_fixes_v61: bool = False):
     """The surface-flux block, z/L, and ``pmz``/``phh`` (``:1057-1097``).
 
     ``pmz``/``phh`` come out of this kernel now.  They used to be evaluated on
@@ -1767,13 +1873,18 @@ def _driver_surface_cuda(layers, qv1, scalars, ncol: int, nz: int, work,
     # gsd_41 keeps the surface layer's 1/L (GSD MYNN v4.1 :4412), so the
     # kernel reads the field it was handed.
     gsd41_args = () if bl_mynn_version == "wrf_461" else (scalars["rmol"],)
-    mynn_pbl_kernel("mynn_driver_surface_columns", bl_mynn_version)(
+    # mynn_fixes_v61 A5: theta of the ground from the ground's own Exner
+    # function, so the kernel reads the surface pressure as well.
+    v61_args = (scalars["ps"],) if mynn_fixes_v61 else ()
+    mynn_pbl_kernel("mynn_driver_surface_columns", bl_mynn_version,
+                    mynn_fixes_v61=mynn_fixes_v61)(
         (blocks,), (_TPB,),
         (
             layers["rho"], layers["exner"], layers["dz"], qv1,
             scalars["ust"], scalars["hfx"], scalars["qfx"], scalars["ts"],
             *(outputs[name] for name in names),
             np.int32(nz), np.int32(ncol),
+            *v61_args,
             *gsd41_args,
         ),
     )
@@ -1816,6 +1927,9 @@ def mynn_bl_driver_cuda(
     bl_mynn_gsd41_unsquared_qtke: bool = False,
     bl_mynn_cloud_tendency_form: str = "wrf_461",
     initialize_qke: bool | None = None,
+    mynn_fixes_v61: bool = False,
+    mynn_boulac_down_sign: bool = False,
+    mynn_column_mass: bool = False,
 ) -> dict[str, cp.ndarray]:
     """Device twin of :func:`gpuwm.core.mynn_pbl.mynn_bl_driver`.
 
@@ -1831,6 +1945,64 @@ def mynn_bl_driver_cuda(
     not retain the former FP64-then-round allowance.
     """
 
+    if type(mynn_fixes_v61) is not bool:
+        raise TypeError("mynn_fixes_v61 must be a bool")
+    if type(mynn_boulac_down_sign) is not bool:
+        raise TypeError("mynn_boulac_down_sign must be a bool")
+    if mynn_boulac_down_sign and bl_mynn_version not in MYNN_BOULAC_DOWN_SIGN_VERSIONS:
+        # ML1 is compiled into this unit's length kernels only; the WRF 4.7.1
+        # and 4.8.0 sources would run the old sign while the call claims it.
+        raise ValueError("mynn_boulac_down_sign is read on bl_mynn_version="
+                         f"'wrf_461' or 'gsd_41' only, got {bl_mynn_version!r}")
+    if type(mynn_column_mass) is not bool:
+        raise TypeError("mynn_column_mass must be a bool")
+    if mynn_column_mass and bl_mynn_version not in MYNN_COLUMN_MASS_VERSIONS:
+        # wrf_461 has nothing for it to change; its caller would claim it.
+        raise ValueError("mynn_column_mass is read on bl_mynn_version="
+                         f"{', '.join(map(repr, MYNN_COLUMN_MASS_VERSIONS))} only, got {bl_mynn_version!r}")
+    from gpuwm.core import mynn_w30
+    w30 = mynn_w30.enabled()
+    if w30:
+        mynn_w30.check_version(bl_mynn_version)
+        if bl_mynn_cloud_tendency_form != "wrf_461":
+            raise ValueError(f"{mynn_w30.ENV}=1 has its own water solve: bl_mynn_cloud_tendency_form="
+                             f"{bl_mynn_cloud_tendency_form!r} selects the fork's, which it replaces")
+    # Handed on only when on, so a run without it calls each leaf as before.
+    column_mass = {"mynn_column_mass": True} if mynn_column_mass else {}
+    if mynn_fixes_v61 and bl_mynn_version != "wrf_461":
+        # The fixes are marked edits of the wrf_461 unit; another generation
+        # would run without them while its run claims them.
+        raise ValueError("mynn_fixes_v61 requires bl_mynn_version='wrf_461', "
+                         f"got {bl_mynn_version!r}")
+    if bl_mynn_version == "wrf_480":
+        if mix_chem is not False:
+            raise ValueError("WRF 4.8.0 MYNN chemistry mixing is not admitted")
+        from gpuwm.core.mynn480_gpu import driver as driver480
+        return driver480(values, initflag=initflag, delt=delt, scratch=scratch,
+                         closure=closure, restart=restart, cycling=cycling,
+                         bl_mynn_cloudpdf=bl_mynn_cloudpdf, bl_mynn_mixlength=bl_mynn_mixlength,
+                         bl_mynn_edmf=bl_mynn_edmf, bl_mynn_edmf_mom=bl_mynn_edmf_mom,
+                         bl_mynn_edmf_tke=bl_mynn_edmf_tke, bl_mynn_mixscalars=bl_mynn_mixscalars,
+                         bl_mynn_cloudmix=bl_mynn_cloudmix, bl_mynn_mixqt=bl_mynn_mixqt,
+                         bl_mynn_output=bl_mynn_output, bl_mynn_tkeadvect=bl_mynn_tkeadvect,
+                         tke_budget=tke_budget, spp_pbl=spp_pbl, flag_qc=flag_qc, flag_qi=flag_qi,
+                         flag_qs=flag_qs, flag_qnc=flag_qnc, flag_qni=flag_qni,
+                         flag_qnwfa=flag_qnwfa, flag_qnifa=flag_qnifa, flag_qnbca=flag_qnbca,
+                         flag_ozone=flag_ozone)
+    if bl_mynn_version == "wrf_471":
+        if mix_chem is not False:
+            raise ValueError("WRF 4.7.1 MYNN chemistry mixing is not admitted")
+        from gpuwm.core.mynn471_gpu import driver
+        return driver(values, initflag=initflag, delt=delt, scratch=scratch,
+                      closure=closure, restart=restart, cycling=cycling,
+                      bl_mynn_cloudpdf=bl_mynn_cloudpdf, bl_mynn_mixlength=bl_mynn_mixlength,
+                      bl_mynn_edmf=bl_mynn_edmf, bl_mynn_edmf_mom=bl_mynn_edmf_mom,
+                      bl_mynn_edmf_tke=bl_mynn_edmf_tke, bl_mynn_mixscalars=bl_mynn_mixscalars,
+                      bl_mynn_cloudmix=bl_mynn_cloudmix, bl_mynn_mixqt=bl_mynn_mixqt,
+                      bl_mynn_output=bl_mynn_output, bl_mynn_tkeadvect=bl_mynn_tkeadvect, icloud_bl=icloud_bl, tke_budget=tke_budget,
+                      spp_pbl=spp_pbl, flag_qc=flag_qc, flag_qi=flag_qi, flag_qs=flag_qs,
+                      flag_qnc=flag_qnc, flag_qni=flag_qni, flag_qnwfa=flag_qnwfa,
+                      flag_qnifa=flag_qnifa, flag_qnbca=flag_qnbca, flag_ozone=flag_ozone)
     if type(initflag) is not int:
         raise TypeError("MYNN driver initflag must be an int")
     if restart is not False:
@@ -1845,8 +2017,8 @@ def mynn_bl_driver_cuda(
         raise ValueError("MYNN driver lane requires bl_mynn_edmf=1")
     if bl_mynn_output != 0 or type(bl_mynn_output) is not int:
         raise ValueError("MYNN driver lane requires bl_mynn_output=0")
-    if bl_mynn_tkeadvect is not False:
-        raise ValueError("MYNN driver lane requires bl_mynn_tkeadvect false")
+    if type(bl_mynn_tkeadvect) is not bool:
+        raise TypeError("bl_mynn_tkeadvect must be a bool")
     if icloud_bl != 1 or type(icloud_bl) is not int:
         raise ValueError("MYNN driver lane requires icloud_bl=1")
     if tke_budget != 0 or type(tke_budget) is not int:
@@ -1987,6 +2159,7 @@ def mynn_bl_driver_cuda(
         seeded_pblh = mynn_pblh_scale_columns_cuda(
             pblh_thetav, qke_seed, zw, layers["dz"], scalars["xland"],
             scalars["dx"], scratch=work, bl_mynn_version=bl_mynn_version,
+            mynn_fixes_v61=mynn_fixes_v61,
         )
         scalars["pblh"] = seeded_pblh.zi
         kpbl = seeded_pblh.kzi
@@ -2009,9 +2182,21 @@ def mynn_bl_driver_cuda(
             scratch=work,
             bl_mynn_version=bl_mynn_version,
             bl_mynn_gsd41_unsquared_qtke=bl_mynn_gsd41_unsquared_qtke,
+            mynn_boulac_down_sign=mynn_boulac_down_sign,
         )
         for name in ("el", "qke", "tsq", "qsq", "cov", "sm", "sh"):
             layers[name][...] = getattr(seeded, name)
+
+    # WRF :838 initializes QKE_ADV on the cold call; :862 imports the
+    # advected carrier on warm calls. Copying adds no arithmetic.
+    if bl_mynn_tkeadvect:
+        if "qke_adv" not in values:
+            raise TypeError("MYNN TKE advection requires qke_adv[ncol,nz]")
+        carrier = cp.asarray(values["qke_adv"], dtype=DTYPE)
+        if carrier.shape != (ncol, nz):
+            raise ValueError("qke_adv must share the MYNN column shape")
+        if initflag <= 0:
+            layers["qke"][...] = carrier
 
     # ---- module_bl_mynn.F:866-1017 per-column assembly -------------------
     qv1 = prep["qv1"]
@@ -2026,6 +2211,7 @@ def mynn_bl_driver_cuda(
     pblh_scale = mynn_pblh_scale_columns_cuda(
         pblh_thetav, layers["qke"], zw, layers["dz"], scalars["xland"],
         scalars["dx"], scratch=work, bl_mynn_version=bl_mynn_version,
+        mynn_fixes_v61=mynn_fixes_v61,
     )
     scalars["pblh"] = pblh_scale.zi
     kpbl = pblh_scale.kzi
@@ -2037,7 +2223,8 @@ def mynn_bl_driver_cuda(
     # (module_bl_mynn.F:4425, cp*(1+0.84*qv(i,kts,j))), not from one rebuilt
     # out of the specific humidity.
     surface = _driver_surface_cuda(layers, gsd41_water.get("qv", qv1),
-                                   scalars, ncol, nz, work, bl_mynn_version)
+                                   scalars, ncol, nz, work, bl_mynn_version,
+                                   mynn_fixes_v61=mynn_fixes_v61)
     flt = surface["flt"]
     fltv = surface["fltv"]
     flq = surface["flq"]
@@ -2048,6 +2235,17 @@ def mynn_bl_driver_cuda(
     pmz = surface["pmz"]
     phh = surface["phh"]
     scalars["rmol"] = rmol
+    gsd_diagnostics = {}
+    if bl_mynn_version == "gsd_41":
+        gsd_diagnostics = work.group(SLOT_GSD41_DIAGNOSTICS, GSD41_DIAGNOSTICS, (ncol,))
+        for name in ("kbot_shallow", "nupdraft"):
+            gsd_diagnostics[name] = gsd_diagnostics[name].view(cp.int32)
+        mynn_pbl_kernel("mynn_gsd41_grims_diagnostics", "gsd_41")(
+            ((ncol + _TPB - 1) // _TPB,), (_TPB,),
+            (layers["th"], gsd41_water["qv"], layers["rho"], scalars["hfx"],
+             scalars["qfx"], scalars["ust"], scalars["pblh"],
+             gsd_diagnostics["wstar"], gsd_diagnostics["delta"], np.int32(ncol)),
+        )
 
     # ---- module_bl_mynn.F:1104-1112 subgrid condensation -----------------
     # WRF :1104-1106 selects the real snow column under FLAG_QS and kzero
@@ -2103,6 +2301,8 @@ def mynn_bl_driver_cuda(
         spp_pbl=spp_pbl,
         scratch=work,
         bl_mynn_version=bl_mynn_version,
+        export_sink=gsd_diagnostics if bl_mynn_version == "gsd_41" else None,
+        **column_mass,
     )
     qc_bl = plumes.qc_bl
     cldfra_bl = plumes.cldfra_bl
@@ -2130,6 +2330,7 @@ def mynn_bl_driver_cuda(
         scratch=work,
         bl_mynn_version=bl_mynn_version,
         bl_mynn_gsd41_unsquared_qtke=bl_mynn_gsd41_unsquared_qtke,
+        mynn_boulac_down_sign=mynn_boulac_down_sign,
     )
 
     # ---- module_bl_mynn.F:1215-1221 prognostic solve ---------------------
@@ -2150,6 +2351,7 @@ def mynn_bl_driver_cuda(
         tke_budget=tke_budget,
         scratch=work,
         bl_mynn_version=bl_mynn_version,
+        **column_mass,
     )
 
     # ---- module_bl_mynn.F:1223-1233 dissipative heating, dheat_opt=1 -----
@@ -2181,6 +2383,7 @@ def mynn_bl_driver_cuda(
             "s_aw": plumes.s_aw, "s_awthl": plumes.s_awthl,
             "s_awqv": plumes.s_awqv, "s_awqc": plumes.s_awqc,
             "s_awu": plumes.s_awu, "s_awv": plumes.s_awv,
+            **({"s_awqi": plumes.s_awqi} if plumes.s_awqi is not None else {}),
             "sd_aw": zero_interface, "sd_awthl": zero_interface,
             "sd_awqv": zero_interface, "sd_awqc": zero_interface,
             "sd_awu": zero_interface, "sd_awv": zero_interface,
@@ -2209,6 +2412,8 @@ def mynn_bl_driver_cuda(
         scratch=work,
         bl_mynn_version=bl_mynn_version,
         bl_mynn_cloud_tendency_form=bl_mynn_cloud_tendency_form,
+        mynn_fixes_v61=mynn_fixes_v61,
+        **column_mass,
     )
 
     # module_bl_mynn.F:5358 retrieve_exchange_coeffs.
@@ -2216,13 +2421,13 @@ def mynn_bl_driver_cuda(
     exch_m = exchange["exch_m"]
     exch_h = exchange["exch_h"]
     count = ncol * nz
-    get_kernel("mynn_pbl", "mynn_driver_exchange_columns")(
+    mynn_pbl_kernel("mynn_driver_exchange_columns", "wrf_461")(
         ((count + _TPB - 1) // _TPB,), (_TPB,),
         (layers["dz"], turbulence.dfm, turbulence.dfh, exch_m, exch_h,
          np.int32(nz), np.int32(count)),
     )
 
-    if bl_mynn_version == "gsd_41":
+    if bl_mynn_version == "gsd_41" and not w30:
         # GSD MYNN v4.1 module_bl_mynn.F:4690-4713: the carried subgrid
         # cloud fraction decays at most 0.25*delt/ts_decay per call.
         # layers["cldfra_bl"] is still the field this call was handed.
@@ -2248,6 +2453,7 @@ def mynn_bl_driver_cuda(
         "rqnbcablten": tendencies.dqnbca,
         "exch_h": exch_h, "exch_m": exch_m,
         "qke": predicted.qke, "tsq": predicted.tsq,
+        **({"qke_adv": predicted.qke} if bl_mynn_tkeadvect else {}),
         "qsq": predicted.qsq, "cov": predicted.cov,
         "el": turbulence.el, "sh": turbulence.sh,
         "sm": turbulence.sm, "qc_bl": qc_bl, "qi_bl": qi_bl,
@@ -2255,6 +2461,7 @@ def mynn_bl_driver_cuda(
         "rmol": rmol, "maxwidth": plumes.maxwidth,
         "maxmf": plumes.maxmf, "ztop_plume": plumes.ztop,
         "ktop_plume": plumes.ktop,
+        **gsd_diagnostics,
     }
 
 

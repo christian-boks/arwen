@@ -13,6 +13,7 @@ from gpuwm.core import constants as c
 from gpuwm.core.grid import make_vertical_coord
 from gpuwm.ingest.real import (
     HRRR_ANALYZED_HYDROMETEORS,
+    DECLARED_ANALYZED_HYDROMETEORS,
     HRRR_ANALYZED_HYDROMETEOR_MOIST_PACKAGE,
     HRRR_ANALYZED_HYDROMETEOR_MP_PHYSICS,
     _WRF_QV_MIN_VALUE,
@@ -396,10 +397,10 @@ def test_hrrr_soil_depth_nodes_are_interpolated_to_noah_midpoints():
     target = np.array([0.05, 0.25, 0.70, 1.50])
     np.testing.assert_allclose(
         soil.soil_temperature[:, 0, 0], 280.0 + 2.0 * target,
-        rtol=0.0, atol=1.0e-13)
+        rtol=2.5e-7, atol=0.0)  # REAL storage, as real.exe holds the start soil
     np.testing.assert_allclose(
         soil.soil_moisture[:, 0, 0], 0.10 + 0.05 * target,
-        rtol=0.0, atol=1.0e-13)
+        rtol=2.5e-7, atol=0.0)  # REAL storage, as real.exe holds the start soil
     assert soil.deep_soil_temperature[0, 0] == 281.0
 
     with pytest.raises(KeyError, match="SOILT and SOILW together"):
@@ -758,7 +759,8 @@ def _synthetic_horizontal_snapshot(cp, ny, nx):
     )
 
 
-def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch):
+@pytest.mark.parametrize("moist", (True, False))
+def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch, moist):
     """The public CPU preprocessing path must work with no CUDA device.
 
     This pins the production failure found by the genuine GFS d01-d06 gate:
@@ -787,7 +789,7 @@ def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch):
                 self.target, **options), dtype=np.float32)
 
     class Backend:
-        name = "cpu-test"
+        name = "cpu"
         array_module = np
 
         @staticmethod
@@ -815,7 +817,7 @@ def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch):
     cfg = RunConfig(
         nx=nx, ny=ny, nz=eta.size - 1, dx=12000.0, dy=12000.0,
         ztop=16000.0, dt=30.0, run_seconds=10800.0,
-        hybrid_opt=2, etac=0.2, moist=True, terrain_opt=1,
+        hybrid_opt=2, etac=0.2, moist=moist, terrain_opt=1,
         base_temp=290.0, specified=True)
     snapshot = _synthetic_horizontal_snapshot(np, ny, nx)
     source_orography = np.linspace(200.0, 800.0, ny * nx).reshape(ny, nx)
@@ -828,7 +830,7 @@ def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch):
     monkeypatch.setattr(cp, "ones", forbidden)
     monkeypatch.setattr(cp, "asarray", forbidden)
 
-    def initialize():
+    def initialize(experimental_dry=False):
         # The synthetic source column tops at 100 hPa exactly, so the
         # model top is pinned there; the DEFAULT (50 hPa) is pinned by
         # tests/test_ptop_default.py and would sit above this source.
@@ -837,14 +839,30 @@ def test_cpu_real_state_and_lbc_materialization_do_not_call_cuda(monkeypatch):
             make_vertical_coord(
                 cfg.nz, hybrid_opt=2, etac=0.2, eta_levels=eta),
             terrain, source_orography=source_orography, p_top=10000.0,
-            preprocess_backend=Backend(), state_backend="cpu")
+            preprocess_backend=Backend(), state_backend="cpu",
+            experimental_dry=experimental_dry)
 
-    first = initialize()
-    second = initialize()
+    if not moist:
+        with pytest.raises(ValueError, match="real initialization requires cfg.moist=True"):
+            initialize()
+    first = initialize(experimental_dry=not moist)
+    if not moist:
+        snapshot.fields["RH"].fill(100.0)
+        snapshot.fields["D2"].fill(285.0)
+    second = initialize(experimental_dry=not moist)
     for result in (first, second):
         assert isinstance(result.state.u, np.ndarray)
         update_diagnostics(result.state, cfg.hypsometric_opt)
         assert np.isfinite(result.state.p).all()
+        if not moist:
+            assert result.state.qv is None
+            assert np.count_nonzero(result.surface_qv) == 0
+            assert np.count_nonzero(result.integrated_moisture_pressure) == 0
+            np.testing.assert_array_equal(result.total_pressure, result.dry_pressure)
+            assert hydrostatic_residual(result).max() < 2.0e-2
+    if not moist:
+        for name in ("thp", "mup", "php", "u", "v"):
+            np.testing.assert_array_equal(getattr(first.state, name), getattr(second.state, name))
     times = (snapshot.valid_time,
              snapshot.valid_time + timedelta(hours=3))
     boundaries = build_state_lateral_boundaries(
@@ -1098,11 +1116,18 @@ def test_real_init_cpu_backend_handles_hrrr_hydrometeor_inventory(
         np.testing.assert_allclose(
             actual, expected, rtol=3.0e-5, atol=5.0e-8)
     if mp_physics == 8:
-        for state in (cpu.state, cuda.state):
-            np.testing.assert_array_equal(
-                cp.asnumpy(state.ni), np.zeros(state.ni.shape, np.float32))
-            np.testing.assert_array_equal(
-                cp.asnumpy(state.nr), np.zeros(state.nr.shape, np.float32))
+        # Since 66ca6e205 an mp=8 cold start seeds analysed rain and ice
+        # with real.exe's make_RainNumber / make_IceNumber
+        # (module_initialize_real.F:4840-4852) instead of starting both
+        # numbers at zero.  Every cell here carries qr and qi and no
+        # analysed number, so every cell is seeded, and the two
+        # preparation backends must seed the same numbers.
+        for name in ("ni", "nr"):
+            actual = cp.asnumpy(getattr(cpu.state, name))
+            expected = cp.asnumpy(getattr(cuda.state, name))
+            assert np.isfinite(actual).all() and np.all(actual > 0.0), name
+            np.testing.assert_allclose(
+                actual, expected, rtol=3.0e-5, atol=0.0, err_msg=name)
 
 
 def test_real74_d01_30min_gate_admits_complete_no_pbl_operator():
@@ -1138,53 +1163,19 @@ def test_real74_d01_30min_gate_admits_complete_no_pbl_operator():
 # ---------------------------------------------------------------------------
 
 
-class _ReferenceVerticalPlan:
-    """WRF-real vertical interpolation through the NumPy reference."""
-
-    def __init__(self, source, surface, target):
-        self.source = np.asarray(source, dtype=np.float32)
-        self.surface = np.asarray(surface, dtype=np.float32)
-        self.target = np.asarray(target, dtype=np.float32)
-
-    def apply(self, field, surface_value, **options):
-        from gpuwm.verify.npref import np_wrf_real_vert_interp
-
-        options.pop("values_are_finite", None)
-        return np.asarray(np_wrf_real_vert_interp(
-            field, surface_value, self.source, self.surface, self.target,
-            **options), dtype=np.float32)
+# Both fixtures use the same independent NumPy preprocessing ABI.
+from test_real_init_dry_slot import (
+    _ReferencePreprocessBackend, _ReferenceVerticalPlan)
 
 
-class _ReferencePreprocessBackend:
-    """Independent CPU implementation of the preprocessing ABI.
+def _SYNTHETIC_IF_28(mp_physics):
+    """mp=28 tests about numbers or the ingest name the synthetic aerosol profile.
 
-    Deliberately not the packaged Rust CPU bridge: these tests are about the
-    scheme-selection logic in :func:`initialize_real`, and must not skip on a
-    machine where the bridge is unbuilt.
+    Since 2.9.7 'auto' needs the 225 MB WIF dataset or refuses by name (the
+    suite keeps its download offline), so a test that is not about the aerosol
+    source names the profile it reads, as a user would.
     """
-
-    name = "cpu-reference-test"
-    array_module = np
-
-    @staticmethod
-    def float32(value):
-        return np.asarray(value, dtype=np.float32)
-
-    @staticmethod
-    def regular_plan(*args, **kwargs):
-        raise AssertionError("horizontal preprocessing is unused here")
-
-    masked_nearest = regular_plan
-    rotate_earth_to_grid = regular_plan
-    era5_rh_to_water = regular_plan
-
-    @staticmethod
-    def prepare_wrf_vertical(source, surface, target):
-        return _ReferenceVerticalPlan(source, surface, target)
-
-    @staticmethod
-    def receipt():
-        return {"backend": "cpu-reference-test"}
+    return {"mp28_aerosol_source": "synthetic"} if int(mp_physics) == 28 else {}
 
 
 def _analyzed_hrrr_real_init(
@@ -1285,7 +1276,9 @@ def _host_array(value):
     return np.asarray(value.get() if hasattr(value, "get") else value)
 
 
-def test_mp28_real_ingest_retains_every_analyzed_hydrometeor():
+@pytest.mark.parametrize("mp_physics", (28, 38))
+def test_mp28_real_ingest_retains_every_analyzed_hydrometeor(mp_physics,
+                                                             monkeypatch):
     """mp=28's Registry moist list is character for character mp=8's.
 
     Registry.EM_COMMON:3024 gives ``thompson`` moist:qv,qc,qr,qi,qs,qg and
@@ -1295,17 +1288,36 @@ def test_mp28_real_ingest_retains_every_analyzed_hydrometeor():
     28 from the three mp tuples this state was identically zero and nothing
     raised.
     """
-    result, _ = _analyzed_hrrr_real_init(28)
+    if mp_physics == 38:
+        # initialize_real asks the machine floor (validate_run_preparation)
+        # first, and under WRF's write_thompson_mp38table=false that floor
+        # refuses where the 674 MB native hail table is not staged, so this
+        # case passed only on machines that had staged it.  Ingest never
+        # reads that table; the floor and the table policy have their own
+        # tests (tests/test_thompson_hail_port.py).
+        import gpuwm.ingest.real as real_ingest
+        monkeypatch.setattr(real_ingest, "validate_run_preparation",
+                            lambda cfg: None)
+    # Exact mode's 38: correct mode seeds its numbers and its graupel volume
+    # (tests/test_graupel_hail_start_numbers.py).
+    exact = {"hydrometeor_handover_numbers": False} if mp_physics == 38 else {}
+    result, _ = _analyzed_hrrr_real_init(
+        mp_physics, mp28_aerosol_source="synthetic", **exact)
     state = result.state
 
     evidence = result.hydrometeor_initialization
+    if mp_physics == 38:
+        # Unlike 28, native real.exe leaves all five GH number/volume
+        # moments at their allocation zeros, even where mass is present.
+        for name in ("nc", "nr", "ni", "ng", "qvolg"):
+            assert not _host_array(getattr(state, name)).view(np.uint32).any(), name
     # v2 since the 1.4.1 merge: the HRRR vertical-disposition work on the
     # release line moved the correspondence schema while the port was off
     # the line, and gpuwm/ingest/real.py now emits v2 for every scheme.  The
     # mp=28 claim this test makes -- that a 28 run retains every analyzed
     # hydrometeor -- is unchanged; only the schema stamp moved.
     assert evidence["schema"] == "gpuwm-real-hydrometeor-correspondence-v2"
-    assert evidence["mp_physics"] == 28
+    assert evidence["mp_physics"] == mp_physics
     assert set(evidence["retained_correspondence"]) == {
         "QC", "QR", "QI", "QS", "QG"}
     assert evidence["discarded_source_species"] == {}
@@ -1426,14 +1438,15 @@ def test_the_analyzed_inventory_tuple_and_its_moist_packages_agree():
         # depend on it, and a reordered or invented name would silently
         # change which field a decoded species lands in.
         assert tuple(
-            name for name in HRRR_ANALYZED_HYDROMETEORS if name in retained
+            name for name in DECLARED_ANALYZED_HYDROMETEORS if name in retained
         ) == tuple(retained), f"mp={mp_physics} retention is not decoded order"
         # A named scheme cites its own capability row; it has no WRF
         # Registry package.  FAST_SBM's package line lives in WRF's
         # registry.sbm (:318).
+        # UDM (mp=27) cites its package line in the WRF 4.7.1 Registry by version.
         assert package["registry_citation"].startswith(
             ("Registry/Registry.EM_COMMON:", "gpuwm.microphysics_schemes:",
-             "Registry/registry.sbm:"))
+             "Registry/registry.sbm:", "WRF 4.7.1 Registry/Registry.EM_COMMON:"))
 
 
 def test_mp50_real_ingest_retains_the_condensate_p3_can_hold():
@@ -1482,14 +1495,23 @@ def test_mp50_real_ingest_retains_the_condensate_p3_can_hold():
             _host_array(getattr(state, name)),
             _host_array(getattr(control.state, name)))
 
-    # P3's Registry scalars are source-absent, so they arrive at exact FP32
-    # zero and the scheme owns their first update -- it floors nitot at
-    # nsmall before any mean size is taken (module_mp_p3.F:2572-2573) and
-    # zeroes an unsupported rime pair in calc_bulkRhoRime (:6799-6813).
-    for name in ("ni", "nr", "qir", "qib"):
+    # P3's Registry scalars are source-absent.  The rime pair arrives at exact
+    # FP32 zero.  The two numbers are closed from their masses (correct-mode
+    # HN1, gpuwm/ingest/handover_numbers.py): left at zero, P3 floors nitot
+    # at nsmall and sizes the analysed ice at 48.8 mg and its rain at 5 mm.
+    for name in ("qir", "qib"):
         live = _host_array(getattr(state, name))
         assert int(live.view(np.uint32).max()) == 0, (
             f"state.{name} is not exact FP32 zero")
+    for mass_name, name in (("qi", "ni"), ("qr", "nr")):
+        mass = _host_array(getattr(state, mass_name))
+        live = _host_array(getattr(state, name))
+        assert np.isfinite(live).all()
+        assert np.array_equal(live > 0, mass > 0), name
+    closure = evidence["cold_start_moment_closure"]
+    for key, name in (("ice_number_seed", "ni"), ("rain_number_seed", "nr")):
+        assert closure[key]["seeded_cells"] == np.count_nonzero(
+            _host_array(getattr(state, name)))
 
 
 def test_mp50_real_ingest_discards_snow_and_graupel_by_name():
@@ -1694,7 +1716,7 @@ def test_mp28_real_ingest_leaves_the_aerosols_for_the_init_hook():
     both 3-D fields (dyn_em/module_initialize_real.F:2332-2345) and both 2-D
     emissions (:4501-4510) under aer_init_opt=0.
     """
-    result, cfg = _analyzed_hrrr_real_init(28)
+    result, cfg = _analyzed_hrrr_real_init(28, mp28_aerosol_source="synthetic")
     state = result.state
     for name in ("nwfa", "nifa", "nwfa2d", "nifa2d"):
         live = _host_array(getattr(state, name))
@@ -1740,7 +1762,7 @@ def test_mp28_real_ingest_refuses_an_aerosol_source_it_cannot_read():
     metgrid WIF stream this module cannot read and then hand the microphysics
     an all-zero aerosol field as if it were the requested climatology.
     """
-    # RE-BASELINED (lane/wif-default).  Two of the four rows moved and two
+    # RE-BASELINED (development branch).  Two of the four rows moved and two
     # did not, and the split is the whole point: the CLIMATOLOGY selectors
     # are now implemented, so refusing them would be refusing the default;
     # the FIRST-GUESS and qnbca selectors are still unimplemented
@@ -1932,7 +1954,7 @@ def test_mp28_real_ingest_receipt_announces_the_synthetic_fallback(
         monkeypatch, tmp_path):
     """A run on the synthetic profile SAYS SO, by name, in its receipt.
 
-    RE-BASELINED (lane/wif-default).  This test used to assert that the
+    RE-BASELINED (development branch).  This test used to assert that the
     ingest receipt agreed with the published DEVIATION -- that ArWen had no
     QNWFA/QNIFA ingest lane and that real.exe FATALs the configuration.
     Both clauses are now false of the default, so pinning them would pin the
@@ -1964,23 +1986,30 @@ def test_mp28_real_ingest_receipt_announces_the_synthetic_fallback(
     monkeypatch.setenv("GPUWM_WIF_DATA_ROOT", str(tmp_path / "no-staged-wif"))
     monkeypatch.chdir(tmp_path)
 
-    result, _ = _analyzed_hrrr_real_init(28)
+    # 2.9.7: 'auto' no longer REACHES the synthetic profile.  With no copy
+    # on the machine and the pinned download failing (the suite keeps it
+    # offline), the run is refused by name with the deliberate way out
+    # (a real-data mp=28 run, 2026-10-23 12:58Z, ran synthetic
+    # aerosol with only a warning).
+    with pytest.raises(wif_climatology.MissingWifClimatologyDataset) as refused:
+        _analyzed_hrrr_real_init(28)
+    said = str(refused.value)
+    assert "QNWFA_QNIFA_SIGMA_MONTHLY.dat" in said
+    assert "pinned download" in said
+    assert "mp28_aerosol_source='synthetic'" in said
+
+    # The profile taken BY NAME still says so in the receipt.
+    result, _ = _analyzed_hrrr_real_init(28, mp28_aerosol_source="synthetic")
     receipt = result.aerosol_initialization
 
     assert receipt["aerosol_source"] == "thompson_init-synthetic-profile"
     assert receipt["synthetic_fallback_in_use"] is True
-    assert receipt["synthetic_fallback_requested"] is False
+    assert receipt["synthetic_fallback_requested"] is True
     assert receipt["aerosol_source_statement"] == (
         MP28_AEROSOL_SYNTHETIC_FALLBACK)
     # The retired deviation's surviving clauses, on the branch they describe.
     assert "thompson_init" in receipt["aerosol_source_statement"]
     assert "not be reported as one" in receipt["aerosol_source_statement"]
-    # It says WHY there was no data, concretely -- a fallback whose reason is
-    # "unavailable" is a fallback nobody can fix.
-    assert receipt["dataset"]["resolved"] is False
-    assert "QNWFA_QNIFA_SIGMA_MONTHLY.dat" in (
-        receipt["dataset"]["fallback_reason"])
-    assert receipt["dataset"]["candidates"]
     # Unchanged: the fields are still left at exact zero for thompson_init.
     assert "module_mp_thompson.F" in receipt["microphysics_citation"]
     assert receipt["awaiting_profile_fill"] is True
@@ -2017,7 +2046,7 @@ def test_mp28_real_ingest_defaults_to_the_wif_climatology(
     assert receipt["awaiting_profile_fill"] is False
     assert receipt["dataset"]["resolved"] is True
     assert receipt["dataset"]["sha256"]
-    # STALE PIN, CORRECTED IN THE MERGE.  lane/wif-default wrote "...-v1"
+    # STALE PIN, CORRECTED IN THE MERGE.  development branch wrote "...-v1"
     # here, but gpuwm/ingest/wif_climatology.py has stamped "...-v2" since
     # 474e0e9a0 ("the WIF climatology data path moves onto the project's Rust"),
     # an ANCESTOR of that commit -- so this assertion was already false of
@@ -2082,7 +2111,7 @@ def _pressure_level_real_init(mp_physics, *, init_kwargs=None, shape=(2, 3),
 
 def test_mp28_pressure_level_lane_also_publishes_the_aerosol_policy():
     """ERA5/GFS forcing reaches mp=28 too, and gets the same policy."""
-    result, _ = _pressure_level_real_init(28)
+    result, _ = _pressure_level_real_init(28, mp28_aerosol_source="synthetic")
     state = result.state
 
     # No analyzed condensate exists on this lane; qc/qr are explicitly zeroed
@@ -2208,7 +2237,7 @@ def test_mp28_real_ingest_state_is_shaped_typed_and_physical():
     required to be IDENTICAL to it, because the aerosol scheme changes no
     part of the mass/thermodynamic setup.
     """
-    result, cfg = _analyzed_hrrr_real_init(28)
+    result, cfg = _analyzed_hrrr_real_init(28, mp28_aerosol_source="synthetic")
     control, _ = _analyzed_hrrr_real_init(8)
     state = result.state
     nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
@@ -2407,7 +2436,7 @@ def test_mp28_cold_start_closes_the_number_moments_over_the_imported_mass():
     from gpuwm.da.moments import moment_consistency_report, scheme_moments
     from gpuwm.core.thompson_entry import R1
 
-    result, _ = _analyzed_hrrr_real_init(28)
+    result, _ = _analyzed_hrrr_real_init(28, mp28_aerosol_source="synthetic")
     state = result.state
     view = {name: _host_array(getattr(state, name))
             for name in ("qc", "qr", "qi", "nc", "nr", "ni")}
@@ -2455,7 +2484,7 @@ def test_mp28_cold_start_droplet_number_is_real_exe_make_droplet_number(
         droplet_mean_diameter_m, make_droplet_number)
 
     result, _ = _analyzed_hrrr_real_init(
-        28, cloud_water=_CLOUDY_COLUMN_KG_KG, landmask=landmask)
+        28, cloud_water=_CLOUDY_COLUMN_KG_KG, landmask=landmask, mp28_aerosol_source="synthetic")
     state = result.state
     qc = _host_array(state.qc)
     nc = _host_array(state.nc)
@@ -2485,7 +2514,7 @@ def test_mp28_cold_start_droplet_number_is_real_exe_make_droplet_number(
 def test_mp28_cold_start_without_a_landmask_refuses_to_guess_the_drop_size():
     with pytest.raises(ValueError, match="LANDMASK"):
         _analyzed_hrrr_real_init(
-            28, cloud_water=_CLOUDY_COLUMN_KG_KG, landmask=None)
+            28, cloud_water=_CLOUDY_COLUMN_KG_KG, landmask=None, mp28_aerosol_source="synthetic")
 
 
 def _real_exe_seed_then_entry(species, mass, alt, temperature):
@@ -2532,7 +2561,7 @@ def test_cold_start_rain_and_ice_numbers_are_real_exe_make_numbers(
     """
     from gpuwm.core.thompson_entry import rain_median_volume_diameter_m
 
-    result, _ = _analyzed_hrrr_real_init(mp_physics)
+    result, _ = _analyzed_hrrr_real_init(mp_physics, **_SYNTHETIC_IF_28(mp_physics))
     state = result.state
     alt = np.asarray(result.total_specific_volume, dtype=np.float32)
     rho = (np.float32(1.0) / alt).astype(np.float32)
@@ -2581,8 +2610,8 @@ def test_analysed_zero_numbers_are_seeded_like_absent_ones():
     extra = {"QNR": 0.0, "QNR_SFC": 0.0, "QNI": 0.0, "QNI_SFC": 0.0}
     analysed, _ = _analyzed_hrrr_real_init(
         28, extra_fields=extra,
-        init_kwargs={"analyzed_number_fields": ("QNI", "QNR")})
-    absent, _ = _analyzed_hrrr_real_init(28)
+        init_kwargs={"analyzed_number_fields": ("QNI", "QNR")}, mp28_aerosol_source="synthetic")
+    absent, _ = _analyzed_hrrr_real_init(28, mp28_aerosol_source="synthetic")
     assert "number_moments" in analysed.hydrometeor_initialization
     for number_name, mass_name in (("nr", "qr"), ("ni", "qi")):
         got = _host_array(getattr(analysed.state, number_name))
@@ -2670,3 +2699,26 @@ def test_closure_keeps_an_analysed_number_above_zero_and_seeds_the_rest():
                                       expected[~keep].view(np.uint32))
         assert receipt[f"{species}_number_seed"]["seeded_cells"] == int(
             np.count_nonzero(~keep & (mass > 0.0)))
+
+
+def test_ntu_real_ingest_retains_analyzed_mass_and_source_absent_moments():
+    result,_=_analyzed_hrrr_real_init(56)
+    control,_=_analyzed_hrrr_real_init(10)
+    assert set(result.hydrometeor_initialization['retained_correspondence'])==set(HRRR_ANALYZED_HYDROMETEORS)
+    assert result.hydrometeor_initialization['discarded_source_species']=={}
+    for name in ('qc','qr','qi','qs','qg'):
+        got=_host_array(getattr(result.state,name))
+        assert np.count_nonzero(got)>0
+        assert got.tobytes()==_host_array(getattr(control.state,name)).tobytes()
+    from gpuwm.core.ntu import NTU_SCALAR_ATTRS
+    for name in ('qh',)+NTU_SCALAR_ATTRS:
+        assert not _host_array(getattr(result.state,name)).view('u4').any(),name
+    with pytest.raises(KeyError,match=r'missing real-data field\(s\).*QI'):
+        _analyzed_hrrr_real_init(56,drop=('QI',))
+
+
+def test_ntu_real_ingest_retains_declared_hail_mass():
+    result,_=_analyzed_hrrr_real_init(56,analyzed_species=DECLARED_ANALYZED_HYDROMETEORS,
+                                    extra_fields={'QH':np.float32(3e-5)})
+    assert result.hydrometeor_initialization['retained_correspondence']['QH']=='qh'
+    assert np.count_nonzero(_host_array(result.state.qh))>0

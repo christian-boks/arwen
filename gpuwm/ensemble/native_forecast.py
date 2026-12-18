@@ -46,6 +46,50 @@ def member_column_view(array, *, member, members, ny, nx):
     return array
 
 
+def borrow_physics_scratch(view, driver, *, member, members, ny, nx):
+    """Borrow persistent native diagnostics from the physics owner.
+
+    Correct mode's Thompson books CLOUDNC/CLOUDNCV (finding WB1,
+    gpuwm/core/thompson_cloud_booking.py) into the scratch of the state its
+    physics driver runs on: the packed physics bank of a native ensemble
+    (PackedThompsonState), never the batch's own scratch. History, validation
+    and checkpoint frames read ``state._scratch``, so a member view built from
+    the batch alone wrote CLOUDNC as zeros (N > 1, where the registry priced
+    an unwritten batch slot of that name) or not at all (N = 1), while the
+    same member run ordinarily wrote its booked total. ISHMAEL likewise
+    owns its precipitation accumulators and three-habit diagnostic bank
+    in the packed physics workspace; those views follow the same route.
+    """
+    from gpuwm.core.streaming import domain_scratch
+    from gpuwm.ensemble.batch_physics import THOMPSON_CLOUD_BOOKING_SLOTS
+    owner = getattr(driver, "state", None)
+    if owner is None:
+        return view
+    # Through the sanctioned reader rather than binding ``existing_scratch``
+    # here: this module names the up_heli_max slot, and
+    # tests/test_uh_lifecycle.py forbids an unsanctioned module that does so
+    # from acquiring the scratch API indirectly.  domain_scratch answers
+    # None for a state without the slot, as the direct lookup did.
+    booked = {}
+    slots = THOMPSON_CLOUD_BOOKING_SLOTS
+    if getattr(driver, "mp_physics", None) == 55:
+        from gpuwm.physics_registry import consumer_row_for_selector
+        native = consumer_row_for_selector("microphysics", "native_column", 55)
+        slots += tuple(native["surfaces"].values()) + tuple(native["diagnostics"].values())
+
+    if getattr(getattr(driver, "cumulus_callable", None), "scheme", None) == 99:
+        # CU99's held rates and expiry clocks are written in the physics
+        # bank. Observers must borrow those words, not the batch's cold slots.
+        slots = (*slots, *(name for name in owner._scratch if name.startswith("cu_")))
+    for slot in slots:
+        value = domain_scratch(owner, slot)
+        if value is not None:
+            booked[slot] = member_column_view(value, member=member, members=members, ny=ny, nx=nx)
+    if booked:
+        view._scratch = {**view._scratch, **booked}
+    return view
+
+
 def member_output_view(owners, member, *, output_fields=None):
     """Expose the original physics writer's fields as borrowed member views."""
     from gpuwm.ensemble.batch_dycore import member_domain_view
@@ -56,6 +100,7 @@ def member_output_view(owners, member, *, output_fields=None):
                                                ny=cfg.ny, nx=cfg.nx)
     fields = {name: borrow(value) for name, value in output_fields.items()}
     view = member_domain_view(batch, member)
+    borrow_physics_scratch(view, driver, member=member, members=batch.members, ny=cfg.ny, nx=cfg.nx)
     microphysics = getattr(driver, "microphysics", None)
     if microphysics is not None:
         microphysics = replace(microphysics, **{
@@ -154,10 +199,13 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
             from gpuwm.runtime import _metadata_frame
             bundle = next(bundle for bundle in inputs.domains if int(bundle.grid_id) == int(node.cfg.grid_id))
             # A WRF-file door domain writes the file's own grid words, as the
-            # ordinary writer does (gpuwm.io.wrfout, wrf_file_grid).
+            # ordinary writer does (gpuwm.io.wrfout, wrf_file_grid), with the
+            # run's configuration so the rows WRF initializes rather than reads
+            # (AREA2D, DX2D, the seed arrays, NEST_POS ...) are written too, as
+            # prepared_domain_tree_forecast passes domain.run (here the batch RunConfig).
             from gpuwm.io.history_layout import wrf_file_grid_history_fields
             output_metadata = {**_metadata_frame(node.grid, bundle.static_fields),
-                               **wrf_file_grid_history_fields(bundle)}
+                               **wrf_file_grid_history_fields(bundle, cfg)}
         # Each allocation receives a current remaining budget. An integer caller
         # budget is decremented by all native plans already constructed above.
         remaining = None if callable(available_bytes) else int(available_bytes)
@@ -223,7 +271,8 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
         if (reflected is None and clock.ticks == 0
                 and getattr(cfg, "mp_physics", 0) in REFL_10CM_MICROPHYSICS):
             from gpuwm.core.refl import analysis_refl_10cm
-            reflected = analysis_refl_10cm(physics.state)
+            with physics.state.analysis_diagnostic_view():
+                reflected = analysis_refl_10cm(physics.state)
         fields = physics.driver.output_fields()
         views = tuple(member_output_view(owners, member, output_fields=fields) for member in range(members))
         validation("history", views)
@@ -300,6 +349,11 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
             "final": [asdict(report) for report in final_health], "final_stability": list(final_stability),
             "history": history, "stability_backend": stability.receipt, "full_state_backend": validator.receipt},
         "native_allocations": owners.receipt(), "products": products, "validation": validation_records,
+        # The members' lateral-boundary hydrometeors, as one run's record
+        # states them (None when the boundary carries water vapour only).
+        "lateral_boundary_hydrometeors": (None if owners.tables is None else
+            owners.tables.hydrometeor_receipt(owners.member_ids,
+                                              through_seconds=float(clock.elapsed_seconds))),
         "precipitation_counter_calendar": (None if counter_calendar is None else
             [counter_calendar.receipt(member_id=member, through_ticks=clock.ticks) for member in owners.member_ids]),
         "member_history_count": 0, "registered_compilation_modules": {"before": len(modules_before),

@@ -36,11 +36,10 @@ remain required for selector admission.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import MappingProxyType
 from functools import lru_cache
 import hashlib
 from pathlib import Path
-import re
+from gpuwm.core.noah import _tokens as _list_tokens
 from types import MappingProxyType
 from typing import Mapping
 
@@ -85,7 +84,7 @@ _NUMPY = np
 
 
 _RUC_PROVISIONAL_TRANSCENDENTALS = """\
-RETIRED (lane/verify-ruc-lsm): RUC's float32 transcendentals are WOOF's libm.
+RETIRED: RUC's float32 transcendentals are WOOF's libm.
 
 gfortran lowers ``**``, ``EXP``, ``LOG``, ``LOG10``, ``TANH`` and ``COS`` on a
 default REAL to the C library's float32 powf/expf/logf/log10f/tanhf/cosf.
@@ -477,12 +476,6 @@ RUC_SEA_ICE_COLUMN_INPUTS = (
 )
 
 
-def _list_tokens(line: str) -> list[str]:
-    """Fortran list-directed tokens, retaining quoted descriptions."""
-
-    return [match.group(0) for match in re.finditer(r"'[^']*'|[^,\s]+", line)]
-
-
 def _parse_ruc_vegetation_row(line: str) -> RucVegetationRow:
     tokens = _list_tokens(line)
     if len(tokens) < 14:
@@ -580,6 +573,8 @@ def _read_canonical_table(root: Path, filename: str) -> tuple[str, dict[str, obj
         if Path(item.relative_path).name == filename
     )
     path = root / filename
+    from gpuwm.tables import table_path
+    path = table_path("ruc", path)
     payload = path.read_bytes()
     if b"\r" in payload.replace(b"\r\n", b""):
         raise ValueError(f"RUC table {path} contains a non-CRLF carriage return")
@@ -1869,8 +1864,9 @@ def ruc_soil_moisture_step(
 def _load_ruc_saturation_table() -> np.ndarray:
     """Load the float32 ``tbq`` emitted by unmodified WRF v4.6.1."""
 
+    from gpuwm.tables import table_path
     raw = np.loadtxt(
-        RUC_ORACLE_DIR / "tbq.csv",
+        table_path("ruc", RUC_ORACLE_DIR / "tbq.csv"),
         delimiter=",",
         skiprows=1,
         dtype=np.float64,
@@ -3349,8 +3345,14 @@ def ruc_initialize_cold_start(
         raise ValueError("RUC tslb and smois must be finite")
     if np.any((temperature < np.float32(170.0)) | (temperature > np.float32(400.0))):
         raise ValueError("RUC tslb must remain within WRF's 170..400 K preflight")
-    if np.any((total_water < np.float32(0.0)) | (total_water > np.float32(1.0))):
-        raise ValueError("RUC smois must remain within 0..1 m3 m-3")
+    # No range check on smois.  ruclsminit takes real.exe's words as they
+    # are (an unfrozen layer gets sh2o = smois; module_sf_ruclsm.F, the
+    # land-point loop of ruclsminit), and real.exe's vertical interpolation
+    # writes small negative deep-layer values near coasts (down to -0.032 at
+    # layer 8 on the gulf-coast combo case).  The first soilmoist call bounds
+    # every layer to [qmin + 1.e-8, maxsmc] (module_sf_ruclsm.F:6033-6076).
+    # The 0..1 check named no breakage and refused 24 combo-sweep runs that
+    # stock WRF integrates (2026-10-07, round 2); finiteness above stands.
 
     horizontal_shape = temperature.shape[1:]
     soil_type = _horizontal_integer_field(isltyp, horizontal_shape, "isltyp")
@@ -3475,7 +3477,7 @@ def _cold_start_columns(t_flat, w_flat, soil_flat, vegetation_flat, ice_flat,
         # The curve on the frozen elements only, as the reference takes
         # it: a warm element's base is negative, which powf answers through
         # its per-element special path (26 s over the full HRRR lattice,
-        # measured on box S) to produce a value the branch then discards.
+        # measured on a rented box) to produce a value the branch then discards.
         columns = np.nonzero(cold)[1]
         t_cold = t_flat[cold]
         w_cold = w_flat[cold]
@@ -8328,8 +8330,11 @@ def ruc_surface_temperature_step(
             np.float32
         )
         spp_arguments = _spp_arguments(mask)
+        work = values["_swe"][mask] if "_swe" in values else None
         packed = leaf["snow_soil"](
             {
+                **({} if work is None else {
+                    "_swe": work, "tsnav": state["tsnav"][mask]}),
                 "soilmois": state["soilm1d"][:, mask],
                 "tso": state["ts1d"][:, mask],
                 "smfrkeep": state["smfrkeep"][:, mask],
@@ -8389,6 +8394,8 @@ def ruc_surface_temperature_step(
             snow=snow_form,
             **spp_arguments,
         )
+        if work is not None:
+            values["_swe"][mask] = work
         _spp_scatter(mask, spp_arguments)
         for name, source in (
             ("soilm1d", "soilmois"), ("ts1d", "tso"),
@@ -8637,6 +8644,9 @@ def ruc_surface_temperature_step(
     mask = _selected(snow_column, np, runs_snow_column)
     if mask.size:
         melted_here = snow_column & (state["snhei"] == zero)
+        if "_swe" in values:
+            # Snow energy closure (experimental): no pack, no cover.
+            state["snowfrac"][melted_here & snow_land] = zero
         melted = _selected(melted_here & snow_v461, np)
         state["alb"][melted] = flat["alb_snow_free"][melted]
         land_category[melted] = vegetation_category[melted]
@@ -9178,6 +9188,17 @@ def _ruc_driver_soil_geometry(
     return zsmain, ruc_zshalf(zsmain)
 
 
+def ruc_ice_category(vegetation) -> int:
+    """The sea-ice land-use category of a RUC VEGPARM section.
+
+    module_sf_ruclsm.F has no ISICE table scalar for its sections, so the
+    category follows the section: 24 for USGS-RUC, 15 for MODI-RUC.  The
+    one place that rule lives; the driver and the column seam's sea-ice
+    optics seed (gpuwm/core/mpas_column_suite.py) both read it here.
+    """
+    return 24 if vegetation.name == "USGS-RUC" else 15
+
+
 def ruc_land_surface_step(
     values: Mapping[str, object],
     *,
@@ -9254,7 +9275,7 @@ def ruc_land_surface_step(
     WRF accumulates ``sfcevp`` TWICE per land column, at ``:1095`` and again
     at ``:1116``, with nothing in between changing ``qfx``, so it reports twice
     the accumulated surface moisture flux.  WOOF accumulates it once
-    (lane/verify-ruc-lsm): a WRF defect is documented, not copied.  The
+    (development branch): a WRF defect is documented, not copied.  The
     fixtures still carry WRF's doubled word, so every comparison against them
     grades ``sfcevp`` against WRF's own entry value plus ``qfx*dt`` once
     (``tests/test_ruc.py::_lsmruc_wrf_single_count_sfcevp``).
@@ -9434,7 +9455,7 @@ def ruc_land_surface_step(
     else:
         raise ValueError(f"RUC iswater {iswater!r} is outside 1..{ncategory}")
     if isice is None:
-        ice_category = 24 if vegetation.name == "USGS-RUC" else 15
+        ice_category = ruc_ice_category(vegetation)
     elif type(isice) is int and 1 <= isice <= ncategory:
         ice_category = isice
     else:
@@ -9937,8 +9958,13 @@ def ruc_land_surface_step(
         spp_arguments = {} if spp_pattern is None else {
             "spp_lsm": 1, "pattern_spp_lsm": spp_pattern[:, take],
             "field_sf": None if spp_diagnostic is None else spp_diagnostic[:, take].copy()}
+        arg = _sfctmp_values(take)
+        if "_swe" in values:
+            arg["_swe"] = (values["_swe"][take]
+                           + newsnms[take].astype("float64")
+                           * (1000. * float(timestep)))
         step_result = ruc_surface_temperature_step(
-            _sfctmp_values(take), delt=float(timestep), conflx=conflx[take],
+            arg, delt=float(timestep), conflx=conflx[take],
             ivgtyp=vegetation_category[take], iland=iland[take],
             nroot=nroot[take], ilnb=seeds, isice=ice_category,
             c1sn=c1sn, c2sn=c2sn, myj=myj, isncovr_opt=isncovr_opt,
@@ -9946,6 +9972,8 @@ def ruc_land_surface_step(
             soilprop=soilprop, snow=snow,
             arrays=arrays, **spp_arguments,
         )
+        if "_swe" in arg:
+            values["_swe"][take] = arg["_swe"]
         if spp_diagnostic is not None:
             spp_diagnostic[:, take] = spp_arguments["field_sf"]
         return step_result
@@ -10094,6 +10122,10 @@ def ruc_land_surface_step(
     humid = (
         qvatm >= (q2sat * np.float32(0.95)).astype(np.float32)
     ) & (qvatm < columns["qvg"])
+    if snow == "wrf_45":
+        # The operational branch (:1083-1087) and WRF v4.0-4.5 zero CHKLOWQ
+        # only under the MYJ PBL; this port's RUC is fail-closed on MYJ.
+        humid = humid & ~humid
     columns["chklowq"][land] = np.where(humid, zero, one).astype(
         np.float32)[land]
 

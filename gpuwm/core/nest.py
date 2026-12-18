@@ -108,13 +108,18 @@ from gpuwm.ingest.lateral_bc import (attach_nest_boundaries,
                                      couple_nest_field)
 
 
+#: cudaErrorStreamCapture* (900-908): the driver refused a capture.  The
+#: resident FORCE then runs its launches eagerly (:meth:`NestCoupler._force_resident`).
+_CAPTURE_REFUSALS = frozenset(range(900, 909))
+
 _STAGGER = {"u": "x", "v": "y"}
 _APPLICATION_NAME = {"t": "theta", "ph": "phi"}
 
-#: The six SIGNED prognostics in the feedback inventory; everything else
+#: Signed prognostics and passive tracers in the feedback inventory. Everything else
 #: (qv, qc, qr, ... and every number concentration) is positive-definite
 #: and gets the post-smdsm non-negativity clamp in ``feedback_commit``.
-_SIGNED_KINDS = frozenset({"u", "v", "w", "t", "ph", "mu"})
+from gpuwm.core.passive_tracer_contract import TRACER_NAMES
+_SIGNED_KINDS = frozenset({"u", "v", "w", "t", "ph", "mu", *TRACER_NAMES})
 
 #: WRF's ``t0`` (share/module_model_constants.F:37, ``PARAMETER :: t0 =
 #: 300.``): the prognostic ``t_2`` is ``theta - t0``, a GLOBAL constant
@@ -137,6 +142,15 @@ def _rebase_feedback_theta(state, reg, spec_zone) -> None:
     The expression order matches the kernel this replaces
     (kernels/lbc_state.cu:670-672, ``(result + 300) - thb``).
     """
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+    if wrf_exact:
+        # Strict mode carries WRF's own t_2 on every domain
+        # (gpuwm.core.state re-expresses each loaded state to thb = 300),
+        # so the restriction already IS the parent's t_2, as in WRF.  The
+        # change of frame here would be (x + 300) - 300, which is not x in
+        # FP32: on the nested 9 km/3 km pair it moved d01's THM in 124,313
+        # words at t = 0 (up to 1.5e-5 K) against wrf.exe 4.6.1.
+        return
     i_lo, i_hi, j_lo, j_hi = feedback_parent_bounds(
         reg, spec_zone=spec_zone)
     if i_hi < i_lo or j_hi < j_lo:
@@ -348,6 +362,7 @@ class NestCoupler:
         self.force_sync_bytes = 0
         self.feedback_sync_bytes = 0
         self.feedback_host_scratch_bytes = 0
+        self.surface_feedback_fields = ()
         self.first_parent_ticks = None
         self.last_parent_ticks = None
         #: The parent's STEP COUNT at the first and last force.  Ticks
@@ -363,6 +378,14 @@ class NestCoupler:
         self.last_feedback_ticks = None
         self.placement_generation = 0
         self.relocation_count = 0
+        #: The resident FORCE as one CUDA graph (:meth:`_force_resident`):
+        #: ``(operand key, graph or None)``; ``None`` until an eager FORCE has
+        #: run with these operands.  ``force_graph_replays`` counts replays.
+        self._force_graph = None
+        self._force_cdt = None
+        self._force_rings = None
+        self.force_graph_captures = 0
+        self.force_graph_replays = 0
 
     def _build_registrations(self):
         """The three stagger registrations for the child's CURRENT placement.
@@ -385,6 +408,22 @@ class NestCoupler:
                 wrapper="bdy")
             for stagger in ("m", "x", "y")
         })
+
+    def remember_rain_window(self) -> None:
+        """Keep the feedback window this child leaves at a live move.
+
+        Called before :meth:`relocate` for a live move (never a checkpoint
+        rebuild). The next feedback then records what it replaces in the
+        parent's precipitation totals on the cells newly inside the window
+        (gpuwm.core.nest_rain_relocation). With two moves before one
+        feedback the earliest window is kept: the cells outside it are the
+        ones whose parent totals that feedback replaces.
+        """
+        if not self.feedback or getattr(self, "_rain_window_before_move", None) is not None:
+            return
+        from gpuwm.core.nest_interp import feedback_parent_bounds
+        self._rain_window_before_move = tuple(int(value) for value in feedback_parent_bounds(
+            self.registrations["m"], spec_zone=self.child_node.cfg.run.spec_zone))
 
     def relocate(self) -> dict:
         """Rebuild the SINT donor tables for a new placement generation.
@@ -417,6 +456,7 @@ class NestCoupler:
         # same manifest slots the retired ones used.
         self._geometry_bound = False
         self.invalidate()
+        self._force_graph = None
         self.placement_generation += 1
         self.relocation_count += 1
         return {
@@ -464,6 +504,7 @@ class NestCoupler:
         self.feedback_sync_bytes = 0
         self.feedback_host_scratch_bytes = 0
         self.feedback_count = 0
+        self.surface_feedback_fields = ()
         self.last_feedback_ticks = None
         self._last_tables = None
         self._prepared_feedback = None
@@ -499,8 +540,12 @@ class NestCoupler:
                 raise RuntimeError("NestRegistration device table inventory drift")
         self._geometry_bound = True
 
-    def _coupled_parent_field(self, kind: str):
+    def _coupled_parent_field(self, kind: str, *, ring_width: int | None = None):
         """Couple every readable footprint cell in F16's full-parent arena.
+
+        ``ring_width`` (resident FORCE only, :meth:`_force_ring_width`) couples
+        only the footprint window's outer rings that hold every SINT donor of
+        the child's boundary strips; ``None`` couples the whole window.
 
         The whole-field FORCE arm, taken only when neither endpoint carries
         a ``StreamedDomain`` marker: a resident parent, or a CPU stand-in
@@ -563,7 +608,8 @@ class NestCoupler:
         else:
             couple_nest_field(
                 parent_state, kind, out=out,
-                window=parent_footprint_window(self.child_node.cfg))
+                window=parent_footprint_window(self.child_node.cfg),
+                ring_width=ring_width)
         return out
 
     def transition_receipt(self):
@@ -579,6 +625,7 @@ class NestCoupler:
         receipt.update({
             "source_domain": int(self.child_node.parent.cfg.grid_id),
             "target_domain": int(self.child_node.cfg.grid_id),
+            "surface_feedback_fields": list(self.surface_feedback_fields),
             "requested_policy": str(
                 self.child_node.cfg.run.nest_microphysics_transition),
             "effective_policy": self.microphysics_transition.policy_id,
@@ -688,6 +735,10 @@ class NestCoupler:
                     run.spec_zone, run.relax_zone, run.spec_bdy_width))
         else:
             couple_nest_field(state, kind, out=out)
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact:
+            from gpuwm.core.nest_round_trip import couple_halo_faces
+            couple_halo_faces(state, kind, out)
         return out
 
     def _raw_child_field(self, kind: str):
@@ -708,7 +759,11 @@ class NestCoupler:
         """
         state = self.child_node.state
         _sync_in(state, ("mup", _state_attr(kind)))
-        if kind != "t":
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if kind != "t" or wrf_exact:
+            # Strict mode carries WRF's t_2 itself (thb = 300 on every
+            # domain); (thp + 300) - 300 is not thp in FP32, and on the nested
+            # pair it moved the parent's restricted THM in every column.
             return getattr(state, _state_attr(kind))
         shape = _field_shape(state, kind)
         backing = self._scratch("nest_child_field")
@@ -809,19 +864,67 @@ class NestCoupler:
                  else node.parent.state)
         return streamed_chunk_shape(state)
 
-    def _force_windowed(self, kind, out, parent_source, child_source):
-        """Build rolling strips from bounded canonical operands."""
+    def _force_windows(self, kind):
         from gpuwm.core.nest_interp import bdy_width, window_registration
         from gpuwm.core.nest_operands import boundary_windows
-
-        node = self.child_node
         reg = self.registrations[_STAGGER.get(kind, "m")]
-        run = node.cfg.run
+        run = self.child_node.cfg.run
         width = bdy_width(run.spec_zone, run.relax_zone, run.spec_bdy_width)
+        chunks = self._transaction_chunk_shape()
+        # The cache belongs to these registration OBJECTS. It holds them, so a
+        # rebuilt registration can never reuse a retired one's id(): keyed on
+        # bare id()s, a relocation whose new registrations landed at the freed
+        # addresses kept the old placement's windows and forced the moved child
+        # from the wrong parent cells (2.9.12 R6, test_streamed_relocation_
+        # rebuild_gpu keeps_owner[True], most first runs in a process).
+        registrations = tuple(self.registrations.values())
+        held = getattr(self, '_force_window_registrations', None)
+        if (held is None or len(held) != len(registrations)
+                or any(a is not b for a, b in zip(held, registrations))
+                or getattr(self, '_force_window_extent', None) != (width, chunks)):
+            self._force_window_registrations = registrations
+            self._force_window_extent = (width, chunks)
+            # A fresh token per geometry generation; the request cache holds
+            # it, so it is never equal to a later generation's.
+            self._force_window_signature = object()
+            self._force_window_cache = {}
+        stagger = _STAGGER.get(kind, "m")
+        if stagger not in self._force_window_cache:
+            self._force_window_cache[stagger] = tuple(
+                (side, window, destination, *window_registration(reg, window))
+                for side, window, destination in boundary_windows(reg, width, chunks))
+        return self._force_window_cache[stagger]
+
+    def _prepare_force_sources(self, parent_source, child_source, kinds):
+        from gpuwm.core.microphysics_transition import edge_parent_planes
+        # Refresh the geometry signature before consulting the request cache.
+        for kind in kinds:
+            self._force_windows(kind)
+        # The transition object itself, not its id(): the held reference
+        # keeps a replaced transition's address from being taken for it.
+        signature = (self._force_window_signature, kinds,
+                     self.microphysics_transition)
+        if getattr(self, '_force_request_signature', None) != signature:
+            parent_requests, child_requests = [], []
+            for kind in kinds:
+                for _, window, _, _, donor in self._force_windows(kind):
+                    if transition_handles_field(self.microphysics_transition, kind):
+                        parent_requests.extend((name, donor) for name in
+                            edge_parent_planes() + ('thb', 'c1h', 'c2h'))
+                    else:
+                        parent_requests.extend(parent_source.coupled_requests(kind, donor))
+                    child_requests.extend(child_source.coupled_requests(kind, window))
+            self._force_requests = (parent_requests, child_requests)
+            self._force_request_signature = signature
+        parent_source.prepare(self._force_requests[0])
+        child_source.prepare(self._force_requests[1])
+
+    def _force_windowed(self, kind, out, parent_source, child_source):
+        """Build rolling strips from bounded canonical operands."""
+        node = self.child_node
+        run = node.cfg.run
         transition = transition_handles_field(self.microphysics_transition, kind)
-        for side, window, destination in boundary_windows(
-                reg, width, self._transaction_chunk_shape()):
-            cropped, donor = window_registration(reg, window)
+        for side, window, destination, cropped, donor in self._force_windows(kind):
             if not transition:
                 parent_field = parent_source.coupled(kind, donor)
             else:
@@ -860,14 +963,223 @@ class NestCoupler:
                 child = (source.raw(kind, donor) if mapped is None else
                          source.device_array(mapped, donor))
                 target = field[(...,) + window]
-                result = cp.empty(target.shape, dtype=cp.float32)
+                result = cp.empty(target.shape if target.ndim == 3 else
+                                  (1,) + target.shape, dtype=cp.float32)
+                if child.ndim == 2:
+                    child = child[None]
                 copy_fcn(result, child, reg, spec_zone=run.spec_zone,
                          parent_window=window, child_window=donor)
-                if kind == "t":
+                from gpuwm.wrf_exact import ENABLED as wrf_exact
+                if kind == "t" and not wrf_exact:
                     result += _WRF_T0
                     thb = parent_source.device("thb", window)
                     result -= thb if thb.ndim == 3 else thb[:, None, None]
-                parent_source.write(attr, window, result)
+                parent_source.write(attr, window, result if target.ndim == 3 else result[0])
+
+    # -- the resident FORCE: ring coupling and one CUDA graph ----------------
+
+    def _resident_force_eligible(self, node, kinds) -> bool:
+        """Whether FORCE takes :meth:`_force_resident` (the default) or the eager loop.
+
+        Both write the same words: the same coupling expressions and the same
+        SINT and REAL*8 tendency, over a subset of parent cells that holds
+        every one the boundary strips read.  The eager loop stays where the
+        graph would change what runs or who sees it:
+
+        - WRF-exact and strict numerics, whose FORCE couples the halo faces
+          and round-trips both domains, launch by launch;
+        - an attached launch observer (the adjoint's tape sees launches, and a
+          graph replay would hide them);
+        - an endpoint whose store is published (``_sync_in`` pulls its
+          operands before each kind; a streamed endpoint never comes here);
+        - a mixed-scheme edge (the transition kernels write the parent arena);
+        - DFI's backward integration (a negative parent step);
+        - a caller already capturing a graph.
+        """
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact:
+            return False
+        from gpuwm import numerics
+        if numerics.is_strict():
+            return False
+        from gpuwm.core import launch_observer
+        if launch_observer.OBSERVER is not None:
+            return False
+        if bool(getattr(node.clock, '_dfi_backward', False)):
+            return False
+        if any(transition_handles_field(self.microphysics_transition, kind)
+               for kind in kinds):
+            return False
+        if _is_streamed(node.state) or _is_streamed(node.parent.state):
+            return False
+        try:
+            import cupy as cp
+        except ImportError:
+            return False
+        if not isinstance(getattr(node.state, "mup", None), cp.ndarray):
+            return False
+        stream = cp.cuda.get_current_stream()
+        return not (stream.ptr and stream.is_capturing())
+
+    def _force_ring_width(self, kind: str):
+        """The parent rings the boundary strips' SINT reads, in this kind's window.
+
+        ``couple_nest_field``'s ``ring_width`` for ``kind``: every parent cell
+        ``bdy_interp1`` reads for the four strips lies within this many cells
+        of the footprint window's edges (:func:`boundary_read_extent`).
+        ``None`` (couple the whole window) when a read falls outside the
+        window, which the window's halo rules out.
+        """
+        from gpuwm.core.nest_interp import bdy_width, boundary_read_extent
+        from gpuwm.core.streaming import window_slices
+
+        run = self.child_node.cfg.run
+        reg = self.registrations[_STAGGER.get(kind, "m")]
+        shape = _field_shape(self.child_node.parent.state, kind)
+        _, y, x = window_slices(shape, parent_footprint_window(self.child_node.cfg))
+        sz = bdy_width(run.spec_zone, run.relax_zone, run.spec_bdy_width)
+        i_west, i_east, j_south, j_north, i_lo, i_hi, j_lo, j_hi = \
+            boundary_read_extent(reg, sz)
+        if i_lo < x.start or i_hi >= x.stop or j_lo < y.start or j_hi >= y.stop:
+            return None
+        return max(i_west - x.start + 1, x.stop - i_east,
+                   j_south - y.start + 1, y.stop - j_north)
+
+    def _force_resident_eager(self, node, kinds, fields, cdt_buf, rings) -> None:
+        from gpuwm.core.nest_interp import bdy_interp1_cdtbuf
+        run = node.cfg.run
+        for kind in kinds:
+            parent_field = self._coupled_parent_field(kind, ring_width=rings[kind])
+            child_field = self._coupled_child_field(kind, frame=True)
+            out = self._rolling_out(kind)
+            bdy_interp1_cdtbuf(
+                parent_field, child_field,
+                self.registrations[_STAGGER.get(kind, "m")],
+                cdt_buf=cdt_buf, out=out,
+                spec_zone=run.spec_zone, relax_zone=run.relax_zone,
+                spec_bdy_width=run.spec_bdy_width)
+            fields[_APPLICATION_NAME.get(kind, kind)] = out
+
+    def _force_operands(self, node, kinds, rings, cdt_buf):
+        """What the captured launches read by address or take by value.
+
+        ``(key, objects)``: the key holds the scalars and the ``id`` of every
+        array object the launches are handed (state carriers and geometry,
+        the arena and rolling-table slots, the geometry tables, the step
+        buffer).  A CuPy array object never changes its memory, and
+        ``objects`` keeps each one alive while the key is held, so an equal
+        key means the same memory.  ``None`` when a slot does not exist yet.
+        """
+        from gpuwm.core.nest_interp import fast_interp_enabled
+
+        names = ("mub2d", "mup", "thb", "c1h", "c2h", "c1f", "c2f",
+                 "msft", "msfu", "msfv") + tuple(_state_attr(kind) for kind in kinds)
+        parent, child = node.parent.state, node.state
+        slots = child._scratch
+        objects = [getattr(parent, name, None) for name in names]
+        objects += [getattr(child, name, None) for name in names]
+        wanted = ["nest_parent_field", "nest_child_field"]
+        wanted += [f"nest_{kind}_{table}{suffix}" for kind in kinds
+                   for _side, suffix in _SIDES for table in ("b", "bt")]
+        wanted += [f"nest_sint_{name}_{stagger}" for stagger in self.registrations
+                   for name in _GEOMETRY_NAMES]
+        for slot in wanted:
+            value = slots.get(slot)
+            if value is None:
+                return None
+            objects.append(value)
+        objects.append(cdt_buf)
+        run = node.cfg.run
+        key = (kinds, tuple(rings[kind] for kind in kinds),
+               tuple(parent_footprint_window(node.cfg)), self.relocation_count,
+               bool(parent.has_msf), bool(child.has_msf),
+               int(run.spec_zone), int(run.relax_zone), int(run.spec_bdy_width),
+               fast_interp_enabled(), tuple(id(value) for value in objects))
+        return key, tuple(objects)
+
+    def _force_resident(self, node, kinds, fields) -> None:
+        """The resident FORCE: ring coupling, every kind's launches as one CUDA graph.
+
+        The parent's step enters through a one-word device buffer written on
+        the caller's stream before each run, so a graph captured once replays
+        under an adaptive parent step.  A new operand set (first FORCE, a
+        relocation, a restored state) runs eagerly once, which loads every
+        kernel and arena slot; the next FORCE with the same operands captures
+        the graph and every later one replays it.  A capture the driver
+        refuses, or one that allocates, leaves that operand set eager.
+        """
+        import cupy as cp
+
+        parent = node.parent
+        cdt = np.float32(parent.clock.dt_fp32)
+        if not np.isfinite(cdt) or cdt <= 0.0 or int(parent.clock.step_ticks) <= 0:
+            raise ValueError("parent_dt_fp32 must be a positive finite parent "
+                             "step (interp_fcn.F:2320 cdt semantics)")
+        if getattr(self, "_force_cdt", None) is None:
+            self._force_cdt = cp.empty((1,), dtype=cp.float32)
+        cdt_buf = self._force_cdt
+        cdt_buf.fill(cdt)
+        held = getattr(self, "_force_rings", None)
+        if held is None or held[0] != (self.relocation_count, kinds):
+            self._force_rings = held = (
+                (self.relocation_count, kinds),
+                {kind: self._force_ring_width(kind) for kind in kinds})
+        rings = held[1]
+        operands = self._force_operands(node, kinds, rings, cdt_buf)
+        entry = getattr(self, "_force_graph", None)
+        if operands is None or entry is None or entry[0] != operands[0]:
+            # A new operand set: eager, which loads every kernel and arena
+            # slot before any capture.
+            self._force_resident_eager(node, kinds, fields, cdt_buf, rings)
+            operands = self._force_operands(node, kinds, rings, cdt_buf)
+            self._force_graph = (None if operands is None else
+                                 (operands[0], "warm", operands[1], dict(fields)))
+            return
+        stream = cp.cuda.get_current_stream()
+        state = entry[1]
+        if state == "eager":
+            self._force_resident_eager(node, kinds, fields, cdt_buf, rings)
+            return
+        if state != "warm":
+            state.launch(stream)
+            self.force_graph_replays = getattr(self, "force_graph_replays", 0) + 1
+            fields.update(entry[3])
+            return
+        pool = cp.get_default_memory_pool()
+        used = pool.used_bytes()
+        capture = cp.cuda.Stream(non_blocking=True)
+        ready = cp.cuda.Event(disable_timing=True)
+        ready.record(stream)
+        capture.wait_event(ready)
+        graph = None
+        with capture:
+            capture.begin_capture(mode=cp.cuda.runtime.streamCaptureModeThreadLocal)
+            try:
+                self._force_resident_eager(node, kinds, fields, cdt_buf, rings)
+            except cp.cuda.runtime.CUDARuntimeError as exc:
+                try:
+                    capture.end_capture()
+                except Exception:
+                    pass
+                if getattr(exc, "status", None) not in _CAPTURE_REFUSALS:
+                    raise
+            except BaseException:
+                try:
+                    capture.end_capture()
+                except Exception:
+                    pass
+                raise
+            else:
+                graph = capture.end_capture()
+        if graph is None or pool.used_bytes() != used:
+            # Refused, or a launch allocated (a graph must not hold a block
+            # the pool can hand out again): this operand set runs eagerly.
+            self._force_graph = (entry[0], "eager", entry[2], entry[3])
+            self._force_resident_eager(node, kinds, fields, cdt_buf, rings)
+            return
+        self._force_graph = (entry[0], graph, entry[2], entry[3])
+        self.force_graph_captures = getattr(self, "force_graph_captures", 0) + 1
+        graph.launch(stream)
 
     def force(self, node) -> None:
         """Refresh this child's rolling tables from ``parent(t+dt_p)``.
@@ -906,9 +1218,15 @@ class NestCoupler:
                             or getattr(parent.state, "_streamed_domain", None) is not None)
         if bounded_operands:
             from gpuwm.core.nest_operands import NestWindowSource
-            parent_source = NestWindowSource(parent.state)
-            child_source = NestWindowSource(node.state)
-        for kind in nest_field_kinds(run):
+            parent_source = NestWindowSource(parent.state, read_only=True)
+            child_source = NestWindowSource(node.state, read_only=True)
+        kinds = tuple(nest_field_kinds(run))
+        if bounded_operands:
+            self._prepare_force_sources(parent_source, child_source, kinds)
+        elif self._resident_force_eligible(node, kinds):
+            self._force_resident(node, kinds, fields)
+            kinds = ()
+        for kind in kinds:
             if bounded_operands:
                 out = self._rolling_out(kind)
                 self._force_windowed(kind, out, parent_source, child_source)
@@ -922,20 +1240,50 @@ class NestCoupler:
                 parent_field, child_field, self.registrations[stagger],
                 parent_dt_fp32=parent.clock.dt_fp32,   # LIVE
                 parent_interval_ticks=parent_interval_ticks,
+                allow_backward=bool(getattr(node.clock, '_dfi_backward', False)),
                 spec_zone=run.spec_zone, relax_zone=run.relax_zone,
                 spec_bdy_width=run.spec_bdy_width, out=out)
             fields[_APPLICATION_NAME.get(kind, kind)] = out
 
-        if bounded_operands:
-            self.force_sync_bytes += (parent_source.host_to_device_bytes
-                                      + child_source.host_to_device_bytes)
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact and bounded_operands:
+            from gpuwm.core.nest_operands import couple_round_trip_canonical
+            for source, config in ((child_source, run), (parent_source, parent.cfg.run)):
+                if source.owner is None:
+                    from gpuwm.core.nest_round_trip import couple_round_trip
+                    couple_round_trip(source.state, config)
+                elif source._ranked is not None:
+                    source._ranked.couple_round_trip(has_msf=source.array("has_msf"))
+                else:
+                    writable = NestWindowSource(source.state)
+                    couple_round_trip_canonical(writable, config,
+                        chunk_shape=self._transaction_chunk_shape())
+                    self.force_sync_bytes += (writable.host_to_device_bytes
+                                              + writable.device_to_host_bytes)
+        if wrf_exact and not bounded_operands:
+            # med_force_domain couples both domains in place and uncouples
+            # them after the interpolation; strict mode leaves the same
+            # (x*m)*(1/m) words (gpuwm/core/nest_round_trip.py).
+            from gpuwm.core.nest_round_trip import couple_round_trip
+            couple_round_trip(node.state, run)
+            couple_round_trip(parent.state, parent.cfg.run)
 
         if self.inflow_perturbation is not None:
             # After bdy_interp1 has written every rolling table and
             # before the metadata attach: the theta VALUE tables gain
             # the registered relax-zone increment, in their own coupled
             # units, and nothing else is touched.
-            self.inflow_perturbation.apply_at_force(node, fields)
+            if bounded_operands:
+                self.inflow_perturbation.apply_at_force(
+                    node, fields, child_source=child_source,
+                    parent_source=parent_source)
+            else:
+                self.inflow_perturbation.apply_at_force(node, fields)
+
+        if bounded_operands:
+            self.force_sync_bytes += (parent_source.host_to_device_bytes
+                + parent_source.device_to_host_bytes + child_source.host_to_device_bytes
+                + child_source.device_to_host_bytes)
 
         attach_nest_boundaries(
             node.state, fields, clock=node.clock,
@@ -1042,11 +1390,124 @@ class NestCoupler:
             "kinds": kinds,
             "dropped_kinds": tuple(dropped),
             "ticks": int(node.clock.ticks),
+            "surface": self._surface_feedback_plan(),
         }
         self._prepared_feedback = payload
         out.payload = payload
 
-    def feedback_commit(self, node) -> None:
+    def _surface_feedback_plan(self):
+        """Resolve allocated Registry carriers against their canonical owners."""
+        from gpuwm.core.nest_operands import NestWindowSource
+        from gpuwm.core.nest_surface_fields import SURFACE_FEEDBACK
+
+        child = NestWindowSource(self.child_node.state)
+        parent = NestWindowSource(self.child_node.parent.state)
+        plan = []
+        for row in SURFACE_FEEDBACK:
+            for key in row.keys:
+                target, source = parent.array(key), child.array(key)
+                if target is None or source is None:
+                    continue
+                reg = self.registrations[row.stagger]
+                if (target.shape[-2:] != (reg.nyp, reg.nxp)
+                        or source.shape[-2:] != (reg.nyc, reg.nxc)
+                        or target.shape[:-2] != source.shape[:-2]
+                        or target.dtype != source.dtype):
+                    raise ValueError(
+                        f"WRF surface feedback {row.name} needs matching carrier "
+                        f"levels and dtype on its {row.stagger} registration; "
+                        f"parent={target.shape}/{target.dtype}, "
+                        f"child={source.shape}/{source.dtype}")
+                expected = (np.int32, np.int64) if row.operator == "copy_fcni" else (np.float32,)
+                if target.dtype not in expected:
+                    raise TypeError(f"WRF feedback {row.name} has unsupported dtype {target.dtype}")
+                plan.append((row.name, key, row.operator, row.stagger))
+        return tuple(plan)
+
+    def _feedback_surface(self, plan):
+        """Use exact masked/integer pickup, reusing the priced F16 arenas."""
+        import cupy as cp
+        from gpuwm.core.nest_interp import copy_fcnm, copy_fcni, feedback_pick_window
+        from gpuwm.core.nest_operands import NestWindowSource
+
+        node = self.child_node
+        parent = NestWindowSource(node.parent.state)
+        child = NestWindowSource(node.state)
+        bounded = parent.store is not None or child.store is not None
+        spec = node.cfg.run.spec_zone
+        from gpuwm.state_serialization_contract import (
+            FEEDBACK_GEOGRAPHY_ATTRS, retain_feedback_geography)
+        if any(key in FEEDBACK_GEOGRAPHY_ATTRS for _, key, _, _ in plan):
+            retain_feedback_geography(node.parent.state, {
+                name: parent.array(name) for name in FEEDBACK_GEOGRAPHY_ATTRS})
+        for name, key, operator, stagger in plan:
+            reg = self.registrations[stagger]
+            target, source = parent.array(key), child.array(key)
+            kernel = copy_fcni if operator == "copy_fcni" else copy_fcnm
+            if not bounded:
+                kernel(target, source, reg, spec_zone=spec)
+                continue
+            ilo, ihi, jlo, jhi = feedback_parent_bounds(reg, spec_zone=spec)
+            if ihi < ilo or jhi < jlo:
+                continue
+            parent_backing = self._scratch("nest_parent_field").view(target.dtype).reshape(-1)
+            child_backing = self._scratch("nest_child_field").view(source.dtype).reshape(-1)
+            layers = math.prod(target.shape[:-2])
+            if layers > min(parent_backing.size, child_backing.size):
+                raise RuntimeError(f"surface feedback {name} exceeds its priced transaction arenas")
+            from gpuwm.core.nest_operands import streamed_chunk_shape
+            endpoint = node.state if child.owner is not None else node.parent.state
+            if child.owner is not None or parent.owner is not None:
+                sy, sx = streamed_chunk_shape(endpoint)
+            else:
+                sy, sx = reg.nrj, reg.nri
+            py, px = max(1, sy // reg.nrj), max(1, sx // reg.nri)
+            # Bound every packed operand by the existing arena, including
+            # urban/mosaic leading axes deeper than the atmospheric column.
+            while True:
+                trial = (slice(jlo, min(jlo+py, jhi+1)), slice(ilo, min(ilo+px, ihi+1)))
+                donor = feedback_pick_window(reg, trial, spec_zone=spec)
+                cy, cx = donor
+                if (layers*py*px <= parent_backing.size
+                        and layers*(cy.stop-cy.start)*(cx.stop-cx.start) <= child_backing.size):
+                    break
+                if py >= px and py > 1:
+                    py = max(1, py//2)
+                elif px > 1:
+                    px = max(1, px//2)
+                else:
+                    raise RuntimeError(f"surface feedback {name} cannot fit one donor in its priced arenas")
+            for j in range(jlo, jhi+1, py):
+                for i in range(ilo, ihi+1, px):
+                    win = (slice(j, min(j+py, jhi+1)), slice(i, min(i+px, ihi+1)))
+                    donor = feedback_pick_window(reg, win, spec_zone=spec)
+                    y, x = win
+                    cy, cx = donor
+                    pshape = target.shape[:-2] + (y.stop-y.start, x.stop-x.start)
+                    cshape = source.shape[:-2] + (cy.stop-cy.start, cx.stop-cx.start)
+                    result = parent_backing[:math.prod(pshape)].reshape(pshape)
+                    packed = child_backing[:math.prod(cshape)].reshape(cshape)
+                    child.device_into(key, donor, packed)
+                    kernel(result, packed, reg, spec_zone=spec,
+                           parent_window=win, child_window=donor)
+                    parent.write(key, win, result)
+        self.surface_feedback_fields = tuple(row[0] for row in plan)
+        self.feedback_sync_bytes += (child.host_to_device_bytes + parent.device_to_host_bytes)
+        # Geometry may now be nonidentity even if initialization was identity.
+        # Conservative flags avoid a per-feedback device reduction/host read.
+        if any(key in ("msft", "msfu", "msfv") for _, key, _, _ in plan):
+            node.parent.state.has_msf = True
+            node.parent.state.rotational = True
+        elif any(key in ("f", "e", "sina", "cosa") for _, key, _, _ in plan):
+            node.parent.state.rotational = True
+
+    def feedback_commit(self, node, *, start: bool = False) -> None:
+        """Restrict the child into the parent.
+
+        ``start`` marks the nest-start transaction (med_nest_initial's
+        feedback, after which WRF restarts the parent's base state from
+        its fed-back terrain); every later call is a per-step feedback.
+        """
         if node is not self.child_node:
             raise ValueError("feedback node does not match this coupler")
         if self.feedback == 0:
@@ -1058,6 +1519,8 @@ class NestCoupler:
             raise RuntimeError("feedback clock changed after prepare")
         parent = node.parent
         run = node.cfg.run
+        from gpuwm.core.trajectory import feedback as trajectory_feedback
+        trajectory_feedback(parent.state,node.state)
         self._bind_geometry()
 
         # A STREAMED parent is mutated here from outside dycore.step, so the
@@ -1143,6 +1606,42 @@ class NestCoupler:
                 _rebase_feedback_theta(parent.state, reg, run.spec_zone)
             written.append(_state_attr(kind))
 
+        self._feedback_scheme_surfaces(node, payload, bounded=bounded_operands)
+
+        # Strict mode, per-step: WRF also restricts the base state (phb,
+        # mub, alb and pb carry the Registry ``u`` flag,
+        # inc/nest_feedbackup_interp.inc) and nothing rebuilds it afterwards
+        # (update_after_feedback_em is a halo exchange), so from the first
+        # step on the parent integrates on the nest's averaged base inside
+        # the rectangle.  The nest's base does not change while it stays
+        # where it is, so the result is the same at every feedback and is
+        # written once per nest position.  At the start transaction the
+        # parent's start_domain rebuilds the base from the fed-back terrain
+        # instead (the restore's base).
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        base_kinds = ()
+        base_key = (int(self.registrations["m"].i_parent_start),
+                    int(self.registrations["m"].j_parent_start))
+        base_source = parent_source if bounded_operands else None
+        parent_phb = (base_source.array("phb") if base_source is not None else parent.state.phb)
+        if (wrf_exact and not start
+                and parent_phb.ndim == 3
+                and getattr(self, "_wrf_base_fed_back", None) != base_key):
+            from gpuwm.state_serialization_contract import retain_feedback_setup
+            retain_feedback_setup(parent.state, {
+                attr: base_source.array(attr) for attr in ("mub2d", "alb", "pb", "phb")
+            } if base_source is not None else None)
+            reg = self.registrations["m"]
+            for attr in ("mub2d", "alb", "pb", "phb"):
+                if bounded_operands:
+                    self._restrict_windowed(attr, child_source, parent_source)
+                    continue
+                target = getattr(parent.state, attr)
+                source = getattr(node.state, attr)
+                copy_fcn(target if target.ndim == 3 else target[None],
+                         source if source.ndim == 3 else source[None],
+                         reg, spec_zone=run.spec_zone)
+            base_kinds = ("mub2d", "alb", "pb", "phb")
         # The parent smoother, LAST -- feedback_domain_em_part2.F:176-193
         # runs nest_feedbackup_smooth.inc after the unpack, over every
         # fed-back field (Registry flag `s` rides with `u` on all of them:
@@ -1188,24 +1687,218 @@ class NestCoupler:
                     if niw > 0 and njw > 0:
                         window = field[..., j0:j0 + njw, i0:i0 + niw]
                         _clip_nonnegative(window)
-        if streamed_parent and not canonical_parent:
-            _sync_out(parent.state, tuple(dict.fromkeys(written)))
-        if bounded_operands:
-            self.feedback_sync_bytes += (
-                child_source.host_to_device_bytes + parent_source.host_to_device_bytes
-                + parent_source.device_to_host_bytes)
-            self.feedback_host_scratch_bytes = max(
-                self.feedback_host_scratch_bytes, parent_source.max_host_scratch_bytes)
+        if base_kinds:
+            if self.smooth_option != 0:
+                reg = self.registrations["m"]
+                for attr in base_kinds:
+                    if canonical_parent:
+                        from gpuwm.core.nest_operands import smooth_canonical_parent, streamed_chunk_shape
+                        smooth_canonical_parent(parent_source, attr, reg,
+                            smooth_option=self.smooth_option,
+                            chunk_shape=streamed_chunk_shape(parent.state))
+                        continue
+                    field = getattr(parent.state, attr)
+                    smoother(field if field.ndim == 3 else field[None], reg,
+                             smooth_option=self.smooth_option,
+                             scratch=self._scratch("nest_parent_field"))
+            # dphb_resid and the host height cache follow the new phb.
+            if canonical_parent:
+                from gpuwm.core.nest_operands import refresh_canonical_base
+                refresh_canonical_base(parent_source)
+            else:
+                parent.state.set_base_geopotential(parent.state.phb)
+            # WRF keeps its perturbation p and forms pb + p where it reads
+            # the total (calc_coef_w's c2a, small_step_prep), so the total
+            # the next step reads is the stale p on the fed-back pb.
+            p_pert = None if canonical_parent else getattr(parent.state, "p_perturbation", None)
+            if p_pert is not None:
+                import cupy as cp
+                cp.add(parent.state.pb, p_pert, out=parent.state.p)
+                # rk_step_prep's calc_alt (module_em.F:176) re-forms
+                # alt = al + alb at every RK stage, rk_step 1 included, so
+                # the next step reads the stale al on the fed-back alb.
+                # Kept stale, the nested pair's parent left wrf.exe at its
+                # second step inside the nest (W in 96,501 words at 90 s).
+                cp.add(parent.state.al, parent.state.alb, out=parent.state.alt)
+            self._wrf_base_fed_back = base_key
+            parent.state._feedback_base_children[str(node.cfg.grid_id)] = list(base_key)
+        def after_surface():
+            if streamed_parent and not canonical_parent:
+                _sync_out(parent.state, tuple(dict.fromkeys(written)))
+
+        def after_physics():
+            if bounded_operands:
+                self.feedback_sync_bytes += (
+                    child_source.host_to_device_bytes + parent_source.host_to_device_bytes
+                    + parent_source.device_to_host_bytes)
+                self.feedback_host_scratch_bytes = max(
+                    self.feedback_host_scratch_bytes, parent_source.max_host_scratch_bytes)
+
+        self._feedback_registry_surface(node, payload, start=start,
+                                        after_surface=after_surface,
+                                        after_physics=after_physics)
         self.feedback_count += 1
         self.last_feedback_ticks = int(node.clock.ticks)
 
-    def feedback_finalize(self, node) -> None:
+    def _feedback_scheme_surfaces(self, node, payload, *, bounded):
+        """Scheme-scoped Registry u surface state: slab, Noah-MP and SSiB."""
+        parent, run = node.parent, node.cfg.run
+        # The slab's surface fields carry Registry u but no s: masked
+        # point restriction for TSK/TSLB, averages for ACHFX/ACLHF, and
+        # no smoother. Keep this scheme-specific inventory separate from
+        # the atmospheric inventory above.
+        if 1 in (int(parent.cfg.run.sf_surface_physics),
+                 int(run.sf_surface_physics)):
+            if int(parent.cfg.run.num_soil_layers) != int(run.num_soil_layers):
+                raise ValueError("WRF num_soil_layers is global; a slab nest and its parent require five layers")
+            from gpuwm.core.slab_nest import feedback_slab_surface
+            feedback_slab_surface(
+                parent.state, node.state, self.registrations["m"],
+                spec_zone=run.spec_zone,
+                chunk_shape=(self._transaction_chunk_shape()
+                             if bounded else None))
+
+        from gpuwm.core.noahmp_nest import feedback_selected_noahmp, selected_noahmp
+        if selected_noahmp(parent.cfg.run) or selected_noahmp(run):
+            surface_feedback = feedback_selected_noahmp(
+                node, self.registrations["m"], spec_zone=run.spec_zone,
+                chunk_shape=(self._transaction_chunk_shape()
+                             if bounded else (32, 32)))
+            payload["noahmp_fields"] = surface_feedback["fields"]
+            self.feedback_sync_bytes += surface_feedback["sync_bytes"]
+        if (int(parent.cfg.run.sf_surface_physics) == 8
+                and int(run.sf_surface_physics) == 8):
+            from gpuwm.core.ssib_nesting import feedback as ssib_feedback
+            self.feedback_sync_bytes += ssib_feedback(
+                parent.state, node.state, self.registrations["m"],
+                spec_zone=run.spec_zone,
+                chunk_shape=(self._transaction_chunk_shape()
+                             if bounded else None)) or 0
+
+    def _feedback_registry_surface(self, node, payload, *, start,
+                                   after_surface=None, after_physics=None):
+        """Registry u surface, geography and carried physics feedback.
+
+        Map factors, Coriolis and rotation (copy_fcnm picks), the land and
+        soil carriers, the physics carriers and the scheme surface rows,
+        after the prognostic restriction and its smoother.
+        """
+        parent, run = node.parent, node.cfg.run
+        from gpuwm.core.nest_rain_relocation import begin_move_capture
+        # The first feedback after a move replaces the parent's own
+        # precipitation totals on the cells newly inside the window with the
+        # nest's (WRF's "avg" rule); record what it replaces. None otherwise.
+        rain_move = None if start else begin_move_capture(self, node)
+        self._feedback_surface(payload["surface"])
+        if after_surface is not None:
+            after_surface()
+        feedback_done = set(self.surface_feedback_fields)
+        if not start:
+            # Registry u-marked surface, soil and carried physics fields
+            # follow the same runtime feedback transaction at either theta.
+            from gpuwm.core.nest_physics_feedback import feedback_physics
+            feedback_done.update(feedback_physics(self, node, skip_names=feedback_done))
+        if after_physics is not None:
+            after_physics()
+        from gpuwm.core.surface_nests import commit_surface_feedback
+        surface = commit_surface_feedback(
+            parent.state, node.state, run, self.registrations["m"],
+            spec_zone=run.spec_zone, skip_names=feedback_done)
+        self.feedback_sync_bytes += surface["sync_bytes"]
+        self.feedback_host_scratch_bytes = max(
+            self.feedback_host_scratch_bytes, surface["host_scratch_bytes"])
+        self.last_surface_feedback_fields = surface["fields"]
+        feedback_done.update(surface["fields"])
+        # PX's Registry u flags include masked surface and soil state.
+        # Keep this scheme-scoped so every pre-existing option is unchanged.
+        if int(parent.cfg.run.sf_surface_physics) == 7:
+            from gpuwm.core.pxlsm_runtime import feedback_surface
+            feedback_surface(parent, node, self.registrations["m"],
+                             spec_zone=run.spec_zone, skip_names=feedback_done)
+        if rain_move is not None:
+            rain_move.commit()
+
+    def feedback_commit_beside_packed_edge(self, node, *, start: bool = False) -> None:
+        """Everything feedback_commit writes besides the packed prognostics.
+
+        A packed member edge (gpuwm.ensemble.batch_nesting) restricts and
+        smooths the prognostic fields of every member at once. The rest of
+        this coupler's transaction runs here on the member's own resident
+        states: trajectories, the scheme surface rows, the strict base
+        state, then the Registry surface, geography and physics rows. Each
+        writes fields the packed prognostic restriction neither reads nor
+        writes, so the order relative to it is free. Without this a packed
+        parent kept its own map factors, terrain, surface state and rain
+        inside the nest, where the single forecast takes the child's.
+        """
+        if node is not self.child_node:
+            raise ValueError("feedback node does not match this coupler")
+        if self.feedback == 0:
+            return
+        payload = self._prepared_feedback
+        if payload is None:
+            raise RuntimeError("feedback commit has no prepared transaction")
+        if int(node.clock.ticks) != int(payload["ticks"]):
+            raise RuntimeError("feedback clock changed after prepare")
+        from gpuwm.core.trajectory import feedback as trajectory_feedback
+        trajectory_feedback(node.parent.state, node.state)
+        self._bind_geometry()
+        self._feedback_scheme_surfaces(node, payload, bounded=False)
+        self._feedback_strict_base_resident(node, start=start)
+        self._feedback_registry_surface(node, payload, start=start)
+
+    def _feedback_strict_base_resident(self, node, *, start):
+        """feedback_commit's strict base-state rows for resident endpoints.
+
+        The same restriction, smoother and carried totals as the resident
+        arm of feedback_commit (phb, mub, alb and pb carry Registry u).
+        """
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        parent, run = node.parent, node.cfg.run
+        reg = self.registrations["m"]
+        base_key = (int(reg.i_parent_start), int(reg.j_parent_start))
+        if not (wrf_exact and not start and parent.state.phb.ndim == 3
+                and getattr(self, "_wrf_base_fed_back", None) != base_key):
+            return
+        from gpuwm.state_serialization_contract import retain_feedback_setup
+        retain_feedback_setup(parent.state, None)
+        base_kinds = ("mub2d", "alb", "pb", "phb")
+        for attr in base_kinds:
+            target = getattr(parent.state, attr)
+            source = getattr(node.state, attr)
+            copy_fcn(target if target.ndim == 3 else target[None],
+                     source if source.ndim == 3 else source[None],
+                     reg, spec_zone=run.spec_zone)
+        if self.smooth_option != 0:
+            for attr in base_kinds:
+                field = getattr(parent.state, attr)
+                smoother(field if field.ndim == 3 else field[None], reg,
+                         smooth_option=self.smooth_option,
+                         scratch=self._scratch("nest_parent_field"))
+        parent.state.set_base_geopotential(parent.state.phb)
+        p_pert = getattr(parent.state, "p_perturbation", None)
+        if p_pert is not None:
+            import cupy as cp
+            cp.add(parent.state.pb, p_pert, out=parent.state.p)
+            cp.add(parent.state.al, parent.state.alb, out=parent.state.alt)
+        self._wrf_base_fed_back = base_key
+        parent.state._feedback_base_children[str(node.cfg.grid_id)] = list(base_key)
+
+    def feedback_finalize(self, node, *, start: bool = False) -> None:
         if node is not self.child_node:
             raise ValueError("feedback node does not match this coupler")
         if self.feedback == 0:
             return
         if self._prepared_feedback is None:
             raise RuntimeError("feedback finalize has no committed transaction")
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        if wrf_exact and not start:
+            # WRF re-diagnoses nothing after a per-step feedback
+            # (update_after_feedback_em is a halo exchange): the parent's
+            # history P and its next step's first RK stage read the p/al
+            # its own solve left.  Strict mode keeps them.
+            self._prepared_feedback = None
+            return
         from gpuwm.core.diagnostics import update_diagnostics
         from gpuwm.core.nest_interp import (feedback_parent_bounds,
                                             smoother_parent_window)

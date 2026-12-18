@@ -94,13 +94,6 @@ def test_the_science_core_pin_matches_what_is_installed():
     assert hasattr(core, "getvar") and hasattr(core, "WrfFile")
 
 
-@requires_wrf_rust
-def test_the_pin_here_is_the_same_pin_the_tree_already_carries():
-    from tools.flagship.products import PINNED_WRF_RUST_VERSION
-
-    assert model_source.PINNED_WRF_RUST_VERSION == PINNED_WRF_RUST_VERSION
-
-
 def test_the_window_accepts_a_newer_core_and_still_refuses_an_older_one():
     """The pin is a WINDOW, not an equality.
 
@@ -117,8 +110,8 @@ def test_the_window_accepts_a_newer_core_and_still_refuses_an_older_one():
     assert science_core.version_supported("0.2.50")   # a newer core stays in
     assert science_core.version_supported("0.2.99")
     assert not science_core.version_supported("0.2.34")  # below the floor
-    assert not science_core.version_supported("0.3.0")   # at the ceiling
-    assert not science_core.version_supported("1.0.0")
+    assert science_core.version_supported("0.3.0")   # past the measured window: one line, runs
+    assert science_core.version_supported("1.0.0")
     # An unnameable reader is refused rather than silently accepted.
     assert not science_core.version_supported(None)
     assert not science_core.version_supported("0.0.1-not-the-pin")

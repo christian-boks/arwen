@@ -16,9 +16,9 @@
 //! ONE STATIC WRITER. `static_builder` is it, with `static_geog` reading the
 //! archive, `static_gwd` cutting the sub-grid orography, `static_operators`
 //! building the coefficient tables and `static_memory` deciding what fits.
-//! Both `rw_mpas_static` and `rw_mpas_static_bounded` run it and produce the
-//! identical file; they differ only in how the geography directories are
-//! named.
+//! Both `rw_mpas_static` and its `bounded` tool (formerly the
+//! `rw_mpas_static_bounded` binary) run it and produce the identical file;
+//! they differ only in how the geography directories are named.
 //!
 //! There were two, and the difference was invisible from outside. One wrote
 //! the 69 variables the mesh registry pins and owned the `rw_mpas_static`
@@ -43,19 +43,34 @@ use sha2::{Digest, Sha256};
 pub mod composite;
 pub mod convert;
 pub mod error;
+pub mod execution;
 pub mod fieldmap;
 pub mod geometry;
 pub mod history;
 pub mod hostprep;
 pub mod hosttables;
 pub mod init;
+pub mod keep;
+pub mod rrfs_init;
 pub mod lbc;
+pub mod rrfs_lbc;
 pub mod mesh;
+pub mod mpassit;
+pub mod mslp;
+pub mod points;
+pub mod remap;
+pub mod soundings;
 pub mod staticfile;
 pub mod static_builder;
+pub mod rrfs_static;
+pub mod rrfs_static_gwd;
+pub mod rrfs_static_operators;
 pub mod static_geog;
 pub mod static_gwd;
+pub mod gsl_oro;
 pub mod static_memory;
+pub mod static_native;
+pub mod static_namelist;
 pub mod static_operators;
 pub mod weights;
 pub mod window;
@@ -65,6 +80,15 @@ pub use error::{MpasError, MpasResult};
 /// SHA-256 of a file, streamed. Every digest this crate publishes -- and
 /// every digest it refuses against -- comes from here.
 pub fn sha256_file(path: &Path) -> MpasResult<String> {
+    source_digest::digest(path)
+}
+
+/// SHA-256 of an already-opened file descriptor (never re-resolving a path).
+pub fn sha256_open_file(file: &mut std::fs::File) -> MpasResult<String> {
+    source_digest::digest_open_file(file)
+}
+
+fn sha256_file_uncached(path: &Path) -> MpasResult<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 16 * 1024 * 1024];
@@ -77,3 +101,7 @@ pub fn sha256_file(path: &Path) -> MpasResult<String> {
     }
     Ok(weights::hex(&hasher.finalize()))
 }
+
+mod source_digest;
+
+pub mod native_gwd;

@@ -42,7 +42,7 @@ _EXTRA_DIMENSIONS = {
     "RAD_TTEN_DFI_1": wi._MASS_3D_DIMS,
     "UP_HELI_MAX": wi._MASS_2D_DIMS,
     "QVG": wi._MASS_2D_DIMS,
-    "OA1": wi._MASS_2D_DIMS,
+    "MEAN_FRP": wi._MASS_2D_DIMS,
     "BF": ("bottom_top",),
     # WRF input variables this model does not consume.
     "THM": wi._MASS_3D_DIMS,
@@ -55,7 +55,7 @@ _EXTRA_DIMENSIONS = {
 }
 _INTEGER_VARIABLES = ("ISLTYP", "IVGTYP", "ITIMESTEP")
 _PASSTHROUGH_IN_FIXTURE = ("REFL_10CM", "RAD_TTEN_DFI", "RAD_TTEN_DFI_1",
-                           "UP_HELI_MAX", "QVG", "OA1", "BF")
+                           "UP_HELI_MAX", "QVG", "MEAN_FRP", "BF")
 
 
 def _cfg() -> RunConfig:
@@ -173,10 +173,13 @@ def test_the_reader_takes_a_complete_analysis_file_and_names_every_variable(
         assert name not in restored.raw
         assert dispositions[name] == (
             exchange.PASSED_THROUGH, wi.ANALYSIS_PASSTHROUGH_WRFINPUT[name])
+    # RDX is a stock record the history schema writes straight from the
+    # input (WRF_INPUT_HISTORY_ROWS), so the reader carries it and writes
+    # back the bytes it read.
     for name in ("T", "QVAPOR", "U", "V", "MU", "TSK", "SMOIS", "Q2",
-                 "SOILT1", "TH2", "QNRAIN", "ISLTYP", "SST", "SEAICE"):
+                 "SOILT1", "TH2", "QNRAIN", "ISLTYP", "SST", "SEAICE", "RDX"):
         assert dispositions[name][0] == exchange.REWRITTEN, name
-    for name in ("Times", "THM", "RDX", "CLDFRA"):
+    for name in ("Times", "THM", "CLDFRA"):
         assert dispositions[name][0] == exchange.PASSED_THROUGH, name
 
 
@@ -352,8 +355,12 @@ def test_the_inventory_sorts_every_variable_from_the_header_alone(tmp_path):
     assert classes[exchange.UNNAMED] == []
     assert sorted(classes[exchange.ANALYSIS_CARRIED]) == sorted(
         _PASSTHROUGH_IN_FIXTURE)
-    assert {"THM", "P_HYD", "CLDFRA", "RDX", "RDY", "ZS", "DZS"} == set(
-        classes[exchange.NOT_CONSUMED])
+    assert {"THM", "P_HYD", "CLDFRA"} == set(classes[exchange.NOT_CONSUMED])
+    # The reader restores the soil-layer coordinates and the inverse grid
+    # spacings (ZS, DZS, RDX, RDY are ALLOWED_WRFINPUT: DZS is the layer
+    # thickness read_layer_water converts with), so the header sorts them
+    # as restored, not as not-consumed.
+    assert {"RDX", "RDY", "ZS", "DZS"} <= set(classes[exchange.RESTORED])
     assert {"Times", "XLAT", "XLONG", "XTIME", "ITIMESTEP"} == set(
         classes[exchange.AUXILIARY])
     assert "T" in classes[exchange.RESTORED]
@@ -403,23 +410,32 @@ def test_a_file_a_forecast_cannot_start_from_still_round_trips(tmp_path):
     cfg = _cfg()
     complete = tmp_path / "complete"
     _write_analysis_file(complete, cfg)
-    path = tmp_path / "wrf_inout"
-    with netCDF4.Dataset(complete) as source, \
-            netCDF4.Dataset(path, "w", format="NETCDF3_64BIT_OFFSET") as dataset:
-        dataset.setncatts({name: source.getncattr(name)
-                           for name in source.ncattrs()})
-        for name, dim in source.dimensions.items():
-            dataset.createDimension(
-                name, None if dim.isunlimited() else len(dim))
-        for name, variable in source.variables.items():
-            if name in ("AL", "ALB"):
-                continue
-            copy = dataset.createVariable(
-                name, variable.dtype, variable.dimensions)
-            copy.setncatts({key: variable.getncattr(key)
-                            for key in variable.ncattrs()})
-            copy[:] = variable[:]
     _read(complete, cfg)  # skips here when the reader is not built
+
+    def without_density(path, title):
+        """The complete file without AL/ALB, under ``title``."""
+        with netCDF4.Dataset(complete) as source, \
+                netCDF4.Dataset(path, "w", format="NETCDF3_64BIT_OFFSET") as dataset:
+            dataset.setncatts({name: source.getncattr(name)
+                               for name in source.ncattrs()})
+            dataset.setncattr("TITLE", title)
+            for name, dim in source.dimensions.items():
+                dataset.createDimension(
+                    name, None if dim.isunlimited() else len(dim))
+            for name, variable in source.variables.items():
+                if name in ("AL", "ALB"):
+                    continue
+                copy = dataset.createVariable(
+                    name, variable.dtype, variable.dimensions)
+                copy.setncatts({key: variable.getncattr(key)
+                                for key in variable.ncattrs()})
+                copy[:] = variable[:]
+        return path
+
+    # Any generation but GSD 3.9 needs both to start: refused at the door,
+    # still exchanged byte for byte, and the receipt names what is missing.
+    path = without_density(tmp_path / "wrf_inout",
+                           " OUTPUT FROM REAL_EM V4.6.1 PREPROCESSOR")
     with pytest.raises(ValueError, match="missing mapped WRF variable"):
         _read(path, cfg)
 
@@ -430,3 +446,13 @@ def test_a_file_a_forecast_cannot_start_from_still_round_trips(tmp_path):
 
     assert receipt["byte_identical"] is True
     assert receipt["forecast_start_missing"] == ["AL", "ALB"]
+
+    # The GSD WRF 3.9 registry marks AL/ALB restart-only, so a 3.9 cold start
+    # without them is a start the door admits, and the receipt says the same
+    # (it named both while the door admitted the file).
+    gsd = without_density(tmp_path / "wrf_inout_v39",
+                          " OUTPUT FROM REAL_EM V3.9 PREPROCESSOR")
+    _read(gsd, cfg)
+    receipt = exchange.round_trip(gsd, tmp_path / "wrf_inout_v39.back")
+    assert receipt["byte_identical"] is True
+    assert receipt["forecast_start_missing"] == []

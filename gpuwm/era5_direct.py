@@ -72,6 +72,7 @@ from gpuwm.ingest.preprocess_backend import (
     resolve_preprocess_backend,
 )
 from gpuwm.ingest.real import initialize_real
+from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
 from gpuwm.ingest.cg_topo import RootTerrainBlend
 from gpuwm.ingest.soil import soil_source_orography
@@ -102,7 +103,8 @@ from gpuwm.hrrr_native_static import verified_static_catalog
 from gpuwm.static.build import (build_static_for_domain,
                                 geog_selection_from_catalog)
 from gpuwm.static.terrain_smoothing import selection_carrier_kwargs
-from gpuwm.wrf_direct import export_prepared_wrf
+from gpuwm.wrf_direct import (StockWrfExportUnsupported, export_prepared_wrf,
+                              stock_wrf_export_refused)
 from gpuwm.vertical_contract import validate_explicit_eta_grid
 from gpuwm.vertical_adaptation import (
     adapt_experiment_for_statics,
@@ -308,7 +310,8 @@ def _static_from_geog(
         **selection_carrier_kwargs(static_highres))
     fields = build_static_for_domain(
         grid, catalog, 1,
-        **({"cfg": cfg} if getattr(cfg, "sf_lake_physics", 0) else {}))
+        **({"cfg": cfg} if any(getattr(cfg, option, 0) for option in
+            ("sf_lake_physics", "topo_wind", "gwd_opt")) else {}))
     # The land-use table's own ISLAKE/ISWATER, from the same GEOG index
     # the statics were built from, so the water-temperature assembly
     # and the statics cannot disagree about what a lake is.
@@ -432,6 +435,7 @@ def prepare_era5_wrf(
     hierarchy_source_orography: SourceOrographyDeclaration | None = None,
     water_temperature_overlay: Path | None = None,
     water_temperature_policy_declared: str | None = None,
+    experiment_config_suite: bool = False,
 ) -> dict[str, object]:
     """Build native ERA5 initial/boundary files and return the proof receipt.
 
@@ -558,6 +562,15 @@ def prepare_era5_wrf(
             "domain --source era5` declares geog_root in [case_data] and "
             "needs no flag; this config carries no such declaration.")
     cfg = exp.root.run
+    experimental_dry = (os.environ.get("GPUWM_EXPERIMENTAL_DRY_ERA5") == "1"
+                        and not cfg.moist)
+    if experimental_dry and (
+            len(exp.domains) != 1 or not cfg.specified or cfg.moist_cq
+            or any((cfg.mp_physics, cfg.bl_pbl_physics, cfg.sf_sfclay_physics,
+                    cfg.sf_surface_physics, cfg.cu_physics, cfg.ra_physics,
+                    cfg.ra_lw_physics, cfg.ra_sw_physics))):
+        raise ValueError("experimental dry ERA5 preparation requires a single specified "
+                         "domain with moisture coupling and column physics disabled")
     if len(exp.domains) == 1:
         grid = validate_native_lambert_contract(
             exp, paths["wps_namelist"], source_name="ERA5")
@@ -619,7 +632,8 @@ def prepare_era5_wrf(
         exp, grids, root_terrain=static["HGT_M"],
         static_catalog=_survey_static_catalog(
             exp, paths["wps_namelist"], geog_root, static_highres),
-        static_highres=static_highres, announce=_announce_adaptation)
+        static_highres=static_highres, announce=_announce_adaptation,
+        statics_corridor=statics_corridor)
     cfg = exp.root.run
     source_terrain = (
         None if source_orography is None
@@ -815,6 +829,11 @@ def prepare_era5_wrf(
     from gpuwm.ingest.horiz import with_inland_air_temperature
     water_statics = with_inland_air_temperature(water_statics, snapshots)
 
+    nudging_writer = None
+    if getattr(exp, "nudging", None) is not None:
+        from gpuwm.spectral_nudging.prepared import analysis_writer
+        nudging_writer = analysis_writer(output_root, exp, times, _sha256(Path(input_manifest)))
+
     def build_forcing_time(index):
         # One forcing time's build, unchanged.  A single domain calls it
         # start first (gpuwm.ingest.boundary_stream).
@@ -837,11 +856,14 @@ def prepare_era5_wrf(
             source_orography=source_terrain,
             p_top=exp.vertical.p_top, sfcp_to_sfcp=case_policy["sfcp_to_sfcp"],
             preprocess_backend=preprocess,
-            state_backend="preprocess", boundary_only=index != 0)
+            state_backend="preprocess", boundary_only=index != 0,
+            **({"experimental_dry": True} if experimental_dry else {}))
         initialized.state.set_map_coriolis(
             static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
             static["F"], static["E"], sina=static["SINALPHA"],
             cosa=static["COSALPHA"])
+        if nudging_writer is not None:
+            nudging_writer.write(index, initialized)
         return met, initialized
 
     # START FIRST when the head can be published before the last time
@@ -882,7 +904,8 @@ def prepare_era5_wrf(
     # Noah-geometry schemes, so their soil state is unchanged by the LSM
     # dispatch seam.
     from gpuwm.core.landuse import (
-        ruc_fractional_seaice as _ruc_fractional_seaice)
+        ruc_fractional_seaice as _ruc_fractional_seaice,
+        seaice_threshold_of as _seaice_threshold_of)
     soil = preprocess_land_surface_soil(
         initial_met.fields,
         # real.exe's adjust_for_seaice_pre/post keep the fraction under
@@ -890,6 +913,7 @@ def prepare_era5_wrf(
         # otherwise (module_soil_pre.F:216-219, :337-343, :392-393 of the HRRR
         # v4.1.21 fork).
         fractional_seaice=_ruc_fractional_seaice(cfg),
+        seaice_threshold=_seaice_threshold_of(cfg),
         sf_surface_physics=int(cfg.sf_surface_physics),
         # Resolved, not defaulted: see gpuwm/ingest/hrrr_physics.py for the
         # failure this closes.  Inert at every geometry but RUC's six.
@@ -915,6 +939,9 @@ def prepare_era5_wrf(
         # lapse two arguments up: the target grid knows things about the
         # land surface a 0.25 degree forcing mesh cannot carry.
         soil_mesh=soil_mesh_plan_from_case(snapshots[0], grid, declared),
+        # Where and when, for a same-model soil donor (gpuwm/ingest/
+        # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
+        land_state=land_state_context(grid, times[0]),
         route=_WATER_ROUTE)
     # LOUD when it happened, silent when it did not: the SMCDRY floor
     # receipt is only bound into the prepared metadata/proof when at
@@ -941,6 +968,7 @@ def prepare_era5_wrf(
                              {"water_temperature_overlay": water_overlay_receipt})
     native_source_identity = {
         "adapter": "era5-grib1-direct-v1",
+        **({"experimental_dry": True} if experimental_dry else {}),
         **({"static_highres": static_highres_identity(static_highres)}
            if static_highres is not None else {}),
         "preparation_case_policy": {**case_policy,
@@ -952,7 +980,9 @@ def prepare_era5_wrf(
         "decoder": {
             "name": paths["bridge"].name,
             "sha256": _sha256(paths["bridge"]),
-            "implementation": "gpuwm-all-rust-grib1-bridge",
+            "implementation": ("gpuwm-all-rust-netcdf-bridge"
+                if paths["grib"].suffix.lower() == ".nc"
+                else "gpuwm-all-rust-grib1-bridge"),
         },
         # What ran, without what was measured (A138): the proof below
         # keeps the whole receipt.
@@ -992,6 +1022,8 @@ def prepare_era5_wrf(
                     8 if preprocess_receipt["backend"] == "cpu" else 1)
             hierarchy_started = time.perf_counter()
             hierarchy = initialize_and_export_regular_source_hierarchy(
+                nudging_context=((output_root, build_forcing_time)
+                    if getattr(exp, 'nudging', None) is not None else None),
                 exp=exp, grids=grids, snapshots=snapshots,
                 forcing_hours=forcing_hours,
                 wps_namelist=paths["wps_namelist"],
@@ -1029,7 +1061,7 @@ def prepare_era5_wrf(
                 # unchanged-WRF file set beside it is a companion, as on
                 # the GFS, mapped and HRRR tree routes.  Required, a
                 # state the WRF format cannot represent (a deferred
-                # [perturbation] bubble, which only the tree runner
+                # [perturbation] bubble, which the prepared runner
                 # applies) failed this preparation after every domain
                 # was built; optional, it is recorded as a REFUSED
                 # export manifest in the proof instead.
@@ -1132,6 +1164,7 @@ def prepare_era5_wrf(
         proof_head = {
             "schema": "gpuwm-era5-direct-wrf-proof-v2",
             "status": "READY_NOT_YET_STOCK_WRF_GATED",
+            **({"stock_wrf_export": "optional"} if experimental_dry else {}),
             "vertical_coordinate": _vertical_coordinate_receipt(
                 exp, vertical_adaptation),
             "forcing_times": [value.isoformat() for value in times],
@@ -1227,10 +1260,17 @@ def prepare_era5_wrf(
         prepared_cache = writer.cache_path
         wrf_output = writer.root / wrf_output.name
         export_started = time.perf_counter()
-        export_receipt = export_prepared_wrf(
-            prepared_cache, static_cache, geometry_receipt, wrf_output,
-            valid_time=times[0],
-            boundary_interval_seconds=boundary_interval_seconds)
+        try:
+            export_receipt = export_prepared_wrf(
+                prepared_cache, static_cache, geometry_receipt, wrf_output,
+                valid_time=times[0],
+                boundary_interval_seconds=boundary_interval_seconds,
+                experiment_config_suite=experiment_config_suite)
+        except StockWrfExportUnsupported as error:
+            if not experimental_dry:
+                raise
+            export_receipt = stock_wrf_export_refused(
+                error, schema="gpuwm-native-direct-wrf-export-v2")
         export_seconds = time.perf_counter() - export_started
         initialization_artifacts = {
             "source_manifest": {
@@ -1258,7 +1298,7 @@ def prepare_era5_wrf(
                     "path": f"{wrf_output.name}/{name}",
                     **details,
                 }
-                for name, details in export_receipt["files"].items()
+                for name, details in export_receipt.get("files", {}).items()
             },
         }
         verify_overlay_sequence(snapshots)
@@ -1315,6 +1355,7 @@ def _parser() -> argparse.ArgumentParser:
             "cells; off by default"),
     )
     parser.add_argument("--experiment-config", type=Path, required=True)
+    parser.add_argument("--experiment-config-suite", action="store_true")
     parser.add_argument("--input-manifest", type=Path, required=True)
     parser.add_argument("--input-manifest-sha256", required=True)
     parser.add_argument("--output-root", type=Path, required=True)
@@ -1380,6 +1421,7 @@ def main(argv: list[str] | None = None) -> int:
             source_orography=args.source_orography,
             source_orography_variable=args.source_orography_variable,
             experiment_config=args.experiment_config,
+            experiment_config_suite=args.experiment_config_suite,
             input_manifest=args.input_manifest,
             input_manifest_sha256=args.input_manifest_sha256,
             output_root=args.output_root,

@@ -18,7 +18,7 @@ declares, resolves each data route's decoder and byte transport through
 the resolvers the route itself calls, and requires each WPS_GEOG
 dataset's ``index`` file.  No cargo builds, no network; the device work
 is three deliberate short-lived subprocess probes (the CuPy-wheel/box
-cuBLAS pairing, a cold-cache NVRTC compile, and the radar-DA
+cuBLAS pairing, a cold-cache NVRTC compile, and the matrix
 eigensolver), isolated so a wedged runtime cannot poison this process.
 Every gap prints a remedy whose every line is either a command that
 runs as printed in this platform's own shell or a ``#`` comment --
@@ -34,7 +34,7 @@ company.
 Statuses distinguish what was proven: ``verified`` means the deep check
 ran and passed; ``present`` is for the few items where nothing deeper
 than existence can accurately be checked, plus the one deep check that
-can half-pass and says which half (the radar-DA eigensolver);
+can half-pass and says which half (the matrix eigensolver);
 ``untested`` is for a question this module deliberately does not answer
 -- it never runs cargo, so it cannot say whether a build would succeed
 -- and its detail always opens with "not tested"; ``missing`` is a gap
@@ -62,7 +62,6 @@ from __future__ import annotations
 from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass
-import hashlib
 import importlib.metadata
 from importlib.util import find_spec
 
@@ -80,6 +79,7 @@ from gpuwm import rustwx
 from gpuwm import rustwx_fetch
 from gpuwm import science_core
 from gpuwm.explain import explain_enabled
+from gpuwm.file_digest import sha256_file as _sha256
 
 # The pip extras exactly as the README installs them.
 #
@@ -121,8 +121,8 @@ GPU_EXTRA_UNKNOWN_ACTION = ("pip install 'gpuwm[gpu-cu12]'  "
 RENDER_EXTRA_HINT = ("pip install 'gpuwm[render]'\n"
                      "  # installs wrf-rust (the derived-quantity core\n"
                      "  # gpuwm enprod and --engine matplotlib import) and\n"
-                     "  # pyshp (the shapefile reader the DA nowcast's\n"
-                     "  # basemaps read).  matplotlib is NOT in this extra:\n"
+                     "  # pyshp (the shapefile reader the basemaps\n"
+                     "  # read).  matplotlib is NOT in this extra:\n"
                      "  # it is a base dependency, installed already.")
 GEOG_STACK_HINT = (
     "pip install --upgrade 'gpuwm[geog]'\n"
@@ -143,17 +143,18 @@ def _geog_hint() -> str:
     """
 
     from gpuwm.geog_assets import (
-        GEOG_CONSUMER_WRF, datasets_required_by, size_phrase)
+        GEOG_CONSUMER_WRF, datasets_staged_for, size_phrase)
 
-    wrf = datasets_required_by(GEOG_CONSUMER_WRF)
+    wrf = datasets_staged_for(GEOG_CONSUMER_WRF)
     return ("gpuwm fetch-geog\n"
             "  # downloads every pinned WPS_GEOG dataset\n"
             f"  # ({size_phrase()}) into\n"
             "  # $GPUWM_CASE_DATA_ROOT/WPS_GEOG, or --root DIR.\n"
             "  # Resumable, SHA-256-verified, re-run safe.\n"
-            f"  # `--datasets wrf` stages the {len(wrf)} the WRF static\n"
-            f"  # builder opens ({size_phrase(wrf)}) and\n"
-            "  # skips the Noah-MP soil archive only `gpuwm mesh` reads.")
+            f"  # `--datasets wrf` stages the {len(wrf)} pins a regional\n"
+            f"  # forecast reads ({size_phrase(wrf)}) and\n"
+            "  # skips the pins only `gpuwm mesh` or a named\n"
+            "  # geog_data_res option reads.")
 
 
 GEOG_HINT = _geog_hint()
@@ -194,6 +195,10 @@ _BRIDGE_CONSUMERS = {
                     "stage writes its regional intermediates with this "
                     "binary and "
                     "refuses rather than falling back without it",
+    "met_intermediate": "public initial-condition preparation that writes "
+                        "WPS intermediates from a regular-grid source "
+                        "(the installed gpuwm-hex RRFS preset and ICON init "
+                        "rows), which refuses by name without it",
 }
 
 #: The doors a box without CuPy cannot open, and the half it keeps.
@@ -239,47 +244,6 @@ SEVERITY_OPT_IN = "opt-in"
 #: the exit code would be a false claim in the one module that exists to
 #: stop those.  ``Check.blocking`` is the authority and
 #: :func:`blocking_gaps` states the rule.
-
-#: What an absent on-demand artifact's line says, in one sentence.
-_ON_DEMAND_NOTE = ("it is fetched on demand: the platform wheel does not "
-                   "carry it, and `gpuwm fetch-bridges` installs it")
-
-
-def _absent_severity(artifact: str, otherwise: str,
-                     crate_relative: str = bridges.RUSTWX_CRATE_RELATIVE) -> str:
-    """The severity of ``artifact`` being absent (not stale, not overridden).
-
-    An on-demand artifact is absent on every fresh platform install by
-    design, so its absence is a choice the user has not made yet and reads
-    ``opt-in``.  Breakage this prevents: from 2.8.9 the platform wheel
-    leaves three artifacts to ``gpuwm fetch-bridges``, and reporting them
-    as before would print ``unreachable`` and ``degraded`` on every correct
-    install.  Any other artifact keeps the severity its own check passes.
-
-    That holds only where the fetch can deliver it
-    (:func:`gpuwm.bridges.on_demand_fetch_offered`).  In a source checkout
-    the remedy is a cargo build, and an install without pins or on a
-    platform with no bundle has nothing to fetch: there the artifact is
-    simply not built, and the line keeps the severity it had before.
-    """
-
-    if bridges.on_demand_fetch_offered(artifact, crate_relative):
-        return SEVERITY_OPT_IN
-    return otherwise
-
-
-def _absent_note(artifact: str,
-                 crate_relative: str = bridges.RUSTWX_CRATE_RELATIVE) -> str:
-    """The on-demand sentence for ``artifact``'s absent line, or nothing.
-
-    Nothing wherever ``gpuwm fetch-bridges`` could not install it; naming
-    a command that refuses is worse than naming none.
-    """
-
-    if bridges.on_demand_fetch_offered(artifact, crate_relative):
-        return f"; {_ON_DEMAND_NOTE}"
-    return ""
-
 
 def _companion_distribution_name() -> str:
     """The companion row's name, so cross-references cannot drift."""
@@ -421,14 +385,6 @@ def _build_action(crate_relative: str = bridges.CRATE_RELATIVE) -> str:
     return "gpuwm doctor --explain"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 # ---------------------------------------------------------------------------
 # Python packages: actual imports, in a subprocess
 # ---------------------------------------------------------------------------
@@ -510,6 +466,8 @@ import json, sys
 out = {}
 try:
     import cupy
+    if cupy.cuda.runtime.is_hip:
+        raise RuntimeError("CUDA is the default; select --backend amd for experimental ROCm checks")
 except Exception as error:
     sys.stdout.write(json.dumps({"cupy": repr(error)}))
     raise SystemExit(0)
@@ -640,10 +598,14 @@ def _installed_cupy_wheels() -> list[tuple[str, int | None]]:
 
 def _cublas_pairing_probe() -> dict:
     """Run :data:`_CUBLAS_PAIRING_PROBE` out of process; ``{}`` if not."""
+    return _json_probe(_CUBLAS_PAIRING_PROBE)
 
+
+def _json_probe(script: str) -> dict:
+    """Run an isolated JSON probe with the shared timeout and failure evidence."""
     try:
         probe = subprocess.run(
-            [sys.executable, "-c", _CUBLAS_PAIRING_PROBE],
+            [sys.executable, "-c", script],
             capture_output=True, text=True, errors="replace",
             timeout=_PROBE_TIMEOUT_S * 4)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -711,29 +673,33 @@ def _overlapping_cupy_check(wheels: list[tuple[str, int | None]]) -> Check:
 
 
 def _host_threads_check() -> Check:
-    """Whether ``[devices]`` slab threads can run at once on this interpreter.
+    """The interpreter and its lock: whether ``--devices N>1`` will run here.
 
     THE BREAKAGE THIS NAMES: every slab of a multi-card forecast steps from
     its own Python thread, and on a GIL build those threads take turns on
-    one interpreter lock -- measured on a two-socket 4-card box, radiation
-    steps of 13-25 s under the lock against 5-8 s on a free-threaded
-    interpreter, and four cards slower than two.  Never blocking: one-card
-    forecasts do not care, and a GIL build still runs every forecast.
+    one interpreter lock -- measured 2 cards at 0.78x of one card on 3.12,
+    against 33/20/17 s per forecast hour on 1/2/4 cards on free-threaded
+    3.14t.  So every multi-card door prints one line on such an interpreter
+    and runs (:func:`gpuwm.free_threading.refuse_multi_card_under_gil`), and
+    this row says so before a run does.  Never blocking: one-card forecasts do
+    not care, and a GIL build still runs every one-card forecast.
     """
-    from gpuwm.free_threading import free_threaded_build, gil_enabled
+    from gpuwm.free_threading import (MULTI_CARD_GIL_REFUSAL, free_threaded_build,
+                                      multi_card_lock_reason)
 
     name = "multi-card host threads"
     version = ".".join(str(v) for v in sys.version_info[:3])
-    if free_threaded_build():
-        lock = ("the interpreter lock is off in this process"
-                if not gil_enabled() else
-                "the lock is on in this process (an explicit PYTHON_GIL=1, or "
-                "a run that did not start from the command line)")
+    gil_env = os.environ.get("PYTHON_GIL")
+    interpreter = (f"{sys.executable} (Python {version}, "
+                   f"{'free-threaded' if free_threaded_build() else 'GIL'} build, "
+                   f"PYTHON_GIL={gil_env if gil_env is not None else 'unset'})")
+    reason = multi_card_lock_reason()
+    if reason is None:
         return Check(name, "verified",
-                     f"free-threaded Python {version}: [devices] slab threads "
-                     "run at once (command lines re-run themselves with "
-                     f"PYTHON_GIL=0); {lock}",
-                     brief="free-threaded")
+                     f"{interpreter}: the interpreter lock is off in this "
+                     "process, so --devices N>1 slab threads run at once "
+                     "(command lines re-run themselves with PYTHON_GIL=0)",
+                     brief=f"free-threaded {version}, GIL off")
     # install.sh and install.ps1 make .venv on free-threaded 3.14t by
     # default (2.8.8), so the remedy is to let them make it again; a
     # pip-only environment is remade on a 3.14t uv provides.
@@ -754,21 +720,23 @@ def _host_threads_check() -> Check:
     else:
         rebuild = "rm -rf .venv && bash install.sh"
         installer = "install.sh"
-    remedy = ("# for multi-card forecasts, remake the environment on free-threaded Python 3.14t\n"
+    remedy = (f"# {MULTI_CARD_GIL_REFUSAL}\n"
+              "# for multi-card forecasts, remake the environment on free-threaded Python 3.14t\n"
               "# (not pasted as a command: it deletes the environment this report runs in);\n"
               f"# in a source checkout {installer} provisions 3.14t by default, so from its root:\n"
               f"#   {rebuild}\n"
               "# a pip install: uv venv --seed --python 3.14t, then in it\n"
-              "#   pip install --prefer-binary gpuwm (cftime 1.6.6 has no 3.14t wheel)")
+              "#   pip install --prefer-binary gpuwm (cftime 1.6.6 has no 3.14t wheel)\n"
+              "#   and export PYTHON_GIL=0 in the venv's activate")
     return Check(
         name, "info",
-        f"Python {version} has the interpreter lock: the slab threads of a "
-        "multi-card [devices] forecast take turns on it, so extra cards add "
-        "little (about 2x slower on 4 cards than free-threaded 3.14t); "
+        f"{interpreter}: {reason}, so gpuwm go/preflight/sim/ensemble run "
+        "--devices N>1 here slower than they could (multi-card slab threads take "
+        "turns on the lock: 2 cards measured 0.78x of 1; answers are unchanged); "
         "one-card forecasts are unaffected",
         remedy,
-        action="remake the environment on free-threaded python3.14t for multi-card forecasts",
-        brief="GIL build: multi-card slabs take turns", blocking=False)
+        action="remake the environment on free-threaded python3.14t with PYTHON_GIL=0 for multi-card forecasts",
+        brief="GIL on: --devices N>1 slow", blocking=False)
 
 
 def _cupy_check() -> Check:
@@ -926,6 +894,8 @@ import json, sys
 out = {}
 try:
     import cupy
+    if cupy.cuda.runtime.is_hip:
+        raise RuntimeError("CUDA is the default; select --backend amd for experimental ROCm checks")
 except Exception as error:
     sys.stdout.write(json.dumps({"cupy": repr(error)}))
     raise SystemExit(0)
@@ -972,7 +942,7 @@ sys.stdout.write(json.dumps(out))
 """
 
 
-def _nvrtc_header_probe() -> dict:
+def _nvrtc_header_probe(*, reuse_bound=False) -> dict:
     """Run :data:`_NVRTC_HEADER_PROBE` cold, out of process; ``{}`` if not."""
 
     if find_spec("cupy") is None:
@@ -981,7 +951,9 @@ def _nvrtc_header_probe() -> dict:
         environment = dict(os.environ, CUPY_CACHE_DIR=cache)
         try:
             probe = subprocess.run(
-                [sys.executable, "-c", _NVRTC_HEADER_PROBE],
+                [sys.executable, "-c", (
+                    "from gpuwm.forecast_readiness import main; main()"
+                    if reuse_bound else _NVRTC_HEADER_PROBE)],
                 capture_output=True, text=True, errors="replace",
                 env=environment, timeout=_PROBE_TIMEOUT_S * 6)
         except subprocess.TimeoutExpired:
@@ -996,6 +968,14 @@ def _nvrtc_header_probe() -> dict:
         result = json.loads(probe.stdout or "{}")
         if not isinstance(result, dict) or not result or probe.returncode != 0:
             raise ValueError("the probe produced no successful structured result")
+        if reuse_bound:
+            # Cache rejection and unsupported-layout warnings originate in
+            # the child. Keep them visible even when the cold fallback passes.
+            if probe.stderr:
+                sys.stderr.write(probe.stderr)
+            if result.get("readiness_cache") == "bound-cold":
+                print("note: forecast readiness used a cold probe for the "
+                      "current compiler/header binding", file=sys.stderr)
         return result
     except ValueError:
         tail = [line for line in (probe.stderr or "").strip().splitlines()
@@ -1027,7 +1007,7 @@ def _cuda_headers_remedy(box_major: int | None) -> tuple[str, str]:
     no headers, because no CuPy wheel has ever carried a header tree.  A
     buyer following it watches pip succeed and the fault survive.
 
-    WHAT LEADS NOW, and why it changed.  MEASURED on weather-node-1
+    WHAT LEADS NOW, and why it changed.  MEASURED on test host A
     (Ubuntu, CUDA 13 driver, no ``nvcc``, no ``/usr/local/cuda``, no
     conda), 2026-08-17: a bare ``pip install cupy-cuda13x`` gives a 274
     MiB environment in which cuBLAS, a self-contained ``RawModule`` and a
@@ -1139,7 +1119,7 @@ def _names_missing_cuda_headers(text: object) -> bool:
 #: install is wrong.  Named breakage: on a shared 4-card node whose card 0
 #: another process had filled (96.9 of 97.9 GB), `bash install.sh` exited 1
 #: and doctor printed "MISSING cupy ... -> pip install 'gpuwm[gpu-cu13]'",
-#: "MISSING CUDA kernel headers" and "MISSING radar-DA eigensolver" for a
+#: "MISSING CUDA kernel headers" and "MISSING matrix eigensolver" for a
 #: correct install, because every probe opens the first visible card and
 #: an allocation of 512 bytes failed there.
 _DEVICE_FULL_MARKERS = ("out of memory", "outofmemoryerror",
@@ -1226,7 +1206,7 @@ def _cupy_import_failure_remedy(evidence: str,
     ]), headers_action
 
 
-def _cuda_headers_check() -> Check:
+def _cuda_headers_check(*, reuse_bound=False) -> Check:
     """Can CuPy compile and run here, and which measured stage failed?
 
     A check rather than a footnote because the gap is silent by
@@ -1247,7 +1227,8 @@ def _cuda_headers_check() -> Check:
             "not judged -- compiling a kernel is device contact and "
             "GPUWM_NO_LOCAL_GPU is set",
             brief="device not touched", blocking=False)
-    result = _nvrtc_header_probe()
+    result = (_nvrtc_header_probe(reuse_bound=True) if reuse_bound
+              else _nvrtc_header_probe())
     if "cupy" in result:
         return Check(
             name, "info",
@@ -1282,10 +1263,15 @@ def _cuda_headers_check() -> Check:
         return _full_device_check(
             name, self_contained if self_contained != "ok" else headers)
     if self_contained == "ok" and headers == "ok":
+        cache = result.get("readiness_cache")
+        detail = (
+            "a self-contained kernel and a cupy reduction ran again; "
+            "prior cold compilation bound to unchanged compiler/header bytes"
+            if cache == "bound-warm" else
+            "a self-contained kernel and a cupy reduction compiled and ran "
+            "from a COLD cache")
         return Check(
-            name, "verified",
-            f"a self-contained kernel and a cupy reduction compiled and ran "
-            f"from a COLD cache (CUDA_PATH {cuda_path})",
+            name, "verified", f"{detail} (CUDA_PATH {cuda_path})",
             brief="kernels compile and run", blocking=False)
     stage = result.get("self_contained_stage")
     if stage in {"allocation", "launch", "synchronize", "readback", "validation"}:
@@ -1479,6 +1465,8 @@ import json, numpy, sys
 out = {}
 try:
     import cupy
+    if cupy.cuda.runtime.is_hip:
+        raise RuntimeError("CUDA is the default; select --backend amd for experimental ROCm checks")
 except Exception as error:
     sys.stdout.write(json.dumps({"cupy": repr(error)}))
     raise SystemExit(0)
@@ -1515,37 +1503,12 @@ def _eigensolver_probe() -> dict:
     """Run :data:`_EIGENSOLVER_PROBE` out of process; ``{}`` if it could not."""
     if find_spec("cupy") is None:
         return {"cupy": "not installed"}
-    try:
-        probe = subprocess.run(
-            [sys.executable, "-c", _EIGENSOLVER_PROBE],
-            capture_output=True, text=True, errors="replace",
-            timeout=_PROBE_TIMEOUT_S * 4)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return {"probe": f"did not run: {error}"}
-    try:
-        return json.loads(probe.stdout or "{}")
-    except ValueError:
-        tail = [line for line in (probe.stderr or "").strip().splitlines()
-                if line.strip()]
-        return {"probe": tail[-1] if tail else f"exit {probe.returncode}"}
+    return _json_probe(_EIGENSOLVER_PROBE)
 
 
-def _da_eigensolver_check() -> Check:
-    """Can the radar-DA analysis factor its matrices, and with what?
-
-    This is the one line in the report that exists because of a specific
-    field failure rather than a category of them.  Twice -- once on a box
-    whose NVIDIA wheels were installed but invisible to a compiled extension,
-    once on a rented node whose CUDA install simply shipped without it -- the
-    DA path died inside cuSOLVER, and both times the surrounding evidence
-    said the GPU was healthy, because for everything except the
-    factorisation it was.  ``gpuwm doctor`` now answers the question
-    directly instead of leaving it to be inferred.
-
-    Not blocking: an install that never runs data assimilation never touches
-    either solver, and an install that does has this project's own kernel.
-    """
-    name = "radar-DA eigensolver"
+def _matrix_eigensolver_check() -> Check:
+    """Report matrix factorisation support and the portable solver fallback."""
+    name = "matrix eigensolver"
     # The install spelling is the BOX's property, not a constant: see
     # _cusolver_hint.  Read once, so all four branches agree.
     cusolver_remedy, cusolver_action = _cusolver_hint(_driver_cuda_major())
@@ -1553,7 +1516,7 @@ def _da_eigensolver_check() -> Check:
     if "cupy" in result:
         return Check(
             name, "info",
-            "not judged -- data assimilation runs on the device and cupy is "
+            "not judged -- matrix factorisation runs on the device and cupy is "
             f"unavailable here ({result['cupy']})",
             brief="needs cupy", blocking=False)
     if "probe" in result:
@@ -1654,6 +1617,17 @@ def _canonical(name: str) -> str:
 _IMPORT_NAME = {
     "cupy-cuda12x": "cupy",
     "cupy-cuda13x": "cupy",
+    "cupy-rocm-7-0": "cupy",
+    # [gpu-cu13] narrows the toolkit CuPy installs (NVRTC and nvJitLink below 13.5); both live in the
+    # nvidia namespace package, and the installed version is judged against the declared range.
+    "nvidia-cuda-nvrtc": "nvidia",
+    "nvidia-nvjitlink": "nvidia",
+    # The PyTorch front for the adjoints ([torch] and [torch-cu12], experimental, docs/ad-torch.md).
+    "torch": "torch",
+    # The kernel-image companions (3.0 size split): the AOT images and
+    # the startup subset, imported by the kernel loader when present.
+    "gpuwm-kernels": "gpuwm_kernels",
+    "gpuwm-kernels-startup": "gpuwm_kernels_startup",
     "wrf-rust": "wrf",
     "pyshp": "shapefile",
     "scipy": "scipy",
@@ -1688,6 +1662,8 @@ _IMPORT_NAME = {
     # what a reader needs -- an importable gpuwm_data is what
     # gpuwm.data_assets resolves against.
     "gpuwm-data": "gpuwm_data",
+    # The 7z decoder ([hydro-conus] extra) for EPA's NHDPlus V2.1 archives.
+    "py7zr": "py7zr",
 }
 
 
@@ -1908,6 +1884,16 @@ class _ExtraFacts:
 #: every door named here must be a real door, and every extra the
 #: installed metadata declares must appear here.
 _EXTRA_FACTS: dict[str, _ExtraFacts] = {
+    # The LGPL-2.1+ 7z decoder for EPA's NHDPlus V2.1 source archives.  Absent
+    # is normal: `--hydro on` over CONUS then prepares the worldwide fabric
+    # and says why (gpuwm.hydro.acquire), so nothing stops.
+    "hydro-conus": _ExtraFacts(
+        doors=("gpuwm go --hydro on over CONUS with the NHDPlus V2.1 provider",),
+        still_works="every forecast door, and --hydro on itself, which falls "
+                    "back to the worldwide fabric",
+        blocking=False, severity=SEVERITY_DEGRADED,
+        deferred_to="py7zr (7z decoder)",
+        expected_absent=True),
     # The MCP server dependency (the Model Context Protocol SDK).  Absent
     # is the normal state of a forecasting install: only a machine that
     # SERVES agents needs it, and every CLI door works without it.  The
@@ -1919,12 +1905,32 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
         blocking=False, severity=SEVERITY_DEGRADED,
         deferred_to="mcp (the Model Context Protocol SDK)",
         expected_absent=True),
+    # The experimental PyTorch front for the native adjoints, one extra per CUDA major (PyTorch must be a
+    # build for CuPy's CUDA major; a mismatched pair is refused by name, gpuwm.nvrtc_pairing).  Absent is
+    # the normal state: no forecast door imports PyTorch.
+    "torch": _ExtraFacts(
+        doors=("EngineModel of the PyTorch front beside [gpu-cu13]", "python -m gpuwm.ad.torch.example",
+               "python -m gpuwm.ad.torch.check"),
+        still_works="every forecast door and the native adjoints themselves (gpuwm adjoint-test, "
+                    "gpuwm sensitivity, gpuwm.ad.regional)",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
+    "torch-cu12": _ExtraFacts(
+        doors=("EngineModel of the PyTorch front beside [gpu-cu12]", "python -m gpuwm.ad.torch.example",
+               "python -m gpuwm.ad.torch.check"),
+        still_works="every forecast door and the native adjoints themselves (gpuwm adjoint-test, "
+                    "gpuwm sensitivity, gpuwm.ad.regional)",
+        blocking=False, severity=SEVERITY_DEGRADED, expected_absent=True),
     "gpu-cu12": _ExtraFacts(
         doors=_GPU_DOORS, still_works=_GPU_STILL_WORKS,
         blocking=True, severity=SEVERITY_UNREACHABLE,
         deferred_to="cupy (GPU runtime)", mutually_exclusive=True),
     "gpu-cu13": _ExtraFacts(
         doors=_GPU_DOORS, still_works=_GPU_STILL_WORKS,
+        blocking=True, severity=SEVERITY_UNREACHABLE,
+        deferred_to="cupy (GPU runtime)", mutually_exclusive=True),
+    "rocm": _ExtraFacts(
+        doors=("gpuwm --backend amd (experimental AMD forecasts)",),
+        still_works="CUDA forecasts and every non-GPU door",
         blocking=True, severity=SEVERITY_UNREACHABLE,
         deferred_to="cupy (GPU runtime)", mutually_exclusive=True),
     # wrf-rust and pyshp gate DIFFERENT doors, which is why the old
@@ -1937,10 +1943,7 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
     # render` work anyway is entitled to think the report is wrong.
     "render": _ExtraFacts(
         doors=("gpuwm enprod", "gpuwm render --engine matplotlib",
-               "gpuwm go's render stage (it gates on the wrf package)",
-               "python -m tools.da_nowcast render and the launcher's "
-               "basemap endpoint (pyshp)",
-               "python -m tilestream.realcase_render (pyshp)"),
+               "gpuwm go's render stage (it gates on the wrf package)"),
         still_works="gpuwm render's DEFAULT rust engine, which draws from "
                     "the rw_wrfbatch binary and needs no Python package "
                     "from this extra",
@@ -1959,8 +1962,7 @@ _EXTRA_FACTS: dict[str, _ExtraFacts] = {
     # library their default path never loads.
     "dealias": _ExtraFacts(
         doors=("--dealias-engine vad-region, on python -m "
-               "tools.obs_radar_grid_build / tools.obs_radar_grid_from_pack "
-               "/ tools.da_nowcast run",),
+               "tools.obs_radar_grid_build / tools.obs_radar_grid_from_pack",),
         still_works="the shipped default --dealias-engine region-global, "
                     "which is the Rust library reported above",
         blocking=False, severity=SEVERITY_DEGRADED),
@@ -2503,9 +2505,15 @@ def _exec_probe(path: Path) -> tuple[bool, str]:
                       "another platform"
     try:
         with bridges.quiet_loader_errors():
+            # stdin closed: rw_globe_pack reads a JSON request from stdin, so
+            # with an inherited open stdin (a terminal, the container build's
+            # pipe) it waited for input until the timeout and the probe called
+            # it broken (2.9.2 cut, 2026-10-17).  At EOF it prints its
+            # diagnostic and exits 1, which the verdict below accepts.
             probe = subprocess.run(
                 [str(path), "--version"], capture_output=True, text=True,
-                errors="replace", timeout=_PROBE_TIMEOUT_S)
+                errors="replace", timeout=_PROBE_TIMEOUT_S,
+                stdin=subprocess.DEVNULL)
     except OSError as error:
         return False, f"exists but failed to execute: {error}"
     except subprocess.TimeoutExpired:
@@ -2829,27 +2837,71 @@ _OBS_FRONT_DOOR_ACTION = ("build the obs front doors from a clone "
 #: the bundle carries it, rather than waiting for this map to catch up.
 #: ``tests/test_doctor_route_accuracy.py`` fails when they disagree.
 _CHECKED_ARTIFACTS = {
+    "arwen_dfi": "the `DFI initialization library` line",
+    "gpuwm_tslist": "the `station output initialization library` line",
+    "rw_cu99_launch": "the `CU99 initialization library` line",
+    "rw_fddaobs": "the `observation FDDA reader` line",
+    "rw_waves_data": "the `wave data preparation` line",
+    "rw_waves_coupled_prepare": "the `coupled wave preparation` line",
+    "aerosol-grid": "the `public aerosol interpolation` line",
+    "public-aerosol-build": "the `public aerosol climatology` line",
+    "tc_frames_io": "the `TC initialization frames` line",
+    "rw_storm_merge": "the `storm-core merge` line",
+    "rw_tc_vitals": "the `TC vitals decoder` line",
+    "rw_tc_rmw_score": "the `TC radius-of-maximum-wind score` line",
+    "tc-verify": "the `TC verification` line",
+    "nextgen_hydrofabric": "the `NextGen nextgen_hydrofabric` line",
+    "arwen_nextgen_forcing": "the `NextGen arwen_nextgen_forcing` line",
+    "rw_nextgen_verify": "the `NextGen rw_nextgen_verify` line",
+    "rw_nextgen_output": "the `NextGen rw_nextgen_output` line",
+    "rw_hydro_world": "the `hydro door rw_hydro_world` line",
+    "rw_hydro_params": "the `hydro door rw_hydro_params` line",
+    "rw_hydrofabric": "the `hydro door rw_hydrofabric` line",
+    "nextgen-reservoir-prepare": "the `hydro door nextgen-reservoir-prepare` line",
+    "rw_hydro_init": "the `hydro door rw_hydro_init` line",
+    "rw_hail": "the `obs front door` lines",
+    "rw_fire_indices": "the `fire danger indices` line",
+    "rw_ice_verify": "the `ice observation binding` line",
+    "rw_ocean": "the `ocean preparation` line",
+    "rw_bathy": "the `surge bathymetry` line",
+    "rw_ocean_verify": "the `ocean SST verification` line",
+    "rw-wind-table": "the `wind turbine tables` line",
+    # 3.0.10: the opt-in NCEP suite doors (gpuwm.ncep_suite.hiresw, rw_href).
+    "rw_rrfs_upp": "the `NOAA field-set GRIB2 writer` line",
+    "rw_ncep_products": "the `NCEP product-file writer` line",
+    "rw_href": "the `HREF and SREF ensemble products` line",
     "grib1_bridge": "the `bridge ...` lines",
     "gfs_grib2_bridge": "the `bridge ...` lines",
     "hrrr_grib2_bridge": "the `bridge ...` lines",
     "grib2_inventory": "the `bridge ...` and mapped/20CRv3 route lines",
     "grib2_dump": "the `bridge ...` and mapped/20CRv3 route lines",
     "gdt101_remap": "the `bridge ...` lines",
+    "met_intermediate": "the `bridge ...` lines",
     "gpuwm_preprocess_cpu": "the `cpu preprocess library` line",
     "rw_fetch": "the `fetch backbone` line",
     "rw_wrfbatch": "the `renderer` line",
     "rw_simradar": "the `simulated radar` line",
+    "rw_soundings": "the `sounding window renderer` line",
+    "rw_tc_fields": "the `cyclone field reader` line",
     "rw_mpas_mesh": "the `mesh generator` line",
     "rw_mpas_static": "the `mesh static builder` line",
     "rw_nexrad": "the `radar front door` line",
     "region_global_dealias": "the `region-global dealiasing engine` line",
     "rw_odim": "the `obs front door` lines",
+    "rw_radar_feeds": "the `obs front door` lines",
     "rw_mrms": "the `obs front door` lines",
     "rw_stage4": "the `obs front door` lines",
     "rw_asos": "the `obs front door` lines",
     "rw_airnow": "the `obs front door` lines",
     "rw_goes": "the `obs front door` lines",
     "rw_opera": "the `obs front door` lines",
+    "rw_igra2": "the `obs stream door` lines",
+    "rw_amv": "the `obs stream door` lines",
+    "rw_ndbc": "the `obs stream door` lines",
+    "rw_gnssro": "the `obs stream door` lines",
+    "rw_wis2": "the `obs stream door` lines",
+    "rw_prepbufr": "the `obs stream door` lines",
+    "rw_madis": "the `obs stream door` lines",
     "rw_netcdf": "the `NetCDF decoder` line",
     "rw_zarr": "the `era5 route fetch transport` line",
     "netcdf_writer": "the `NetCDF writer` line",
@@ -2865,13 +2917,24 @@ _CHECKED_ARTIFACTS = {
     "rw_mpas_hostprep": "the `MPAS binary` lines",
     "rw_mpas_convert": "the `MPAS binary` lines",
     "rw_mpas_lbc": "the `MPAS binary` lines",
+    "rw_hex_points": "the `MPAS binary` lines",
+    "rw_mpas_init_v831": "the `MPAS binary` lines",
+    "rw_mpas_gsl_oro": "the `MPAS binary` lines",
+    "rw_tempo": "the `TEMPO initialization library` line",
+    "rw_p3": "the `P3 initialization library` line",
+    "rw_cam_tables": "the `CAM initialization library` line",
+    "rw_projected_intermediate": "the `projected MET intermediate` line",
     "rw_mlexport": "the `ML dataset exporter` line",
+    "rw_icechunk": "the `Icechunk native history` line",
     "rw_grib2export": "the `GRIB2 exporter` line",
     "rw_verify": "the `observation verification engine` line",
+    "rw_history_grib2": "the `history GRIB2 exporter` line",
     "rw_compare": "the `comparison engine` line",
     "rw_ensbatch": "the `ensemble reducer` line",
     "rw_nowcast_frames": "the `nowcast frames converter` line",
     "rw_globe_pack": "the `global globe packer` line",
+    "rw_probgrid": "the `probability map renderer` line",
+    "rw_nbm_slr": "the `NBM snow ratio step` line",
     "rw_scorecard": "the `observation scorecard` line",
     "rw_scoreboard": "the `forecast verification scorer` line",
     "arwen-tui": "the `terminal workspace` line",
@@ -2942,14 +3005,13 @@ def _bundle_coverage_checks() -> list[Check]:
                 f"in this release's bundle and not staged here; needed by: "
                 f"{artifact.consumer}.  Doctor has no contract probe for "
                 "this artifact, so staging it is all this line can ask for"
-                + _absent_note(artifact.name, artifact.crate),
+                ,
                 "gpuwm fetch-bridges\n"
                 "  # stages every pinned artifact, this one included",
                 action="gpuwm fetch-bridges",
                 brief="bundled, not staged, and unchecked",
                 group=_GROUP_BRIDGES, blocking=False,
-                severity=_absent_severity(artifact.name, SEVERITY_DEGRADED,
-                                          artifact.crate)))
+                severity=SEVERITY_DEGRADED))
             continue
         checks.append(Check(
             name, "untested",
@@ -2972,7 +3034,7 @@ def _staged_estate_check() -> Check:
 
     Every other artifact line in this report asks a question of one
     binary: is it there, does it launch, does it declare this contract.
-    node-1 answered yes to all three on an estate staged in August by an
+    test host A answered yes to all three on an estate staged in August by an
     earlier release -- the files were present, they launched, and
     :data:`gpuwm.bridges.BRIDGE_ABI_MARKERS` only moves when a contract
     version bumps, which it had not -- so ``gpuwm doctor`` printed no
@@ -3003,7 +3065,7 @@ def _staged_estate_check() -> Check:
     The doors ask the same question now, at the moment they pick a file
     (:func:`gpuwm.bridges.require_release_pin`, over the same pins and
     the same size-and-SHA-256 comparison), which is what this line used
-    to say alone: node-1's report named the skew and every route went on
+    to say alone: test host A's report named the skew and every route went on
     running the August bytes anyway.  This check keeps its own job --
     saying what the estate IS, all of it, before anything opens a door
     -- and stays a reader: it resolves inside
@@ -3168,7 +3230,8 @@ def _staged_estate_check() -> Check:
         return Check(
             _STAGED_ESTATE_NAME, "info",
             f"no pinned artifact is staged at {staged_dir}; each one's own "
-            "line above names what it costs and how to get it",
+            "line above names what it costs and how to get it; "
+            + bridges.bridge_dir_override_note(),
             brief="nothing staged to compare", group=_GROUP_BRIDGES,
             blocking=False)
     return Check(
@@ -3260,7 +3323,9 @@ def _obs_front_door_checks() -> list[Check]:
              "airnow": "gpuwm obs airnow",
              "opera": "gpuwm obs opera",
              "odim": "gpuwm obs odim, and every `gpuwm obs radar` "
-                     "subcommand"}
+                     "subcommand",
+             "radar-feeds": "gpuwm obs radar-feeds",
+             "hail": "gpuwm obs hail"}
     # Read from the resolver rather than enumerated here, so a door added
     # to FRONT_DOORS and not to `doors` above is a loud KeyError in the
     # test suite instead of a silently unreported binary -- which is the
@@ -3299,6 +3364,24 @@ def _obs_front_door_checks() -> list[Check]:
             # identical refusal again.  When a release does start
             # bundling these, this line becomes that one command with no
             # edit here.
+            if in_bundle and bridges.on_demand_fetch_offered(front.name):
+                # An on-demand artifact (the platform wheel leaves it to the
+                # bundle; its first use stages it): the same row the stream
+                # doors get.  Breakage (2.9.2 cut, Windows wheel smoke,
+                # 2026-10-17): rw_radar_feeds, on demand since 2.9.2, was
+                # reported "not staged; gpuwm obs radar-feeds cannot run"
+                # on a fresh install, which is false: its first use runs.
+                checks.append(Check(
+                    name, "missing",
+                    "not staged yet -- it is fetched on demand: the platform "
+                    f"wheel does not carry it, and the first `{door}` that "
+                    "needs it stages it from this release's bundle",
+                    f"gpuwm fetch-bridges --partial --artifact {front.name}",
+                    action=f"gpuwm fetch-bridges --partial --artifact {front.name}",
+                    brief="on demand; staged by its first fetch",
+                    group=_GROUP_ENGINES, blocking=False,
+                    severity=SEVERITY_OPT_IN))
+                continue
             if in_bundle:
                 bundle_note = ("it IS in this release's prebuilt bundle, so "
                                "one command stages it")
@@ -3347,6 +3430,67 @@ def _obs_front_door_checks() -> list[Check]:
                 action=f"rebuild {front.name}", brief=_short(evidence),
                 group=_GROUP_ENGINES, blocking=False,
                 severity=SEVERITY_UNREACHABLE))
+            continue
+        checks.append(Check(name, "verified", f"{found} -- {evidence}",
+                            brief=_short(evidence), group=_GROUP_ENGINES))
+    return checks
+
+
+def _obs_stream_door_checks() -> list[Check]:
+    """The observation-stream doors (``gpuwm obs streams``) and prepbufr.
+
+    They are on-demand artifacts: pinned in this release's bundle, not in
+    the platform wheel, staged by the first fetch that needs one.  So an
+    absent one on a pip install whose pins hold it is the expected state and
+    reads ``opt-in``; anywhere a download cannot supply it (a checkout, no
+    bundle for this platform) it reads ``unreachable`` with the build route,
+    the severity an absent obs front door has.  Resolution only: doctor
+    never downloads.
+    """
+
+    try:
+        from gpuwm.obs import frontdoor
+    except ImportError:                          # pragma: no cover - partial
+        return []
+    doors = [*frontdoor.STREAM_DOORS.values(), frontdoor.PREPBUFR]
+    checks: list[Check] = []
+    for front in doors:
+        name = f"obs stream door {front.name} ({front.subject})"
+        try:
+            found = front.find()
+        except FileNotFoundError as error:
+            checks.append(Check(
+                name, "missing", f"{error} -- its observation streams cannot be fetched",
+                f"# unset {front.env_var} or point it at a real build:\n" + front.remedy(),
+                action=f"unset {front.env_var}, or point it at a real build",
+                brief=f"{front.env_var} names a missing file",
+                group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_UNREACHABLE))
+            continue
+        if found is None:
+            if bridges.on_demand_fetch_offered(front.name):
+                checks.append(Check(
+                    name, "missing",
+                    "not staged yet -- it is fetched on demand: the platform "
+                    "wheel does not carry it, and the first stream fetch that "
+                    "needs it stages it from this release's bundle",
+                    front.remedy(),
+                    action=f"gpuwm fetch-bridges --partial --artifact {front.name}",
+                    brief="on demand; staged by its first fetch",
+                    group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_OPT_IN))
+            else:
+                checks.append(Check(
+                    name, "missing",
+                    "not built and not staged -- its observation streams cannot be fetched",
+                    front.remedy(), action=_OBS_FRONT_DOOR_ACTION,
+                    brief="not staged; its streams cannot be fetched",
+                    group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_UNREACHABLE))
+            continue
+        ok, evidence = front.probe(found)
+        if not ok:
+            checks.append(Check(
+                name, "missing", f"{found} -- {evidence}; its streams cannot be fetched",
+                front.remedy(), action=f"rebuild {front.name}", brief=_short(evidence),
+                group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_UNREACHABLE))
             continue
         checks.append(Check(name, "verified", f"{found} -- {evidence}",
                             brief=_short(evidence), group=_GROUP_ENGINES))
@@ -3484,6 +3628,11 @@ _MPAS_DOORS = {
     "rw_mpas_hostprep": "MPAS forecast host preparation",
     "rw_mpas_convert": "MPAS history onto the renderer's tape",
     "rw_mpas_lbc": "MPAS lateral boundaries for a limited-area mesh",
+    "rw_hex_points": "soundings and meteograms from MPAS history "
+                     "(the gpuwm-hex product door)",
+    "rw_mpas_init_v831": "RRFS-MPAS initial conditions and boundaries "
+                         "(gpuwm-hex init --physics-suite hrrrv5)",
+    "rw_mpas_gsl_oro": "GSL orographic drag statistics for the RRFS suites",
 }
 
 #: One action for all five: they share a clone, a cargo build and a
@@ -3549,6 +3698,10 @@ def _mpas_bridge_checks() -> list[Check]:
                 severity=SEVERITY_UNREACHABLE))
             continue
         if found is None:
+            row = _on_demand_row(label, name, door)
+            if row is not None:
+                checks.append(row)
+                continue
             checks.append(Check(
                 label, "missing",
                 f"not built and not staged -- {door} cannot run",
@@ -3597,6 +3750,32 @@ def _mpas_bridge_checks() -> list[Check]:
     return checks
 
 
+def _icechunk_check() -> Check:
+    from gpuwm import output_formats
+
+    def find():
+        # Doctor reads the estate; it never stages an on-demand artifact.
+        with bridges.inspection_only():
+            return output_formats.find_binary()
+
+    label = "Icechunk native history (rw_icechunk)"
+    if not os.environ.get("GPUWM_RW_ICECHUNK"):
+        try:
+            absent = find() is None
+        except FileNotFoundError:
+            absent = False
+        if absent:
+            row = _on_demand_row(label, "rw_icechunk", "--output-format icechunk",
+                                 crate_relative="tools/rw_icechunk")
+            if row is not None:
+                return row
+    return _byte_contract_door_check(
+        label=label, name="rw_icechunk",
+        env_var="GPUWM_RW_ICECHUNK", find=find,
+        remedy=output_formats.remedy, door="--output-format icechunk",
+        missing_severity=SEVERITY_UNREACHABLE)
+
+
 def _ml_export_check() -> Check:
     """``rw_mlexport``, the binary behind ``gpuwm ml-export``.
 
@@ -3609,34 +3788,45 @@ def _ml_export_check() -> Check:
     from gpuwm import ml_export
 
     binary = ml_export.BINARY
-    label = f"ML dataset exporter ({binary.name})"
-    door = "gpuwm ml-export"
+    # On demand since 2.9.11 (PyPI per-file limit): the first export stages it.
+    row = _absent_on_demand_row(f"ML dataset exporter ({binary.name})", binary.name,
+                                binary.env_var, binary.find, "gpuwm ml-export")
+    if row is not None:
+        return row
+    return _byte_contract_door_check(
+        label=f"ML dataset exporter ({binary.name})", name=binary.name,
+        env_var=binary.env_var, find=binary.find, remedy=binary.remedy,
+        door="gpuwm ml-export", missing_severity=SEVERITY_UNREACHABLE)
+
+
+def _byte_contract_door_check(*, label, name, env_var, find, remedy,
+                              door, missing_severity) -> Check:
+    """Resolve an executable and judge the contract marker in its bytes."""
     try:
-        found = binary.find()
+        found = find()
     except FileNotFoundError as error:
         return Check(
             label, "missing", f"{error} -- {door} cannot run",
-            f"# {binary.env_var} names a missing executable: point it at a "
-            "real build, or unset it --\n" + binary.remedy(),
-            action=f"unset {binary.env_var}, or point it at a build",
-            brief=f"{binary.env_var} names a missing file",
+            f"# {env_var} names a missing executable: point it at a "
+            "real build, or unset it --\n" + remedy(),
+            action=f"unset {env_var}, or point it at a build",
+            brief=f"{env_var} names a missing file",
             group=_GROUP_ENGINES, blocking=False,
-            severity=SEVERITY_UNREACHABLE)
+            severity=missing_severity)
     if found is None:
         return Check(
-            label, "missing", f"not built and not staged -- {door} cannot run"
-            + _absent_note(binary.name),
-            binary.remedy(), action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+            label, "missing", f"not built and not staged -- {door} cannot run",
+            remedy(), action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
             brief=f"not staged; {door} cannot run",
             group=_GROUP_ENGINES, blocking=False,
-            severity=_absent_severity(binary.name, SEVERITY_UNREACHABLE))
-    ok, evidence = bridges.bridge_abi_matches(binary.name, found)
+            severity=missing_severity)
+    ok, evidence = bridges.bridge_abi_matches(name, found)
     if not ok:
         return Check(
             label, "missing", f"{found} -- {evidence}; {door} would hand it a "
             "request it does not speak",
             "# this one is STALE, so re-point does not help; rebuild it:\n"
-            + binary.remedy(),
+            + remedy(),
             action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
             brief="stale build; rebuild it", group=_GROUP_ENGINES,
             blocking=False, severity=SEVERITY_BROKEN)
@@ -3815,6 +4005,90 @@ def _grib2_export_check() -> Check:
                 binary.probe),))
 
 
+def _history_grib2_check() -> Check:
+    """Inspect the shipped raw-history exporter using its declared ABI."""
+    from gpuwm.ml_export import Binary
+    binary = Binary(name="rw_history_grib2", env_var="GPUWM_RW_HISTORY_GRIB2",
+                    subject="the native history GRIB2 exporter")
+    def probe(path):
+        marker = bridges.BRIDGE_ABI_MARKERS[binary.name]
+        try:
+            import subprocess
+            result = subprocess.run([str(path), "--abi"], capture_output=True, timeout=60)
+            ok = result.returncode == 0 and marker in result.stdout
+            return ok, "history GRIB2 contract matches" if ok else "history GRIB2 contract is stale"
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, str(error)
+    label = "history GRIB2 exporter (rw_history_grib2)"
+    # On demand since 2.9.12 (PyPI per-file limit, SIZE-01): a fresh install stages it on first use. Breakage
+    # (2.9.12 R12, Windows wheel smoke): the row still read "not staged; its doors cannot run".
+    row = _absent_on_demand_row(label, binary.name, binary.env_var, binary.find, "raw history export")
+    if row is not None:
+        return row
+    return _rustwx_door_check(label=label,
+        env_var=binary.env_var, find=binary.find, remedy=binary.remedy(),
+        doors=(("raw history export", probe),))
+
+
+def _gpu_post_kernels_check() -> Check:
+    """Do the GPU post kernels load on this card?
+
+    Breakage this names: through 2.9.0 the exporter's PTX (NVRTC 13.4,
+    PTX ISA 9.4) was refused by drivers older than CUDA 13.4 (measured on
+    595.91, CUDA 13.2: ``CUDA_ERROR_UNSUPPORTED_PTX_VERSION``), so on
+    every card without an embedded CUBIN ``--grib2`` and ``export-grib2``
+    computed every product on the CPU and said so only in manifest.json.
+    Judged by the exporter's own ``--probe-post-device``, which opens the
+    card the way a run does.  Degraded, never blocking: the CPU path
+    writes the same bytes, only slower.
+    """
+
+    from gpuwm import grib2_export
+
+    name = "GPU post kernels (GRIB2 products on the GPU)"
+    if no_local_gpu():
+        return Check(name, "untested",
+                     "not tested: GPUWM_NO_LOCAL_GPU is set, so the card is not opened",
+                     brief="not tested (GPUWM_NO_LOCAL_GPU)", group=_GROUP_ENGINES)
+    try:
+        exe = grib2_export.BINARY.find()
+    except (FileNotFoundError, RuntimeError):
+        exe = None
+    if exe is None:
+        return Check(name, "untested",
+                     "not tested: the GRIB2 exporter is not staged (see its own line)",
+                     brief="not tested (no exporter)", group=_GROUP_ENGINES)
+    probe = grib2_export.probe_post_device(exe)
+    if probe is None:
+        return Check(name, "untested",
+                     f"not tested: {exe} has no --probe-post-device (an older build)",
+                     brief="not tested (older exporter)", group=_GROUP_ENGINES)
+    floor = probe.get("ptx_driver_floor") or "CUDA 12.0"
+    if probe.get("ok"):
+        return Check(name, "verified", str(probe.get("device")),
+                     brief=str(probe.get("device")), group=_GROUP_ENGINES)
+    if not probe.get("driver"):
+        return Check(name, "info",
+                     f"no NVIDIA driver: GRIB2 products are computed on the CPU ({probe.get('error')})",
+                     brief="no NVIDIA driver; GRIB2 post on the CPU", group=_GROUP_ENGINES)
+    if probe.get("operation") not in (None, "load post kernels", "resolve post kernel"):
+        # No card to judge (none visible, or it would not open): not a
+        # driver-floor gap, and the forecast's own GPU lines say why.
+        return Check(name, "untested",
+                     f"not tested: no CUDA device opened ({probe.get('error')}); GRIB2 products "
+                     "would be computed on the CPU",
+                     brief="not tested (no CUDA device opened)", group=_GROUP_ENGINES)
+    return Check(
+        name, "missing",
+        f"the card did not load the post kernels, so --grib2 and export-grib2 compute every "
+        f"product on the CPU (the same bytes, slower): {probe.get('error')}",
+        "# GRIB2 output stays correct on the CPU.  To compute it on the GPU, install an\n"
+        f"# NVIDIA driver at or above {floor}, then rerun `gpuwm doctor`.",
+        action=f"update the NVIDIA driver ({floor} or newer)",
+        brief="kernels refused by the driver; GRIB2 post on the CPU",
+        group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_DEGRADED)
+
+
 def _nowcast_frames_check() -> Check:
     """``rw_nowcast_frames``, the NetCDF nowcast to frames-root converter.
 
@@ -3878,13 +4152,280 @@ def _forecast_scoreboard_check() -> Check:
 
     from gpuwm import scoreboard
 
+    label = "forecast verification scorer (rw_scoreboard)"
+    row = _absent_on_demand_row(label, scoreboard.BINARY.name, scoreboard.BINARY.env_var,
+                                scoreboard.BINARY.find, "gpuwm scoreboard --request")
+    if row is not None:
+        return row
     return _rustwx_door_check(
-        label="forecast verification scorer (rw_scoreboard)",
+        label=label,
         env_var=scoreboard.BINARY.env_var,
         find=scoreboard.BINARY.find,
         remedy=scoreboard.BINARY.remedy(),
         doors=(("gpuwm scoreboard --request", scoreboard.probe),),
         missing_severity=SEVERITY_DEGRADED)
+
+
+def _tc_fields_check() -> Check:
+    """``rw_tc_fields``, the cyclone field reader behind ``gpuwm tc-tracks``.
+
+    Resolved through the same ladder :func:`gpuwm.tc_tracks.binary` walks
+    (``GPUWM_RW_TC_FIELDS``, the staged bundle, the rustwx build) and judged
+    stale out of its bytes, as ``gpuwm fetch-bridges`` judges it.  Degraded
+    rather than unreachable when absent: forecasts and renders are
+    untouched; only cyclone tracking on finished output cannot run.
+    """
+
+    name = "rw_tc_fields"
+    env_var = "GPUWM_RW_TC_FIELDS"
+    filename = bridges.executable_name(name)
+    label = f"cyclone field reader ({name})"
+    door = "gpuwm tc-tracks"
+    remedy = bridges.artifact_remedy(
+        env_var=env_var, filename=filename,
+        subject="the cyclone field reader",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE,
+        one_liner=bridges.rustwx_build_hint(), artifact=name)
+    row = _absent_on_demand_row(label, name, env_var, lambda: bridges.find_artifact(
+        env_var, filename, crate_relative=bridges.RUSTWX_CRATE_RELATIVE), door)
+    if row is not None:
+        return row
+    return _byte_contract_door_check(
+        label=label, name=name, env_var=env_var,
+        find=lambda: bridges.find_artifact(
+            env_var, filename, crate_relative=bridges.RUSTWX_CRATE_RELATIVE),
+        remedy=lambda: remedy, door=door, missing_severity=SEVERITY_DEGRADED)
+
+
+#: The 2.9.4 capability lanes' tools that are not obs front doors, with the
+#: door each one serves (cap-fire-indices, cap-fzra, cap-waves-couple,
+#: cap-slab-ocean, cap-surge).
+_CAPABILITY_TOOLS = {
+    "rw_fddaobs": ("observation FDDA reader", "observation FDDA ingestion"),
+    "rw_waves_data": ("wave data preparation", "spectral wave input and products"),
+    "rw_waves_coupled_prepare": ("coupled wave preparation", "automatic wave preparation"),
+    "rw_fire_indices": ("fire danger indices", "the stateful FWI/KBDI door (gpuwm.fire_danger_state)"),
+    "rw_ice_verify": ("ice observation binding", "freezing-rain verification (gpuwm.ensemble.ice_accretion verify)"),
+    "rw_ocean": ("ocean preparation", "the coupled ocean door (gpuwm.ocean.door)"),
+    "rw_bathy": ("surge bathymetry", "the storm-surge door (gpuwm.ocean.surge)"),
+    "rw_ocean_verify": ("ocean SST verification", "ocean SST verification (gpuwm.ocean.mixed_layer.verify)"),
+    # labs/windfarm (2.9.11): the turbine-inventory decoder behind --wind-farms.
+    "rw-wind-table": ("wind turbine tables", "the wind-farm doors (gpuwm go --wind-farms, gpuwm.wind_inputs)"),
+    # 3.0.0: the public aerosol forcing (opt-in) and the hurricane line (opt-in)
+    # bundled these with no doctor line (test_every_bundled_artifact_is_covered_by_a_check).
+    "aerosol-grid": ("public aerosol interpolation", "the opt-in public aerosol forcing"),
+    "public-aerosol-build": ("public aerosol climatology", "the opt-in public aerosol forcing"),
+    "tc_frames_io": ("TC initialization frames", "the opt-in vortex initialization and storm products (gpuwm.tc)"),
+    "rw_storm_merge": ("storm-core merge", "the opt-in donor storm merge (gpuwm.tc)"),
+    "rw_tc_vitals": ("TC vitals decoder", "the opt-in vortex initialization (gpuwm.tc)"),
+    "rw_tc_rmw_score": ("TC radius-of-maximum-wind score", "TC verification (gpuwm.tc)"),
+    "tc-verify": ("TC verification", "matched TC verification (gpuwm.tc)"),
+    # 3.0.10: the opt-in NCEP suite doors bundled with no doctor line
+    # (test_every_bundled_artifact_is_covered_by_a_check failed on them).
+    "rw_rrfs_upp": ("NOAA field-set GRIB2 writer", "the opt-in HiresW products (gpuwm.ncep_suite.hiresw)"),
+    "rw_ncep_products": ("NCEP product-file writer", "the opt-in HiresW products (gpuwm.ncep_suite.hiresw)"),
+    "rw_href": ("HREF and SREF ensemble products", "the opt-in HREF and SREF products (rw_href)"),
+}
+
+
+def _capability_tool_checks() -> list[Check]:
+    """The capability lanes' five non-front-door tools, one line each.
+
+    Breakage it prevents: the 2.9.4 capability lanes bundled rw_fire_indices,
+    rw_ice_verify, rw_ocean, rw_ocean_verify and rw_bathy with no doctor line, so an
+    install whose fire danger, ice verification, ocean or surge doors could not run
+    read green (tests/test_doctor_route_accuracy.py::
+    test_every_bundled_artifact_is_covered_by_a_check).  Each tool is resolved
+    through the artifact ladder without fetching, an absent on-demand tool gets
+    the on-demand row, and a present one is judged stale out of its bytes
+    against its BRIDGE_ABI_MARKERS contract.  Degraded, never blocking:
+    forecasts are untouched; only that door cannot run.
+    """
+    from gpuwm import bridge_assets
+
+    checks = []
+    for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+        if artifact.name not in _CAPABILITY_TOOLS:
+            continue
+        subject, door = _CAPABILITY_TOOLS[artifact.name]
+        label = f"{subject} ({artifact.name})"
+        filename = bridge_assets.artifact_filename(
+            artifact, bridge_assets.host_platform() or "linux-x86_64")
+        remedy = bridges.artifact_remedy(
+            env_var=artifact.env_var, filename=filename, subject=subject,
+            crate_relative=artifact.crate, artifact=artifact.name)
+        with bridges.inspection_only():
+            candidates = bridges.artifact_candidates(
+                artifact.env_var, filename, crate_relative=artifact.crate)
+        found = next((candidate for candidate in candidates
+                      if candidate.is_file() and os.access(candidate, os.X_OK)), None)
+        if found is None:
+            row = (_on_demand_row(label, artifact.name, door, crate_relative=artifact.crate)
+                   if artifact.on_demand and not os.environ.get(artifact.env_var) else None)
+            if row is not None:
+                checks.append(row)
+                continue
+            checks.append(Check(
+                label, "missing", f"{filename} not built and not staged -- {door} cannot run",
+                remedy, action=_build_action(artifact.crate),
+                brief=f"not staged; {door} cannot run", group=_GROUP_ENGINES,
+                severity=SEVERITY_DEGRADED, blocking=False))
+            continue
+        ok, evidence = bridges.bridge_abi_matches(artifact.name, found)
+        if not ok:
+            checks.append(Check(
+                label, "missing", f"{found} -- {evidence}",
+                "# this one is STALE, so re-point does not help; rebuild it:\n" + remedy,
+                action=_build_action(artifact.crate), brief="stale build; rebuild it",
+                group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_BROKEN))
+            continue
+        checks.append(Check(label, "verified", f"{found} -- {evidence}", group=_GROUP_ENGINES))
+    return checks
+
+
+def _earth2_runtime_checks() -> list[Check]:
+    """The Earth2Studio interpreter and the TempestExtremes tools ``gpuwm tc-tracks`` runs.
+
+    Breakage these lines prevent (2.9.3 door 6, G12, 2026-10-20): on a fresh install every
+    tc-tracks backend refused and earth2-diagnose stopped, while this report checked only
+    ``rw_tc_fields`` and said nothing.  Resolved through :mod:`gpuwm.earth2_env`, the same lookup
+    the doors use.  Absent while the doors may build the managed environment on first use, a row is
+    opt-in, as an on-demand bridge is before its first fetch; with GPUWM_EARTH2_FETCH=0 the doors
+    refuse instead, so it is degraded.  Breakage the opt-in prevents (2.9.4 R15 at 2147c15faf,
+    RTX 4090, 2026-10-22): every bare pip install reported both rows degraded and failed the defaults
+    leg's doctor row although the first tc-tracks or earth2-diagnose call builds them.
+    """
+    from gpuwm import earth2_env
+
+    absent = SEVERITY_OPT_IN if earth2_env.fetch_allowed() else SEVERITY_DEGRADED
+    checks = []
+    label = "Earth2Studio interpreter (tc-tracks wuduan/vitart, earth2-diagnose)"
+    try:
+        found, notes = earth2_env.find_python(("cyclone",))
+    except Exception as error:  # a broken table must still print a line
+        found, notes = None, [f"{type(error).__name__}: {error}"]
+    if found:
+        checks.append(Check(label, "verified", f"{found} -- earth2studio with the [cyclone] extra"))
+    else:
+        detail = "not found -- " + ("; ".join(notes) or "no candidate")
+        checks.append(Check(
+            label, "missing", detail, "# " + earth2_env.remedy(("cyclone",)),
+            action=earth2_env.SETUP_COMMAND,
+            brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
+            blocking=False, severity=absent))
+    label = "TempestExtremes DetectNodes/StitchNodes (tc-tracks --backend tempestextremes)"
+    try:
+        tools = [earth2_env.find_tool(name) for name in earth2_env.TEMPEST_TOOLS]
+        problem = None
+    except ValueError as error:
+        tools, problem = [None, None], str(error)
+    if all(tools):
+        checks.append(Check(label, "present", " ".join(tools)))
+    else:
+        missing = [n for n, t in zip(earth2_env.TEMPEST_TOOLS, tools) if not t]
+        checks.append(Check(
+            label, "missing", problem or f"{', '.join(missing)} not found (GPUWM_DETECTNODES/"
+            f"GPUWM_STITCHNODES, PATH, {earth2_env.managed_tool_dir()})",
+            "# " + earth2_env.tempest_remedy(), action=earth2_env.SETUP_COMMAND,
+            brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
+            blocking=False, severity=absent))
+    return checks
+
+
+def _absent_on_demand_row(label: str, artifact: str, env_var: str, find, door: str) -> Check | None:
+    """The on-demand row when ``artifact`` resolves nowhere and no override names it, else None.
+
+    Breakage it prevents: rw_scoreboard and rw_tc_fields went on demand in 2.9.4 (PyPI per-file
+    limit), and their rows would read "not built and not staged" on a fresh install whose first
+    use stages them.  A set override, a present build or a missing pin falls through to the
+    ordinary line.
+    """
+    if os.environ.get(env_var):
+        return None
+    try:
+        with bridges.inspection_only():
+            found = find()
+    except (FileNotFoundError, RuntimeError):
+        return None
+    if found is not None:
+        return None
+    return _on_demand_row(label, artifact, door)
+
+
+def _on_demand_row(label: str, artifact: str, door: str, *,
+                   crate_relative: str = bridges.RUSTWX_CRATE_RELATIVE) -> Check | None:
+    """The on-demand row for an absent artifact the platform wheel leaves to the bundle, or None.
+
+    The row the obs front doors get (``on demand; staged by its first fetch``), for the other
+    artifacts that are on demand.  Breakage it prevents (2.9.3 pass 23 R12, Windows wheel smoke):
+    rw_soundings and rw_nextgen_verify went on demand in 3b66d4c13ce, but their rows still said
+    "not staged; its doors cannot run", which a fresh install contradicts: the first use stages them.
+    """
+    if not bridges.on_demand_fetch_offered(artifact, crate_relative):
+        return None
+    return Check(
+        label, "missing",
+        "not staged yet -- it is fetched on demand: the platform wheel does not carry it, and "
+        f"the first `{door}` that needs it stages it from this release's bundle",
+        f"gpuwm fetch-bridges --partial --artifact {artifact}",
+        action=f"gpuwm fetch-bridges --partial --artifact {artifact}",
+        brief="on demand; staged by its first fetch",
+        group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_OPT_IN)
+
+
+def _sounding_renderer_check() -> Check:
+    """``rw_soundings``, the website-style sounding window renderer.
+
+    One door, ``gpuwm soundings``, judged by :func:`gpuwm.soundings.probe`
+    (the ``--abi`` line), the refusal that door applies.  Degraded rather
+    than unreachable when absent: forecasts and renders are untouched; only
+    the sounding product cannot be drawn.
+
+    A build the door accepts is then asked to create its render device
+    (:func:`gpuwm.soundings.device`).  Breakage this prevents: the ``--abi``
+    line alone read green on a headless server without the Vulkan loader
+    where every render panicked creating its device.  The line names the
+    device (GPU adapter, or the CPU rasteriser and why no GPU was usable).
+    """
+
+    from gpuwm import soundings
+
+    label = "sounding window renderer (rw_soundings)"
+    filename = bridges.executable_name("rw_soundings")
+    try:
+        absent = soundings.find_binary() is None
+    except FileNotFoundError:
+        absent = False          # a named override that is missing: the door check reports it
+    if absent:
+        row = _on_demand_row(label, "rw_soundings", "gpuwm soundings")
+        if row is not None:
+            return row
+    door = _rustwx_door_check(
+        label=label,
+        env_var=soundings.ENV,
+        find=soundings.find_binary,
+        remedy=bridges.artifact_remedy(
+            env_var=soundings.ENV, filename=filename,
+            subject="the sounding window renderer",
+            crate_relative=bridges.RUSTWX_CRATE_RELATIVE,
+            one_liner=bridges.rustwx_build_hint(), artifact="rw_soundings"),
+        doors=(("gpuwm soundings", soundings.probe),),
+        missing_severity=SEVERITY_DEGRADED)
+    if door.status != "verified":
+        return door
+    found = soundings.find_binary()
+    ok, evidence = soundings.device(found)
+    if ok:
+        return Check(label, "verified", f"{door.detail}; render device: {evidence}",
+                     group=_GROUP_ENGINES)
+    return Check(
+        label, "missing", f"{found} -- cannot create a render device: {evidence}",
+        "# install the Vulkan loader for GPU rendering, or let the CPU rasteriser draw:\n"
+        "sudo apt-get install -y libvulkan1\n"
+        f"unset {soundings.RENDERER_ENV}",
+        action="sudo apt-get install -y libvulkan1",
+        brief="no render device", group=_GROUP_ENGINES, blocking=False,
+        severity=SEVERITY_DEGRADED)
 
 
 def _simulated_radar_check() -> Check:
@@ -3908,11 +4449,18 @@ def _simulated_radar_check() -> Check:
                      brief=f"{SIMULATED_RADAR_ENV} names a missing file",
                      group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_UNREACHABLE)
     if found is None:
+        # On demand since 2.9.11 (PyPI per-file limit): a fresh install's
+        # first radar door stages it, so the row says that, not "cannot run".
+        row = (None if os.environ.get(SIMULATED_RADAR_ENV) else
+               _on_demand_row(label, "rw_simradar",
+                              "gpuwm simulated-radar or [simulated_radar] run"))
+        if row is not None:
+            return row
         return Check(label, "missing",
-                     "not staged; simulated radar cannot run" + _absent_note("rw_simradar"),
+                     "not staged; simulated radar cannot run" ,
                      remedy, action=build, brief="not staged; simulated radar cannot run",
                      group=_GROUP_ENGINES, blocking=False,
-                     severity=_absent_severity("rw_simradar", SEVERITY_UNREACHABLE))
+                     severity=SEVERITY_UNREACHABLE)
     ok, evidence = bridges.bridge_abi_matches("rw_simradar", found)
     return Check(label, "verified" if ok else "missing", f"{found}: {evidence}",
                  None if ok else remedy, action=None if ok else build,
@@ -4097,17 +4645,7 @@ def _netcdf_decoder_check() -> Check:
 
 
 def _mapped_engine_check() -> Check:
-    """The mapped decode engine, and whether a bare mapped run needs it.
-
-    Two verdicts from one probe, because the answer genuinely depends on
-    which engine is the default: while the default is the Python engine
-    an absent binary costs nothing and saying ``missing`` would be a
-    false alarm, and the moment the default flips an absent binary costs
-    every mapped source and anything softer than ``missing`` would be
-    the ``ok``-on-a-dead-route defect this report exists to prevent.
-    The check reads :data:`gpuwm.mapped_engine_bridge.DEFAULT_ENGINE`
-    rather than restating it, so the flip moves this line with it.
-    """
+    """The default mapped decoder (Rust since 10ef633138d), with its gaps."""
 
     name = "mapped decode engine (gpuwm prep --source mapped)"
     try:
@@ -4120,8 +4658,6 @@ def _mapped_engine_check() -> Check:
                      brief="mapped_engine_bridge not importable",
                      group=_GROUP_ENGINES)
     default = engine_bridge.DEFAULT_ENGINE
-    blocker = engine_bridge.DEFAULT_ENGINE_BLOCKER
-    required = default == engine_bridge.ENGINE_RUST
     try:
         found = engine_bridge.find_engine()
     except FileNotFoundError as error:
@@ -4140,48 +4676,55 @@ def _mapped_engine_check() -> Check:
             "no prebuilt executable (searched "
             + ", ".join(str(c) for c in engine_bridge.engine_candidates())
             + ")")
-        if required:
-            return Check(
-                name, "missing",
-                f"{detail} -- blocks every mapped source, which is the "
-                "default decode path",
-                engine_bridge.engine_remedy_lines("it is not staged"),
-                action=_build_action(engine_bridge.ENGINE_CRATE_RELATIVE),
-                brief="not staged; no mapped source can be read",
-                group=_GROUP_ENGINES)
         return Check(
-            name, "info",
-            f"{detail}. Mapped sources decode on the {default} engine on "
-            f"this release, so nothing is blocked: {blocker}",
+            name, "missing",
+            f"{detail} -- blocks every mapped source, which is the "
+            "default decode path",
             engine_bridge.engine_remedy_lines("it is not staged"),
             action=_build_action(engine_bridge.ENGINE_CRATE_RELATIVE),
-            brief=f"not staged; mapped decode runs on {default}",
-            group=_GROUP_ENGINES, blocking=False)
+            brief="not staged; no mapped source can be read",
+            group=_GROUP_ENGINES)
     matches, reason = bridges.bridge_abi_matches(
         engine_bridge.ENGINE_NAME, found)
     if not matches:
         return Check(
-            name, "missing" if required else "info",
+            name, "missing",
             f"{found} {reason}",
             engine_bridge.engine_remedy_lines(reason),
             action=_build_action(engine_bridge.ENGINE_CRATE_RELATIVE),
             brief="staged build predates this release's frameset contract",
-            group=_GROUP_ENGINES, blocking=required)
-    if required:
-        # The paths still routed to Python are named HERE rather than
-        # left for a reader to discover from a receipt: this line is
-        # what a user reads to learn where their bytes are decoded, and
-        # "the Rust engine is the default" without the exceptions would
-        # be a true sentence that leaves a false impression.
-        suffix = "".join(f"; {gap}" for gap in engine_bridge.ENGINE_GAPS)
-    else:
-        suffix = (f"; mapped decode runs on the {default} engine by default "
-                  f"on this release -- {blocker}")
+            group=_GROUP_ENGINES, blocking=True)
+    # The paths still routed to Python are named HERE rather than
+    # left for a reader to discover from a receipt: this line is
+    # what a user reads to learn where their bytes are decoded, and
+    # "the Rust engine is the default" without the exceptions would
+    # be a true sentence that leaves a false impression.
+    suffix = "".join(f"; {gap}" for gap in engine_bridge.ENGINE_GAPS)
     return Check(
         name, "verified", f"{found} speaks {engine_bridge.FRAMESET_SCHEMA}"
         + suffix,
         brief=f"staged; default engine is {default}",
         group=_GROUP_ENGINES)
+
+
+def _library_check(name, bridge, *, resolve, abi, remedy, consequence,
+                   brief, missing_errors=(FileNotFoundError,)) -> Check:
+    """Resolve and load a library through its own seam, retaining ABI evidence."""
+    try:
+        path = getattr(bridge, resolve)()
+    except missing_errors as error:
+        return Check(
+            name, "missing", f"{error} -- {consequence}", remedy,
+            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+            brief=f"not staged; {brief}", group=_GROUP_ENGINES)
+    reason = bridge.unavailable_reason()
+    if reason is not None:
+        return Check(
+            name, "missing", f"{path} -- {reason} -- {consequence}", remedy,
+            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+            brief=f"not loadable; {brief}", group=_GROUP_ENGINES)
+    return Check(name, "verified", f"{path} -- ABI {getattr(bridge, abi)}",
+                 brief="staged", group=_GROUP_ENGINES)
 
 
 def _ncwrite_check() -> Check:
@@ -4223,24 +4766,10 @@ def _ncwrite_check() -> Check:
         "  # GPUWM_WRFINPUT_WRITER=python (the WRF input pair) select the\n"
         "  # netCDF4 writer as an explicit workaround, each onto its own\n"
         "  # HDF5 container (NETCDF4_CLASSIC / NETCDF4)")
-    try:
-        path = nc_writer_bridge.resolve_ncwrite_bridge()
-    except FileNotFoundError as error:
-        return Check(
-            name, "missing", f"{error} -- {blocks}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not staged; default history/WRF-input writes blocked",
-            group=_GROUP_ENGINES)
-    reason = nc_writer_bridge.unavailable_reason()
-    if reason is not None:
-        return Check(
-            name, "missing", f"{path} -- {reason} -- {blocks}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not loadable; default history/WRF-input writes blocked",
-            group=_GROUP_ENGINES)
-    return Check(name, "verified",
-                 f"{path} -- ABI {nc_writer_bridge.NCWRITE_ABI}",
-                 brief="staged", group=_GROUP_ENGINES)
+    return _library_check(
+        name, nc_writer_bridge, resolve="resolve_ncwrite_bridge", abi="NCWRITE_ABI",
+        remedy=remedy, consequence=blocks,
+        brief="default history/WRF-input writes blocked")
 
 
 def _static_builder_check() -> Check:
@@ -4283,24 +4812,10 @@ def _static_builder_check() -> Check:
         "\n  # GPUWM_STATIC_PYTHON=1 selects the numpy fallback as an\n"
         "  # explicit workaround (byte-identical fields, measured ~11x\n"
         "  # slower at corridor scale)")
-    try:
-        path = rust_bridge.resolve_static_bridge()
-    except FileNotFoundError as error:
-        return Check(
-            name, "missing", f"{error} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not staged; static builds degrade to the fallback",
-            group=_GROUP_ENGINES)
-    reason = rust_bridge.unavailable_reason()
-    if reason is not None:
-        return Check(
-            name, "missing", f"{path} -- {reason} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not loadable; static builds degrade to the fallback",
-            group=_GROUP_ENGINES)
-    return Check(name, "verified",
-                 f"{path} -- ABI {rust_bridge.STATIC_ABI}",
-                 brief="staged", group=_GROUP_ENGINES)
+    return _library_check(
+        name, rust_bridge, resolve="resolve_static_bridge", abi="STATIC_ABI",
+        remedy=remedy, consequence=degrades,
+        brief="static builds degrade to the fallback")
 
 
 def _obs_regrid_check() -> Check:
@@ -4347,24 +4862,10 @@ def _obs_regrid_check() -> Check:
         "\n  # GPUWM_OBSREGRID_PYTHON=1 selects the scipy fallback as an\n"
         "  # explicit workaround (bit-identical everywhere except exact\n"
         "  # neighbour ties, where scipy has no defined answer)")
-    try:
-        path = regrid_bridge.resolve_obsregrid_bridge()
-    except FileNotFoundError as error:
-        return Check(
-            name, "missing", f"{error} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not staged; observation scores degrade to the fallback",
-            group=_GROUP_ENGINES)
-    reason = regrid_bridge.unavailable_reason()
-    if reason is not None:
-        return Check(
-            name, "missing", f"{path} -- {reason} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not loadable; observation scores degrade to the fallback",
-            group=_GROUP_ENGINES)
-    return Check(name, "verified",
-                 f"{path} -- ABI {regrid_bridge.OBSREGRID_ABI}",
-                 brief="staged", group=_GROUP_ENGINES)
+    return _library_check(
+        name, regrid_bridge, resolve="resolve_obsregrid_bridge", abi="OBSREGRID_ABI",
+        remedy=remedy, consequence=degrades,
+        brief="observation scores degrade to the fallback")
 
 
 def _noah_init_check() -> Check:
@@ -4431,22 +4932,32 @@ def _globe_pack_check() -> Check:
         one_liner=bridges.rustwx_build_hint(), artifact="rw_globe_pack")
     degrades = ("global runs build their statics natively and cannot pack "
                 "globe frames")
+    # The packer is built in tools/rustwx (the remedy's own command), so a
+    # checkout's tools/rustwx/target rung comes before the shared resolver,
+    # whose checkout rung is tools/grib1_bridge.  Without it a fresh
+    # `bash install.sh` built rw_globe_pack and doctor still reported it
+    # missing, with a remedy that rebuilt the same file.
     try:
-        path = bridges.find_artifact("GPUWM_RW_GLOBE_PACK", filename)
+        path = None
+        if not os.environ.get("GPUWM_RW_GLOBE_PACK"):
+            for built in (rustwx.crate_dir() / "target" / "release" / filename,
+                          rustwx.crate_dir() / "target" / "debug" / filename):
+                if built.is_file():
+                    path = bridges.accept_resolved(built.resolve())
+                    break
+        if path is None:
+            path = bridges.find_artifact("GPUWM_RW_GLOBE_PACK", filename)
     except FileNotFoundError as error:
         path, reason = None, str(error)
     else:
         reason = None if path is not None else f"{filename} is not staged"
     if path is None:
-        plain = reason == f"{filename} is not staged"
         return Check(name, "missing",
-                     f"{reason} -- {degrades}"
-                     + (_absent_note("rw_globe_pack") if plain else ""), remedy,
+                     f"{reason} -- {degrades}", remedy,
                      action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
                      brief="not staged; global statics build natively",
                      group=_GROUP_ENGINES, blocking=False,
-                     severity=(_absent_severity("rw_globe_pack", SEVERITY_DEGRADED)
-                               if plain else SEVERITY_DEGRADED))
+                     severity=SEVERITY_DEGRADED)
     marker = bridges.BRIDGE_ABI_MARKERS["rw_globe_pack"]
     try:
         carries = marker in path.read_bytes()
@@ -4458,6 +4969,130 @@ def _globe_pack_check() -> Check:
                      f"-- {degrades}", remedy,
                      action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
                      brief="stale build; global statics build natively",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    return Check(name, "verified", f"{path} -- ABI {marker.decode()}",
+                 brief="staged", group=_GROUP_ENGINES)
+
+
+def _probgrid_check() -> Check:
+    """``rw_probgrid``, the fixed-ladder probability map renderer (2.9.9).
+
+    Draws a precomputed probability field (a post-processed severe
+    probability) on a fixed ladder through the production panel path,
+    judged by its ABI marker. Non-blocking and degraded when absent:
+    forecasts and every other map are untouched; only those probability
+    maps cannot be drawn.
+    """
+
+    name = "probability map renderer (rw_probgrid)"
+    filename = bridges.executable_name("rw_probgrid")
+    remedy = bridges.artifact_remedy(
+        env_var="GPUWM_RW_PROBGRID", filename=filename,
+        subject="the probability map renderer",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE,
+        one_liner=bridges.rustwx_build_hint(), artifact="rw_probgrid")
+    degrades = "fixed-ladder probability maps are not drawn"
+    # Built in tools/rustwx like rw_globe_pack, so a checkout's
+    # tools/rustwx/target rung comes before the shared resolver.
+    try:
+        path = None
+        if not os.environ.get("GPUWM_RW_PROBGRID"):
+            for built in (rustwx.crate_dir() / "target" / "release" / filename,
+                          rustwx.crate_dir() / "target" / "debug" / filename):
+                if built.is_file():
+                    path = bridges.accept_resolved(built.resolve())
+                    break
+        if path is None:
+            path = bridges.find_artifact("GPUWM_RW_PROBGRID", filename)
+    except FileNotFoundError as error:
+        path, reason = None, str(error)
+    else:
+        reason = None if path is not None else f"{filename} is not staged"
+    if path is None:
+        if bridges.on_demand_fetch_offered("rw_probgrid"):
+            return Check(
+                name, "missing",
+                "not staged yet -- it is fetched on demand: the platform wheel does not carry it; "
+                "`gpuwm fetch-bridges --partial --artifact rw_probgrid` stages it from this release's bundle",
+                "gpuwm fetch-bridges --partial --artifact rw_probgrid",
+                action="gpuwm fetch-bridges --partial --artifact rw_probgrid",
+                brief="on demand; staged by gpuwm fetch-bridges",
+                group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_OPT_IN)
+        return Check(name, "missing",
+                     f"{reason} -- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="not staged; probability maps are not drawn",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    marker = bridges.BRIDGE_ABI_MARKERS["rw_probgrid"]
+    try:
+        carries = marker in path.read_bytes()
+    except OSError as error:
+        carries, reason = False, f"unreadable ({error})"
+    if not carries:
+        return Check(name, "missing",
+                     f"{path} -- {reason or 'does not carry the ' + marker.decode() + ' contract'} "
+                     f"-- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="stale build; probability maps are not drawn",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    return Check(name, "verified", f"{path} -- ABI {marker.decode()}",
+                 brief="staged", group=_GROUP_ENGINES)
+
+
+def _nbm_ratio_step_check() -> Check:
+    """``rw_nbm_slr``, the NBM snow-to-liquid ratio step (3.0.14).
+
+    Writes the NBM ratio planes and their index for a run's grid and
+    hours, judged by its ABI marker.  Non-blocking and degraded when
+    absent: forecasts and every other map are untouched; only the
+    NBM-ratio snowfall is not drawn.
+    """
+
+    name = "NBM snow ratio step (rw_nbm_slr)"
+    filename = bridges.executable_name("rw_nbm_slr")
+    remedy = bridges.artifact_remedy(
+        env_var="GPUWM_RW_NBM_SLR", filename=filename,
+        subject="the NBM snow ratio step",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE,
+        one_liner=bridges.rustwx_build_hint(), artifact="rw_nbm_slr")
+    degrades = "the NBM-ratio snowfall is not drawn"
+    # Built in tools/rustwx like rw_globe_pack, so a checkout's
+    # tools/rustwx/target rung comes before the shared resolver.
+    try:
+        path = None
+        if not os.environ.get("GPUWM_RW_NBM_SLR"):
+            for built in (rustwx.crate_dir() / "target" / "release" / filename,
+                          rustwx.crate_dir() / "target" / "debug" / filename):
+                if built.is_file():
+                    path = bridges.accept_resolved(built.resolve())
+                    break
+        if path is None:
+            path = bridges.find_artifact("GPUWM_RW_NBM_SLR", filename)
+    except FileNotFoundError as error:
+        path, reason = None, str(error)
+    else:
+        reason = None if path is not None else f"{filename} is not staged"
+    if path is None:
+        return Check(name, "missing",
+                     f"{reason} -- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="not staged; NBM-ratio snowfall is not drawn",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    marker = bridges.BRIDGE_ABI_MARKERS["rw_nbm_slr"]
+    try:
+        carries = marker in path.read_bytes()
+    except OSError as error:
+        carries, reason = False, f"unreadable ({error})"
+    if not carries:
+        return Check(name, "missing",
+                     f"{path} -- {reason or 'does not carry the ' + marker.decode() + ' contract'} "
+                     f"-- {degrades}", remedy,
+                     action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
+                     brief="stale build; NBM-ratio snowfall is not drawn",
                      group=_GROUP_ENGINES, blocking=False,
                      severity=SEVERITY_DEGRADED)
     return Check(name, "verified", f"{path} -- ABI {marker.decode()}",
@@ -4493,24 +5128,395 @@ def _isobaric_reader_check() -> Check:
         filename=isobaric_bridge.library_names()[0],
         subject="the isobaric height reader",
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE)
+    return _library_check(
+        name, isobaric_bridge, resolve="resolve_isobaric_bridge", abi="ISOBARIC_ABI",
+        remedy=remedy, consequence=degrades, brief="isobaric height reads refuse")
+
+
+def _tempo_library_check() -> Check | None:
+    """``rw_tempo``, the TEMPO tempo_init library (2.9.0).
+
+    ``gpuwm.core.tempo_rust`` loads it through ctypes whenever a run selects
+    TEMPO, and there is no Python implementation behind it.  Until 2.9.0 no
+    wheel and no bundle carried it, so TEMPO -- and the rrfs-v2-hex-tempo
+    preset -- stopped at "build it from a checkout" on every pip install.
+    Judged by loading it and reading its ABI, the way the loader does.
+
+    ``None`` where the seam itself is absent: the preparation-only RW-WPS
+    package stages no forecast physics (tools/build_rw_wps_release.py), runs
+    no TEMPO and bundles no TEMPO library, so a line there would report a
+    missing file for a door that package does not have.
+    """
+
+    name = "TEMPO initialization library (rw-tempo)"
+    degrades = ("a run selecting TEMPO microphysics, and the "
+                "rrfs-v2-hex-tempo preset, cannot build TEMPO's tables")
     try:
-        path = isobaric_bridge.resolve_isobaric_bridge()
+        from gpuwm.core import tempo_rust
+    except ImportError:
+        return None
+    remedy = bridges.artifact_remedy(
+        env_var=tempo_rust.TEMPO_BRIDGE_ENV,
+        filename=tempo_rust.library_name(),
+        subject="the TEMPO initialization library",
+        crate_relative=bridges.RUSTWX_CRATE_RELATIVE)
+    try:
+        path = tempo_rust.resolve()
     except FileNotFoundError as error:
         return Check(
             name, "missing", f"{error} -- {degrades}", remedy,
             action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not staged; isobaric height reads refuse",
+            brief="not staged; TEMPO cannot initialize",
             group=_GROUP_ENGINES)
-    reason = isobaric_bridge.unavailable_reason()
-    if reason is not None:
+    try:
+        tempo_rust.load()
+    except (OSError, RuntimeError, AttributeError) as error:
         return Check(
-            name, "missing", f"{path} -- {reason} -- {degrades}", remedy,
+            name, "missing", f"{path} -- {error} -- {degrades}", remedy,
             action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not loadable; isobaric height reads refuse",
+            brief="not loadable; TEMPO cannot initialize",
             group=_GROUP_ENGINES)
     return Check(name, "verified",
-                 f"{path} -- ABI {isobaric_bridge.ISOBARIC_ABI}",
+                 f"{path} -- ABI {tempo_rust.ABI_VERSION}",
                  brief="staged", group=_GROUP_ENGINES)
+
+
+def _physics_startup_library_checks() -> list[Check]:
+    """Load each selected physics library and check the ABI the real loader uses."""
+    import ctypes
+    rows = []
+    try:
+        from gpuwm.core import p3_rust
+        rows.append(("P3", p3_rust, "P3_BRIDGE_ENV", bridges.RUSTWX_CRATE_RELATIVE,
+                     "gpuwm_p3_abi_version", ("gpuwm_p3_init_2mom", "gpuwm_p3_init_3mom",
+                     "gpuwm_p3_init_table2", "gpuwm_p3_last_error")))
+    except ImportError:
+        pass  # The preparation-only distribution carries no physics executor.
+    try:
+        from gpuwm.core import cam3_tables
+        rows.append(("CAM", cam3_tables, "CAM_TABLES_ENV", "tools/cam_tables",
+                     "gpuwm_cam_tables_abi_version", ("cam_tables_open", "cam_tables_close",
+                     "cam_tables_state", "cam_tables_ozone", "cam_tables_gases",
+                     "cam_tables_copy_state", "cam_tables_error")))
+    except ImportError:
+        pass
+    try:
+        from gpuwm.core import cu99_launch, dfi_runtime
+        from gpuwm import tslist_bridge
+        rows.extend((
+            ("CU99", cu99_launch, "BRIDGE_ENV", bridges.RUSTWX_CRATE_RELATIVE,
+             "gpuwm_cu99_launch_abi_version", ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step")),
+            ("DFI", dfi_runtime, "BRIDGE_ENV", "tools/dfi-runtime",
+             "aw_dfi_runtime_abi", ("aw_dfi_submit_compiled_pass", "aw_dfi_weights", "aw_dfi_lifecycle")),
+            ("station output", tslist_bridge, "BRIDGE_ENV", "tools/tslist_bridge",
+             "gpuwm_tslist_abi_version", ("gpuwm_tslist_open", "gpuwm_tslist_write",
+             "gpuwm_tslist_close", "gpuwm_tslist_read", "gpuwm_tslist_place",
+             "gpuwm_tslist_validate", "gpuwm_tslist_rewind_initial",
+             "gpuwm_tslist_checkpoint", "gpuwm_tslist_last_error")),
+        ))
+    except ImportError:
+        pass
+    checks = []
+    for scheme, bridge, env, crate, symbol, entries in rows:
+        name = f"{scheme} initialization library"
+        remedy = bridges.artifact_remedy(
+            env_var=getattr(bridge, env), filename=bridge.library_name(),
+            subject=name, crate_relative=crate)
+        path = None
+        try:
+            path = bridge.resolve()
+            library = ctypes.CDLL(str(path))
+            version = getattr(library, symbol)
+            version.restype = ctypes.c_uint32
+            observed = version()
+            if observed != bridge.ABI_VERSION:
+                raise RuntimeError(f"ABI {observed}, expected {bridge.ABI_VERSION}")
+            for entry in entries:
+                getattr(library, entry)
+        except (FileNotFoundError, OSError, RuntimeError, AttributeError) as error:
+            checks.append(Check(
+                name, "missing", f"{path or ''} -- {error} -- {scheme} cannot initialize",
+                remedy, action=_build_action(crate),
+                brief=f"not loadable; {scheme} cannot initialize", group=_GROUP_ENGINES))
+        else:
+            checks.append(Check(name, "verified", f"{path} -- ABI {bridge.ABI_VERSION}",
+                                brief="staged", group=_GROUP_ENGINES))
+    return checks
+
+
+#: The four entries gpuwm-hex resolves from the projected MET library.
+_PROJECTED_INTERMEDIATE_ENTRIES = (
+    "gpuwm_projected_intermediate_v1", "gpuwm_projected_geometry_v1",
+    "gpuwm_projected_geometry_release_v1", "gpuwm_projected_window_v1")
+
+
+def _projected_intermediate_check() -> Check:
+    """``rw_projected_intermediate``, the projected MET library (2.9.1).
+
+    ``gpuwm-hex intermediate`` loads it through ctypes for HRRR and every
+    other projected source, and has no Python field route behind it.  On
+    2.9.0 no wheel and no bundle carried it, so a pip install could start
+    hex only from lat-lon sources.  Judged the way gpuwm-hex loads it: the
+    file resolves, its ABI answers, and the four entries it binds exist.
+    Not blocking: an ArWen run never calls it.
+    """
+
+    import ctypes
+
+    from gpuwm import bridge_assets
+
+    name = "projected MET intermediate (rw_projected_intermediate)"
+    artifact = next(a for a in bridge_assets.BUNDLED_ARTIFACTS
+                    if a.name == "rw_projected_intermediate")
+    filename = bridge_assets.artifact_filename(
+        artifact, bridge_assets.host_platform() or "linux-x86_64")
+    degrades = ("gpuwm-hex cannot start a hex point run from HRRR or any "
+                "other projected source (lat-lon sources are unaffected)")
+    remedy = bridges.artifact_remedy(
+        env_var=artifact.env_var, filename=filename,
+        subject="the projected MET intermediate library",
+        crate_relative=artifact.crate, artifact=artifact.name)
+    # gpuwm-hex's own ladder: the bridge ladder, then a checkout build in
+    # the engine workspace (hexcore.hrrr_intermediate._native_projected_entry).
+    workspace = bridges._package_parent() / artifact.crate / "target"
+    try:
+        path = bridges.find_artifact(artifact.env_var, filename) or next(
+            (candidate for candidate in (workspace / "release" / filename,
+                                         workspace / "debug" / filename)
+             if candidate.is_file()), None)
+    except FileNotFoundError as error:
+        path, reason = None, str(error)
+    else:
+        reason = f"{filename} is not staged"
+    if path is None:
+        return Check(name, "missing", f"{reason} -- {degrades}",
+                     remedy, action=_build_action(artifact.crate),
+                     brief="not staged; hex from HRRR refuses",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    symbol, expected = bridge_assets.library_abi_for(artifact.name)
+    try:
+        library = ctypes.CDLL(str(path))
+        probe = getattr(library, symbol)
+        probe.restype = ctypes.c_uint32
+        version = int(probe())
+        absent = [entry for entry in _PROJECTED_INTERMEDIATE_ENTRIES
+                  if not hasattr(library, entry)]
+    except (OSError, AttributeError) as error:
+        return Check(name, "missing", f"{path} -- not loadable ({error}) -- {degrades}",
+                     remedy, action=_build_action(artifact.crate),
+                     brief="not loadable; hex from HRRR refuses",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    if version != expected or absent:
+        detail = (f"ABI {version}, this release speaks {expected}" if version != expected
+                  else f"lacks {', '.join(absent)}")
+        return Check(name, "missing", f"{path} -- stale build: {detail} -- {degrades}",
+                     remedy, action=_build_action(artifact.crate),
+                     brief="stale build; hex from HRRR refuses",
+                     group=_GROUP_ENGINES, blocking=False,
+                     severity=SEVERITY_DEGRADED)
+    return Check(name, "verified", f"{path} -- ABI {version}",
+                 brief="staged", group=_GROUP_ENGINES)
+
+
+def _nextgen_checks() -> list[Check]:
+    """Probe the shipped hydro artifacts through their consumer ladders.
+
+    This is a CPU ABI/entrypoint check, not a fabric-coverage or skill verdict.
+    Inspection must not fetch, rebuild or refresh an estate to make it pass.
+    """
+    from gpuwm import bridge_assets, hydrofabric
+    from gpuwm.hydro import forcing_inputs, verify_usgs, output
+
+    probes = {
+        "nextgen_hydrofabric": (hydrofabric._library,
+                               ("arwen_hydrofabric_read_into",)),
+        "arwen_nextgen_forcing": (forcing_inputs._library,
+                                 ("arwen_forcing_prepare", "arwen_forcing_read_packet")),
+        "rw_nextgen_verify": (verify_usgs._binary, ()),
+        "rw_nextgen_output": (output._library, ("rw_nextgen_output_call", "rw_nextgen_output_free")),
+    }
+    checks = []
+    with bridges.inspection_only():
+        for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+            if artifact.name not in probes:
+                continue
+            loader, entries = probes[artifact.name]
+            filename = bridge_assets.artifact_filename(
+                artifact, bridge_assets.host_platform() or "linux-x86_64")
+            remedy = bridges.artifact_remedy(
+                env_var=artifact.env_var, filename=filename,
+                subject=f"NextGen {artifact.name}",
+                crate_relative=artifact.crate, artifact=artifact.name)
+            try:
+                loaded = loader()
+                if artifact.kind == "library":
+                    path = loaded._name
+                    symbol, expected = bridge_assets.library_abi_for(artifact.name)
+                    version = int(getattr(loaded, symbol)())
+                    if version != expected:
+                        raise RuntimeError(f"ABI {version}; this release speaks {expected}")
+                    for entry in entries:
+                        getattr(loaded, entry)
+                    detail = f"{path} -- ABI {version}, required entrypoints present"
+                else:
+                    path = Path(loaded)
+                    result = subprocess.run([str(path), "--version"], capture_output=True,
+                                            text=True, timeout=10, check=True)
+                    marker = "nextgen-gauge-table-v1"
+                    if marker not in result.stdout:
+                        raise RuntimeError(f"{path}: --version lacks {marker}")
+                    detail = f"{path} -- {result.stdout.strip()}"
+            except (OSError, AttributeError, RuntimeError, ValueError,
+                    subprocess.SubprocessError) as error:
+                row = (_on_demand_row(f"NextGen {artifact.name}", artifact.name,
+                                      ("gpuwm go (coupled hydro)" if artifact.name == "rw_nextgen_output"
+                                       else "gpuwm hydro verify-usgs"), crate_relative=artifact.crate)
+                       if artifact.on_demand and not os.environ.get(artifact.env_var) else None)
+                if row is not None:
+                    checks.append(row)
+                    continue
+                checks.append(Check(
+                    f"NextGen {artifact.name}", "missing",
+                    f"{error} -- this hydro consumer cannot run", remedy,
+                    action=_build_action(artifact.crate), group=_GROUP_ENGINES,
+                    severity=SEVERITY_DEGRADED, blocking=False))
+            else:
+                checks.append(Check(f"NextGen {artifact.name}", "verified", detail,
+                                    brief="CPU ABI/entrypoints checked",
+                                    group=_GROUP_ENGINES))
+    return checks
+
+
+#: The default-on hydro door's provider tools, bundled on demand by
+#: e81d769e735 (2.9.3 improve-1).
+_HYDRO_DOOR_TOOLS = ("rw_hydro_world", "rw_hydro_params", "rw_hydrofabric",
+                     "nextgen-reservoir-prepare", "rw_hydro_init")
+
+
+def _hydro_door_tool_checks() -> list[Check]:
+    """The five tools the default-on hydro door runs to build a covering fabric.
+
+    Breakage it prevents: e81d769e735 bundled these tools on demand so the
+    default hydro door could find them (it had refused with "builder
+    executable rw_hydro_world not found"), and no doctor line reported any of
+    them, so an install whose hydro door could not prepare a fabric read
+    green.  Each tool is resolved through the ladder the door uses
+    (:func:`gpuwm.hydro.door._executable`) but never fetched -- inspection
+    reports, it does not stage -- and a present tool must answer a bare call
+    with its own usage line, the entrypoint the door's probe calls.  Not a
+    fabric-coverage verdict.
+    """
+    from gpuwm import bridge_assets
+
+    checks = []
+    for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+        if artifact.name not in _HYDRO_DOOR_TOOLS:
+            continue
+        label = f"hydro door {artifact.name}"
+        filename = bridge_assets.artifact_filename(
+            artifact, bridge_assets.host_platform() or "linux-x86_64")
+        with bridges.inspection_only():
+            candidates = bridges.artifact_candidates(
+                artifact.env_var, filename, crate_relative=artifact.crate)
+        path = next((candidate for candidate in candidates
+                     if candidate.is_file() and os.access(candidate, os.X_OK)), None)
+        if path is None:
+            row = (_on_demand_row(label, artifact.name, "gpuwm run (default-on hydro)",
+                                  crate_relative=artifact.crate)
+                   if artifact.on_demand and not os.environ.get(artifact.env_var) else None)
+            if row is not None:
+                checks.append(row)
+                continue
+            checks.append(Check(
+                label, "missing",
+                f"{filename} not found -- the default-on hydro door cannot prepare "
+                "a fabric, so forecasts run without hydro and the receipt names the gap",
+                bridges.artifact_remedy(
+                    env_var=artifact.env_var, filename=filename, subject=label,
+                    crate_relative=artifact.crate, artifact=artifact.name),
+                action=_build_action(artifact.crate), group=_GROUP_ENGINES,
+                severity=SEVERITY_DEGRADED, blocking=False))
+            continue
+        marker = f"usage: {artifact.name}"
+        try:
+            answer = subprocess.run([str(path)], capture_output=True, text=True, timeout=10)
+            text = answer.stdout + answer.stderr
+        except (OSError, subprocess.SubprocessError) as error:
+            text = f"did not answer: {error}"
+        if marker not in text:
+            lines = text.strip().splitlines()
+            checks.append(Check(
+                label, "missing",
+                f"{path} does not answer a bare call with '{marker}' "
+                f"({lines[-1] if lines else 'no output'}) -- the hydro door cannot drive it",
+                bridges.artifact_remedy(
+                    env_var=artifact.env_var, filename=filename, subject=label,
+                    crate_relative=artifact.crate, artifact=artifact.name),
+                action=_build_action(artifact.crate), group=_GROUP_ENGINES,
+                severity=SEVERITY_DEGRADED, blocking=False))
+            continue
+        checks.append(Check(label, "verified", f"{path} -- answers with its usage line",
+                            brief="present; entrypoint answers", group=_GROUP_ENGINES))
+    return checks
+
+
+def _hydro_proj_checks() -> list[Check]:
+    """Load each hydro bridge's PROJ and transform one EPSG point.
+
+    A bare usage call never loaded the former dlopen dependency, so doctor
+    reported green on hosts whose default-on hydro silently turned off.
+    """
+    from gpuwm import bridge_assets
+    import ctypes
+    wanted = {"rw_hydro_world", "rw_hydrofabric", "rw_hydro_init", "nextgen_hydrofabric"}
+    checks = []
+    for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+        if artifact.name not in wanted:
+            continue
+        label = f"hydro PROJ {artifact.name}"
+        filename = bridge_assets.artifact_filename(artifact, bridge_assets.host_platform() or "linux-x86_64")
+        with bridges.inspection_only():
+            candidates = bridges.artifact_candidates(artifact.env_var, filename, crate_relative=artifact.crate)
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
+            # An on-demand hydro bridge the platform wheel leaves to the bundle: its first use stages it, and
+            # the projection is proved then.  Breakage it prevents (2.9.7 pass 5 R12, Windows wheel smoke): a
+            # fresh install showed "MISSING rust engines (3)" for the three hydro executables that hydro, opt-in
+            # since 2.9.4.1, had never needed to stage.
+            row = _on_demand_row(label, artifact.name, "gpuwm run --hydro on", crate_relative=artifact.crate)
+            if row is not None:
+                checks.append(row)
+                continue
+        try:
+            if path is None:
+                raise FileNotFoundError(f"{filename} is not staged")
+            if artifact.name == "nextgen_hydrofabric":
+                with bridges.quiet_loader_errors():
+                    library = ctypes.CDLL(str(path))
+                probe = library.arwen_hydrofabric_proj_probe
+                probe.argtypes, probe.restype = [], ctypes.c_int
+                if probe() != 0:
+                    raise ValueError("the loaded library's EPSG:4326 -> EPSG:5070 transform failed")
+            else:
+                answer = subprocess.run([str(path), "--proj-probe"], capture_output=True, text=True, timeout=30)
+                if answer.returncode:
+                    raise ValueError((answer.stderr or answer.stdout).strip()[-1000:])
+                result = json.loads(answer.stdout)
+                if (result.get("proj_version") != "9.7.1" or result.get("network") is not False
+                        or result.get("resources") != "embedded-only"):
+                    raise ValueError(f"unexpected projection probe: {result}")
+            checks.append(Check(label, "verified", f"{path} -- transforms (-97, 35) from EPSG:4326 to EPSG:5070; "
+                                "static PROJ 9.7.1, embedded database, network off",
+                                brief="loaded; one point transformed", group=_GROUP_ENGINES))
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
+            checks.append(Check(label, "missing", f"{error} -- this bridge cannot prove its hydro projection",
+                                bridges.artifact_remedy(env_var=artifact.env_var, filename=filename,
+                                    subject=label, crate_relative=artifact.crate, artifact=artifact.name),
+                                action=_build_action(artifact.crate), group=_GROUP_ENGINES,
+                                severity=SEVERITY_DEGRADED, blocking=False))
+    return checks
 
 
 def _radar_superob_check() -> Check:
@@ -4542,24 +5548,10 @@ def _radar_superob_check() -> Check:
         crate_relative=bridges.RUSTWX_CRATE_RELATIVE) + (
         "\n  # GPUWM_SUPEROB_PYTHON=1 runs the numpy reference as an\n"
         "  # explicit workaround")
-    try:
-        path = superob_bridge.resolve_superob_bridge()
-    except (superob_bridge.SuperobBridgeMissing, FileNotFoundError) as error:
-        return Check(
-            name, "missing", f"{error} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not staged; radar observation builds refuse",
-            group=_GROUP_ENGINES)
-    reason = superob_bridge.unavailable_reason()
-    if reason is not None:
-        return Check(
-            name, "missing", f"{path} -- {reason} -- {degrades}", remedy,
-            action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
-            brief="not loadable; radar observation builds refuse",
-            group=_GROUP_ENGINES)
-    return Check(name, "verified",
-                 f"{path} -- ABI {superob_bridge.SUPEROB_ABI}",
-                 brief="staged", group=_GROUP_ENGINES)
+    return _library_check(
+        name, superob_bridge, resolve="resolve_superob_bridge", abi="SUPEROB_ABI",
+        remedy=remedy, consequence=degrades, brief="radar observation builds refuse",
+        missing_errors=(superob_bridge.SuperobBridgeMissing, FileNotFoundError))
 
 
 def _region_dealias_check() -> Check:
@@ -4889,7 +5881,7 @@ def _cpu_library_check() -> Check:
     # It used to read `... --offline  then copy it into <dir> or set
     # GPUWM_CPU_PREPROCESS_BRIDGE`, which a reader pastes whole and the
     # shell hands to cargo as arguments -- the exact failure the remedy
-    # contract exists to stop, and a node-7 field finding.
+    # contract exists to stop, and a test host G field finding.
     remedy = (bridges.install_aware_build_hint(bridges.CARGO_BUILD_HINT)
               + "\n  # then copy the built library into "
               f"{bridges.default_bridge_dir()},\n"
@@ -5112,11 +6104,34 @@ def _thompson_tables_check() -> Check:
         _valid, invalid, absent = classify_assets(Path(root))
         if fetchable and not invalid and len(absent) == len(fetchable):
             total_mib = sum(a.bytes for a in fetchable) / (1024 * 1024)
+            # Without a named root the first mp_physics=8 run stages the
+            # set itself (table_assets.require_thompson_tables), so a
+            # fresh install is not broken: the default works, it just
+            # has not been paid for yet.  A named root is the operator's
+            # mirror, never filled for them, and stays a blocking gap.
+            from gpuwm.table_assets import auto_stage_applies
+            automatic = auto_stage_applies()
+            if automatic:
+                # Not a gap: the first run stages them (and stops by name if
+                # it cannot).  Breakage it closes (3.0.12 fresh install): a
+                # `MISSING` line for tables nobody needs to stage by hand.
+                return Check(
+                    "thompson tables", "info",
+                    f"{', '.join(a.filename for a in fetchable)} not staged "
+                    f"yet at {root}; the first mp_physics=8 or 28 run "
+                    f"downloads and checks them ({total_mib:.0f} MiB) itself",
+                    "gpuwm fetch-tables\n"
+                    "  # optional: stages them ahead of the first run, or\n"
+                    "  # offline with --from DIR",
+                    brief=f"{len(fetchable)} table(s) staged by the first run "
+                          f"({total_mib:.0f} MiB)")
             return Check(
                 "thompson tables", "missing",
                 f"{', '.join(a.filename for a in fetchable)} not staged "
                 f"at {root} (externalized: published as a release asset, "
-                "not shipped in the package)",
+                "not shipped in the package)"
+                + ("; the first mp_physics=8 run stages them "
+                   "automatically" if automatic else ""),
                 "gpuwm fetch-tables\n"
                 f"  # one {total_mib:.0f} MiB download, SHA-256 verified "
                 "against the\n"
@@ -5124,7 +6139,9 @@ def _thompson_tables_check() -> Check:
                 "  # local directory instead, offline",
                 action="gpuwm fetch-tables",
                 brief=f"{len(fetchable)} externalized table(s) not staged "
-                      f"({total_mib:.0f} MiB)")
+                      f"({total_mib:.0f} MiB)",
+                blocking=not automatic,
+                severity="degraded" if automatic else None)
         return Check(
             "thompson tables", "missing", str(error),
             REINSTALL_HINT
@@ -5324,6 +6341,54 @@ def _arbitrary_input_check() -> Check:
         brief=f"gpuwm adapt authors {', '.join(formats)} from a descriptor")
 
 
+def _ocean_climatology_check() -> Check:
+    """Is the mixed-layer ocean's WOA18 MLD climatology staged here?
+
+    A forecast that sets sf_ocean_physics = 1 or 2 starts its ocean from
+    one month of this climatology (through 3.0.1 option 2 was also the
+    default at 48 h and more; since 3.0.2 an omitted key is 0).  Unstaged, a forecast fetches its
+    month from NCEI at its first step, so an NCEI outage stops it there
+    (2026-10-22: THREDDS 503 for an hour, a run died after 60 min of
+    preparation).  Degraded, not blocking: the default still works while
+    NCEI answers.  Reads only local files (size + SHA-256 per month).
+    """
+    try:
+        from gpuwm.ocean.mixed_layer import climatology
+        root, valid, damaged = climatology.staged_state()
+    except Exception as error:                          # noqa: BLE001
+        return Check("ocean climatology", "missing",
+                     f"cannot resolve the ocean climatology cache: {error}",
+                     "gpuwm fetch-tables --ocean",
+                     action="gpuwm fetch-tables --ocean",
+                     brief=_short(str(error)), blocking=False,
+                     severity="degraded")
+    if len(valid) == 12:
+        return Check(
+            "ocean climatology", "verified",
+            f"12 NOAA WOA18 monthly MLD files at {root} "
+            "(size + SHA-256 per pinned month)",
+            brief="12 months staged")
+    absent = [m for m in range(1, 13) if m not in valid and m not in damaged]
+    parts = []
+    if absent:
+        parts.append(f"{len(absent)} month(s) not staged")
+    if damaged:
+        parts.append(f"month(s) {', '.join(f'{m:02d}' for m in damaged)} "
+                     "do not match their pins (moved aside and refetched "
+                     "on use)")
+    return Check(
+        "ocean climatology", "missing",
+        f"{'; '.join(parts)} at {root}; a forecast that sets "
+        "sf_ocean_physics = 1 or 2 then fetches its month from NCEI at its "
+        "first step, and fails there while NCEI is down",
+        "gpuwm fetch-tables --ocean\n"
+        "  # 12 files, about 85 MB, SHA-256 verified before install;\n"
+        "  # --from DIR stages them from a local copy, offline",
+        action="gpuwm fetch-tables --ocean",
+        brief=f"{12 - len(valid)} of 12 WOA18 months not staged",
+        blocking=False, severity="degraded")
+
+
 def _noah_tables_check() -> Check:
     try:
         from gpuwm.core.landuse import load_landuse_table
@@ -5362,7 +6427,7 @@ def geography_gaps(geog: Path) -> list[Check]:
 
     Scoped to the WRF consumer, because ``go`` runs the WRF static path
     and nothing else.  The same tree also carries a mesh-scoped verdict
-    -- ``gpuwm mesh`` opens a Noah-MP soil archive the WRF builder never
+    -- ``gpuwm mesh`` opens land-use pins the WRF builder never
     touches -- and folding that in here would refuse a WRF run over a
     download its own preprocessing has no reader for.
     """
@@ -5395,27 +6460,36 @@ def _geog_tree_checks(geog: Path, *,
 
     from gpuwm.geog_assets import (
         GEOG_CONSUMER_MESH, GEOG_CONSUMER_WRF, GEOG_CONSUMERS,
-        datasets_required_by, default_geog_consumers, archive_for)
+        datasets_required_by, default_geog_consumers,
+        archive_for, packaged_recipe_datasets)
 
     wanted = default_geog_consumers() if consumers is None else consumers
 
     # The WRF door's own column, not the whole fetchable inventory: this
     # tree also carries datasets that builder never opens, and reporting
     # them here would call a working WRF install broken.
-    GEOG_DATASETS = datasets_required_by(GEOG_CONSUMER_WRF)
+    # By directory, as the builder opens them: the soil categories are two
+    # children of the soilgrids container, whose index sits in each child.
+    from gpuwm.geog_assets import WRF_DEFAULT_GEOG_DIRS as GEOG_DATASETS
 
     checks: list[Check] = []
     if not geog.is_dir():
-        # A tree nobody has fetched yet is the documented state of a
-        # fresh install (the download is an explicit opt-in), so it
-        # reports but does not fail the exit code.  A *partial* tree
-        # below stays blocking -- that one is a corrupted download.
+        # Every default forecast builds its terrain, land use and soil from
+        # this tree and is refused at its start without it, so an absent
+        # tree blocks: a README step (`gpuwm fetch-geog`) has not been run.
+        # It used to count as opt-in, and doctor said `0 of them blocking`
+        # over an install whose plain `gpuwm go` could not start.  `gpuwm
+        # setup` without --with-geog skips it on purpose and leaves it out of
+        # its own exit code (:func:`unfetched_geography`).  A *partial* tree
+        # below blocks too -- that one is a corrupted download.
         return [Check(
             "WPS_GEOG", "missing",
             f"{geog} does not exist (the default geog_root).  Nothing "
-            "that builds static fields can run without it",
+            "that builds static fields can run without it: a default "
+            "forecast is refused at its start",
             GEOG_HINT, action="gpuwm fetch-geog",
-            brief=f"{geog} does not exist", blocking=False)]
+            brief=f"{geog} does not exist", blocking=True,
+            severity=SEVERITY_UNREACHABLE)]
     if GEOG_CONSUMER_WRF in wanted:
         absent = sorted(name for name in GEOG_DATASETS
                         if not (geog / name).is_dir())
@@ -5443,6 +6517,29 @@ def _geog_tree_checks(geog: Path, *,
                 f"{geog} carries all {len(GEOG_DATASETS)} datasets the WRF "
                 "static builder opens, each with its WPS index file",
                 brief=f"all {len(GEOG_DATASETS)} WRF datasets indexed"))
+        # The packaged recipes' terrain drag reads pins no consumer column
+        # requires (orogwd3_10m for the CONUS HRRR recipe's gwd_opt = 3).
+        # Defect: doctor called the tree complete while `gpuwm go` refused
+        # that recipe for them.  Not blocking: a configuration without
+        # that drag option never opens them.  Whole-tree report only:
+        # geography_gaps (the go preflight) asks for the WRF consumer alone,
+        # and go checks the drag datasets per configuration itself.
+        recipe_missing, recipe_pins = [], []
+        for name in (packaged_recipe_datasets() if consumers is None else ()):
+            for child in archive_for(name).index_subdirs or ("",):
+                if not (geog / name / child / "index").is_file():
+                    recipe_missing.append(str(Path(name) / child))
+                    if name not in recipe_pins:
+                        recipe_pins.append(name)
+        if recipe_missing:
+            action = "gpuwm fetch-geog --datasets " + ",".join(recipe_pins)
+            checks.append(Check(
+                "WPS_GEOG recipes", "missing",
+                f"{geog}: the packaged recipes' terrain drag reads "
+                f"datasets that are not indexed: {', '.join(recipe_missing)}",
+                action, action=action,
+                brief=f"{len(recipe_missing)} packaged-recipe index(es) missing",
+                blocking=False))
 
     if GEOG_CONSUMER_MESH in wanted:
         checks.extend(_mesh_geog_checks(geog))
@@ -5466,26 +6563,30 @@ def _geog_tree_checks(geog: Path, *,
     return checks
 
 
+def unfetched_geography(check: Check) -> bool:
+    """True for the finding of a geography tree that was never fetched (not a partial one)."""
+
+    return (check.name == "WPS_GEOG" and check.status == "missing"
+            and (check.brief or "").endswith(" does not exist"))
+
+
 def _mesh_geog_checks(geog: Path) -> list[Check]:
     """The mesh door's own completeness verdict over the same tree.
 
-    `gpuwm mesh` builds a static of 82 variables and five of them are the
-    Noah-MP soil group, which the WRF static builder never opens.  The
+    `gpuwm mesh` builds MPAS-A's native static (79 variables, 2.9.0) and
+    five of them are the Noah-MP soil group, which the WRF static builder
+    never opens; its land use and GWD mask come from two archives the WRF
+    builder does not read either.  The
     two doors therefore need different datasets out of one tree, and this
     report used to have one verdict for both: without this row doctor
     called the tree complete and `gpuwm mesh` then refused it, which is
     the report being wrong rather than the tree.
 
-    It BLOCKS when the mesh builder is on this box.  The soil archive was
-    an opt-in while the door's own binary was optional too, and the row
-    was ``info`` to match.  It is a required download for that door now,
-    so an install carrying `rw_mpas_static` and not its geography has a
-    door it advertises and cannot open -- ``unreachable``, exactly the
-    severity `blocking_gaps` defines for it, and green over that box is
-    the thing the exit code exists to prevent.  With no mesh builder
-    resolvable the row stays ``info``: the geography is not what stops
-    that door, `_mpas_bridge_checks` already reports the binary, and a
-    WRF-only install may not be failed over a door it does not have.
+    It blocks only when MPAS support was requested: gpuwm-hex is installed
+    or GPUWM_RW_MPAS_STATIC names a builder by hand.  Every wheel bundles
+    `rw_mpas_static`, so resolving that binary alone does not establish
+    intent.  Without an MPAS request the row stays missing but opt-in:
+    WRF never reads these datasets and its complete geography must pass.
     """
 
     from gpuwm import rustwx_static
@@ -5493,49 +6594,40 @@ def _mesh_geog_checks(geog: Path) -> list[Check]:
     absent = rustwx_static.missing_geog_datasets(geog)
     if not absent:
         return []
-    try:
-        installed = rustwx_static.find_static_bin() is not None
-    except FileNotFoundError:
-        # GPUWM_RW_MPAS_STATIC names a missing file.  The operator asked
-        # for this door by hand, so it is installed as far as intent
-        # goes; the binary check reports the broken override itself.
-        installed = True
-    # The bare command, not the dataset flag.  The archive these come
-    # from is part of the default fetch set now, so naming the flag would
-    # teach a narrower command than the one that works; it is named in
-    # the comment because 13 GB deserves to be identified before it
-    # starts.  Read off the pin table, never spelled here.
-    carriers = ", ".join(rustwx_static.fetchable_for(absent))
+    # An override also requests MPAS when its path is broken; the binary
+    # check separately reports that missing executable.
+    requested = (bool(os.environ.get(rustwx_static.STATIC_ENV))
+                 or find_spec("hexcore") is not None)
+    # The bare command, not the dataset flag.  The archives these come
+    # from are part of the default fetch set, so naming the flag would
+    # teach a narrower command than the one that works.  The size is the
+    # size of the archives actually absent, read off the pin table: it
+    # was a literal "~13 GB" (the soil archive's) on every tree, so a
+    # WRF-only tree (`--datasets wrf`, the WOOF image's set) short of only
+    # the two land-use archives -- ~0.05 GB to fetch, ~2 GB unpacked --
+    # was quoted the 13 GB soil archive it already carries.
+    from gpuwm.geog_assets import size_phrase
+
+    carrier_names = rustwx_static.fetchable_for(absent)
+    carriers = ", ".join(carrier_names)
+    size = size_phrase(tuple(carrier_names))
     remedy = ("gpuwm fetch-geog\n"
-              f"  # the default set stages {carriers}, the archive these\n"
-              "  # come from (~13 GB unpacked); `--datasets mesh` narrows\n"
-              "  # the download to what gpuwm mesh reads\n"
+              f"  # the default set stages {carriers} ({size}),\n"
+              "  # the archive(s) these come from; a re-run fetches only\n"
+              "  # what is absent; `--datasets mesh` narrows the default\n"
+              "  # set to what gpuwm mesh reads\n"
               "  # or `gpuwm mesh --no-static` to write the grid alone")
-    if installed:
-        return [Check(
-            "WPS_GEOG (MPAS static)", "missing",
-            f"{geog} cannot build an MPAS static: "
-            f"{', '.join(absent)} are absent, and "
-            f"{rustwx_static.STATIC_NAME} is installed on this box. `gpuwm "
-            "mesh` writes the grid and refuses the static half of the pair, "
-            "and the mesh registry admits neither on its own, so the door "
-            "cannot be opened. Nothing on the WRF side reads these, so a "
-            "WRF-only run is unaffected",
-            remedy, action="gpuwm fetch-geog",
-            brief=f"{len(absent)} dataset(s) short of an MPAS static",
-            blocking=True, severity=SEVERITY_UNREACHABLE)]
     return [Check(
-        "WPS_GEOG (MPAS static)", "info",
+        "WPS_GEOG (MPAS static)", "missing",
         f"{geog} cannot build an MPAS static: "
-        f"{', '.join(absent)} are absent. `gpuwm mesh` needs them for the "
-        "static half of the pair, and the mesh registry admits neither the "
-        f"grid nor the static on its own. {rustwx_static.STATIC_NAME} is not "
-        "installed here either, so this is not what stops that door; nothing "
-        "on the WRF side reads these, so a WRF-only install is not broken "
-        "by it",
-        remedy,
+        f"{', '.join(absent)} are absent. `gpuwm mesh` writes the grid and "
+        "refuses the static half of the pair, and the mesh registry admits "
+        "neither on its own, so the door cannot be opened. Nothing on the "
+        "WRF side reads these, so a WRF-only run is unaffected",
+        remedy, action="gpuwm fetch-geog",
         brief=f"{len(absent)} dataset(s) short of an MPAS static",
-        blocking=False)]
+        blocking=requested,
+        severity=SEVERITY_UNREACHABLE if requested else SEVERITY_OPT_IN)]
 
 
 def _case_data_root_check() -> list[Check]:
@@ -6034,7 +7126,8 @@ def _hrrr_fetch_path_check() -> Check:
         return Check(
             name, "verified",
             f"engine rust ({found}), default --mode {fetch.HRRR_DEFAULT_MODE}"
-            " (whole objects in parallel range GETs)",
+            " (the .idx record subset in parallel range GETs; a whole "
+            "object where the index cannot carry it)",
             brief=f"rust, {fetch.HRRR_DEFAULT_MODE}", group=_GROUP_ROUTE)
     return Check(
         name, "info",
@@ -6470,7 +7563,7 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     # spawns a short-lived device subprocess (the cuBLAS pairing, a
     # cold-cache NVRTC compile, the eigensolver), and a reader whose
     # driver is wedged waits here longest of all.
-    phase("the GPU runtime (cupy wheel, kernel headers, radar-DA solver)")
+    phase("the GPU runtime (cupy wheel, kernel headers, matrix solver)")
     version = ".".join(str(v) for v in sys.version_info[:3])
     if sys.version_info >= (3, 11):
         checks.append(Check("python", "verified", f"{version} (>= 3.11)",
@@ -6488,7 +7581,7 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     # three fail in: a wheel that will not load, then a wheel that
     # loads but cannot compile, then a compile that cannot factor.
     checks.append(_cuda_headers_check())
-    checks.append(_da_eigensolver_check())
+    checks.append(_matrix_eigensolver_check())
     # Beside the extras, because they are the same question asked of a
     # different feature: can this install actually run the thing its
     # documentation describes?  This one keeps its own line because
@@ -6514,10 +7607,14 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     # through 2.3.3, which is how a box with every radar-adjacent
     # observation route dead could print a fully green estate.
     checks.extend(_obs_front_door_checks())
+    checks.extend(_obs_stream_door_checks())
     # The five MPAS binaries no bundle carried and no check reported.
     checks.extend(_mpas_bridge_checks())
     checks.append(_ml_export_check())
+    checks.append(_icechunk_check())
     checks.append(_grib2_export_check())
+    checks.append(_history_grib2_check())
+    checks.append(_gpu_post_kernels_check())
     checks.append(_verification_engine_check())
     checks.append(_comparison_engine_check())
     checks.append(_ensemble_reducer_check())
@@ -6525,6 +7622,9 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     checks.append(_observation_scorecard_check())
     checks.append(_forecast_scoreboard_check())
     checks.append(_simulated_radar_check())
+    checks.append(_sounding_renderer_check())
+    checks.append(_tc_fields_check())
+    checks.extend(_earth2_runtime_checks())
     checks.append(_netcdf_decoder_check())
     checks.append(_mapped_engine_check())
     checks.append(_ncwrite_check())
@@ -6533,7 +7633,18 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     checks.append(_obs_score_check())
     checks.append(_noah_init_check())
     checks.append(_isobaric_reader_check())
+    tempo_check = _tempo_library_check()
+    if tempo_check is not None:
+        checks.append(tempo_check)
+    checks.extend(_physics_startup_library_checks())
+    checks.append(_projected_intermediate_check())
+    checks.extend(_nextgen_checks())
+    checks.extend(_hydro_door_tool_checks())
+    checks.extend(_hydro_proj_checks())
+    checks.extend(_capability_tool_checks())
     checks.append(_globe_pack_check())
+    checks.append(_probgrid_check())
+    checks.append(_nbm_ratio_step_check())
     checks.append(_radar_superob_check())
     checks.append(_region_dealias_check())
     checks.extend(_bridge_checks())
@@ -6559,6 +7670,7 @@ def _collect_checks(sources: tuple[str, ...] | None = None,
     checks.append(_thompson_tables_check())
     checks.append(_p3_table_check())
     checks.append(_noah_tables_check())
+    checks.append(_ocean_climatology_check())
     checks.append(_arbitrary_input_check())
     checks.extend(_case_data_root_check())
     phase("install identity and provenance")
@@ -6819,8 +7931,10 @@ def blocking_gaps(checks: list[Check]) -> list[Check]:
         beside the bundled Jacobi kernel.
 
     ``opt-in`` (does not block)
-        An explicit choice the operator has not made: the ~16 GB
-        WPS_GEOG download, the ``dev`` extra.
+        An explicit choice the operator has not made: the ``dev`` extra,
+        the MPAS static geography on a WRF-only tree.  The WPS_GEOG tree
+        itself is not one: a default forecast cannot start without it,
+        so a tree that was never fetched is ``unreachable``.
 
     Two boundary cases are worth stating because they were argued.  A
     door that is genuinely unreachable but lives only in the CLI
@@ -6838,8 +7952,9 @@ def blocking_gaps(checks: list[Check]) -> list[Check]:
     not run a forecast -- and ``gpuwm run-plan --probe`` inherited it
     as ``"ready": true``.  An installer script that trusts an exit code
     shipped that box.  The 1.3.1 -> 1.4.0 ``gpuwm setup`` regression
-    this function was originally written for is still handled, by the
-    ``opt-in`` severity: an unfetched WPS_GEOG tree still exits 0.
+    this function was originally written for is handled in ``gpuwm
+    setup`` itself: without ``--with-geog`` it skips the tree on purpose,
+    says so, and leaves that one finding out of its exit code.
     """
 
     return [check for check in checks
@@ -7009,6 +8124,10 @@ def upgrade_note_since(previous: str, installed: str | None = None
 
 
 def doctor_main(args) -> int:
+    from gpuwm.gpu_smi import is_amd
+    if is_amd() or os.environ.get('GPUWM_BACKEND')=='hip-nvidia':
+        from gpuwm.hip_doctor import main
+        return main(['--json'])
     since = getattr(args, "since", None)
     if since:
         # A query, not a diagnosis: print the release notes the reader
@@ -7020,6 +8139,21 @@ def doctor_main(args) -> int:
               else f"gpuwm doctor: nothing recorded as changed since {since}.")
         return 0
     sources = getattr(args, "source", None) or None
+    from gpuwm.forecast_gpu import FORECAST_GPU_REQUIREMENT
+
+    # Keep driver contact isolated, like the deeper runtime checks below:
+    # a broken driver must not wedge the diagnostic's own interpreter.
+    availability = _json_probe(
+        "import json; from gpuwm.forecast_gpu import forecast_gpu_gap; "
+        "print(json.dumps({'gap': forecast_gpu_gap()}))")
+    gap = availability.get('gap')
+    if 'gap' not in availability:
+        gap = f"GPU availability probe did not complete ({availability.get('probe', 'no answer')})"
+    if gap is not None:
+        # stderr preserves --json's machine surface. Print before inventory
+        # so a no-device install gets the forecast/CPU boundary first.
+        print(f"gpuwm doctor: ForecastGPURequired: {FORECAST_GPU_REQUIREMENT} "
+              f"Detected: {gap}.", file=sys.stderr, flush=True)
     checks = collect_checks(tuple(sources) if sources else None,
                             progress=_progress_to_stderr)
     if getattr(args, "json", False):

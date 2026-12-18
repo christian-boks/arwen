@@ -80,11 +80,13 @@ class NestCoupler(Protocol):
         """Read the child only and write restricted data into scratch."""
         ...
 
-    def feedback_commit(self, node: DomainNode) -> None:
-        """PARENT MUTATED: masked merge plus ``ht_coarse`` bookkeeping."""
+    def feedback_commit(self, node: DomainNode, *, start: bool = False) -> None:
+        """PARENT MUTATED: masked merge plus ``ht_coarse`` bookkeeping.
+
+        ``start`` marks the nest-start transaction (med_nest_initial)."""
         ...
 
-    def feedback_finalize(self, node: DomainNode) -> None:
+    def feedback_finalize(self, node: DomainNode, *, start: bool = False) -> None:
         """PARENT MUTATED: restore parent halo/diagnostic validity."""
         ...
 
@@ -365,8 +367,12 @@ RESTART_TOLERATED_EXPERIMENT_FIELDS = (
 RESTART_TOLERATED_DOMAIN_FIELDS = (
     "history_interval_s", "history_begin_s", "history_end_s")
 RESTART_TOLERATED_RUN_FIELDS = (
-    "run_seconds", "output_interval_s", "restart_interval_s",
-    "surface_energy_diag")
+    "run_seconds", "output_interval_s", "history_interval2_s", "history_interval_change_s", "restart_interval_s",
+    "surface_energy_diag",
+    # Correct mode WB1 (gpuwm/correct_mode.py OUTPUT_ONLY_KEYS): books the
+    # settled-cloud total CLOUDNC and changes no prognostic word
+    # (tests/test_correct_mode_water_budget.py, every word bit-identical).
+    "thompson_cloud_surface_booking")
 
 #: ``mp_physics`` -> the RunConfig fields ONLY that scheme reads.  A domain
 #: running some other scheme drops them from its identity entirely rather
@@ -397,18 +403,27 @@ RESTART_TOLERATED_RUN_FIELDS = (
 #: table exists to prevent; the anchor is back at its lane-base value with
 #: the row in place.  Every scheme-scoped knob goes here.
 #: The mp=28 row was added at the 2.5.8 integration.  Its two aerosol-source
-#: selectors (lane/wif-default) landed unscoped, exactly as the NSSL five
+#: selectors (development branch) landed unscoped, exactly as the NSSL five
 #: had, and moved BOTH frozen anchors in ``tests/test_water_overlay.py`` --
 #: measured by payload diff against the pristine base f27fc897a: exactly
 #: four added keys, these two per domain, no other change.  Unscoped they
 #: would have made every 2.5.7 checkpoint refuse to resume under 2.5.8 for
 #: fields only the aerosol-aware Thompson path reads (every reader in
-#: gpuwm/ingest/real.py sits behind ``cfg.mp_physics == 28``).
+#: gpuwm/ingest/real.py sits behind ``cfg.mp_physics in THOMPSON_AEROSOL_FAMILY``).
 SCHEME_SCOPED_RUN_FIELDS: dict[int, tuple[str, ...]] = {
+    14: ("wdm6_ccn_conc",),
     16: ("wdm6_hail_opt", "wdm6_ccn_conc"),
+    # WDM7 reads ccn_conc (wdm7init) and refuses any hail_opt but 0
+    # (gpuwm/config.py), so both stay scheme-scoped exactly as for WDM6.
+    26: ("wdm6_hail_opt", "wdm6_ccn_conc"),
+    27: ("wdm6_ccn_conc",),
     18: ("nssl_2moment_on", "nssl_hail_on", "nssl_ccn_on",
-         "nssl_density_on", "nssl_3moment"),
+         "nssl_density_on", "nssl_3moment", "nssl_cccn",
+         "nssl_alphah", "nssl_alphahl", "nssl_icdx", "nssl_icdxhl"),
     28: ("wif_climatology_path", "mp28_aerosol_source"),
+    29: ("wif_climatology_path", "mp28_aerosol_source"),
+    38: ("wif_climatology_path", "mp28_aerosol_source"),
+    40: ("aercu_opt",),
     # The mp=50 row was added with the P3 CUDA port.  p3_backend selects
     # WHICH implementation integrates the column, and the three arms are
     # byte-identical on every p3-fortref fixture where they have been
@@ -417,8 +432,44 @@ SCHEME_SCOPED_RUN_FIELDS: dict[int, tuple[str, ...]] = {
     # experiment fingerprint whether or not it changes a number.  It is
     # scoped here, and gpuwm/config.py refuses a non-default value under
     # any other scheme, which is what makes the scoping lossless.
-    50: ("p3_backend",),
+    # p3_wet_ice_refl raises the reflectivity of melting and wet-growing ice
+    # (output only); gpuwm/config.py refuses it under 52 and every other scheme.
+    50: ("p3_backend", "p3_wet_ice_refl"),
+    # mp=51 runs the same three P3 arms (gpuwm.config.P3_VARIANTS).
+    51: ("p3_backend", "p3_wet_ice_refl"),
+    52: ("p3_backend",),
+    # P3 three-moment ice reads the same selector ('cuda' or 'fused';
+    # 'reference' is refused for it by name in gpuwm/config.py).
+    53: ("p3_backend", "p3_wet_ice_refl"),
 }
+# Table-admitted column schemes: each row's switches are its scheme-scoped
+# fields, read from the row (gpuwm.core.mp_column_schemes) rather than
+# respelled, and gpuwm/config.py refuses them off-scheme.
+from gpuwm.core.mp_column_schemes import (  # noqa: E402
+    MP_COLUMN_SCHEMES as _TABLE_ROWS)
+SCHEME_SCOPED_RUN_FIELDS.update(
+    {mp: tuple(row.switches) for mp, row in _TABLE_ROWS.items()})
+
+#: Cumulus-scoped knobs: each RunConfig field and the ``cu_physics`` values
+#: that read it.  Same convention as :data:`SCHEME_SCOPED_RUN_FIELDS`, keyed
+#: by the cumulus selector instead: a domain whose cumulus scheme does not
+#: read the field drops it from its identity (gpuwm.config refuses a
+#: non-default value there, which is what makes the drop lossless), so no
+#: fingerprint written before the field existed moves.
+def _cumulus_scoped_run_fields() -> dict[str, frozenset]:
+    from gpuwm.config import CUMULUS_PARAMETER_IDENTITY_RULES
+    return {name: frozenset(readers)
+            for name, (_, readers) in CUMULUS_PARAMETER_IDENTITY_RULES.items()
+            if readers}
+
+
+def scope_microphysics_run_fields(run: dict) -> None:
+    """Retain a knob when any selected scheme owns it."""
+    active = set(SCHEME_SCOPED_RUN_FIELDS.get(run.get("mp_physics"), ()))
+    scoped = {name for names in SCHEME_SCOPED_RUN_FIELDS.values() for name in names}
+    for name in scoped - active:
+        run.pop(name, None)
+
 
 #: The adaptive-timestep surface, scoped OFF the restart identity whenever
 #: ``use_adaptive_time_step`` is false -- see ``restart_identity_payload``.
@@ -453,6 +504,15 @@ ADAPTIVE_TIMESTEP_RUN_FIELDS: tuple[str, ...] = (
 #: runs, so that stays a refusal.
 ADAPTIVE_POLICY_RUN_FIELDS: frozenset[str] = frozenset(
     ADAPTIVE_TIMESTEP_RUN_FIELDS) - {"use_adaptive_time_step"}
+
+
+def _drop_off_scheme_run_fields(run: dict) -> None:
+    """Preserve settings read by the selected scheme, including shared knobs."""
+    owned = set(SCHEME_SCOPED_RUN_FIELDS.get(run.get("mp_physics"), ()))
+    all_scoped = {name for names in SCHEME_SCOPED_RUN_FIELDS.values()
+                  for name in names}
+    for name in all_scoped - owned:
+        run.pop(name, None)
 
 
 def restart_identity_payload(exp) -> dict:
@@ -505,6 +565,8 @@ def restart_identity_payload(exp) -> dict:
     # experiment and must refuse.
     if experiment.get("spectral_numerics") is None:
         experiment.pop("spectral_numerics", None)
+    if experiment.get("nudging") is None:
+        experiment.pop("nudging", None)
     # Same convention for [physics_params]: ABSENT stays absent, so every
     # pre-feature fingerprint and checkpoint is preserved.  A PRESENT set
     # binds value for value: resuming a checkpoint under other constants is
@@ -604,18 +666,51 @@ def restart_identity_payload(exp) -> dict:
         # that wrote the full inventory must resume trimmed, and one that
         # trimmed must resume full.
         domain.pop("output", None)
+        # The quick-look stream is output-only on the same terms.
+        domain.pop("full_history_interval_s", None)
+        domain.pop("quicklook_output", None)
         run = domain.get("run", {})
+        if not run.get("tslist", ""):
+            for key in ("tslist", "ts_buf_size", "max_ts_locs", "max_ts_level", "tslist_unstagger_winds"):
+                run.pop(key, None)
         drop_default_diffusion_selectors(run)
         drop_default_spp_selectors(run)
+        # ghg_input, absent-stays-absent: 0 is the fixed-gas radiation
+        # every fingerprint written before the key ran; 1 binds.
+        if not run.get("ghg_input", 0):
+            run.pop("ghg_input", None)
+        # The historical scalar operator was PD. Its unchanged default
+        # leaves old tree checkpoint identities intact; TKE activation binds.
+        if run.get("scalar_adv_opt", 1) == 1:
+            run.pop("scalar_adv_opt", None)
+        from gpuwm.lightning_contract import drop_default_lightning_selectors
+        drop_default_lightning_selectors(run)
+        from gpuwm.core.dyn_lightning import drop_default_dyn_lightning
+        drop_default_dyn_lightning(run)
         # fractional_seaice, absent-stays-absent: 0 is the 0.5 sea-ice
         # threshold every RUC fingerprint written before the field ran.
         if not run.get("fractional_seaice", 0):
             run.pop("fractional_seaice", None)
         # These radiation-driver fields were absent from older fingerprints.
         # Zero retains the prior trajectory; every enabled selector binds.
-        for name in ("swint_opt", "aer_opt", "alb_sol"):
-            if not run.get(name, 0):
+        if run.get("aer_opt", 0) != 2:
+            run.pop("aer_type", None)
+            run.pop("aer_aod550_opt", None)
+            run.pop("aer_angexp_opt", None)
+            run.pop("aer_ssa_opt", None)
+            run.pop("aer_asy_opt", None)
+            run.pop("aer_aod550_val", None)
+            run.pop("aer_angexp_val", None)
+            run.pop("aer_ssa_val", None)
+            run.pop("aer_asy_val", None)
+            run.pop("aer_auxinput15", None)
+            run.pop("aer_auxinput15_interval", None)
+        for name in ("ra_call_offset", "swint_opt", "aer_opt", "alb_sol", "couple_farms", "cu_rad_feedback"):
+            if run.get(name, 0) in (0, False):
                 run.pop(name, None)
+        # The aer_opt=3 aerosol source binds only away from its default.
+        if run.get("rrtmg_aer3_source") == "operational_fork":
+            run.pop("rrtmg_aer3_source", None)
         for name in RESTART_TOLERATED_RUN_FIELDS:
             run.pop(name, None)
         # ``eta_levels`` on the absent-stays-absent convention of the
@@ -639,6 +734,31 @@ def restart_identity_payload(exp) -> dict:
             run.pop("relax_timescale_s", None)
         if not run.get("relax_w"):
             run.pop("relax_w", None)
+        if not run.get("rain_mix6_off"):
+            run.pop("rain_mix6_off", None)
+        # Theta relaxed on inflow cells only (experimental): off is every
+        # earlier fingerprint; on is another run.
+        if not run.get("relax_theta_inflow_only"):
+            run.pop("relax_theta_inflow_only", None)
+        # The boundary hydrometeor envelope: 25 km is the constant every
+        # earlier fingerprint served with; another value is another run.
+        if run.get("lbc_hydrometeor_envelope_km", 25.0) == 25.0:
+            run.pop("lbc_hydrometeor_envelope_km", None)
+        # The RUC snow energy closure (experimental, opt-in): off is every
+        # earlier fingerprint; on is another run.
+        if not run.get("ruc_snow_closure", False):
+            run.pop("ruc_snow_closure", None)
+        if run.get("qv_relaxation_mass") == "standard":
+            run.pop("qv_relaxation_mass")
+        # New canopy controls bind selected nondefault physics while their
+        # defaults preserve the older numerical-generation fingerprint.
+        if run.get("urban_ucm_generation", "wrf_471") == "wrf_471":
+            run.pop("urban_ucm_generation", None)
+        for name in ("urban_treeoption", "urban_ttscheme", "urban_fvg"):
+            if run.get(name, -1) == -1:
+                run.pop(name, None)
+        if run.get("urban_table_dir", "") == "":
+            run.pop("urban_table_dir", None)
         # The urban canopy keys, on the same convention: with
         # sf_urban_physics = 0 (WRF's default and every experiment written
         # before the urban models existed) all three drop out, so no
@@ -648,15 +768,43 @@ def restart_identity_payload(exp) -> dict:
         # same three on the same condition (_URBAN_DIGEST_FIELDS).
         if not run.get("sf_urban_physics"):
             for name in ("sf_urban_physics", "use_wudapt_lcz",
-                         "num_urban_hi"):
+                         "num_urban_hi", "urban_water_balance"):
                 run.pop(name, None)
+        elif int(run.get("sf_urban_physics", 0)) != 1:
+            run.pop("urban_water_balance", None)
+        elif run.get("urban_water_balance", "wrf_471") == "wrf_471":
+            run.pop("urban_water_balance", None)
         # Scheme-scoped knobs leave the identity of every domain that does
         # not select their scheme (:data:`SCHEME_SCOPED_RUN_FIELDS`).
-        selected = run.get("mp_physics")
-        for scheme, names in SCHEME_SCOPED_RUN_FIELDS.items():
-            if selected == scheme:
-                continue
-            for name in names:
+        if run.get("sf_surface_physics", 0) != 1:
+            run.pop("ifsnow", None)
+        # The coefficient's original default describes pre-coefficient runs.
+        # A nondefault value remains bound only under its consuming scheme.
+        if run.get("nssl_cccn", 0.5e9) == 0.5e9:
+            run.pop("nssl_cccn", None)
+        for name, default in (("nssl_alphah", 0.0), ("nssl_alphahl", 1.0), ("nssl_icdx", 6), ("nssl_icdxhl", 6)):
+            if run.get(name, default) == default:
+                run.pop(name, None)
+        _drop_off_scheme_run_fields(run)
+        for name, readers in _cumulus_scoped_run_fields().items():
+            if run.get("cu_physics") not in readers:
+                run.pop(name, None)
+        # The correct-mode keys (gpuwm/correct_mode.py), by the checkpoint
+        # echo's rule (gpuwm/io/restart.py _drop_default_off_run_keys): a key
+        # binds only where it is on AND its scheme reads it.  Off is the
+        # matched arithmetic every fingerprint before the keys ran, and a
+        # key no selected scheme reads reaches nothing, so every experiment
+        # without WSM6 or New Tiedtke keeps its fingerprint under the 2.9.0
+        # correct-mode default, and an exact-mode WSM6 run keeps its own.
+        # Breakage this prevents: the keys joined RunConfig (False, then
+        # default-on) and moved every recorded fingerprint and tree restart
+        # identity, schemes or not (tests/test_water_overlay.py,
+        # tests/test_devices_door.py).
+        from gpuwm.correct_mode import (CORRECTION_KEYS, OUTPUT_ONLY_KEYS,
+                                        key_in_scope)
+        for name in CORRECTION_KEYS:
+            if (name in OUTPUT_ONLY_KEYS or not run.get(name, False)
+                    or not key_in_scope(name, run)):
                 run.pop(name, None)
         # THE SURFACE-RADIATION CARRIER POLICY, on the same convention the
         # perturbation and spawn blocks above use: the DEFAULT drops out of
@@ -715,6 +863,12 @@ def restart_identity_payload(exp) -> dict:
         # An absent key and the default describe the original clock.
         if not run.get("adaptive_nest_lattice", False):
             run.pop("adaptive_nest_lattice", None)
+        if not run.get("sst_update", 0):
+            run.pop("sst_update", None)
+            run.pop("surface_analysis", None)
+        if not run.get("tmn_update", 0):
+            run.pop("tmn_update", None)
+            run.pop("lagday", None)
         if not run.get("use_rap_aero_icbc", False):
             # The absent selector read no analyzed donor and no operational
             # surface source. Keep older default restart identities intact.
@@ -733,6 +887,18 @@ def restart_identity_payload(exp) -> dict:
         # ... and the original explicit vertical advection (A158).
         if not run.get("zadvect_implicit", 0):
             run.pop("zadvect_implicit", None)
+        if run.get("sf_surface_physics", 0) != 4:
+            run.pop("noahmp_snow_age", None)
+        elif run.get("noahmp_snow_age") == "wrf_461":
+            run.pop("noahmp_snow_age", None)
+        # Noah-MP snow compaction: option 1 is every earlier fingerprint.
+        if (run.get("sf_surface_physics", 0) != 4
+                or run.get("opt_snow_compact", 1) == 1):
+            run.pop("opt_snow_compact", None)
+        # The solar generation: wrf_461 is what every earlier fingerprint
+        # ran, so it is omitted; the WRF 4.8 default is bound by name.
+        if run.get("solar_generation", "wrf_461") == "wrf_461":
+            run.pop("solar_generation", None)
         if run.get("zadvect_implicit_variant", "wrf_471") == "wrf_471":
             run.pop("zadvect_implicit_variant", None)
         # ... and the RUC SOILPROP lineage, omitted at its wrf_45 default so
@@ -749,8 +915,69 @@ def restart_identity_payload(exp) -> dict:
         # ... and the MYNN generation, omitted at wrf_461 (every earlier
         # fingerprint), bound by name off it; its gsd_41 TKE option is
         # omitted at its default for the same reason.
+        from gpuwm.wind_table import drop_inert_config, read_table
+        drop_inert_config(run)
+        if run.get("wind_farm_scheme") == "fitch_legacy":
+            if run.get("windturbines_spec") != "ideal":
+                from gpuwm.wind_legacy import read_spec
+                _, run["wind_farm_table_sha256"] = read_spec(run["windturbines_spec"])
+        elif run.get("wind_farm_scheme", "off") != "off":
+            _, run["wind_farm_table_sha256"] = read_table(
+                run["wind_farm_table"], run["wind_farm_scheme"],
+                windfarm_ij=run.get("windfarm_ij", 0))
         if run.get("bl_mynn_version", "wrf_461") == "wrf_461":
             run.pop("bl_mynn_version", None)
+        # Headers before this selector ran the legacy YSU kernel.
+        if (run.get("bl_pbl_physics", 0) != 1
+                or run.get("ysu_version", "wrf_461") == "wrf_461"):
+            run.pop("ysu_version", None)
+        # Shin-Hong (bl_pbl_physics = 11): a header without the selector ran
+        # the 4.6.1/4.7.1 kernel; the three 4.8.0 logicals at their Registry
+        # defaults are dropped, and none of them reach a non-Shin-Hong run.
+        if (run.get("bl_pbl_physics", 0) != 11
+                or run.get("shinhong_version", "wrf_461") == "wrf_461"):
+            run.pop("shinhong_version", None)
+        for _key, _default in (("shinhong_nonlocal_flux", True),
+                               ("shinhong_scu_mixing", False),
+                               ("shinhong_ke_dissipation", False)):
+            if (run.get("bl_pbl_physics", 0) != 11
+                    or run.get(_key, _default) == _default):
+                run.pop(_key, None)
+        # NTU/UDM source generations: absent off-scheme and at wrf_471.
+        from gpuwm.mp_generations import drop_inactive as _drop_mp_generations
+        _drop_mp_generations(run)
+        if (run.get("cu_physics", 0) != 3
+                or run.get("cu_gf_version", "wrf_461") == "wrf_461"):
+            run.pop("cu_gf_version", None)
+        # Headers before this selector ran TEMPO v3.0.3 (no hail switch).
+        if (run.get("mp_physics", 0) != 900
+                or run.get("tempo_version", "v3.0.3") == "v3.0.3"):
+            run.pop("tempo_version", None)
+            run.pop("tempo_hailhyperaware", None)
+        if run.get("tempo_hailhyperaware", True) is True:
+            run.pop("tempo_hailhyperaware", None)
+        if run.get("tempo_rain_snow_limiter", "auto") == "auto":
+            run.pop("tempo_rain_snow_limiter", None)
+        for _key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
+            if run.get(_key, "double") == "double":
+                run.pop(_key, None)
+        for _key in ("oz_phys_2015", "h2o_phys"):
+            if run.get(_key, False) is False:
+                run.pop(_key, None)
+        if run.get("satmedmf_options", "hr4") == "hr4":
+            run.pop("satmedmf_options", None)
+        if run.get("tempo_precision", "auto") == "auto":
+            run.pop("tempo_precision", None)
+        if run.get("physics_order", "wrf") == "wrf":
+            run.pop("physics_order", None)
+        if not run.get("tempo_inner_seconds", 0.0):
+            run.pop("tempo_inner_seconds", None)
+        if run.get("tempo_sedi_semi", -1) == -1:
+            run.pop("tempo_sedi_semi", None)
+        if not run.get("tempo_decfl", 0):
+            run.pop("tempo_decfl", None)
+        if not run.get("tempo_profile", ""):
+            run.pop("tempo_profile", None)
         if run.get("bl_mynn_gsd41_unsquared_qtke", False) is False:
             run.pop("bl_mynn_gsd41_unsquared_qtke", None)
         if run.get("bl_mynn_cloud_tendency_form", "wrf_461") == "wrf_461":
@@ -758,10 +985,20 @@ def restart_identity_payload(exp) -> dict:
         # WRF's cycling flag, omitted at its .false. default.
         if run.get("cycling", False) is False:
             run.pop("cycling", None)
+        # The upstream MYNN v6.1 fixes, omitted at their default (off).
+        if run.get("mynn_fixes_v61", False) is False:
+            run.pop("mynn_fixes_v61", None)
         # ... and the MYNN surface-layer generation, omitted at its wrf_461
         # default (what every earlier build ran) so no fingerprint moves.
         if run.get("mynn_sfclay_variant", "wrf_461") == "wrf_461":
             run.pop("mynn_sfclay_variant", None)
+        # ... and the MYNN-SFC (WRF v4.8.0) roughness keys at their
+        # Registry defaults.
+        for name, default in (("sf_mynn_sfcflux_land", 0),
+                              ("sf_mynn_sfcflux_water", 1),
+                              ("shalwater_z0", 0)):
+            if run.get(name, default) == default:
+                run.pop(name, None)
         # ... and the WRF v4.6.1 sixth-order filter form with no second
         # factor, and no mp_zero_out pass: omitted at those defaults so
         # every earlier fingerprint keeps its value; the fork form, its
@@ -792,15 +1029,20 @@ def restart_identity_payload(exp) -> dict:
         # non-RUC run's fingerprint does not move.
         if run.get("ruc_snow", "wrf_461") == "wrf_461":
             run.pop("ruc_snow", None)
+        if run.get("h_sca_adv_order") != 2 or run.get("_legacy_h_sca") is not False:
+            run.pop("_legacy_h_sca", None)
         # ... and WRF's vert_order 3 ladder with the flux5 momentum
         # stencil, which every echo before the order fields described.
         for name, default in (("v_sca_adv_order", 3), ("v_mom_adv_order", 3),
-                              ("h_mom_adv_order", 5)):
+                              ("h_mom_adv_order", 5), ("rk_ord", 3),
+                              ("momentum_adv_opt", 1)):
             if int(run.get(name, default)) == default:
                 run.pop(name, None)
         # ... and w_damp measured from Courant 1, WRF's default (A165).
         if float(run.get("w_crit_cfl", 1.0)) == 1.0:
             run.pop("w_crit_cfl", None)
+        from gpuwm.surface_ocean import drop_inert_ocean
+        drop_inert_ocean(run)
         if not run.get("sf_lake_physics", 0):
             run.pop("sf_lake_physics", None)
             run.pop("use_lakedepth", None)
@@ -814,6 +1056,19 @@ def restart_identity_payload(exp) -> dict:
         # rural cells an urban fraction WRF's rule leaves at zero.
         # gpuwm/io/restart.py's header and digest drop them on the same
         # conditions.
+        if not run.get("ua_phys",False): run.pop("ua_phys",None)
+        # The sea-ice albedo/thickness/snow-depth options and the irrigation
+        # block at their defaults leave the identity by the checkpoint echo's
+        # own rule.  Unpopped, the six sea-ice options moved every experiment
+        # fingerprint (and every checkpoint's resume identity) without
+        # changing a number any run integrates.
+        from gpuwm.io.restart import _drop_default_surface_port_keys
+        _drop_default_surface_port_keys(run)
+        if not run.get('sf_surf_irr_scheme', 0):
+            for key in ('sf_surf_irr_scheme', 'irr_daily_amount', 'irr_start_hour',
+                        'irr_num_hours', 'irr_start_julianday', 'irr_end_julianday',
+                        'irr_freq', 'irr_ph'):
+                run.pop(key, None)
         if not run.get("sf_surface_mosaic", 0):
             for name in ("sf_surface_mosaic", "mosaic_cat",
                          "mosaic_urban_canopy"):
@@ -823,12 +1078,27 @@ def restart_identity_payload(exp) -> dict:
         # ... and no sub-grid terrain drag, WRF's default (topo_wind and
         # gwd_opt 0; gpuwm.core.terrain_drag): absent-stays-absent, so every
         # fingerprint written before the two fields existed keeps its value.
-        for name in ("topo_wind", "gwd_opt"):
+        for name in ("topo_wind", "gwd_opt", "sst_skin"):
             if not run.get(name, 0):
                 run.pop(name, None)
+        # ... and the gwd_opt = 1 generation keys, read only under
+        # gwd_opt = 1 and inert under "wrf_471", which is the scheme every
+        # fingerprint written before they existed described.
+        if (int(run.get("gwd_opt", 0) or 0) != 1
+                or run.get("gwdo_version", "wrf_471") == "wrf_471"):
+            for name in ("gwdo_version", "gwd_dx_factor", "gwd_if_nonhyd"):
+                run.pop(name, None)
+        # ... and no fog settling, WRF's default (grav_settling 0;
+        # gpuwm.core.fog_settling), on the same absent-stays-absent rule.
+        if run.get("kfeta_trigger", 1) == 1:
+            run.pop("kfeta_trigger", None)
+        if not run.get("grav_settling", 0):
+            run.pop("grav_settling", None)
         # Off, post-PBL scalar diffusion preserves pre-option fingerprints.
         if not run.get("scalar_pblmix", 0):
             run.pop("scalar_pblmix", None)
+        from gpuwm.core.passive_tracer_contract import drop_inactive_tracer_controls
+        drop_inactive_tracer_controls(run)
         # The chem block, on the adaptive block's OFF argument: with
         # chem_sets empty no chem key is read by anything (gpuwm.config.
         # validate_chem_config), so dropping the block keeps every chem-off
@@ -853,9 +1123,23 @@ def restart_identity_payload(exp) -> dict:
             run.pop("terrain_clock", None)
         # Earlier runs held shortwave between calls, used zero aerosol,
         # and ran the WRF v4.6.1 cloud wrapper. Only moved forms bind.
-        for key in ("swint_opt", "aer_opt"):
-            if not run.get(key, 0):
+        if run.get("aer_opt", 0) != 2:
+            run.pop("aer_type", None)
+            run.pop("aer_aod550_opt", None)
+            run.pop("aer_angexp_opt", None)
+            run.pop("aer_ssa_opt", None)
+            run.pop("aer_asy_opt", None)
+            run.pop("aer_aod550_val", None)
+            run.pop("aer_angexp_val", None)
+            run.pop("aer_ssa_val", None)
+            run.pop("aer_asy_val", None)
+            run.pop("aer_auxinput15", None)
+            run.pop("aer_auxinput15_interval", None)
+        for key in ("ra_call_offset", "swint_opt", "aer_opt", "couple_farms", "cu_rad_feedback"):
+            if run.get(key, 0) in (0, False):
                 run.pop(key, None)
+        if run.get("rrtmg_aer3_source") == "operational_fork":
+            run.pop("rrtmg_aer3_source", None)
         if run.get("rrtmg_cloud_optics_form", "wrf_461") == "wrf_461":
             run.pop("rrtmg_cloud_optics_form", None)
         # Earlier runs took rural aerosol type 1 everywhere; only the
@@ -908,10 +1192,42 @@ def experiment_fingerprint(exp, catalog) -> str:
             })
     if mixed_edges:
         payload["mixed_microphysics_transitions"] = mixed_edges
+    digest = _payload_digest(payload)
+    earlier = getattr(catalog, "install_bound_run_provenance", None)
+    earlier = earlier() if callable(earlier) else None
+    if earlier is not None:
+        payload["input_catalog"] = _jsonable(earlier)
+        _INSTALL_BOUND_FINGERPRINTS[digest] = frozenset(
+            {_payload_digest(payload)})
+    return digest
+
+
+def _payload_digest(payload) -> str:
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
         ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+#: Fingerprint -> the digests a build before 3.0.17 gave the same run in
+#: this install; filled by :func:`experiment_fingerprint`.
+_INSTALL_BOUND_FINGERPRINTS: dict[str, frozenset[str]] = {}
+
+
+def install_bound_fingerprints(fingerprint) -> frozenset[str]:
+    """What a build before 3.0.17 wrote as this run's fingerprint, here.
+
+    Those builds hashed each packaged table's and GEOG index's absolute path
+    into the input catalog, so their checkpoints carry a digest that binds
+    the folders gpuwm and its static data were installed in.  The digest is rebuilt for THIS install by
+    :meth:`gpuwm.ingest.preflight.InputCatalog.install_bound_run_provenance`,
+    so such a checkpoint still resumes after an upgrade in the same folder,
+    with every other part of its identity checked as before.  One written
+    under another install cannot be matched (its folder is not recorded) and
+    is refused with that reason.  Empty when the route built no catalog.
+    """
+
+    return _INSTALL_BOUND_FINGERPRINTS.get(str(fingerprint), frozenset())
 
 
 def uses_modern_rrtmgp_workspace(exp) -> bool:
@@ -1022,8 +1338,8 @@ def _adapt_experiment_vertical_for_case(exp, case_data, catalog):
     return adapted
 
 
-def build_experiment(exp, case_data) -> ExperimentState:
-    """Build the all-resident domain tree parent before child.
+def build_experiment(exp, case_data, *, ranks=None) -> ExperimentState:
+    """Build the domain tree parent before child.
 
     The real root follows the existing Task-2 preparation path.  Each child
     then follows Task 12's WRF-order initialization and receives its own
@@ -1040,7 +1356,6 @@ def build_experiment(exp, case_data) -> ExperimentState:
     from gpuwm.ingest.grib import clear_forcing_caches
     from gpuwm.ingest.lateral_bc import bind_lateral_boundary_clock
     from gpuwm.ingest.nest_init import initialize_child
-    from gpuwm.ingest.preflight import build_input_catalog
     from gpuwm.core.nest import NestCoupler as ConcreteNestCoupler
 
     from gpuwm.progress import prep_stage
@@ -1072,6 +1387,17 @@ def build_experiment(exp, case_data) -> ExperimentState:
         snapshots = runtime.forcing_snapshots(case_data, catalog)
     forcing_times = runtime.forcing_schedule(exp, case_data, snapshots)
     lbc_interval_s = _forcing_cadence_seconds(catalog)
+    resident_exp = exp
+    resident_domains = exp.domains
+    if ranks is not None:
+        from dataclasses import replace
+        ranks.admit_tree(exp, forcing_times, lbc_interval_s)
+        resident_domains = tuple(dc for dc in exp.domains if dc.grid_id not in ranks.split_ids)
+        # The resident sub-tree splits nothing: a [devices] domains list
+        # naming only split grids would name grids it no longer has.
+        from gpuwm.core.devices import DEVICES_OFF
+        resident_exp = (replace(exp, domains=resident_domains, devices=DEVICES_OFF)
+                        if resident_domains else None)
     # Dormant (spawn-declared) nests are RESERVED but not INTEGRATED:
     # the memory plan, the shared arenas and the fingerprint below price
     # and bind the FULL experiment (a declared-but-never-triggered nest
@@ -1089,14 +1415,20 @@ def build_experiment(exp, case_data) -> ExperimentState:
     # split tree breaks.
     refuse_tree_off_the_experiment_coordinate(
         exp, active.domains, route="experiment-tree")
-    tick_clock = resolve_clock(active, lbc_interval_s=lbc_interval_s)
+    # The startup tree's tick is the DECLARED tree's (dormant nests
+    # included), so a nest spawned later joins without re-meaning a tick.
+    tick_clock = resolve_clock(
+        active, lbc_interval_s=lbc_interval_s,
+        tick_den_floor=(resolve_clock(exp, lbc_interval_s=lbc_interval_s).tick_den
+                        if active is not exp and len(active.domains) != len(exp.domains)
+                        else None))
     schedule = build_schedule(active, tick_clock)
     clocks = tick_clock.clocks()
-    estimate = estimate_experiment(
-        exp, forcing_interval_seconds=lbc_interval_s)
+    estimate = (estimate_experiment(resident_exp, forcing_interval_seconds=lbc_interval_s)
+                if resident_exp is not None else None)
     dycore_state_workspace = (
-        build_shared_dycore_state_workspace(exp.domains)
-        if len(exp.domains) > 1 else None)
+        build_shared_dycore_state_workspace(resident_domains)
+        if len(resident_domains) > 1 else None)
     if (dycore_state_workspace is not None
             and dycore_state_workspace.nbytes
             != estimate.dycore_state_workspace_bytes):
@@ -1104,8 +1436,8 @@ def build_experiment(exp, case_data) -> ExperimentState:
             "runtime shared dycore-state workspace drifted from the memory "
             f"ledger: {dycore_state_workspace.nbytes} != "
             f"{estimate.dycore_state_workspace_bytes} bytes")
-    arena = (build_shared_scratch_arena(exp.domains)
-             if len(exp.domains) > 1 else None)
+    arena = (build_shared_scratch_arena(resident_domains)
+             if len(resident_domains) > 1 else None)
     if arena is not None and arena.nbytes != estimate.scratch_arena_bytes:
         raise RuntimeError(
             "runtime scratch arena drifted from the memory ledger: "
@@ -1120,9 +1452,14 @@ def build_experiment(exp, case_data) -> ExperimentState:
         SharedRRTMGPChunkWorkspace(
             nz=exp.root.run.nz, column_chunk=exp.column_chunk,
             p_top=exp.vertical.p_top)
-        if uses_modern_rrtmgp_workspace(exp) else None)
+        if resident_exp is not None and uses_modern_rrtmgp_workspace(resident_exp) else None)
+    flg_storage = 0
+    if any(radiation_scheme_ids(dc.run)[0] == 7 for dc in resident_domains):
+        from gpuwm.core.flg_radiation import flg_radiation_vram_bytes
+        flg_storage = sum(flg_radiation_vram_bytes(dc.run.nx*dc.run.ny,dc.run.nz)
+                          for dc in resident_domains if radiation_scheme_ids(dc.run)[0] == 7)
     if (radiation_workspace is not None
-            and radiation_workspace.nbytes != estimate.workspace_bytes):
+            and radiation_workspace.nbytes + flg_storage != estimate.workspace_bytes):
         raise RuntimeError(
             "runtime RRTMGP workspace drifted from the memory ledger: "
             f"{radiation_workspace.nbytes} != {estimate.workspace_bytes} bytes")
@@ -1132,7 +1469,7 @@ def build_experiment(exp, case_data) -> ExperimentState:
         shared_dycore_state_workspace_bytes=(
             0 if dycore_state_workspace is None
             else dycore_state_workspace.nbytes),
-        radiation_workspace=radiation_workspace)
+        radiation_workspace=radiation_workspace) if estimate is not None else None
 
     # Numbered among the grids that start with the run, the grid id said
     # beside it: a dormant (spawn-declared) nest ahead of an active one
@@ -1147,11 +1484,22 @@ def build_experiment(exp, case_data) -> ExperimentState:
                           index=grid_place[int(grid_id)], count=grid_count,
                           grid_id=int(grid_id), stderr=False)
 
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
     with grid_step(exp.root.grid_id):
-        prepared_root = runtime.prepare_root_experiment_case(
-            exp, case_data, input_catalog=catalog,
-            forcing_by_time=snapshots, scratch_arena=arena,
-            dycore_state_workspace=dycore_state_workspace)
+        split_root = ranks is not None and exp.root.grid_id in ranks.split_ids
+        if split_root:
+            with TemporaryDirectory(prefix="initialization-", dir=ranks.outdir) as staging:
+                prepared_root = runtime.prepare_root_experiment_case(
+                    exp, case_data, input_catalog=catalog, forcing_by_time=snapshots,
+                    store_request=ranks.case_request(Path(staging) / f"d{exp.root.grid_id:02d}"))
+                prepared_root = ranks.restore_tree_case(prepared_root, exp.start_time)
+        else:
+            prepared_root = runtime.prepare_root_experiment_case(
+                exp, case_data, input_catalog=catalog,
+                forcing_by_time=snapshots, scratch_arena=arena,
+                dycore_state_workspace=dycore_state_workspace)
     # The raw decode is spent: the root's initial state and every
     # boundary frame are built from it above, and nothing below reads it.
     # The children about to be initialized -- and the mid-run delayed
@@ -1187,16 +1535,20 @@ def build_experiment(exp, case_data) -> ExperimentState:
     # The former frozen-Phase-4 anchor bytes encode the retired
     # semantics; the N-series ratchets regenerate against the seam-
     # closure anchor epoch (PROVENANCE.md "Root external-boundary dtbc").
-    bind_lateral_boundary_clock(root.state, root.clock)
+    if split_root:
+        ranks.attach_tree_grid(root, prepared_root)
+    else:
+        bind_lateral_boundary_clock(root.state, root.clock)
     nodes: dict[int, DomainNode] = {root_dc.grid_id: root}
     prepared_by_id = {root_dc.grid_id: prepared_root}
 
     from gpuwm.core.cam_ozone import configure_cam_ozone
-    configure_cam_ozone(root.state, root_dc.run, exp=exp, dc=root_dc, grid=root.grid)
-    root_radiation = (root.state.physics.radiation_callable
-                      if root.state.physics is not None else None)
     from gpuwm.core.radiation_composition import attach_modern_workspace
-    attach_modern_workspace(root_radiation, radiation_workspace)
+    if not split_root:
+        configure_cam_ozone(root.state, root_dc.run, exp=exp, dc=root_dc, grid=root.grid)
+        root_radiation = (root.state.physics.radiation_callable
+                          if root.state.physics is not None else None)
+        attach_modern_workspace(root_radiation, radiation_workspace)
 
     initial_perturbation_receipts = []
     if exp.perturbation is not None:
@@ -1213,14 +1565,18 @@ def build_experiment(exp, case_data) -> ExperimentState:
         # bubble by then -- so it takes no fresh analytic bubble.
         with grid_step(dc.grid_id):
             child_starts_at_t0 = clocks[dc.grid_id].spec.start_ticks == 0
+            split_child = ranks is not None and dc.grid_id in ranks.split_ids
             initialized = initialize_child(
                 dc, parent, catalog, exp.vertical,
                 source_orography=case_data.source_orography,
-                scratch_arena=arena,
-                dycore_state_workspace=dycore_state_workspace,
+                scratch_arena=None if split_child else arena,
+                dycore_state_workspace=None if split_child else dycore_state_workspace,
                 sfcp_to_sfcp=case_data.sfcp_to_sfcp,
                 initial_perturbation=(
-                    exp.perturbation if child_starts_at_t0 else None))
+                    exp.perturbation if child_starts_at_t0 else None),
+                **({"state_backend": "cpu",
+                    "preprocess_backend": case_data.preprocess_backend or "cpu"}
+                   if split_child else {}))
             if exp.perturbation is not None:
                 initial_perturbation_receipts.append(
                     dict(initialized.real.initial_perturbation)
@@ -1231,23 +1587,35 @@ def build_experiment(exp, case_data) -> ExperimentState:
                                   "from the analysis at its activation time, "
                                   "after the perturbation instant",
                     })
-            prepared = runtime.prepare_child_case(
-                initialized, dc, exp=exp, data=case_data,
-                forcing_times=forcing_times,
-                radiation_workspace=radiation_workspace,
-                # Legacy-RRTMG ozone routing (WRF computes o33d on the root
-                # domain only; children receive parent-interpolated fields):
-                # the child's adapter takes the parent's radiation callable
-                # as its ozone provider.  Inert for every other variant.
-                radiation_parent=parent.state.physics.radiation_callable)
+            parent_prepared = prepared_by_id[parent.cfg.grid_id]
+            parent_store = getattr(parent_prepared, "streamed_store", None)
+            parent_state = parent.state if parent_store is None else parent_store.template
+            radiation_parent = parent_state.physics.radiation_callable
+            if split_child:
+                from gpuwm.ingest.case_store import seal_child_case
+                with TemporaryDirectory(prefix="initialization-", dir=ranks.outdir) as staging:
+                    prepared = seal_child_case(
+                        ranks.case_request(Path(staging) / f"d{dc.grid_id:02d}"), initialized, dc,
+                        exp=exp, data=case_data, forcing_times=forcing_times,
+                        radiation_parent=radiation_parent)
+                    del initialized
+                    prepared = ranks.restore_tree_case(prepared, exp.domain_start_time(dc.grid_id))
+            else:
+                prepared = runtime.prepare_child_case(
+                    initialized, dc, exp=exp, data=case_data,
+                    forcing_times=forcing_times,
+                    radiation_workspace=radiation_workspace,
+                    radiation_parent=radiation_parent)
         node = DomainNode(
-            cfg=dc, grid=initialized.grid, state=initialized.state,
+            cfg=dc, grid=prepared.grid, state=prepared.initial_result.state,
             clock=clocks[dc.grid_id], parent=parent,
             children=[], coupler=None)
         node.coupler = ConcreteNestCoupler(
             node, feedback=exp.feedback,
             smooth_option=exp.smooth_option)
         node._started = clocks[dc.grid_id].spec.start_ticks == 0
+        if split_child:
+            ranks.attach_tree_grid(node, prepared)
         parent.children.append(node)
         # The marker is present both before and after FORCE.  It makes the
         # restart setup fingerprint independent of rolling table contents.
@@ -1257,8 +1625,8 @@ def build_experiment(exp, case_data) -> ExperimentState:
         if exp.feedback == 1 and node._started:
             initial = FeedbackScratch()
             node.coupler.feedback_prepare(node, initial)
-            node.coupler.feedback_commit(node)
-            node.coupler.feedback_finalize(node)
+            node.coupler.feedback_commit(node, start=True)
+            node.coupler.feedback_finalize(node, start=True)
 
     built = ExperimentState(
         root=root, nodes_by_grid_id=MappingProxyType(nodes),
@@ -1308,7 +1676,7 @@ def _resolve_pool_trim_policy(requested: bool | None) -> dict[str, object]:
         "reason": reason if requested is None else "Explicit allocator diagnostic override. " + reason,
         "windows_measurement": (
             "2026-07-17, four domains, five simulated minutes: 32% less wall time; "
-            "pool held at 21.5-23.4 GiB. See docs/da-ensemble-parallel.md."),
+            "pool held at 21.5-23.4 GiB."),
     }
 
 
@@ -1402,9 +1770,10 @@ def _admit_nest_activation(node, catalog, exp, *, streamed_owner=None):
         snapshot = _initial_snapshot(catalog, dc.start_time)
     except ValueError:
         return None
+    from gpuwm.core.preflight import eclipse_window_of
     physics = sum(4 * math.prod(shape) for shape in physics_array_shapes(
-        dc.run, cam_ozone=int(dc.grid_id) in cam_ozone_domain_ids(exp)
-    ).values())
+        dc.run, cam_ozone=int(dc.grid_id) in cam_ozone_domain_ids(exp),
+        eclipse_window=eclipse_window_of(exp, dc)).values())
     price = price_nest_activation(dc.run, snapshot, physics_bytes=physics)
     terms = {text: int(price.terms.get(key, 0))
              for key, text in _ACTIVATION_TERM_NAMES}
@@ -1587,7 +1956,8 @@ def execute_experiment(
         skip_feedback_path: bool = False,
         pool_trim_per_period: bool | None = None,
         relocation_runner=None, steppers=None, step_observer=None,
-        experiment=None, delayed_child_initializer=None, schedule_dispatch=None):
+        experiment=None, delayed_child_initializer=None, schedule_dispatch=None,
+        output_directory=None):
     """Wire one :class:`ExperimentState` into ``execute_schedule``.
 
     STEP calls the domain's existing dycore, FORCE calls its node-facing
@@ -1657,6 +2027,11 @@ def execute_experiment(
     original integer executor directly.
     """
     experiment = _bind_execution_physics_params(model, experiment)
+    # The host thread WAITS for the card (blocking sync) instead of
+    # spinning a core at 100 % for the whole step loop (gpuwm/cuda_wait.py).
+    # Host-side only: no kernel, order or value changes.
+    from gpuwm.cuda_wait import apply as _apply_cuda_wait
+    _apply_cuda_wait()
     # A [radar_heating] table is honored by the route that attached it or
     # refused here; a route that never attaches it would integrate an
     # unheated forecast under the name of a heated one.
@@ -1717,6 +2092,39 @@ def execute_experiment(
     # that joins the tree later falls back to the dycore's own step rather
     # than to whatever the last domain happened to bind.
     steppers = dict(steppers or {})
+    station_outputs = []
+    station_resumes = {}
+
+    def station_output(node):
+        from gpuwm.core.tslist import attach as attach_tslist
+        if (node.state._tslist_resume is None
+                and node.cfg.grid_id in station_resumes):
+            node.state._tslist_resume = station_resumes[node.cfg.grid_id]
+        # Reconstruction replaces carriers. Drain the outgoing binding and
+        # carry its durable file cursor into the replacement state.
+        for previous in station_outputs:
+            if (not previous.closed and previous.domain == node.cfg.grid_id
+                    and previous.state is not node.state):
+                previous.close()
+                # Native calc_ts_locations is guarded by the domain's
+                # have_calculated_tslocs, including after a nest move calls
+                # start_domain. Preserve its original indices and headers;
+                # only rebind the replacement weather carriers. Reprojecting
+                # geographic stations here would change native semantics.
+                node.state._tslist_resume = previous.state._tslist_resume
+        output = attach_tslist(node, output_directory,
+            model.schedule.clock.start_time.strftime("%Y-%m-%d_%H:%M:%S"),
+            streamed=_streamed(node.cfg.grid_id))
+        if output not in station_outputs:
+            station_outputs.append(output)
+        return output
+
+    def before_rebuild(grid_id):
+        validators.pop(grid_id, None)
+        for output in station_outputs:
+            if not output.closed and output.domain == grid_id:
+                output.close()
+                station_resumes[grid_id] = output.state._tslist_resume
     #: Grid ids the checkpoint's question has already been asked of, so a
     #: domain is asked once and no later than it can be.
     asked_the_checkpoints_question: set[int] = set()
@@ -1767,6 +2175,8 @@ def execute_experiment(
     if seam_experiment is None and context is not None:
         seam_experiment = context.get("experiment")
     spectral_seam = attach_seam(model, seam_experiment, steppers)
+    from gpuwm.spectral_nudging import refuse_unbound_analyses
+    refuse_unbound_analyses(model, seam_experiment)
     feedback_scratch = {
         node.cfg.grid_id: FeedbackScratch()
         for node in model.walk_parent_first() if node.parent is not None}
@@ -1870,29 +2280,26 @@ def execute_experiment(
                     # accepted move also needs the existing full-state donor.
                     parent_stream.sync_to_state()
                     parent_streams[parent_gid] = parent_stream
-        outcome = relocation_runner.on_period_begin(
-            model, clocks, period=period,
-            # The executor's validator holds live references into the
-            # outgoing child; dropping it here is what lets the
-            # host-staged release actually free the device bytes.
-            before_rebuild=lambda gid: validators.pop(gid, None))
-        for parent_stream in parent_streams.values():
-            # reset_tracker_window already zeroes every live copy, including
-            # generated follower carriers. Preserve the legacy fixed-plane
-            # synchronization for providers that write those planes directly.
-            parent_stream.sync_from_state(TRACKER_PLANE_CARRIERS)
-        rows = [] if outcome is None else (
-            outcome.get("outcomes", []) if outcome.get("event") == "batch"
-            else [outcome])
-        for row in rows:
-            if row.get("event") != "relocated":
-                continue
-            gid = int(row["grid_id"])
+
+        def validate_rebuilt_child(gid):
             if validate_state:
                 from gpuwm.core.health import health_validator_for_domain
                 validators[gid] = health_validator_for_domain(model, model.node(gid))
                 validators[gid].require_healthy(
                     phase=f"post-relocation.d{gid:02d}")
+
+        relocation_runner.on_period_begin(
+            model, clocks, period=period,
+            # The executor's validator holds live references into the
+            # outgoing child; dropping it here is what lets the
+            # host-staged release actually free the device bytes.
+            before_rebuild=before_rebuild,
+            after_rebuild=validate_rebuilt_child)
+        for parent_stream in parent_streams.values():
+            # reset_tracker_window already zeroes every live copy, including
+            # generated follower carriers. Preserve the legacy fixed-plane
+            # synchronization for providers that write those planes directly.
+            parent_stream.sync_from_state(TRACKER_PLANE_CARRIERS)
 
     def on_domain_start(grid_id, clock) -> None:
         """Run the ordinary WRF-order child init at its delayed boundary."""
@@ -1962,8 +2369,8 @@ def execute_experiment(
         if exp.feedback == 1:
             initial = FeedbackScratch()
             node.coupler.feedback_prepare(node, initial)
-            node.coupler.feedback_commit(node)
-            node.coupler.feedback_finalize(node)
+            node.coupler.feedback_commit(node, start=True)
+            node.coupler.feedback_finalize(node, start=True)
         if rebound is not None:
             # After the feedback seed, as build_experiment's t = 0 children
             # are seeded before the route attaches their steppers.
@@ -1983,29 +2390,29 @@ def execute_experiment(
     #: pair `step_observer` reports, never a device synchronise.
     step_wall_by_domain: dict[int, float] = {}
 
-    # Scheme health status words (microphysics, YSU, KF, RRTMGP, ...) are
-    # recorded on the device during the step and read ONCE when the step
-    # returns, through gpuwm.core.health_ledger, instead of one blocking
-    # device-to-host read per scheme in the middle of the step.  Each of those
-    # reads drained the launch queue: the host waited for the card, then the
-    # card waited for the host's next launches.  Measured on a 6 h Boston
-    # 250 m run (2.8.5, one RTX PRO 6000): the microphysics read alone held
-    # the main thread 9.4 ms per domain step with the card about 50% busy.
-    # Healthy runs change in nothing but wall time (the reads are error-only;
-    # see health_ledger).  A sick step still raises the same exception, from
-    # the same step, before step_health, output, feedback or a checkpoint can
-    # observe its state.  A ledger lives on one device, so a run that sees
-    # more than one keeps the immediate reads, as does --health-debug, whose
-    # point is the immediate report.
-    step_ledger = None
-    if not health_debug:
-        try:
-            import cupy as _cp
-            if int(_cp.cuda.runtime.getDeviceCount()) == 1:
+    # One bounded asynchronous ledger per domain/device. A step queues a
+    # pinned copy and only queries completed events. Failures may advance
+    # through internal FORCE/FEEDBACK work, but cannot reach a history frame,
+    # checkpoint or successful final return: those boundaries drain all
+    # ledgers. Debug mode keeps immediate attribution. Healthy field bytes
+    # are unchanged; no health check is disabled.
+    step_ledgers = {}
+
+    def ledger_for(grid_id):
+        if health_debug:
+            return None
+        if grid_id not in step_ledgers:
+            try:
                 from gpuwm.core.health_ledger import HealthLedger
-                step_ledger = HealthLedger(label="forecast step")
-        except Exception:  # noqa: BLE001 - no CUDA: immediate reads, as before
-            step_ledger = None
+                step_ledgers[grid_id] = HealthLedger(label=f"forecast d{grid_id:02d}")
+            except Exception:  # noqa: BLE001 - CPU harness: immediate reads
+                step_ledgers[grid_id] = None
+        return step_ledgers[grid_id]
+
+    def drain_health():
+        for ledger in step_ledgers.values():
+            if ledger is not None:
+                ledger.drain()
 
     def on_step(grid_id, clock) -> None:
         # WRF prints one `Timing for main:` line per model time step per
@@ -2039,6 +2446,13 @@ def execute_experiment(
             # Kernel-facing curr_secs mirrors WRF REAL; after the solve the
             # public state clock is refreshed from exact integer ticks.
             refresh_model_time(node.state, clock, kernel_launch=True)
+            if (node.cfg.run.do_avgflx_em and clock.ticks
+                    < clock.spec.start_ticks + clock.spec.history_begin_ticks):
+                # solve_em compares CurrTime with HISTORY_ALARM's initial
+                # previous ring time, which is the future history_begin.
+                # Until that alarm, each step starts a fresh flux mean.
+                from gpuwm.core.avgflx import history_written
+                history_written(node.state)
             # The clock is the CALENDAR AUTHORITY, and a streamed domain
             # does not read the state it was just written onto: its tiles
             # take elapsed_seconds from the sweep's scalar carriers.  Impose
@@ -2046,9 +2460,16 @@ def execute_experiment(
             # domain runs a second free-running clock and every physics
             # cadence -- and dtbc -- is evaluated against it.
             streamed_here = _streamed(grid_id)
+            if node.cfg.run.tslist and node.cfg.run.max_ts_locs:
+                station_output(node).prepare(clock)
             if streamed_here is not None:
-                streamed_here.impose_clock(node.state.elapsed_seconds)
+                if node.cfg.run.nwp_diagnostics and not node.cfg.run.gsd_diagnostics:
+                    streamed_here.scalars["_nwp_itimestep"] = clock.step_count + 1
+                streamed_here.impose_clock(
+                    node.state.elapsed_seconds,
+                    start_offset=node.state.domain_start_offset)
             from gpuwm.core import health_ledger as _health_ledger
+            step_ledger = ledger_for(grid_id)
             with _health_ledger.deferring(step_ledger):
                 steppers.get(grid_id, step)(
                     node.state, node.cfg.run,
@@ -2062,11 +2483,30 @@ def execute_experiment(
                         and clock.history_rings_within_step()),
                     **({"fire_history_due": clock.history_rings_within_step()}
                        if node.cfg.run.ifire == 2 else {}))
-            if step_ledger is not None:
-                # One read for every scheme site of this step; raises the
-                # first site's own refusal.  Before anything downstream.
-                step_ledger.drain()
+            if node.cfg.run.p_lev_diags or node.cfg.run.z_lev_diags:
+                committed_ticks = clock.ticks + clock.step_ticks
+                if io_manager is not None:
+                    io_manager.submit_auxiliary(node, committed_ticks)
+            from gpuwm.core.nest_round_trip import th_phy_m_t0_after_step
+            th_phy_m_t0_after_step(node)
             refresh_model_time(node.state, clock, after_step=True)
+            # Attribute access in a try, never reflection (the clock-module
+            # audit): only the history writers carry native auxiliary alarms.
+            try:
+                native_aux = model._io_manager.submit_native_auxiliary
+            except AttributeError:
+                native_aux = None
+            if native_aux is not None:
+                native_aux(node,clock.ticks+clock.step_ticks)
+            if node.cfg.run.tslist and node.cfg.run.max_ts_locs:
+                station_output(node).sample(clock)
+            # Scientific accumulators see every committed domain step. This
+            # is not the best-effort telemetry seam below: losing a wind
+            # maximum must fail the product instead of silently undersampling.
+            from gpuwm.ensemble.runtime_context import current_capture
+            capture = current_capture()
+            if capture is not None:
+                capture.committed_step(node=node, model=model)
             if spectral_seam is not None:
                 # THE Level-2 slow-large-step hook seam.  The RK slow-mode
                 # state above is committed and the acoustic substeps are
@@ -2084,25 +2524,40 @@ def execute_experiment(
                     streamed=streamed_here is not None)
             if validate_state:
                 # Adaptive single-domain runs use this executor too. Keep the
-                # existing per-step NaN and live-layer CFL gate before output,
-                # feedback or checkpoint consumers can observe this state.
+                # existing per-step NaN and live-layer CFL checks. Resident
+                # failures are drained before publication or successful return.
                 # Streamed reports come from the canonical sweep, not its
                 # unchanged resident initialization snapshot.
-                from gpuwm.core.streaming import step_health
+                from gpuwm.core.streaming import step_health, defer_step_health
 
-                report = step_health(steppers.get(grid_id), node.state,
-                                     node.cfg.run,
-                                     boundary_width=node.cfg.run.spec_bdy_width)
+                with _health_ledger.deferring(step_ledger):
+                    deferred = defer_step_health(
+                        steppers.get(grid_id), node.state, node.cfg.run,
+                        boundary_width=node.cfg.run.spec_bdy_width,
+                        grid_id=grid_id, step_count=clock.step_count + 1)
+                report = ({"nan": False, "cfl": None} if deferred else
+                          step_health(steppers.get(grid_id), node.state,
+                                      node.cfg.run,
+                                      boundary_width=node.cfg.run.spec_bdy_width))
+                # Typed, so the nested health recovery sees the failure
+                # (jacobbieker/woof#115).
+                from gpuwm.core.health import StepStabilityError
                 if report["nan"]:
-                    raise RuntimeError(
+                    raise StepStabilityError(
                         f"d{grid_id:02d} integration produced a non-finite state "
-                        f"at model step {clock.step_count + 1}")
+                        f"at model step {clock.step_count + 1}",
+                        grid_id=grid_id, step=clock.step_count + 1,
+                        variable="u/w/theta'")
                 cfl = report["cfl"]
                 if cfl is not None and not math.isfinite(float(cfl)):
-                    raise RuntimeError(
+                    raise StepStabilityError(
                         f"d{grid_id:02d} integration produced a non-finite "
                         f"vertical Courant number at model step {clock.step_count + 1}: "
-                        "a model layer's live thickness is non-positive or non-finite")
+                        "a model layer's live thickness is non-positive or non-finite",
+                        grid_id=grid_id, step=clock.step_count + 1,
+                        variable="vertical Courant number")
+            if step_ledger is not None:
+                step_ledger.poll()
             poison()
             if streamed_here is not None:
                 # The same authority AFTER the step as before it.  The tiles
@@ -2240,14 +2695,34 @@ def execute_experiment(
 
     def on_history(grid_id, ticks) -> None:
         if history_handler is not None:
+            drain_health()
             if validators:
                 validators[grid_id].require_healthy(
                     phase=f"pre-history.d{grid_id:02d}")
-            history_handler(model, model.node(grid_id), ticks)
+            node = model.node(grid_id)
+            from gpuwm.spectral_nudging import check_owners_at_seam
+            check_owners_at_seam(node.state)
+            from gpuwm.wrf_exact import ENABLED as wrf_exact
+            if wrf_exact and getattr(node.state, "_streamed_domain", None) is not None:
+                node.state._wrf_history_has_children = bool(node.children)
+            if wrf_exact and node.parent is not None:
+                # WRF writes a nest's frame at an instant it shares with its
+                # parent after the parent's next med_nest_force, whose
+                # couple/uncouple round trip the frame then carries
+                # (gpuwm.core.nest_round_trip.round_tripped_frame_fields).
+                node.state._wrf_frame_round_trip_due = (
+                    int(node.clock.ticks) == int(node.parent.clock.ticks)
+                    and int(node.clock.ticks) < int(node.clock.run_ticks))
+                node.state._wrf_round_trip_run = node.cfg.run
+            history_handler(model, node, ticks)
         if io_manager is not None:
             status.pending_d2h = int(io_manager.pending)
 
     def on_restart(ticks) -> None:
+        drain_health()
+        for node in model.walk_parent_first():
+            if node._started and node.cfg.run.tslist and node.cfg.run.max_ts_locs:
+                station_output(node)
         # A handler that orders its checkpoint after the history frames
         # itself (the prepared single-domain door's background checkpoint
         # writer) is not made to wait here for frames still being written.
@@ -2256,6 +2731,8 @@ def execute_experiment(
             io_manager.drain()
             status.pending_d2h = int(io_manager.pending)
         if restart_handler is not None:
+            # A published checkpoint must never outrun its strip records.
+            model._parent_strips = None if strips is None else strips.checkpoint()
             restart_handler(model, ticks)
             if requested_restart[0]:
                 # A worker's request is acknowledged only once the
@@ -2267,6 +2744,10 @@ def execute_experiment(
                 requested_restart[0] = False
 
     def on_period_end(period, clocks) -> None:
+        if strips is not None:
+            root = model.root
+            strips.capture(clocks[root.cfg.grid_id].step_count, root.state,
+                           steppers.get(root.cfg.grid_id))
         status.schedule_cursor = PERIOD_BEGIN
         status.prior_feedback_committed = status.pending_feedback == 0
         root_clock = clocks[model.root.cfg.grid_id]
@@ -2386,17 +2867,57 @@ def execute_experiment(
         # The controller reads the same reduction the probe does rather
         # than carrying a second copy of the kernel.
         enable_wrf_cfl_recording()
+        try:
+            moving_deadline = relocation_runner.next_deadline_ticks
+        except AttributeError:
+            moving_deadline = None
+        from gpuwm.core.multihost import cfl_source as _hosts_cfl
         adaptive_driver = AdaptiveClockDriver(
-            model, cfl_source=take_wrf_cfl,
+            model, cfl_source=_hosts_cfl(take_wrf_cfl),
             tick_den=model.schedule.clock.tick_den,
             carrier_source=lambda gid: (
                 None if _streamed(gid) is None
                 else _streamed(gid).carrier_provenance()),
             map_factor_source=lambda gid: (
                 None if _streamed(gid) is None
-                else _streamed(gid).maximum_map_factor()))
+                else _streamed(gid).maximum_map_factor()),
+            deadline_source=moving_deadline)
 
+    # OPT-IN STEP TIMER (GPUWM_STEP_TIMING; gpuwm/core/step_timer.py).  Off,
+    # from_environment() returns None and every name below keeps the object
+    # it was bound to above.  On, the ops are timed per stage on the card.
+    from gpuwm.core.step_timer import from_environment as _step_timer_on
+    step_timer = _step_timer_on()
+    if step_timer is not None:
+        # Attribute access in a try, never reflection (the clock audit).
+        try:
+            _timer_sink = step_observer.__self__
+        except AttributeError:
+            _timer_sink = None
+        step_timer.leg_begin(sink=_timer_sink)
+        _timed = step_timer.wrap_callbacks({
+            "step": on_step, "force": on_force,
+            "feedback_prepare": on_feedback_prepare,
+            "feedback_commit": on_feedback_commit,
+            "feedback_finalize": on_feedback_finalize,
+            "history": on_history, "restart": on_restart,
+            "period_begin": on_period_begin,
+            "period_commit": on_period_commit}, steppers)
+        on_step, on_force = _timed["step"], _timed["force"]
+        on_feedback_prepare = _timed["feedback_prepare"]
+        on_feedback_commit = _timed["feedback_commit"]
+        on_feedback_finalize = _timed["feedback_finalize"]
+        on_history, on_restart = _timed["history"], _timed["restart"]
+        on_period_begin = _timed["period_begin"]
+        on_period_commit = _timed["period_commit"]
+
+    from gpuwm.parent_strip import tree_strips
+    strips = tree_strips(model, output_directory, adaptive_driver)
+    finished = False
     try:
+        if strips is not None:
+            root = model.root
+            strips.capture(root.clock.step_count, root.state, steppers.get(root.cfg.grid_id))
         if schedule_dispatch is not None:
             execution = schedule_dispatch(
                 model=model, schedule=model.schedule,
@@ -2438,17 +2959,22 @@ def execute_experiment(
                 committed_initial_history_grid_ids=(
                     model._resume_committed_history_grid_ids
                     if bool(model._resumed) else ()))
+        finished = True
     finally:
-        if adaptive_driver is not None:
-            # THE FOLD IS A MODULE GLOBAL, so it outlives this run.  A
-            # second experiment in the same process -- a chained `gpuwm
-            # go`, a test module -- would otherwise keep launching
-            # w_cfl_stat every RK stage for a run that never asked for
-            # it, hold 4.72 MB per domain, and read this run's row for a
-            # grid_id it reuses.  In a finally so a refused run releases
-            # it too.
-            from gpuwm.core.dycore import reset_wrf_cfl_recording
-            reset_wrf_cfl_recording()
+        # Close every domain even if one output worker reports a write error.
+        # ExitStack also restores the global CFL instrumentation on failure.
+        from contextlib import ExitStack
+        with ExitStack() as cleanup:
+            if strips is not None:
+                cleanup.callback(strips.close, finished)
+            if step_timer is not None:
+                cleanup.callback(step_timer.leg_end)
+            if adaptive_driver is not None:
+                from gpuwm.core.dycore import reset_wrf_cfl_recording
+                cleanup.callback(reset_wrf_cfl_recording)
+            for output in station_outputs:
+                cleanup.callback(output.close)
+            drain_health()
     if relocation_runner is not None:
         relocation_runner.close_receipt(model)
     return execution
@@ -2460,3 +2986,5 @@ __all__ = [
     "ModelRuntimeStatus", "SharedRRTMGPChunkWorkspace", "build_experiment",
     "execute_experiment", "experiment_fingerprint",
 ]
+
+from gpuwm.config import THOMPSON_AEROSOL_FAMILY

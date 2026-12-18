@@ -11,6 +11,7 @@ enforced upper bound instead of a stale note.
 
 from __future__ import annotations
 
+import re
 import argparse
 import ast
 import dataclasses
@@ -51,20 +52,119 @@ CONFIG_D01 = ROOT / "configs" / "real74_d01.toml"
 # together; the idiom is tests/test_case_data.py's.
 from gpuwm.case_data import case_data_root  # noqa: E402
 
+# Consumer expectations come from the independent generated declarations.
+from gpuwm.physics_registry import implemented_selector_values as _intake_selectors
+from gpuwm.physics_registry import consumer_rows_by_selector as _intake_rows
+_INTAKE_MP = tuple(sorted(_intake_selectors("microphysics")))
+_INTAKE_REFL = tuple(mp for mp in _INTAKE_MP if mp)
+_INTAKE_PRODUCERS = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "reflectivity_input_species").items()
+    if row is not None))
+_INTAKE_NATIVE = tuple(sorted(set(_INTAKE_REFL) - set(_INTAKE_PRODUCERS)))
+_INTAKE_SNOW = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "ring_guard").items()
+    if "qs" in (row or {}).get("state_fields", ())))
+_INTAKE_SIX = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "ring_guard").items()
+    if "qg" in (row or {}).get("state_fields", ())))
+
 BUNDLE = case_data_root() / "WRF_1974_MP55_reference_bundle"
-_BUNDLE_INPUTS = (BUNDLE / "met_em" / "met_em.d01.1974-04-03_12_00_00.nc",
-                  BUNDLE / "era5_grib" / "era5_19740403.grb")
+# The MYNN four-domain configs read their source orography from the repo
+# (configs/real74/soilhgt.d0N.nc), as configs/real74_4dom.toml does; they
+# used to name the bundle's met_em files, which no node holds, so these
+# tests skipped everywhere.  What they still read from the bundle:
+_BUNDLE_INPUTS = (BUNDLE / "era5_grib" / "era5_19740403.grb",
+                  BUNDLE / "era5_grib" / "Vtable.ERA5_CDO",
+                  BUNDLE / "namelists" / "namelist.wps")
 requires_reference_bundle = pytest.mark.skipif(
     not all(path.is_file() for path in _BUNDLE_INPUTS),
     reason=("the 1974 reference bundle is not staged under the case-data "
-            f"root: {BUNDLE} must carry met_em/met_em.d01.1974-04-03_12_00_00.nc "
-            "and era5_grib/era5_19740403.grb, which the four-domain configs "
-            "this test loads declare as their inputs"))
+            f"root: {BUNDLE} must carry era5_grib/era5_19740403.grb, "
+            "era5_grib/Vtable.ERA5_CDO and namelists/namelist.wps, which the "
+            "four-domain configs this test loads declare as their inputs"))
 
 GIB = pf.GIB
 
 _TINY = dict(nx=8, ny=6, nz=4, dx=1000.0, dy=1000.0, ztop=10000.0,
              dt=1.0, run_seconds=10.0)
+
+
+def test_cam_frame_pricing_follows_selected_depths_and_marks_unmeasured_ones():
+    """CAM is priced at the image its depth and streams compile.
+
+    The default 32-level frame once under-priced a real 34-level CAM run, so
+    every depth was then priced at the source's automatic-array bound
+    (33,872 B at 32 levels, 34,848 B at 34, 42,168 B at 49).  The loader
+    compiles far less: at 49 levels with both streams 14,096 B fast and
+    27,472 B strict on sm_120 / NVRTC 13.4.92; against the widest reading,
+    28,176 B, the bound charged a 5090 3.65 GB no CAM image reserves.  A measured depth and
+    stream pair is priced at its reading (the widest over its compile
+    platforms and both numerics); any other keeps the bound, and says so.
+    """
+    from gpuwm.core.cam3_memory import local_frame_bound
+    from gpuwm.core.cam_frame_readings import CAM_FRAME_READINGS
+    cfg = RunConfig(**{**_TINY, "nz": 34}, moist=True, mp_physics=8,
+                    ra_lw_physics=3, ra_sw_physics=3)
+    exp = experiment_from_run_config(cfg, datetime(1974, 4, 3, 12))
+
+    def at(nz, **run):
+        return dataclasses.replace(exp, domains=tuple(
+            dataclasses.replace(dc, run=dataclasses.replace(dc.run, nz=nz, **run))
+            for dc in exp.domains))
+
+    assert local_frame_bound(34) == 34848 and local_frame_bound(32) == 33872
+    assert pf.kernel_local_frame_bytes(exp)["cam3_emissivity"] == (
+        CAM_FRAME_READINGS[(34, 1, 1)]) < 34848
+    assert pf.kernel_local_frame_bytes(at(32))["cam3_emissivity"] == (
+        CAM_FRAME_READINGS[(32, 1, 1)]) < 33872
+    # One stream on CAM compiles that stream's image only.
+    assert pf.kernel_local_frame_bytes(at(49, ra_sw_physics=1))[
+        "cam3_emissivity"] == CAM_FRAME_READINGS[(49, 1, 2)]
+    assert pf.kernel_local_frame_bytes(at(49, ra_lw_physics=1))[
+        "cam3_emissivity"] == CAM_FRAME_READINGS[(49, 2, 1)]
+    assert "CAM_LEVELS" not in pf.non_pool_basis(
+        pf.MEASURED_LOCAL_MEMORY_PROFILE, exp)
+    unmeasured = at(33)
+    # A depth no platform was read at keeps the bound (and the assumed
+    # frame bound under it), as every depth did before the readings.
+    assert pf.kernel_local_frame_bytes(unmeasured)["cam3_emissivity"] == 65136
+    basis = pf.non_pool_basis(pf.MEASURED_LOCAL_MEMORY_PROFILE, unmeasured)
+    assert "CAM_LEVELS=[33]" in basis
+    assert "these CAM specializations have no measured frame" in basis
+    assert "reserved bound 65136 B per thread" in basis
+
+
+def test_mskf_is_priced_at_the_image_its_aerosol_state_compiles():
+    """MSKF launches one of two images, and each run is priced at its own.
+
+    THE BREAKAGE (3.0.8 sweep, RTX 5090, NVRTC 13.4.92): the frame gate read
+    ``mskf`` through the generic loader, which compiles the aerosol column --
+    1,440 B, against a 0 B row: 108 MB of backing store named unpriced
+    whenever MSKF set the widest frame.  The default (aercu_opt = 0) launches
+    the aerosol-off image, 512 B there; the aerosol column launches only at
+    aercu_opt > 0, where it is priced as ``mskf_aerosol``.
+    """
+    assert pf.PRODUCTION_LOADED_KERNEL_UNITS["mskf"] == (
+        "gpuwm.core.mskf:frame_module")
+    assert pf.PRODUCTION_LOADED_KERNEL_UNITS["mskf_aerosol"] == (
+        "gpuwm.core.mskf:aerosol_frame_module")
+    from gpuwm.core import mskf
+    from gpuwm.core.kernels.no_ftz import module_recipe_no_ftz
+    # The default image is the one launch_mskf asks for at aercu_opt = 0.
+    assert mskf._AEROSOL_OFF == (("GPUWM_MSKF_NO_AEROSOL", 1),)
+    assert "#define GPUWM_MSKF_NO_AEROSOL 1" in module_recipe_no_ftz(
+        "mskf", mskf._AEROSOL_OFF)[0]
+    cfg = RunConfig(**_TINY, moist=True, mp_physics=40, cu_physics=11)
+    exp = experiment_from_run_config(cfg, datetime(1974, 4, 3, 12))
+    assert pf.kernel_local_frame_bytes(exp)["mskf"] == (
+        pf.KERNEL_MAX_LOCAL_SIZE_BYTES["mskf"])
+    aerosol = experiment_from_run_config(
+        dataclasses.replace(cfg, aercu_opt=1), datetime(1974, 4, 3, 12))
+    assert pf.kernel_local_frame_bytes(aerosol)["mskf"] == (
+        pf.KERNEL_MAX_LOCAL_SIZE_BYTES["mskf_aerosol"])
+    assert (pf.KERNEL_MAX_LOCAL_SIZE_BYTES["mskf"]
+            < pf.MEASURED_LOCAL_MEMORY_PROFILE.default_stack_limit_bytes
+            < pf.KERNEL_MAX_LOCAL_SIZE_BYTES["mskf_aerosol"])
 
 
 @pytest.fixture(scope="module")
@@ -79,7 +179,12 @@ def exp1(d01_cfg):
 
 @pytest.fixture(scope="module")
 def exp4():
-    return load_experiment_case(CONFIG_4DOM)[0]
+    # The configuration only: these cells price its domains and never read
+    # its forcing or met_em files, so they run on every leg, not only where
+    # the 1974 bundle is staged (they skipped on every CPU leg from 2.9.1 to
+    # 3.0.8 and six folds moved their pins unseen).  The loader still runs
+    # every schema, type and policy rule and resolves every path.
+    return load_experiment_case(CONFIG_4DOM, require_inputs=False)[0]
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +210,7 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     attribute dropped from the restart manifest is a field that silently
     vanishes across a checkpoint.
     """
-    from gpuwm.config import SASE_PBL_SCHEME
+    from gpuwm.config import CCPP_TKE_EDMF_PBL_SCHEME, SASE_PBL_SCHEME
 
     nssl_cfg = dataclasses.replace(d01_cfg, mp_physics=18)
     # km_opt=2 is the only configuration that allocates the prognostic-TKE
@@ -129,6 +234,7 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     # plus their RK time-t copies.  Without this arm they would be
     # classified in the restart manifest and unaccounted for in the VRAM
     # projection, which is exactly the drift this equality exists to catch.
+    morrison_aero_cfg = dataclasses.replace(d01_cfg, mp_physics=40)
     p3_cfg = dataclasses.replace(d01_cfg, mp_physics=50)
     # Milbrandt-Yau owns nh/nh0 and WDM6 owns nn/nn0; both joined the
     # classification sets at 1.9.1 (D1's class), so both join the union
@@ -149,27 +255,99 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     # TEMPO (a named scheme) owns the graupel volume pair (volg/volg0) no
     # ported WRF scheme allocates, so its arm joins the union too.
     tempo_cfg = dataclasses.replace(d01_cfg, mp_physics=900)
+    # MYNN with bl_mynn_tkeadvect owns the advected TKE carrier (WRF's
+    # qke_adv scalar) and its RK time-t copy; no other configuration
+    # allocates them, so the arm joins the union (2.9.0).
+    tkeadv_cfg = dataclasses.replace(d01_cfg, bl_pbl_physics=5,
+                                     sf_sfclay_physics=5,
+                                     bl_mynn_tkeadvect=True)
+    # The carried CCPP energy and its time-t copy belong to this full union.
+    ccpp_cfg = dataclasses.replace(d01_cfg, bl_pbl_physics=CCPP_TKE_EDMF_PBL_SCHEME)
+    sbu_cfg = dataclasses.replace(d01_cfg, mp_physics=13)
     names = (set(pf.state_array_shapes(d01_cfg))
+             | set(pf.state_array_shapes(sbu_cfg))
+             | set(pf.state_array_shapes(tkeadv_cfg))
              | set(pf.state_array_shapes(nssl_cfg))
              | set(pf.state_array_shapes(les_cfg))
              | set(pf.state_array_shapes(aerosol_cfg))
+             | set(pf.state_array_shapes(morrison_aero_cfg))
              | set(pf.state_array_shapes(sase_cfg))
              | set(pf.state_array_shapes(p3_cfg))
              | set(pf.state_array_shapes(my2_cfg))
              | set(pf.state_array_shapes(wdm6_cfg))
              | set(pf.state_array_shapes(fsbm_cfg))
              | set(pf.state_array_shapes(gf_cfg))
-             | set(pf.state_array_shapes(tempo_cfg)))
+             | set(pf.state_array_shapes(tempo_cfg))
+             | set(pf.state_array_shapes(ccpp_cfg))
+             # GFS v17 photochemistry (oz_phys_2015, experimental, opt-in) owns the prognostic ozone
+             # o3mr and its time-t copy; no other configuration allocates them.
+             | set(pf.state_array_shapes(dataclasses.replace(d01_cfg, oz_phys_2015=True)))
+             # WRF v4.8.0 dynamic lightning owns its energies, flash counts,
+             # LPI and captured theta; no other configuration allocates them.
+             | set(pf.state_array_shapes(dataclasses.replace(
+                 d01_cfg, dyn_lightning_option=1))))
+    # ... and the time it captured that theta, a scalar attribute.
+    names.add("_dyn_lightning_theta_at")
     # Strict WRF arithmetic attaches its own carriers at first write, outside
-    # DomainState's allocation list (c501f4d34, lane/wrf-exact-start); they
+    # DomainState's allocation list (c501f4d34, development branch); they
     # are classified, so they join the union by name.
-    assert restart.STRICT_LAZY_STATE_ATTRS <= restart.STATE_REBUILT_ATTRS
+    assert restart.STRICT_LAZY_STATE_ATTRS <= (restart.STATE_REBUILT_ATTRS | frozenset(restart.CHECKPOINT_ONLY_STATE))
     names |= set(restart.STRICT_LAZY_STATE_ATTRS)
+    # Parent pre-feedback theta is lazy and serialized for RASM.
+    names.add("_wrf_th_phy_m_t0")
+    # Native NWP attaches step metadata at the domain-clock seam.
+    names |= {"_native_nwp_prepared", "_nwp_itimestep"}
+    # aer_opt = 1 (golden/ports-rad) attaches the monthly aerosol climatology
+    # ``aerodm`` at its first radiation call, outside DomainState's allocation
+    # list: it is classified as derived setup (rebuilt, never in a checkpoint)
+    # and priced among the radiation arrays, so it joins the union by name
+    # once that pricing is shown.
+    aer1_cfg = dataclasses.replace(d01_cfg, aer_opt=1)
+    assert "radiation/aerodm" in pf.physics_array_shapes(aer1_cfg)
+    assert "radiation/aerodm" not in pf.physics_array_shapes(d01_cfg)
+    names.add("aerodm")
+    # The selected-domain nudging inventory prices its restart carriers too.
+    from gpuwm.spectral_nudging.config import NudgingConfig
+    from gpuwm.spectral_nudging.memory import memory_inventory
+    names |= {name.removeprefix("nudging/") for name, *_ in memory_inventory(
+        d01_cfg, NudgingConfig(enabled=True, gq=0.001))
+        if name.startswith("nudging/nudging_tendency_")}
+    # Added packages join the allocation census; old configurations remain.
+    for mp in (5, 7, 11, 15, 38, 51, 52, 53, 55, 56, 95, 96):
+        names |= set(pf.state_array_shapes(dataclasses.replace(d01_cfg, mp_physics=mp)))
+    # MSKF aerosol feedback owns three held fields across checkpoints.
+    names |= set(pf.state_array_shapes(dataclasses.replace(
+        d01_cfg, cu_physics=11, mp_physics=40, aercu_opt=1)))
+    names |= set(pf.state_array_shapes(dataclasses.replace(d01_cfg, km_opt=5)))
+    # Final tuning knobs retain LES stresses and MAD-WRF transported tracers.
+    names |= set(pf.state_array_shapes(dataclasses.replace(d01_cfg, m_opt=1)))
+    names |= set(pf.state_array_shapes(dataclasses.replace(d01_cfg, madwrf_opt=2)))
+    # EEPS and K-epsilon transport energy/dissipation across steps.
+    for pbl in (16, 17):
+        names |= set(pf.state_array_shapes(dataclasses.replace(d01_cfg, bl_pbl_physics=pbl)))
+    # Native tracer and trajectory allocations (device_inventory.py) and
+    # Morrison aerosol cumulus carry are separate conditional inventories.
+    names |= set(pf.state_array_shapes(dataclasses.replace(
+        d01_cfg, tracer_opt=2, traj_opt=1, num_traj=1,
+        mp_physics=40, aercu_opt=1)))
+    # Lazy native observation state is allocated in fddaobs/forecast.py:70-83.
+    names |= {"fddaobs_rko", "fddaobs_varobs", "fddaobs_errf",
+              "fddaobs_savwt", "fddaobs_clock", "fddaobs_frame",
+              "fddaobs_uratx", "fddaobs_vratx", "fddaobs_tratx"}
+    # SurfaceForecast.allocate owns these held arrays, including FASDAS.
+    from gpuwm.spectral_nudging.surface_forecast import HELD, FASDAS_HELD
+    names |= set(HELD) | set(FASDAS_HELD) | {"hfx_fdda"}
+    # Runtime-owned print windows and RASM call bindings are rebuilt.
+    names |= {"_misc_print_window", "_misc_print_origin", "_misc_print_records",
+              "_rasm_theta_bound", "_rasm_bound_calls"}
+    # global_state.initialize attaches the native radiation tendency.
+    names.add("global_rthraten")
     classified = (set(restart.STATE_SERIALIZED_ATTRS)
                   | set(restart.STATE_REBUILT_ATTRS)
                   | set(restart.CHECKPOINT_ONLY_STATE)
                   | set(restart.STATE_SETUP_ARRAYS)
-                  | set(restart.STATE_DERIVED_SETUP_ARRAYS))
+                  | set(restart.STATE_DERIVED_SETUP_ARRAYS)
+                  | set(restart.STATE_OPTIONAL_SETUP_ARRAYS))
     assert names == classified
     # The derived setup arrays are priced like every other allocation and
     # classified like every other attribute, but they are deliberately
@@ -183,6 +361,9 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     # the equality hold again by deleting them from BOTH sides.
     for name in ("nwfa", "nifa", "nwfa2d", "nifa2d"):
         assert name in restart.STATE_SERIALIZED_ATTRS
+    # The advected TKE carrier is cross-step state; its time-t copy is not.
+    assert "qke_adv" in restart.STATE_SERIALIZED_ATTRS
+    assert "qke_adv0" in restart.STATE_REBUILT_ATTRS
     for name in ("nc0", "nwfa0", "nifa0"):
         assert name in restart.STATE_REBUILT_ATTRS
     # Same guard for P3: the rime pair and the supersaturation carriers are
@@ -225,14 +406,25 @@ def test_state_shape_formulas_staggering():
     assert "qv" in kessler and "qi" not in kessler and "nc" not in kessler
 
 
-@requires_4dom_inputs
 def test_shared_dycore_state_symbols_are_restart_rebuilt_source(exp4):
-    """The sharing registry is exactly the restart REBUILT authority."""
-    assert pf.shared_dycore_state_symbols() == restart.STATE_REBUILT_ATTRS
+    """The sharing registry is the restart REBUILT authority, less the one
+    rebuilt symbol a live strict run carries between steps."""
+    assert pf.shared_dycore_state_symbols() == (
+        restart.STATE_REBUILT_ATTRS - {"p_perturbation"})
     active = set().union(*(
         pf.state_array_shapes(dc.run).keys() for dc in exp4.domains))
     assert set(pf.shared_dycore_state_workspace_shapes(exp4.domains)) == (
-        set(restart.STATE_REBUILT_ATTRS) & active)
+        (set(restart.STATE_REBUILT_ATTRS) - {"p_perturbation"}) & active)
+
+
+def test_strict_pressure_perturbation_is_never_shared_between_domains():
+    """Strict rk_step 1 and every history P read the previous step's
+    p_perturbation (core/dycore.py:_wrf_reuse_diagnostics).  Shared, a
+    two-domain strict run read the other domain's pressure: the nested-domain pair's
+    d01 history P differed from wrf.exe 4.6.1 in 527,901 of 528,000 words
+    at 45 s."""
+    assert "p_perturbation" in restart.STATE_REBUILT_ATTRS
+    assert "p_perturbation" not in pf.shared_dycore_state_symbols()
 
 
 def test_shared_dycore_state_workspace_binds_contiguous_prefixes(monkeypatch):
@@ -311,7 +503,6 @@ def test_shared_dycore_state_workspace_rejects_concurrent_owners(
 # (b) PhysicsDriver persistents
 # ---------------------------------------------------------------------------
 
-@requires_4dom_inputs
 def test_physics_shapes_scheme_selection(d01_cfg, exp4):
     full = pf.physics_array_shapes(d01_cfg)
     nzs = (d01_cfg.nz, d01_cfg.ny, d01_cfg.nx)
@@ -362,7 +553,7 @@ def test_physics_shapes_scheme_selection(d01_cfg, exp4):
 
 
 def test_physics_manifest_groups_cover_restart_driver_attrs(d01_cfg):
-    """Cross-pin against the restart driver manifest (Fable F4/F2): every
+    """Cross-pin against the restart driver manifest (review F4/F2): every
     array-bearing serialized driver attribute has a manifest group, and
     conditional/rebuilt driver arrays are cross-pinned to their lifetime
     decisions.  Active Morrison diagnostics are absent here because the
@@ -381,11 +572,21 @@ def test_physics_manifest_groups_cover_restart_driver_attrs(d01_cfg):
                     # checkpoint HEADER, no array of its own.  The carrier
                     # FIELDS ride the serialized surface inventory, which
                     # is where their shapes are already accounted for.
-                    "carriers"}
+                    "carriers", "_swdd_from_scheme"}
     ozone = pf.physics_array_shapes(d01_cfg, cam_ozone=True)
     assert ozone["radiation/o33d_grid"] == (d01_cfg.nz, d01_cfg.ny, d01_cfg.nx)
     groups.add("o3rad")  # direct owner retains the historical radiation/o33d_grid key
-    assert set(restart.DRIVER_SERIALIZED_ATTRS) - scalar_attrs <= groups
+    # Hydro's network-sized backing roster cannot be inferred from RunConfig.
+    # It is priced by the table-selected provider in the forecast envelope,
+    # including checkpoint work. The functional nonzero allocation and actual
+    # restart-array cross-checks live in test_hydro_memory_contract.
+    # The coupled ocean/wave state (driver.ocean, gpuwm.ocean.checkpoint) is
+    # sized by the prepared wave grid and spectrum, not RunConfig; the run
+    # prices it from its live allocations (gpuwm.ocean.cost.receipt).
+    dynamic_attrs = {"hydro", "ocean"}
+    assert dynamic_attrs <= set(restart.DRIVER_SERIALIZED_ATTRS)
+    assert "hydro_memory" in {f.name for f in dataclasses.fields(pf.ExperimentMemoryEstimate)}
+    assert set(restart.DRIVER_SERIALIZED_ATTRS) - scalar_attrs - dynamic_attrs <= groups
     assert "last_ysu" not in {name.split("/")[0]
                                for name in pf.physics_array_shapes(d01_cfg)}
     assert "last_ysu" in restart.DRIVER_REBUILT_ATTRS
@@ -502,9 +703,12 @@ def test_scratch_registry_feature_matrix(d01_cfg):
     assert kessler["smag_ru"] == (4, 6, 9) and kessler["smag_rqv"] == (4, 6, 8)
     assert kessler["diff6_x"] == (4, 6, 9) and kessler["diff6_y"] == (4, 7, 8)
     assert kessler["physics_validation_status"] == (1,)
-    # Open boundaries: PD final stage disabled -> no pd_* slots; not
-    # specified -> no LBC residents.
-    assert "pd_fxl" not in kessler and "lbc_relax_u" not in kessler
+    # Open boundaries run the PD final stage (3.0.16) -> its six face
+    # buffers and the folded scalar; not specified -> no LBC residents.
+    assert kessler["pd_fxl"] == kessler["pd_fxc"] == (4, 6, 9)
+    assert kessler["pd_fyl"] == (4, 7, 8) and kessler["pd_fzl"] == (5, 6, 8)
+    assert kessler["moist_pd_q0"] == (4, 6, 8)
+    assert "pd_divlow" not in kessler and "lbc_relax_u" not in kessler
     assert "cu_nca" not in kessler
 
     dry_phys = pf.scratch_slot_registry(
@@ -520,27 +724,18 @@ def test_scratch_registry_feature_matrix(d01_cfg):
     assert pf._CUMULUS_KERNEL_MODULES[1] == ("kf", "kf_validation")
 
 
-def test_nwp_diagnostics_prices_exactly_the_uh_planes(d01_cfg):
-    """The UP_HELI_MAX lane costs FIVE (ny, nx) FP32 planes and nothing
-    else; the flagship (nwp_diagnostics = 0) registry is untouched.
-
-    Three were the diagnostic's own (the accumulator plus two per-launch
-    work planes).  The other two are the consumer-owned tracking windows
-    added 2026-08-07: same running-max operator, folded in the same pass,
-    but reset by the consumer that reads them instead of by the history
-    writer, so a storm-following nest's placement stopped depending on
-    the output cadence.  They are priced on this gate because that is the
-    gate that allocates them.
-    """
+def test_nwp_diagnostics_prices_native_windows_and_work(d01_cfg):
+    """All native persistent windows and time-t work enter admission."""
+    from gpuwm.core.nwp_diagnostics import scratch_shapes
     base = pf.scratch_slot_registry(d01_cfg, n_lbc_intervals=2)
     on_cfg = dataclasses.replace(d01_cfg, nwp_diagnostics=1)
     on = pf.scratch_slot_registry(on_cfg, n_lbc_intervals=2)
-    added = {"up_heli_max", "uh_diag_col", "uh_diag_use",
-             "uh_follow_window", "uh_spawn_window"}
-    assert set(on) - set(base) == added
-    assert not added & set(base)
-    for slot in added:
-        assert on[slot] == (d01_cfg.ny, d01_cfg.nx)
+    expected = scratch_shapes(on_cfg)
+    expected.update({slot: (d01_cfg.ny, d01_cfg.nx) for slot in
+        ("uh_diag_col", "uh_diag_use", "uh_follow_window", "uh_spawn_window")})
+    assert set(on) - set(base) == set(expected) - set(base)
+    for slot, shape in expected.items():
+        assert on[slot] == shape
 
 
 def test_scratch_registry_classifiable_by_restart_manifest(d01_cfg):
@@ -559,7 +754,6 @@ def test_scratch_registry_classifiable_by_restart_manifest(d01_cfg):
         assert restart.classify_scratch_slot(slot) in ("serialize", "rebuild")
 
 
-@requires_4dom_inputs
 def test_scratch_lifetime_audit_covers_registry_and_manifest(d01_cfg, exp4):
     """Architecture-E lever-2 admission is closed-world and reviewed.
 
@@ -583,6 +777,20 @@ def test_scratch_lifetime_audit_covers_registry_and_manifest(d01_cfg, exp4):
         RunConfig(**_TINY, moist=True, moist_cq=True, mp_physics=50,
                   km_opt=4),
     ]
+    # The feature matrix the scratch completeness gate walks: every
+    # implemented registry option under its companion bases, the dry
+    # spherical driver and the output diagnostics.  Hand-kept rows alone let
+    # a scheme land unaudited while this cell skipped: the 3.0.8 candidate
+    # found morr_aero_ccn/kzh_up with no row, a KeyError in
+    # shared_scratch_arena_shapes for every multi-domain mp=40 run with
+    # aercu_opt > 0.
+    configs += list(_registry_option_configs())
+    configs += [RunConfig(**_TINY, polar=True), _DIAGNOSTICS_CFG,
+                _CLIMATE_DIAGNOSTICS_CFG,
+                RunConfig(**_TINY, moist=True, mp_physics=40, cu_physics=11,
+                          aercu_opt=1),
+                RunConfig(**_TINY, moist=True, mp_physics=8,
+                          sf_surf_irr_scheme=3)]
     slots = set()
     for cfg in configs:
         slots |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
@@ -760,6 +968,97 @@ def test_diff6_tendencies_alias_lifetime_safe_backings(monkeypatch):
     assert old_bytes - new_bytes == 141_237_600
 
 
+#: Strict WRF mode's own scratch: slot -> shape on the _TINY grid (nz=4,
+#: ny=6, nx=8).  The two mass planes live on state.mup's (ny, nx) plane.
+_STRICT_SLOTS = {
+    "acoustic_wrf_muts": (6, 8),
+    "wrf_exact_muts": (6, 8),
+    "wrf_exact_mu_halo": (6, 8),
+    "wrf_history_t": (4, 6, 8),
+    "rk_ww_ru": (4, 6, 9),
+    "rk_ww_rv": (4, 7, 8),
+    "moist_sc_t": (4, 6, 8),
+}
+
+
+def test_strict_mode_scratch_is_priced_and_builds_a_multi_domain_arena(
+        monkeypatch):
+    """Strict WRF mode's scratch has lifetime rows and is priced per domain.
+
+    The breakage this prevents: scratch_slot_registry registered
+    ``acoustic_wrf_muts`` under GPUWM_WRF_EXACT=1 (9190ec5f2) with no
+    SCRATCH_SLOT_LIFETIME_AUDIT row, so every MULTI-domain strict run raised
+    ``KeyError: scratch slot 'acoustic_wrf_muts' has no lifetime audit row``
+    while gpuwm/core/model.py priced and built its shared scratch arena
+    (a single-domain run builds no arena, which is why the identity proofs
+    never met it).  The five other strict allocations -- the step-carried
+    mass planes, calc_ww_cp's face fluxes and the held species source --
+    were priced nowhere, so a strict estimate under-read every domain.
+    """
+    import types
+
+    # Price strict shapes without importing a launcher under the temporary
+    # flag: acoustic captures ENABLED at import and outlives monkeypatch.
+    import gpuwm.core.acoustic  # noqa: F401
+    import gpuwm.core.state as state_mod
+    import gpuwm.wrf_exact as wrf_exact
+
+    monkeypatch.setattr(state_mod, "cp", np)
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    root_cfg = RunConfig(**_TINY, moist=True, mp_physics=8, specified=True)
+    child_cfg = RunConfig(**_TINY, moist=True, mp_physics=8, nested=True)
+    registry = pf.scratch_slot_registry(root_cfg, n_lbc_intervals=2)
+    assert {slot: tuple(registry[slot]) for slot in _STRICT_SLOTS} == \
+        _STRICT_SLOTS
+    for slot in _STRICT_SLOTS:
+        assert pf.scratch_slot_lifetime(slot) is not None, slot
+        # Acoustic muts has its own audited producer before every consumer.
+        assert pf.scratch_slot_uses_arena(slot) == (slot == "acoustic_wrf_muts"), slot
+    dry = pf.scratch_slot_registry(RunConfig(**_TINY), n_lbc_intervals=2)
+    assert "moist_sc_t" not in dry and "rk_ww_ru" in dry
+
+    tree = (types.SimpleNamespace(grid_id=1, parent_id=0, run=root_cfg),
+            types.SimpleNamespace(grid_id=2, parent_id=1, run=child_cfg))
+    arena = state_mod.build_shared_scratch_arena(tree)
+    assert arena.nbytes == pf.shared_scratch_arena_bytes(tree)
+    assert set(_STRICT_SLOTS) & set(arena.slot_shapes) == {"acoustic_wrf_muts"}
+
+    # The flagship tree, inputs not required: the strict estimate prices
+    # exactly the seven slots on every domain, and nothing else moves in
+    # residency.
+    raw = tomllib.loads(CONFIG_4DOM.read_text(encoding="utf-8"))
+    raw.pop("case_data")
+    flagship = build_experiment(raw, source=str(CONFIG_4DOM))
+    strict = pf.estimate_experiment(flagship)
+    monkeypatch.setattr(wrf_exact, "ENABLED", False)
+    default = pf.estimate_experiment(flagship)
+    for dc, s_dom, d_dom in zip(flagship.domains, strict.domains,
+                                default.domains):
+        nz, ny, nx = dc.run.nz, dc.run.ny, dc.run.nx
+        expected = 4 * (3 * ny * nx + nz * ny * (nx + 1)
+                        + nz * (ny + 1) * nx + 2 * nz * ny * nx)
+        # A strict process also carries WRF's 3-D PBL and cumulus tendency
+        # history rows (2.9.1, physics_inventory.history_tendency_rows); a
+        # default process does not.  Each is one (nz, ny, nx) FP32 plane.
+        from gpuwm.core.physics_inventory import (CUMULUS_HISTORY_RATES,
+                                                  PBL_HISTORY_RATES)
+        tendency_names = set(PBL_HISTORY_RATES) | {"rqiblten"} | set(CUMULUS_HISTORY_RATES)
+        extra = {it.name for it in s_dom.items} - {it.name for it in d_dom.items}
+        tendency = {name for name in extra
+                    if name.split("/", 1)[-1] in tendency_names}
+        assert tendency, "a strict process carries the tendency rows"
+        expected += 4 * nz * ny * nx * len(tendency)
+        # The six 0-d SCM forcing scalars are strict-only too
+        # (physics_inventory.scm_forcing_fields): 4 B each.
+        from gpuwm.core.physics_inventory import SCM_SURFACE_FORCING_FIELDS
+        scm = {name for name in extra
+               if name.split("/", 1)[-1] in SCM_SURFACE_FORCING_FIELDS}
+        assert len(scm) == len(SCM_SURFACE_FORCING_FIELDS)
+        expected += 4 * len(scm)
+        assert s_dom.resident_bytes - d_dom.resident_bytes == expected
+        assert extra - tendency - scm == set(_STRICT_SLOTS)
+
+
 def test_smag_coefficients_alias_acoustic_backings(monkeypatch):
     """Pre-RK K_m/K_h retire before acoustic alpha/gamma are prepared."""
     import types
@@ -796,6 +1095,61 @@ def test_smag_coefficients_alias_acoustic_backings(monkeypatch):
     assert removed == 141_120_000
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_strict_nest_larger_than_its_parent_gets_its_own_relaxation_backing(
+        monkeypatch, strict):
+    """The two-domain strict nested-domain case (2026-10-28): d01 120x100, d02 210x150,
+    44 levels.  Strict mode folds a nest's lateral relaxation through the
+    lbc_relax_* slots too (dycore._wrf_relaxation_fold), so the shared
+    arena must size them by the nest; sized by the specified parent alone,
+    the first nest step raised "scratch slot 'lbc_relax_u' arena capacity is
+    532400 values ((44, 100, 121)), requested 1392600 values
+    ((44, 150, 211))"."""
+    import types
+    import gpuwm.core.state as state_mod
+    monkeypatch.setattr(state_mod, "cp", np)
+    monkeypatch.setattr(pf, "WRF_EXACT", strict)
+    base = {**_TINY, "nz": 44}
+    parent = RunConfig(**{**base, "nx": 120, "ny": 100}, specified=True)
+    nest = RunConfig(**{**base, "nx": 210, "ny": 150}, nested=True)
+    domains = (types.SimpleNamespace(grid_id=1, parent_id=0, run=parent),
+               types.SimpleNamespace(grid_id=2, parent_id=1, run=nest))
+    shapes = pf.shared_scratch_arena_shapes(domains)
+    arena = state_mod.build_shared_scratch_arena(domains)
+    nest_rows = {"lbc_relax_u": (44, 150, 211), "lbc_relax_v": (44, 151, 210),
+                 "lbc_relax_theta": (44, 150, 210),
+                 "lbc_relax_phi": (45, 150, 210), "lbc_relax_w": (45, 150, 210)}
+    if strict:
+        for slot, shape in nest_rows.items():
+            assert shapes[slot] == shape
+            arena.view(shape, slot)[...] = np.float32(1)
+    else:
+        # The default route recomputes a nest's held increments in
+        # lbc_nested_relax and never asks a nest for these slots.
+        assert shapes["lbc_relax_u"] == (44, 100, 121)
+        assert "lbc_relax_w" not in shapes
+
+
+@pytest.mark.parametrize("strict,diff_opt,shared", [(True,1,False),(False,1,True),(True,2,True)])
+def test_coordinate_scalar_coefficient_survives_the_acoustic_loop(monkeypatch,strict,diff_opt,shared):
+    """Acoustic gamma must not overwrite the deferred coordinate Kh."""
+    import types
+    import gpuwm.core.state as state_mod
+    monkeypatch.setattr(state_mod,"cp",np)
+    monkeypatch.setattr(pf,"WRF_EXACT",strict)
+    cfg=RunConfig(**{**_TINY,"nx":12,"ny":10,"nz":8},
+                  moist=True,mp_physics=10,km_opt=4,diff_opt=diff_opt)
+    domains=(types.SimpleNamespace(run=cfg),)
+    shapes=pf.shared_scratch_arena_shapes(domains)
+    arena=state_mod.build_shared_scratch_arena(domains)
+    kh=arena.view(shapes["smag_kh"],"smag_kh")
+    gamma=arena.view(shapes["acoustic_gamma"],"acoustic_gamma")
+    kh[...] = np.float32(.125)
+    gamma[...] = np.float32(9)
+    assert np.shares_memory(kh,gamma) == shared
+    np.testing.assert_array_equal(kh,np.float32(9 if shared else .125))
+
+
 def _scan_scratch_tree(tree, rel):
     """(kind, payload, file, function) for every scratch(...) call site.
 
@@ -805,7 +1159,7 @@ def _scan_scratch_tree(tree, rel):
     that is not immediately called (method aliasing) and any
     ``getattr(x, "scratch")`` lookup are recorded as ``alias``/
     ``getattr`` sites so the completeness gate can reject them -- both
-    were silent-skip bypasses (Fable F3 / shadow F4).
+    were silent-skip bypasses (review F3 / F4).
     """
     sites = []
     call_func_ids = {id(node.func) for node in ast.walk(tree)
@@ -899,6 +1253,53 @@ def _scan_scratch_tree(tree, rel):
     return sites
 
 
+def _registry_option_configs():
+    """Every implemented option of every physics-registry component, under
+    the three companion bases scheme slots hang off: plain moist, theta-m,
+    and moist-CQ with km_opt=4."""
+    from gpuwm.physics_registry import component_options, physics_registry
+    for component in physics_registry()["components"]:
+        for option in component_options(component).values():
+            selectors = option.get("selectors", {})
+            if not isinstance(selectors, dict) or not selectors:
+                continue
+            for base in (dict(moist=True), dict(moist=True, use_theta_m=1),
+                         dict(moist=True, moist_cq=True, km_opt=4)):
+                yield RunConfig(**{**_TINY, **base, **selectors})
+
+
+#: Diagnostic packages whose ``initialize`` allocates exactly the module's
+#: own ``scratch_shapes(cfg)`` (admitted by site in the completeness gate).
+_OWN_SHAPE_LOOPS = (
+    "gpuwm/core/avgflx.py", "gpuwm/core/clwrf.py",
+    "gpuwm/core/gsd_diagnostics.py", "gpuwm/core/hail.py",
+    "gpuwm/core/level_output.py", "gpuwm/core/output_diagnostics.py",
+    "gpuwm/core/rasm.py")
+#: Every output diagnostic package on (CLWRF's auxiliary stream form).
+_DIAGNOSTICS_CFG = RunConfig(
+    **_TINY, moist=True, mp_physics=8, output_diagnostics=1,
+    auxhist3_interval=60, gsd_diagnostics=1, hailcast_opt=1,
+    do_avgflx_em=1, mean_diag=1, diurnal_diag=1, prec_acc_dt=60.0,
+    prec_acc_dt1=15.0, p_lev_diags=1, z_lev_diags=1, uh_layers=1)
+#: The climate-diagnostics form (output_diagnostics without auxhist3).
+_CLIMATE_DIAGNOSTICS_CFG = RunConfig(
+    **_TINY, moist=True, mp_physics=8, output_diagnostics=1)
+
+
+#: Two native trajectory points (one stationary, one with its own dynamic
+#: variables) for the completeness gate's traj_opt arm.
+_GATE_TRAJECTORY_POINTS = """&traj_default
+ traj_def%dyn_name='p','T','u', traj_def%start_time='2019-09-04_12:00:00'
+/
+&traj_spec
+ traj_type(1)%lon=-78., traj_type(1)%lat=30., traj_type(1)%lev=1000.,
+ traj_type(1)%is_stationary=.true.,
+ traj_type(2)%lon=-79., traj_type(2)%lat=31., traj_type(2)%lev=2000.,
+ traj_type(2)%dyn_var='v', '', 'w',
+/
+"""
+
+
 def _scratch_call_sites():
     sites = []
     for path in sorted((ROOT / "gpuwm").rglob("*.py")):
@@ -907,13 +1308,19 @@ def _scratch_call_sites():
     return sites
 
 
-@requires_4dom_inputs
-def test_every_scratch_call_site_is_classified(d01_cfg):
+def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
     """The plan's completeness gate: every ``scratch(...)`` call site in
     gpuwm/ resolves against the static registry -- literal slots must be
     registry names (or F4 manifest names for ``nest_*``), dynamic slots
     must use a registered prefix family, and variable-slot sites are
-    pinned to an explicit allowlist.  An unclassified slot is an error."""
+    pinned to an explicit allowlist.  An unclassified slot is an error.
+
+    This cell skips on every machine without the 1974 bundle, so the
+    2.9.0 scheme ports, lightning and strict WRF mode landed without arms
+    here; it was red from at least 2.8.9 (cd336e62d) to the 2.9.0 lane tip
+    and green at 8e170fd66.  The arms below cover them, and every
+    generated-name site added with them is checked against the registry by
+    the names it actually generates, not only allowlisted."""
     known: set[str] = set()
     for cfg in (d01_cfg,
                 RunConfig(**_TINY, moist=True, moist_cq=True, mp_physics=1,
@@ -926,6 +1333,7 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
                           mp_physics=16),
                 RunConfig(**_TINY, moist=True, mp_physics=18),
                 RunConfig(**_TINY, moist=True, mp_physics=28),
+                RunConfig(**_TINY, moist=True, mp_physics=40, km_opt=4),
                 RunConfig(**_TINY, moist=True, mp_physics=28,
                           specified=True, aer_init_opt=1, wif_input_opt=1),
                 # P3 one-category owns the only three ice-diagnostic slots
@@ -966,23 +1374,170 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
                 # (uwpbl_zero); without this arm its call site in
                 # _run_uwpbl is invisible to this completeness gate.
                 RunConfig(**_TINY, moist=True, mp_physics=8,
-                          bl_pbl_physics=9, sf_sfclay_physics=1)):
+                          bl_pbl_physics=9, sf_sfclay_physics=1),
+                # The 2.9.0 microphysics ports: Purdue Lin, WSM3, the WSM5
+                # column scheme, Ferrier-Aligo, WSM7, fast SBM, WSM6R and
+                # TEMPO each own preparation, precipitation and reflectivity
+                # slots no other arm reaches.
+                RunConfig(**_TINY, moist=True, mp_physics=2),
+                RunConfig(**_TINY, moist=True, mp_physics=3),
+                RunConfig(**_TINY, moist=True, mp_physics=4),
+                RunConfig(**_TINY, moist=True, mp_physics=5),
+                RunConfig(**_TINY, moist=True, mp_physics=24),
+                RunConfig(**_TINY, moist=True, mp_physics=30),
+                RunConfig(**_TINY, moist=True, mp_physics=106),
+                RunConfig(**_TINY, moist=True, mp_physics=900),
+                # TEMPO as GFS v17 runs it (tempo_profile gfs_v17): the absent-species zero planes
+                # and the radiation-radii work planes (gpuwm/core/tempo.py).
+                RunConfig(**_TINY, moist=True, mp_physics=900, tempo_profile="gfs_v17"),
+                # The NOAA WRFV3.9 Thompson fork's aerosol arm holds the
+                # entry ice number (mp_thompson_aero_ni_entry).
+                RunConfig(**_TINY, moist=True, mp_physics=28,
+                          specified=True, aer_init_opt=1, wif_input_opt=1,
+                          thompson_version="wrf_39_noaa"),
+                # Morrison-aerosol's aercu_opt > 0 pair (morr_aero_ccn,
+                # morr_aero_kzh_up); aercu_opt needs multiscale KF (cu=11).
+                RunConfig(**_TINY, moist=True, mp_physics=40, cu_physics=11,
+                          aercu_opt=1),
+                # NSSL's one-moment binding (nssl1_driver_state) and the
+                # two-moment drag carry a non-default drag table draws
+                # (nssl2_drag_cd_carry).
+                RunConfig(**_TINY, moist=True, mp_physics=18,
+                          nssl_2moment_on=0),
+                RunConfig(**_TINY, moist=True, mp_physics=18, nssl_icdx=7,
+                          nssl_icdxhl=2),
+                # Sprinkler irrigation's preparation triple, drawn inside
+                # microphysics.apply (irrigation_dz/_z8w/_rho).
+                RunConfig(**_TINY, moist=True, mp_physics=8,
+                          sf_surf_irr_scheme=3),
+                # Correct mode WB1's settled-cloud pair (mp_cloudnc/ncv).
+                RunConfig(**_TINY, moist=True, mp_physics=8,
+                          thompson_cloud_surface_booking=True),
+                # Lightning: the flash family, its clock and calendar, and
+                # option 11's cumulus cloud-top plane (ltng_ktop_deep).
+                RunConfig(**_TINY, moist=True, mp_physics=8, cu_physics=5,
+                          lightning_option=11),
+                RunConfig(**_TINY, moist=True, mp_physics=8,
+                          lightning_option=3),
+                # SMS-3DTKE (km_opt=5) on a dry state: km5.compute's dry_qv
+                # plane exists only without qv; the registry loop's bases
+                # are all moist, so without this arm km5_dry_qv is unreached.
+                RunConfig(**_TINY, km_opt=5, diff_opt=2, bl_pbl_physics=0),
+                # Native trajectories (traj_opt=1 with dm_has_traj): the
+                # particle banks of trajectory_contract.scratch_shapes and
+                # dycore.step's post-acoustic mass planes trajectory_mut/
+                # muu/muv.  No physics-registry option selects them.
+                RunConfig(**_TINY, traj_opt=1, dm_has_traj=True, num_traj=2,
+                          trajectory_input=_GATE_TRAJECTORY_POINTS),
+                # Passive tracers mixed by the PBL (tracer_opt=2 under a PBL
+                # that writes EXCH_H, tracer_pblmix=1 the default): the
+                # tracer_pblmix_pointers/rates/work bank.
+                RunConfig(**_TINY, moist=True, tracer_opt=2,
+                          bl_pbl_physics=1, sf_sfclay_physics=1),
+                # The dry spherical driver (polar=True, Held-Suarez) owns
+                # the whole global_rk_ family: build_stepper's padded
+                # profiles and scalars, GlobalHydrostaticStepper's work and
+                # PolarFFT buffers, history_fields' zero planes.
+                RunConfig(**_TINY, polar=True),
+                # The experimental physics options (gpuwm.core.pbl3d,
+                # cloud_shadow3d, p3_wet_ice) and the slots each draws.
+                RunConfig(**_TINY, pbl3d_opt=1, cloud_shadow_3d=1),
+                RunConfig(**_TINY, moist=True, mp_physics=50,
+                          p3_wet_ice_refl=1)):
         known |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
-    exp = load_experiment_case(CONFIG_4DOM)[0]
+    # Every implemented option of every registry component, under the three
+    # companion bases scheme slots hang off: plain moist, theta-m, and
+    # moist-CQ with km_opt=4.  The hand-kept arms above went stale each time
+    # a scheme port landed while this cell skipped (the 3.0.8 candidate found
+    # mp_physics 7, 11, 13, 14, 27, 29, 38, 55, 56, km_opt=5 and theta-m's
+    # slots unreached); the registry's own option inventory cannot.
+    for cfg in _registry_option_configs():
+        known |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
+    # The output diagnostic packages, all on: precipitation buckets (they
+    # own output_zero), GSD, HAILCAST, AVGFLX, CLWRF, RASM means and
+    # diurnal cycles, pressure/height levels and the 0-1/2/3 km UH maxima.
+    diagnostics_cfgs = (_DIAGNOSTICS_CFG, _CLIMATE_DIAGNOSTICS_CFG)
+    for cfg in diagnostics_cfgs:
+        known |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
+    # Strict WRF mode (GPUWM_WRF_EXACT=1, read once at import) owns the
+    # step-carried mass planes, calc_ww_cp's face fluxes and the held
+    # species source; without this arm they are invisible to this gate.
+    import gpuwm.wrf_exact as wrf_exact
+    with monkeypatch.context() as strict:
+        strict.setattr(wrf_exact, "ENABLED", True)
+        # preflight binds the flag at import (preflight.WRF_EXACT); without
+        # this the strict mp=8 arms priced the default Thompson adapter and
+        # apply_classic's seven slots (mp_thompson_classic_*,
+        # mp_thompson_saved_theta) were invisible to this gate.
+        strict.setattr(pf, "WRF_EXACT", True)
+        for cfg in (RunConfig(**_TINY, moist=True, mp_physics=8,
+                              specified=True, diff_6th_opt=2),
+                    RunConfig(**_TINY, moist=True, mp_physics=8,
+                              nested=True, km_opt=1, diff_opt=2)):
+            known |= set(pf.scratch_slot_registry(cfg, n_lbc_intervals=2))
+    exp = load_experiment_case(CONFIG_4DOM, require_inputs=False)[0]
     for dc in exp.domains:
         known |= set(pf.scratch_slot_registry(dc.run, n_lbc_intervals=2))
     manifest_names: set[str] = set()
     for slots in pf.nest_allocation_manifest(exp).values():
         manifest_names |= set(slots)
 
+    # The fast-mode work planes (GPUWM_FWD_SPEED): registered only while the switch is on.
+    from gpuwm.core import regional_speed as _rs
+    _saved = (_rs.phy_prep_reuse_enabled, _rs.ysu_reuse_enabled)
+    _rs.phy_prep_reuse_enabled = _rs.ysu_reuse_enabled = lambda *a, **k: True
+    try:
+        known |= set(pf.scratch_slot_registry(RunConfig(**_TINY, moist=True, mp_physics=8, bl_pbl_physics=1),
+                                              n_lbc_intervals=2))
+    finally:
+        _rs.phy_prep_reuse_enabled, _rs.ysu_reuse_enabled = _saved
+    # The experimental dycore switches own acoustic_dmdt_rf_cache (acoustic)
+    # and pd_scale (advection; only where the PD limiter runs).
+    monkeypatch.setenv("GPUWM_DYCORE_FAST_ACOUSTIC", "1")
+    monkeypatch.setenv("GPUWM_DYCORE_FAST_ADVECTION", "1")
+    known |= set(pf.scratch_slot_registry(d01_cfg, n_lbc_intervals=2))
+    known |= set(pf.scratch_slot_registry(
+        RunConfig(**_TINY, moist=True, mp_physics=8, moist_adv_opt=1), n_lbc_intervals=2))
+    # GPUWM_THOMPSON_F32's binary32 cloud booking (3.0.12) keeps the column water
+    # before the fallout in mp_cloud_before_fast, priced with the switch asked for.
+    monkeypatch.setenv("GPUWM_THOMPSON_F32", "1")
+    for mp in (8, 28):
+        known |= set(pf.scratch_slot_registry(
+            RunConfig(**_TINY, moist=True, mp_physics=mp,
+                      thompson_cloud_surface_booking=True), n_lbc_intervals=2))
+    monkeypatch.delenv("GPUWM_THOMPSON_F32")
+    # ARWEN_PLUS (gpuwm.core.arwen_plus, experimental): its fused steps' planes, priced with every part on, on
+    # the HRRR family's physics with TEMPO (whose number concentrations the fused MYNN mixes).
+    from gpuwm.core import arwen_plus
+    with pytest.MonkeyPatch.context() as switch:
+        switch.setenv(arwen_plus.ENV, "1")
+        switch.setattr(arwen_plus, "on", lambda part: True)
+        known |= set(pf.scratch_slot_registry(
+            RunConfig(**_TINY, moist=True, mp_physics=900, km_opt=4, diff_opt=2, bl_pbl_physics=5,
+                      sf_sfclay_physics=5, scalar_pblmix=1), n_lbc_intervals=2))
+    monkeypatch.delenv("GPUWM_DYCORE_FAST_ACOUSTIC")
+    monkeypatch.delenv("GPUWM_DYCORE_FAST_ADVECTION")
     known_prefixes = {"cu_", "smag_r", "lbc_weights_",
+                      # GPUWM_RK3_GRAPH: registry shapes under the switch (the nine held
+                      # tendencies), lifetime row "rk3g_phy_*", restart REBUILT_SCRATCH_PREFIXES "rk3g_".
+                      "rk3g_phy_",
+                      # GPUWM_REGIONAL_YSU_REUSE: registry shapes under the switch, restart
+                      # REBUILT_SCRATCH_PREFIXES entry.
+                      "ysu_out_",
                       "lbc_old_mup_frame_", "lbc_relax_",
                       # spec-zone ring-guard snapshot family: registry
                       # shapes from microphysics.spec_zone_ring_save_slots,
                       # lifetime row "mp_ring_save_*" (excluded_unproven),
                       # restart REBUILT_SCRATCH_PREFIXES entry.
-                      "mp_ring_save_"}
+                      "mp_ring_save_",
+                      # tempo_profile gfs_v17's absent-species zero planes (gpuwm/core/tempo.py:apply):
+                      # registry shapes from the gfs_v17 arm, lifetime row in preflight, restart
+                      # REBUILT_SCRATCH_PREFIXES entry.
+                      "mp_tempo_absent_"}
     allowed_variable_sites = {
+        # ArWen+ (experimental): the held mixing and filter rows of dycore._smag2d_specs, their slots as named there.
+        ("gpuwm/core/arwen_plus_mixing.py", "compute_smag_hd_fast"),
+        ("gpuwm/core/arwen_plus_mixing.py", "apply_diff6_rows_batched"),
         ("gpuwm/core/dycore.py", "add_smag2d_tendencies"),
         ("gpuwm/core/dycore.py", "_compute_wrf_smag_tendencies"),
         ("gpuwm/core/dycore.py", "prepare_fixed_tendencies"),
@@ -1081,9 +1636,8 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
         # The same fixed-tendency specs used by diff_opt=2 feed coordinate
         # mixing; test_diff_opt1 prices its additional theta pair separately.
         ("gpuwm/core/dycore.py", "_compute_coordinate_tendencies"),
-        # The birth helper only requests existing STRIP_ACCUMULATORS; the
-        # relocation continuation test executes that retained-buffer path.
-        ("gpuwm/core/physics_continuation.py", "seed_birth_accumulations"),
+        # Its default-numerics writer (3.0.12) walks the same specs' slots.
+        ("gpuwm/core/dycore.py", "_coordinate_rows_set"),
         # These wrappers forward to BatchDomainState's admitted scratch
         # registry, which refuses new names/shapes before allocation. The
         # batch-state test checks real independent NumPy member backings.
@@ -1104,7 +1658,138 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
         # CHEM_BOUNDARY_SLOTS is the priced fixed eight-table family.
         # test_chem_cams_boundary exercises its actual packed NumPy tables.
         ("gpuwm/ingest/lateral_bc.py", "chem_boundary_rows"),
+        # --- Sites that landed while this cell skipped (see the docstring).
+        # Every name each one generates is checked against the registry
+        # after the scan, so these entries admit no unpriced slot.
+        # Strict WRF mode names its slots by module constant
+        # (acoustic.WRF_ACOUSTIC_MUTS_SLOT, dycore.WRF_MUTS_SLOT and
+        # dycore.WRF_MU_HALO_SLOT).
+        ("gpuwm/core/acoustic.py", "wrf_acoustic_muts"),
+        ("gpuwm/core/dycore.py", "_capture_wrf_muts"),
+        ("gpuwm/core/dycore.py", "_wrf_step_epilogue"),
+        # Strict mode's WRF-order folds walk the same fixed-tendency specs
+        # rows as prepare_fixed_tendencies above (the registered smag_r
+        # family), and fold_lateral_relaxation walks _FOLD_ROWS' held dry
+        # slots.
+        ("gpuwm/core/dycore.py", "_compute_wrf_constant_k_tendencies"),
+        ("gpuwm/core/dycore.py", "_fold_physics_wrf"),
+        ("gpuwm/core/dycore.py", "_accumulate_diff6_wrf_order"),
+        ("gpuwm/core/dycore.py", "fold_lateral_relaxation"),
+        # Scheme adapters that take their names from their own tables:
+        # fast SBM's surface map, the column-scheme row's surface tuple, the
+        # MPAS column suite's microphysics_scratch_slots, the generated
+        # Thompson column's literal preparation tuple, WSM6R's prefix and
+        # the WSM family row's name.
+        ("gpuwm/core/fast_sbm_runtime.py", "apply"),
+        ("gpuwm/core/microphysics.py", "_apply_column_scheme"),
+        ("gpuwm/core/mpas_column_suite.py", "accumulated_precipitation"),
+        ("gpuwm/core/thompson_column.py", "apply_generated"),
+        ("gpuwm/core/wsm6.py", "_wsm6_prepare"),
+        ("gpuwm/core/wsm_family.py", "apply"),
+        # Correct mode's Thompson cloud booking (WB1, 2.9.0 c4a312f04) names
+        # its two surface totals by module constant
+        # (thompson_cloud_booking.CLOUDNC_SLOT / CLOUDNCV_SLOT); both book_*
+        # entry points draw them in their shared _book helper.
+        ("gpuwm/core/thompson_cloud_booking.py", "_book"),
+        # Strict theta-m mixing, obs nudging's attach and the two adjoint
+        # seam hooks walk dycore._smag2d_specs rows (the registered smag_r
+        # family) exactly as prepare_fixed_tendencies and
+        # _couple_dry_mixing_map_factor do.  After the scan, a CPU state's
+        # _smag2d_specs rows are checked against each config's own registry.
+        ("gpuwm/core/dycore.py", "_compute_wrf_moist_theta_mixing"),
+        ("gpuwm/fddaobs/forecast.py", "attach"),
+        ("gpuwm/ad/regional/seams.py", "_hook_couple_dry_msf"),
+        ("gpuwm/ad/regional/seams.py", "_hook_prep_fixed"),
+        # Trajectory._array names 'trajectory_' + name and LOOKS THE SHAPE UP
+        # in trajectory_contract.scratch_shapes(cfg) before allocating, so an
+        # unpriced name raises KeyError instead of allocating.  After the
+        # scan, the names its calls pass are checked equal to that table.
+        ("gpuwm/core/trajectory.py", "_array"),
+        # The registry column adapter draws its row's diagnostics, scratch
+        # and surfaces by role from the physics-registry native_column row
+        # that scratch_slot_registry's native block prices.
+        ("gpuwm/core/microphysics.py", "_apply_registered_column"),
+        # The column-kernel door draws its binding's surface_slots, the same
+        # column_microphysics_binding row scratch_slot_registry prices.
+        ("gpuwm/core/microphysics.py", "_apply_column_kernel"),
+        # Morrison's chunked WORK stack is named by
+        # morrison_constants.SCRATCH_WORK_SLOT, the constant the registry's
+        # mp=10/40 arm reads.
+        ("gpuwm/core/morrison.py", "apply"),
+        # NTU's nine accumulators are ntu.PRECIPITATION_SLOTS, the tuple the
+        # registry's mp=56 arm reads.
+        ("gpuwm/core/ntu.py", "apply"),
+        # The packed ISHMAEL batch asks PackedThompsonState.scratch, which
+        # cannot allocate (test_packed_thompson_scratch_cannot_grow below),
+        # for registered_column_scratch_fields' names; batch_physics_init's
+        # bank plan (column_memory_plan) owns and prices that storage.
+        ("gpuwm/ensemble/batch_physics.py", "prepare_registered_column_batch"),
+        # --- Sites that landed while this cell skipped, 2.9.1 to 3.0.8.
+        # Diagnostic packages that allocate exactly their own
+        # scratch_shapes(cfg), which scratch_slot_registry unions (directly
+        # or through output_diagnostics.scratch_shapes).  After the scan,
+        # _OWN_SHAPE_LOOPS proves each site's slot is the name of a
+        # `for slot, shape in scratch_shapes(cfg).items()` loop, and every
+        # name those functions yield under an enabling config is a registry
+        # slot of that config.
+        ("gpuwm/core/avgflx.py", "initialize"),
+        ("gpuwm/core/clwrf.py", "initialize"),
+        ("gpuwm/core/gsd_diagnostics.py", "initialize"),
+        ("gpuwm/core/hail.py", "initialize"),
+        ("gpuwm/core/level_output.py", "initialize"),
+        ("gpuwm/core/output_diagnostics.py", "initialize"),
+        ("gpuwm/core/rasm.py", "initialize"),
+        # uh_layers' three work planes by module constant; their shapes are
+        # uh_layers.work_shapes, which the registry prices (checked below).
+        ("gpuwm/core/uh_layers.py", "update"),
+        # P3 two-category's literal tuple of six ice-diagnostic slots,
+        # allocated eagerly for stable history (checked below).
+        ("gpuwm/core/state.py", "__init__"),
     }
+    # A dynamic prefix one adapter generates from its own table, pinned BY
+    # SITE rather than added to known_prefixes, so it admits nothing
+    # anywhere else (``mp_`` and ``physics_`` are far too wide to admit
+    # globally).  The generated names are checked after the scan.
+    allowed_prefix_sites = {
+        # ArWen+ (experimental): one rate plane per mixed species and four solve rows, registered under the switch
+        # (gpuwm.core.arwen_plus.scratch_slots, priced above).
+        ("gpuwm/core/arwen_plus_mynn.py", "scalar_pblmix_rates", "arwen_plus_pblmix_"),
+        ("gpuwm/core/lightning.py", "initialize_lightning", "ltng_"),
+        ("gpuwm/core/lightning.py", "update_lightning", "ltng_"),
+        ("gpuwm/core/fast_sbm_runtime.py", "apply", "fsbm_frame_"),
+        ("gpuwm/core/mpas_column_suite.py", "run_phase1", "physics_"),
+        ("gpuwm/core/wsm_family.py", "apply", "mp_"),
+        # GPUWM_RK3_GRAPH's extra scalar tendencies, named by the scheme's extra_scalars.
+        ("gpuwm/core/rk3_graph.py", "_stabilize_physics_tendencies", "rk3g_phy_ex_"),
+        # PBL work planes named from the scheme's own output table
+        # (physics_inventory.BOULAC_COLUMN_OUTPUTS, temf.PBL_TENDENCIES) and
+        # SMS-3DTKE's workspace helper (km5.compute.work).
+        ("gpuwm/core/physics.py", "_run_boulac", "boulac_"),
+        ("gpuwm/core/physics.py", "_run_temf_pbl", "temf_"),
+        ("gpuwm/core/km5.py", "work", "km5_"),
+        # CAMMGMP's surface returns: "mp_" + cam5_memory.CAMMGMP_INOUT_2D.
+        ("gpuwm/core/cammgmp.py", "apply", "mp_"),
+        # UDM's accumulators ("mp_" + udm.PRECIPITATION_CLASSES x
+        # PRECIPITATION_SUFFIXES) and diagnostics ("udm_" +
+        # udm.SCRATCH_DIAGNOSTICS).
+        ("gpuwm/core/udm.py", "apply", "mp_"),
+        ("gpuwm/core/udm.py", "apply", "udm_"),
+        # The dry spherical driver names its slots inline: build_stepper
+        # pads each VERTICAL_PROFILES row, and GlobalHydrostaticStepper's
+        # owner allocator (also PolarFFT's) prefixes every work, halo,
+        # profile and FFT buffer.  test_global_rk_scratch_requests_match_
+        # registry runs both with DomainState.scratch recorded and holds
+        # (slot, shape, dtype) to the registry's polar rows both ways.
+        ("gpuwm/core/global_state.py", "build_stepper", "global_rk_padded_"),
+        ("gpuwm/core/global_step.py", "allocate", "global_rk_"),
+        # cloud_shadow3d.scratch_shapes' names, the registry's own source.
+        ("gpuwm/core/cloud_shadow3d.py", "after_radiation", "cs3d_"),
+    }
+    # The one sanctioned hand-off of the bound allocator: fast_sbm_runtime
+    # .apply passes state.scratch to fast_sbm_cuda.launch, whose own literal
+    # scratch(...) calls this scanner sees and classifies (asserted after
+    # the scan), so no call escapes the gate.
+    allowed_alias_sites = {("gpuwm/core/fast_sbm_runtime.py", "apply")}
     # Data named scratch is still inventoried, but is not a bound allocator
     # method. These exact uses are tied to concrete tuple, prepared mapping,
     # and Path owners; a new data use or a callable alias still fails closed.
@@ -1116,10 +1801,14 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
         ("gpuwm/ensemble/prepared_batch.py", "prepare_native_member_batch", "mapping"),
         ("gpuwm/gfs_direct.py", "_decode_batch", "path"),
     }
-    # The one sanctioned getattr(state, "scratch") lookup: lateral_bc's
-    # duck-type guard, whose resulting Name call the scanner classifies.
+    # The sanctioned getattr(state, "scratch") lookups: duck-type guards whose
+    # resulting call the scanner classifies.  lateral_bc's; and the tiled
+    # road's Davies-weights carry, which writes the literal "lbc_weights_0"
+    # slot (registered) onto the domain state refresh_state is handed, and
+    # leaves a hand-built state with no scratch method alone.
     allowed_getattr_sites = {
         ("gpuwm/ingest/lateral_bc.py", "_lbc_scratch"),
+        ("gpuwm/core/streaming.py", "_carry_buffer_lbc_weights"),
     }
 
     sites = _scratch_call_sites()
@@ -1127,6 +1816,8 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
     problems = []
     seen_variable_sites = set()
     seen_data_sites = set()
+    seen_prefix_sites = set()
+    seen_alias_sites = set()
     for kind, payload, rel, func in sites:
         if kind == "literal":
             if payload.startswith("nest_"):
@@ -1137,9 +1828,13 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
                 problems.append(f"{rel}::{func}: slot {payload!r} is not in "
                                 "the scratch registry")
         elif kind == "prefix":
-            if payload not in known_prefixes:
+            if (rel, func, payload) in allowed_prefix_sites:
+                seen_prefix_sites.add((rel, func, payload))
+            elif payload not in known_prefixes:
                 problems.append(f"{rel}::{func}: dynamic slot prefix "
                                 f"{payload!r} is not a registered family")
+        elif kind == "alias" and (rel, func) in allowed_alias_sites:
+            seen_alias_sites.add((rel, func))
         elif kind == "variable":
             seen_variable_sites.add((rel, func))
             if (rel, func) not in allowed_variable_sites:
@@ -1161,6 +1856,341 @@ def test_every_scratch_call_site_is_classified(d01_cfg):
     # The allowlist may not silently rot either.
     assert seen_variable_sites == allowed_variable_sites
     assert seen_data_sites == known_data_sites
+    assert seen_prefix_sites == allowed_prefix_sites
+    assert seen_alias_sites == allowed_alias_sites
+    # The callee the fast-SBM hand-off reaches is itself scanned: its six
+    # literal slots were classified above.
+    assert {payload for kind, payload, rel, func in sites
+            if (kind, rel, func) == ("literal", "gpuwm/core/fast_sbm_cuda.py",
+                                     "launch")} == {
+        "fsbm_dims", "fsbm_pointers", "fsbm_work", "fsbm_cloud_base",
+        "fsbm_tally", "fsbm_status"}
+
+    # Every name the sites admitted above by site actually generate, from
+    # the same tables the sites read, is a registry slot.
+    from gpuwm.core import wsm_family
+    from gpuwm.core.acoustic import WRF_ACOUSTIC_MUTS_SLOT
+    from gpuwm.core.column_schemes import COLUMN_SCHEMES
+    from gpuwm.core.fast_sbm_contract import STATE_FIELDS as FSBM_FIELDS
+    from gpuwm.core.fast_sbm_runtime import _SURFACE_SLOTS
+    from gpuwm.core.physics_inventory import microphysics_scratch_slots
+    from gpuwm.core.thompson_cloud_booking import CLOUDNC_SLOT, CLOUDNCV_SLOT
+    from gpuwm.lightning_contract import LIGHTNING_OPTIONS
+
+    # gpuwm.core.dycore imports CuPy at module scope, which would turn this
+    # CPU gate into a skip; its constants are read from the source.  The
+    # strict-mode MUTS slot moved to the serialization contract dycore
+    # imports it from.
+    from gpuwm.state_serialization_contract import WRF_MUTS_SLOT
+    dycore_constants = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in ast.parse((ROOT / "gpuwm/core/dycore.py").read_text(
+            encoding="utf-8")).body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in ("WRF_MU_HALO_SLOT", "_FOLD_ROWS")}
+    generated = {WRF_ACOUSTIC_MUTS_SLOT, WRF_MUTS_SLOT,
+                 dycore_constants["WRF_MU_HALO_SLOT"]}
+    generated |= {slot for slot, _msf in
+                  dycore_constants["_FOLD_ROWS"].values()}
+    for mp in wsm_family.family_selectors():
+        generated |= set(wsm_family.preparation_slots(mp))
+        generated |= {f"mp_{cls}{suffix}"
+                      for cls in wsm_family.row(mp).precip
+                      for suffix in ("nc", "ncv")}
+    generated |= {f"wsm6r_{field}"
+                  for field in ("theta", "rho", "pii", "dz", "z8w")}
+    for row in COLUMN_SCHEMES.values():
+        generated |= set(row.surface)
+    generated |= {"fsbm_frame_" + name for name in FSBM_FIELDS}
+    generated |= set(_SURFACE_SLOTS.values())
+    generated |= {"ltng_" + name for option in LIGHTNING_OPTIONS.values()
+                  for name in option["fields"]}
+    generated |= {"ltng_" + name for name in
+                  ("iccg_in_num", "iccg_in_den", "lat", "lon")}
+    generated |= {"physics_qi", "physics_qs"}
+    generated |= {CLOUDNC_SLOT, CLOUDNCV_SLOT}
+    generated |= {"mp_th", "mp_pii", "mp_thompson_temperature", "mp_dz8w"}
+    for mp in _INTAKE_MP:
+        if mp:
+            generated |= {slot for _component, slot in
+                          microphysics_scratch_slots(mp)}
+    from gpuwm.core import uh_layers
+    generated |= set(uh_layers.work_shapes(_DIAGNOSTICS_CFG))
+    generated |= {"p3_vmi", "p3_di", "p3_rhopo",
+                  "p3_vmi2", "p3_di2", "p3_rhopo2"}
+    from gpuwm.core.global_state import scratch_slots as global_slots
+    generated |= set(global_slots(_TINY["nx"], _TINY["ny"], _TINY["nz"]))
+    # BouLac's prefix site names every BOULAC_COLUMN_OUTPUTS row the driver
+    # does not alias to a carried field; TEMF's names temf.PBL_TENDENCIES.
+    from gpuwm.core.physics_inventory import BOULAC_COLUMN_OUTPUTS
+    from gpuwm.core.temf import PBL_TENDENCIES as TEMF_RATES
+    generated |= {"boulac_" + name for name in BOULAC_COLUMN_OUTPUTS
+                  if name not in ("el_pbl", "exch_h", "exch_m")}
+    generated |= {"temf_" + name for name in TEMF_RATES}
+    # km5.compute's work(name, ...) helper: every name it is called with,
+    # read off the source -- literal calls, and the literal tuples the
+    # loops that call work(<loop variable>) iterate.  A call whose name is
+    # neither fails here rather than escaping.
+    km5_compute = next(
+        node for node in ast.parse((ROOT / "gpuwm/core/km5.py").read_text(
+            encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "compute")
+
+    def _work_calls(node):
+        return [call for call in ast.walk(node) if isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name) and call.func.id == "work"]
+
+    km5_names, looped = set(), set()
+    for loop in ast.walk(km5_compute):
+        if (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                and isinstance(loop.iter, ast.Tuple)):
+            calls = [call for call in _work_calls(loop) if call.args
+                     and isinstance(call.args[0], ast.Name)
+                     and call.args[0].id == loop.target.id]
+            if calls:
+                km5_names |= {ast.literal_eval(e) for e in loop.iter.elts}
+                looped |= {id(call) for call in calls}
+    for call in _work_calls(km5_compute):
+        if id(call) in looped:
+            continue
+        assert isinstance(call.args[0], ast.Constant), ast.dump(call)
+        km5_names.add(call.args[0].value)
+    assert {"theta", "zx", "zy", "theta_mix", "dry_qv", "kpbl"} <= km5_names
+    generated |= {"km5_" + name for name in km5_names}
+    # Trajectory._array: its call names, read off the source, are exactly
+    # the scratch_shapes table it looks shapes up in (both directions), and
+    # that table is in the registry for the trajectory arm.
+    from gpuwm.core.trajectory_contract import scratch_shapes as traj_shapes
+    traj_cfg = RunConfig(**_TINY, traj_opt=1, dm_has_traj=True, num_traj=2,
+                         trajectory_input=_GATE_TRAJECTORY_POINTS)
+    traj_calls = [call for call in ast.walk(ast.parse(
+                      (ROOT / "gpuwm/core/trajectory.py").read_text(
+                          encoding="utf-8")))
+                  if isinstance(call, ast.Call)
+                  and isinstance(call.func, ast.Attribute)
+                  and call.func.attr == "_array"]
+    traj_names = set()
+    for call in traj_calls:
+        arg = call.args[0]
+        if isinstance(arg, ast.Constant):
+            traj_names.add(arg.value)
+        else:
+            # self._array('output' + str(j), ...) for j in range(2)
+            assert (isinstance(arg, ast.BinOp)
+                    and arg.left.value == "output"), ast.dump(call)
+            traj_names |= {"output0", "output1"}
+    assert {"trajectory_" + name for name in traj_names} == set(
+        traj_shapes(traj_cfg))
+    generated |= set(traj_shapes(traj_cfg))
+    # The _smag2d_specs walkers allowlisted above: on a CPU state of each
+    # config that reaches them, every row's slot is in THAT config's
+    # registry (strict theta-m mixing, obs nudging, the P3 rime rows, and a
+    # dry sixth-order run for the adjoint seam hooks).
+    import gpuwm.core.state as state_mod
+    from gpuwm.core import dycore
+    with monkeypatch.context() as cpu:
+        cpu.setattr(state_mod, "cp", np)
+        for cfg in (RunConfig(**_TINY, moist=True, mp_physics=8,
+                              use_theta_m=1, km_opt=4),
+                    RunConfig(**_TINY, moist=True, mp_physics=8,
+                              obs_nudge_opt=1),
+                    RunConfig(**_TINY, moist=True, moist_cq=True,
+                              mp_physics=50, km_opt=4),
+                    RunConfig(**_TINY, diff_6th_opt=2)):
+            spec_slots = {row[5] for row in dycore._smag2d_specs(
+                state_mod.DomainState(cfg), None, None, time_t=True)}
+            registry = set(pf.scratch_slot_registry(cfg))
+            assert spec_slots <= registry, (cfg, sorted(spec_slots - registry))
+    assert generated <= known, sorted(generated - known)
+
+    # The micro sites admitted by site above, by the names each generates
+    # from the table it reads, checked against the registry of the very
+    # configuration that reaches it (stricter than the union ``known``).
+    from gpuwm.core import morrison_constants, udm
+    from gpuwm.core.cam5_memory import CAMMGMP_INOUT_2D
+    from gpuwm.core.ntu import PRECIPITATION_SLOTS as NTU_PRECIPITATION
+    from gpuwm.ensemble.batch_physics import registered_column_scratch_fields
+    from gpuwm.physics_registry import (component_options,
+                                        consumer_rows_by_selector)
+    by_scheme = {
+        11: {"mp_" + name for name in CAMMGMP_INOUT_2D},
+        27: ({f"mp_{cls}{suffix}" for cls in udm.PRECIPITATION_CLASSES
+              for suffix in udm.PRECIPITATION_SUFFIXES}
+             | {"udm_" + name for name in udm.SCRATCH_DIAGNOSTICS}),
+        10: {morrison_constants.SCRATCH_WORK_SLOT},
+        56: set(NTU_PRECIPITATION),
+    }
+    packed = set()
+    for mp, row in consumer_rows_by_selector("microphysics",
+                                             "native_column").items():
+        if row:
+            by_scheme.setdefault(mp, set()).update(
+                {*row["diagnostics"].values(), *row["scratch"].values(),
+                 *row["surfaces"].values()})
+            cfg = RunConfig(**_TINY, moist=True, mp_physics=mp)
+            packed |= {field.name for field in registered_column_scratch_fields(
+                cfg, nz=cfg.nz, ny=cfg.ny, nx=cfg.nx, reflectivity=True)}
+    for option in component_options("microphysics").values():
+        binding = option.get("extensions", {}).get("column_kernel")
+        if binding:
+            by_scheme.setdefault(int(option["selectors"]["mp_physics"]),
+                                 set()).update(binding["surface_slots"].values())
+    assert {11, 27, 10, 56} <= set(by_scheme) and len(by_scheme) > 5
+    for mp, names in sorted(by_scheme.items()):
+        priced = set(pf.scratch_slot_registry(
+            RunConfig(**_TINY, moist=True, mp_physics=mp)))
+        assert names <= priced, (mp, sorted(names - priced))
+    assert packed and packed <= known, sorted(packed - known)
+
+    # The own-shape loops admitted by site: each variable call is inside one
+    # `for <slot>, <shape> in scratch_shapes(cfg).items()` loop and passes
+    # exactly that loop's two names, and the module's scratch_shapes yields
+    # only registry slots, at the registry's shapes, for the configs that
+    # enable it.
+    import importlib
+    for rel in _OWN_SHAPE_LOOPS:
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        func = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "initialize")
+        loops = [node for node in ast.walk(func) if isinstance(node, ast.For)
+                 and ast.unparse(node.iter) == "scratch_shapes(cfg).items()"]
+        assert len(loops) == 1, rel
+        slot_name, shape_name = (elt.id for elt in loops[0].target.elts)
+        inside = {id(node) for node in ast.walk(loops[0])}
+        calls = [node for node in ast.walk(func) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "scratch"]
+        assert calls, rel
+        for call in calls:
+            assert id(call) in inside, rel
+            assert [ast.unparse(arg) for arg in call.args[:2]] == [
+                shape_name, slot_name], rel
+        module = importlib.import_module(
+            rel[:-3].replace("/", "."))
+        produced = False
+        for cfg in diagnostics_cfgs:
+            shapes = module.scratch_shapes(cfg)
+            registry = pf.scratch_slot_registry(cfg, n_lbc_intervals=2)
+            produced |= bool(shapes)
+            assert {slot: registry.get(slot) for slot in shapes} == {
+                slot: tuple(shape) for slot, shape in shapes.items()}, rel
+        assert produced, f"{rel}: no diagnostics config enables it"
+
+
+@pytest.mark.parametrize("nx,ny,nz", [(64, 32, 19), (360, 180, 40)])
+def test_global_rk_scratch_requests_match_registry(monkeypatch, nx, ny, nz):
+    """The dry spherical driver asks DomainState.scratch for exactly the
+    slots, shapes and dtypes the registry prices for a polar config.
+
+    gpuwm/core/global_state.py::build_stepper (prefix 'global_rk_padded_'),
+    gpuwm/core/global_step.py::allocate (prefix 'global_rk_', the
+    GlobalHydrostaticStepper owner helper, PolarFFT's allocator included)
+    and gpuwm/global_forecast.py::history_fields generate their names
+    inline, so the completeness gate admits them by site.  This runs the
+    real stepper constructor, build_stepper and history_fields on the CPU
+    -- CUDA kernels, cuFFT plans and the non-allocating operator classes
+    stubbed, PolarFFT real -- with DomainState.scratch recorded, and holds
+    the requests to the registry's global_rk_ rows and
+    pf.global_scratch_dtypes in BOTH directions, so neither an unpriced
+    slot, a 4-byte price on a float64/complex128 buffer, nor a stale row
+    survives.  Shapes: WRF's stock em_heldsuarez grid and a 1-degree
+    globe."""
+    import sys
+    import types
+    from gpuwm.core import (global_acoustic, global_advection,
+                            global_geometry, global_hydrostatic, global_polar,
+                            global_rotation, global_state, global_step)
+
+    fake = types.ModuleType("cupy")
+    for name in ("float32", "float64", "complex128", "int32", "zeros",
+                 "empty", "stack", "asarray", "ndarray"):
+        setattr(fake, name, getattr(np, name))
+    fake.asnumpy = np.asarray
+    fake.isfinite = lambda value: types.SimpleNamespace(
+        all=lambda: types.SimpleNamespace(get=lambda: True))
+    cuda = types.ModuleType("cupy.cuda")
+    cuda.cufft = types.SimpleNamespace(Plan1d=lambda *args: None,
+                                       CUFFT_D2Z=0, CUFFT_Z2D=0)
+    fake.cuda = cuda
+    monkeypatch.setitem(sys.modules, "cupy", fake)
+    monkeypatch.setitem(sys.modules, "cupy.cuda", cuda)
+    module = types.SimpleNamespace(get_function=lambda name: lambda *a: None)
+    kernels = types.ModuleType("gpuwm.core.kernels")
+    kernels.load_module_no_ftz = lambda *args, **kwargs: module
+    monkeypatch.setitem(sys.modules, "gpuwm.core.kernels", kernels)
+    stub = lambda *args, **kwargs: types.SimpleNamespace()
+    for owner, names in ((global_geometry, ("GlobalGeometry",)),
+                         (global_advection, ("GlobalAdvection",)),
+                         (global_acoustic, ("GlobalAcousticTransport",)),
+                         (global_hydrostatic, ("HydrostaticDiagnostics",
+                                               "HydrostaticAcoustic",
+                                               "HydrostaticVerticalVelocity")),
+                         (global_rotation, ("GlobalRotation",)),
+                         (global_polar, ("PoleFaces",))):
+        for name in names:
+            monkeypatch.setattr(owner, name, stub)
+    monkeypatch.setattr(global_step.GlobalHydrostaticStepper, "capture",
+                        lambda self: None)
+
+    cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=1.0e5, dy=1.0e5, ztop=120000,
+                    dt=300, run_seconds=1200, polar=True, ra_lw_physics=31,
+                    ra_sw_physics=0, diff_opt=1)
+
+    class State:
+        """The attributes build_stepper/history_fields read, plus a
+        recording DomainState.scratch (same shape/dtype rules)."""
+
+        def __init__(self):
+            self.requests, self._buffers = {}, {}
+            self.thp = np.zeros((nz, ny, nx), np.float32)
+            self.global_lat = np.zeros((ny, nx), np.float32)
+            for name in global_state.VERTICAL_PROFILES:
+                setattr(self, name, np.zeros(nz, np.float32))
+            self.p_top, self.cf1, self.cf2, self.cf3 = 5000., 1., 0., 0.
+            self.cfn, self.cfn1 = 1.5, -.5
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return np.zeros((ny, nx), np.float32)
+
+        def scratch(self, shape, slot, dtype=None):
+            shape = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+            dtype = np.dtype(np.float32 if dtype is None else dtype)
+            assert self.requests.setdefault(slot, (shape, dtype.name)) == (
+                shape, dtype.name), slot
+            return self._buffers.setdefault(slot, np.zeros(shape, dtype))
+
+    state = State()
+    global_state.build_stepper(state, cfg)
+    from gpuwm.global_forecast import history_fields
+    history_fields(state, cfg)
+
+    assert all(slot.startswith("global_rk_") for slot in state.requests)
+    registry = pf.scratch_slot_registry(cfg, n_lbc_intervals=2)
+    priced = {slot: tuple(shape) for slot, shape in registry.items()
+              if slot.startswith("global_rk_")}
+    assert {slot: shape for slot, (shape, _d) in state.requests.items()} == priced
+    assert {slot: d for slot, (_s, d) in state.requests.items()
+            if d != "float32"} == pf.global_scratch_dtypes(cfg)
+    assert global_state.scratch_slots(nx, ny, nz) == state.requests
+    # No regional config carries a global_rk_ row.
+    assert not any(slot.startswith("global_rk_")
+                   for slot in pf.scratch_slot_registry(RunConfig(**_TINY)))
+    # The estimate a launcher reads prices the real bytes.
+    from gpuwm.experiment import DomainConfig
+    estimate = pf.estimate_domain(DomainConfig(
+        grid_id=1, parent_id=0, i_parent_start=1, j_parent_start=1,
+        parent_grid_ratio=1, parent_time_step_ratio=1,
+        history_interval_s=3600.0, run=cfg, time_step=1))
+    items = {item.name: item for item in estimate.items
+             if item.name.startswith("global_rk_")}
+    assert {name: (item.shape, item.dtype) for name, item in items.items()} == state.requests
+    real = sum(math.prod(shape) * np.dtype(d).itemsize
+               for shape, d in state.requests.values())
+    assert sum(item.nbytes for item in items.values()) == real
 
 
 def test_prepared_store_follower_slots_match_declared_registry():
@@ -1247,6 +2277,57 @@ def test_experimental_thompson_scratch_registry_is_complete():
             "mp_thompson_graupel_number_shadow",
             "mp_thompson_micro_columns"):
         assert pf.scratch_slot_uses_arena(slot)
+
+
+
+def test_strict_classic_thompson_scratch_registry_is_complete(monkeypatch):
+    """Under GPUWM_WRF_EXACT=1, mp=8's priced scratch is exactly what
+    apply_classic draws (a default process prices 2.9.1's adapter, above).
+
+    Breakage prevented: a slot the adapter draws that the registry does not
+    price is memory the fit gate never charged; a slot priced but not drawn
+    reserves memory the run never uses.  The classic unit's working set is
+    plane-stacked (planes*levels, ny, nx): eleven tendencies and eighteen
+    working fields per level, eleven column profiles per interface level.
+    """
+    from gpuwm.core import thompson_classic as tcl
+    monkeypatch.setattr(pf, "WRF_EXACT", True)
+    cfg = RunConfig(**_TINY, moist=True, mp_physics=8)
+    slots = pf.scratch_slot_registry(cfg)
+    mass = (cfg.nz, cfg.ny, cfg.nx)
+    surface = (cfg.ny, cfg.nx)
+    expected = {
+        "mp_th": mass,
+        "mp_pii": mass,
+        "mp_dz8w": mass,
+        "mp_thompson_temperature": mass,
+        "mp_thompson_saved_theta": mass,
+        "mp_thompson_graupel_number_shadow": mass,
+        "mp_thompson_classic_ten": (tcl.NTEN * cfg.nz, cfg.ny, cfg.nx),
+        "mp_thompson_classic_work": (tcl.NWORK * cfg.nz, cfg.ny, cfg.nx),
+        "mp_thompson_classic_colbuf": (tcl.NCOLPLANES * (cfg.nz + 1),
+                                       cfg.ny, cfg.nx),
+        "mp_thompson_classic_flags": mass,
+        "mp_thompson_classic_micro": surface,
+        "mp_thompson_classic_kmelt": surface,
+        "mp_rainnc": surface,
+        "mp_rainncv": surface,
+        "mp_snownc": surface,
+        "mp_snowncv": surface,
+        "mp_graupelnc": surface,
+        "mp_graupelncv": surface,
+        "mp_sr": surface,
+        "refl_10cm": mass,
+    }
+    assert expected.items() <= slots.items()
+    # the old adapter's slots are gone from mp=8's price
+    for gone in ("mp_z8w", "refl_t", "mp_thompson_micro_columns",
+                 "mp_thompson_frozen_reference_density",
+                 "mp_thompson_snow_velocity_boost"):
+        assert gone not in slots, gone
+    for slot in expected:
+        if slot.startswith("mp_thompson_"):
+            assert pf.scratch_slot_uses_arena(slot), slot
 
 
 # ---------------------------------------------------------------------------
@@ -1462,7 +2543,7 @@ def test_mp50_smag_held_tendencies_are_exactly_p3s_species():
     """The held-tendency row for the one scheme with qi and NO qs/qg.
 
     The ice-mass admission tuple in ``scratch_slot_registry`` (the
-    ``(6, 8, 9, 10, 16, 18, 28)`` arm) prices ``smag_rqi``/``rqs``/``rqg``
+    ``(6, 8, 9, 10, 16, 18, 24, 28)`` arm) prices ``smag_rqi``/``rqs``/``rqg``
     together, because until P3 every scheme with cloud ice also had snow
     and graupel.  mp=50 is deliberately absent from it and takes its own
     arm instead: Registry.EM_COMMON:3038 declares P3's package as
@@ -1604,8 +2685,12 @@ def test_every_moist_scheme_has_a_written_reflectivity_rail_decision():
     and ``domain_kernel_modules`` now refuses it by name.
     """
     priced = set(pf._MICROPHYSICS_KERNEL_MODULES) - {0}
+    from gpuwm.core.refl import SCHEME_ABSENT_REFL_10CM
+    assert set(SCHEME_ABSENT_REFL_10CM) == {0, 11, 95, 96}
+    assert "never writes REFL_10CM" in SCHEME_ABSENT_REFL_10CM[11]
     decided = (set(pf._REFLECTIVITY_MICROPHYSICS)
-               | set(pf._SELF_REFLECTIVITY_MICROPHYSICS))
+               | set(pf._SELF_REFLECTIVITY_MICROPHYSICS)
+               | set(SCHEME_ABSENT_REFL_10CM))
     assert priced - decided == set(), (
         "these moist selectors are priced for microphysics kernels but "
         "have no reflectivity-rail decision: "
@@ -1650,11 +2735,15 @@ def test_p3_is_out_of_the_reflectivity_rail_by_a_named_decision():
 
     big = dict(nx=200, ny=200, nz=50, dx=3000.0, dy=3000.0, ztop=20000.0,
                dt=15.0, run_seconds=3600.0)
+    # 97e9a3ca061 (cap-hail): automatic HAILCAST at this 3-km spacing loads
+    # the 7,392-B hail frame, wider than refl's 5,184 B, which would hide
+    # the rail's cost behind it; the consequence is measured with HAILCAST
+    # off, where refl is the widest frame the docstring names.
     cfg = RunConfig(**big, moist=True, mp_physics=50,
-                    output_interval_s=900.0)
+                    output_interval_s=900.0, hailcast_opt=0)
     exp = experiment_from_run_config(cfg, _dt(1974, 4, 3, 12))
     modules = pf.physics_kernel_modules(exp)
-    assert "p3_composed" in modules
+    assert "p3_composed" in modules and "hail" not in modules
     assert "refl" not in modules and "wdm6_refl" not in modules
     priced = pf.kernel_local_memory_bytes(exp)
 
@@ -1771,7 +2860,7 @@ def test_mp28_driver_aliases_the_scheme_accumulators_instead_of_copies():
 
     shapes = pf.physics_array_shapes(RunConfig(**_TINY, **_MP28, **_MP28_PBL))
     assert not any(name.startswith("microphysics/") for name in shapes), (
-        "mp=28 still budgets private driver-owned precipitation arrays")
+        "mp=28 still budgets driver-local precipitation arrays")
 
     control = pf.physics_array_shapes(
         RunConfig(**_TINY, moist=True, mp_physics=0, **_MP28_PBL))
@@ -1965,7 +3054,7 @@ def test_mp50_is_deliberately_out_of_the_six_mass_shape_package():
     m = (_TINY["nz"], _TINY["ny"], _TINY["nx"])
     six_mass = ("qi", "qs", "qg", "qi0", "qs0", "qg0",
                 "effc", "effi", "effs")
-    members = (6, 8, 9, 10, 16, 18, 28)
+    members = (6, 8, 9, 10, 16, 18, 24, 28)
 
     p3 = pf.state_array_shapes(RunConfig(**_TINY, moist=True,
                                          mp_physics=50))
@@ -2011,24 +3100,69 @@ def test_mp50_is_deliberately_out_of_the_six_mass_shape_package():
     p3_arms = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and isinstance(node.test.ops[0], ast.Eq)
-        and isinstance(node.test.comparators[0], ast.Constant)
-        and node.test.comparators[0].value == 50]
-    assert len(p3_arms) == 1, "the mp==50 shape arm moved or was duplicated"
+        and ast.unparse(node.test) == "_p3 is not None"]
+    assert len(p3_arms) == 1, "the P3 variant shape arm moved or was duplicated"
+    assert any(isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id == "_p3"
+                       for target in node.targets)
+               and ast.unparse(node.value) == "p3_variant(cfg.mp_physics)"
+               for node in ast.walk(tree))
     orelse = p3_arms[0].orelse
     assert len(orelse) == 1 and isinstance(orelse[0], ast.If), (
         "the six-mass arm is no longer chained to the mp==50 arm; an "
         "unchained sibling lets a widened tuple price qs/qg/effs on top "
         "of P3's own package")
+    # Lin has its own six-mass arm without effective-radius fields.
+    sbu_arm = orelse[0]
+    assert ast.unparse(sbu_arm.test) == "_column_kernel_row(cfg.mp_physics) is not None"
+    # WDM5 has its own table-derived mass and number package.
+    wdm5_arm = sbu_arm.orelse[0]
+    assert ast.unparse(wdm5_arm.test) == "cfg.mp_physics == 14"
+    lin_arm = wdm5_arm.orelse[0]
+    assert isinstance(lin_arm.test, ast.Compare)
+    assert isinstance(lin_arm.test.ops[0], ast.Eq)
+    assert lin_arm.test.comparators[0].value == 2
+    lin_shapes = pf.state_array_shapes(RunConfig(**_TINY, moist=True, mp_physics=2))
+    assert {"qi", "qs", "qg", "qi0", "qs0", "qg0"} <= set(lin_shapes)
+    assert not {"effc", "effi", "effs"} & set(lin_shapes)
+    assert not priced(2)
+    assert len(lin_arm.orelse) == 1
+    sbu_shapes = pf.state_array_shapes(RunConfig(**_TINY, moist=True, mp_physics=13))
+    assert {"qi", "qs", "qi0", "qs0", "rimi"} <= set(sbu_shapes)
+    assert not {"qg", "qg0", "rimi0", "effc", "effi", "effs"} & set(sbu_shapes)
+    wsm3_arm = lin_arm.orelse[0]
+    assert isinstance(wsm3_arm.test.ops[0], ast.Eq)
+    assert wsm3_arm.test.comparators[0].value == 3
+    assert len(wsm3_arm.orelse) == 1 and isinstance(wsm3_arm.orelse[0], ast.If)
+    orelse = wsm3_arm.orelse
+    # Column metadata may own an intervening mass-package arm.
+    while (isinstance(orelse[0].test, ast.Compare)
+           and isinstance(orelse[0].test.comparators[0], ast.Name)
+           and orelse[0].test.comparators[0].id == "COLUMN_SCHEMES"):
+        from gpuwm.core.column_schemes import COLUMN_SCHEMES
+        assert 50 not in COLUMN_SCHEMES
+        orelse = orelse[0].orelse
+        assert len(orelse) == 1 and isinstance(orelse[0], ast.If)
+    # Eta-New carries snow/total-water and its own restart state before the
+    # six-mass arm. Its package must remain disjoint from P3's arm.
+    eta_arm = orelse[0]
+    assert ast.unparse(eta_arm.test) == "cfg.mp_physics == 95"
+    eta_shapes = pf.state_array_shapes(RunConfig(**_TINY, moist=True, mp_physics=95))
+    assert {"qs", "qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy", "qs0", "qt0", "etanew_restart_state"} <= set(eta_shapes)
+    assert not {"qg", "qg0", "effc", "effi", "effs"} & set(eta_shapes)
+    orelse = eta_arm.orelse
     chained = orelse[0].test
     assert isinstance(chained, ast.Compare)
     assert isinstance(chained.ops[0], ast.In)
-    assert [element.value for element in chained.comparators[0].elts] == [
-        6, 8, 9, 10, 16, 18, 28], (
+    from gpuwm.core.mp_column_schemes import SIX_MASS_TABLE_SCHEMES
+    from gpuwm.config import P3_MP_PHYSICS
+    membership = tuple(eval(compile(ast.Expression(chained.comparators[0]),
+                                   "<six-mass-membership>", "eval"), pf.__dict__))
+    assert membership == (6, 8, 9, 10, 16, 18, 24, 26, 27, 28, 29, 38, 40, 106) + SIX_MASS_TABLE_SCHEMES, (
         "the six-mass membership tuple moved; see Registry.EM_COMMON "
         ":3021/:3024/:3025/:3026/:3031/:3033/:3036 for its members and "
         ":3038 for why 50 is not one of them")
+    assert set(membership).isdisjoint(P3_MP_PHYSICS)
 
 
 def test_mp50_acoustic_cq_takes_its_one_ice_category_arm():
@@ -2371,7 +3505,7 @@ def test_mp28_mixed_nest_edge_resolves_on_every_partner_by_name():
         for mp in mt.PORTED_MP_PHYSICS
         for name in mt._MASS_FIELDS[mp] + mt._MOMENT_FIELDS[mp]
     }
-    assert len(mt._EDGE_FIELD_CODES) == len(ported_names) == 27
+    assert len(mt._EDGE_FIELD_CODES) == len(ported_names) == 28
     assert set(mt._EDGE_FIELD_CODES) == ported_names
     assert {16, 28} <= set(mt.PORTED_MP_PHYSICS)
 
@@ -2539,10 +3673,10 @@ def test_scratch_scanner_catches_the_review_bypasses():
     # Keyword f-string still classifies as a prefix family.
     assert kinds("state.scratch((2, w), slot=f'lbc_weights_{n}')") == [
         ("prefix", "lbc_weights_")]
-    # Fable F3(2): method alias under another name -- the alias itself
+    # review F3(2): method alias under another name -- the alias itself
     # is flagged even though the later call is unrecognizable.
     assert ("alias", None) in kinds("sc = state.scratch\nsc((1,), 'x')")
-    # Fable F3(3): getattr lookup, stored or immediately called.
+    # review F3(3): getattr lookup, stored or immediately called.
     assert ("getattr", None) in kinds(
         "getattr(state, 'scratch')((1,), 'x')")
     assert ("getattr", None) in kinds(
@@ -2804,7 +3938,6 @@ def test_lbc_interval_values_hand_check(d01_cfg):
     assert pf.lbc_intervals(43201.0, 21600.0) == 3
 
 
-@requires_4dom_inputs
 def test_nest_field_kinds_by_scheme(exp4):
     dry = RunConfig(**_TINY)
     assert pf.nest_field_kinds(dry) == ("u", "v", "w", "t", "ph", "mu")
@@ -2818,7 +3951,6 @@ def test_nest_field_kinds_by_scheme(exp4):
         "qi", "qs", "qg", "nr", "ni", "ns", "ng")
 
 
-@requires_4dom_inputs
 def test_p3_nest_forcing_excludes_snow_and_graupel(exp4):
     """mp=50 is OUT of the qi/qs/qg block, and the exclusion is the answer.
 
@@ -2846,7 +3978,7 @@ def test_p3_nest_forcing_excludes_snow_and_graupel(exp4):
     # The block itself is unchanged: exactly the schemes whose Registry
     # moist package carries all three ice masses (Registry.EM_COMMON:
     # 3021, 3024-3026, 3031, 3033, 3036).
-    for mp in (6, 8, 9, 10, 16, 18, 28):
+    for mp in (6, 8, 9, 10, 16, 18, 24, 28):
         block = pf.nest_field_kinds(
             RunConfig(**_TINY, moist=True, mp_physics=mp))
         assert {"qi", "qs", "qg"} <= set(block), mp
@@ -2866,7 +3998,6 @@ def test_p3_nest_forcing_excludes_snow_and_graupel(exp4):
     assert len(slots) == 14 * 4 * 2 + 3 * 6 + 2 == 132
 
 
-@requires_4dom_inputs
 def test_nest_allocation_manifest_inventory(exp4):
     manifest = pf.nest_allocation_manifest(exp4)
     assert sorted(manifest) == [2, 3, 4]  # root never registers nest slots
@@ -2941,7 +4072,6 @@ def test_gas_table_meta_and_default_chunk():
     assert pf._workspace_total_bytes(49, default) == 354375000
 
 
-@requires_4dom_inputs
 def test_estimate_uses_experiment_column_chunk(exp4):
     configured = dataclasses.replace(exp4, column_chunk=6250)
     estimate = pf.estimate_experiment(configured)
@@ -3024,8 +4154,16 @@ def test_rrtmgp_chunk_loops_and_mcica_seed_are_column_local(monkeypatch):
                 assert (isinstance(reader, ast.Call)
                         and ast.unparse(reader.func) == "cp.empty")
             elif isinstance(reader, ast.Compare):
-                assert (ast.unparse(reader)
-                        == "chunk_ncol == self.column_chunk")
+                # GPUWM_RRTMG_FAST's path counters keep the widest chunk seen (telemetry: it never
+                # meets a value).
+                assert ast.unparse(reader) in (
+                    "chunk_ncol == self.column_chunk",
+                    f"chunk_ncol > _FUSED_PATH_COUNTERS['{band}_max_chunk_ncol']")
+            elif (isinstance(reader, ast.Call) and ast.unparse(reader.func) == "int"
+                    and isinstance(parent[reader], ast.Assign)
+                    and ast.unparse(parent[reader].targets[0])
+                    == f"_FUSED_PATH_COUNTERS['{band}_max_chunk_ncol']"):
+                pass
             else:
                 assert (isinstance(reader, ast.Call)
                         and ast.unparse(reader.func) == "workspace.phase")
@@ -3272,30 +4410,40 @@ def test_estimate_domain_itemization_pins(exp1):
     # RULINGS 1 (history CLDFRA, 2.8.7): physics holds the radiation cloud
     # fraction the history publishes, one (nz, ny, nx) FP32 buffer,
     # 4*49*200*250 = 9,800,000 B on top of the previous 276,106,760-B pin.
-    assert by_cat == {
-        "state": 573358148,
-        "physics": 285906760,
-        # KF hold + expiry mask + ring-guard saves, plus the v1.1
-        # co-located vertical-CFL reduction field: one extra FP32 word in
-        # each of the 256 `integration_health_partial` blocks and in the
-        # single `health_final` block, 4 * (256 + 1) = 1,028 B.  Batched YSU
-        # validation adds one four-byte scratch status word.  The strict
-        # health gate's rim geometry table (a677ad4e1) adds
-        # integration_health_rim, (1024, 3) FP32 words = 12,288 B.
-        "scratch": 596986868,
-        "lbc": 67091504,
-        "nest": 0,
-        # _prepare_atmosphere also allocates rho: 4*49*200*250 bytes.
-        "transient": 451062500,
-    }
+    # 2.9.1: the exact chain's 3-D PBL and cumulus tendency history rows are
+    # strict-only (physics_inventory.history_tendency_rows): thirteen
+    # 4*49*200*250 planes, 127,400,000 B, leave the default pin.
+    # The six 0-d SCM forcing scalars (24 B) are strict-only too (scm_forcing_fields).
+    # 2.9.2 (rrtmgp-rows): the default RTE+RRTMGP radiation carries WRF's
+    # top/bottom fluxes, 16 instantaneous + 16 AC* planes, and COSZEN: 33
+    # 4*200*250 planes, 6,600,000 B of physics.  Its call transients add the
+    # (16, ncol) flux stack 3,200,000 B and one chunk's clear-sky solve:
+    # three (3125, 50) flux outputs 1,875,000 B, the (3125, 256) LW incident
+    # plane 3,200,000 B and the (3125, 49, 16) zero band cloud 9,800,000 B,
+    # 18,075,000 B of transient.
+    # Held-zero backing sharing removes 2*u + 2*mass = 39,278,400 B
+    # (radiation's three extra backings plus KF's smaller momentum face).
+    # 04e65faa5ff (cap-solar): the default radiation split history carries
+    # SWDDIR, SWDDNI and SWDDIF, three 4*200*250 FP32 physics planes,
+    # 600,000 B on top of the previous 274,428,360-B physics pin.
+    # paper/conus-suite-exact (2.9.11): the stored MF_VX_INV state plane msfv_inv,
+    # 4*(ny+1)*nx = 201,000 B on this 250x200 grid.
+    # 3.0.8 sweep: the five eclipse planes are priced only when the run window
+    # meets a table eclipse (EclipseRadiation.for_run attaches nothing
+    # otherwise); 1974-04-03 meets none: -1,000,000 B of d01 physics.
+    assert by_cat == {'state': 573559148,
+ 'physics': 275028360,
+ 'scratch': 597187064,
+ 'lbc': 67091504,
+ 'nest': 0,
+ 'transient': 469137500}
     assert d01.resident_bytes == sum(
         v for c, v in by_cat.items() if c != "transient")
-    assert d01.resident_bytes == 1523343280
+    assert d01.resident_bytes == 1512866076
     assert est.resident_bytes == d01.resident_bytes + est.k_tables_bytes
-    assert d01.transient_bytes == 451062500
+    assert d01.transient_bytes == 469137500
 
 
-@requires_4dom_inputs
 def test_estimate_experiment_shared_counting(est4, exp4):
     # k-distribution tables counted ONCE (lru_cache-shared,
     # rrtmgp.py:324/:436), while audited scratch is one per-slot maximum.
@@ -3331,7 +4479,6 @@ def test_estimate_experiment_shared_counting(est4, exp4):
         49, exp4.column_chunk, exp4.vertical.p_top)
 
 
-@requires_4dom_inputs
 def test_estimate_4dom_golden_pins(exp4, est4):
     per_domain = {d.grid_id: d.resident_bytes for d in est4.domains}
     # The production MP18 authority enables moist-CQ on every domain. Direct
@@ -3356,21 +4503,82 @@ def test_estimate_4dom_golden_pins(exp4, est4):
     # 4*((nz+1)*ny*nx + 2*nz), totaling 172,201,768 B. Actual state
     # allocation shapes are independently checked against NumPy-backed
     # DomainState, and USTM is in the surface producer's inventory.
-    assert per_domain == {1: 1513530992, 2: 5443919384,
-                          3: 6850817292, 4: 9802340360}
+    # Two later additions, re-pinned here only in 2.9.0 because these cells
+    # skip on every machine without the 1974 bundle (the single-domain pins
+    # took both when they landed): the CLDFRA publication buffer
+    # (cf1b03b17), one resident (nz, ny, nx) FP32 physics persistent per
+    # domain -- 9,800,000 / 39,200,000 / 49,196,196 / 70,560,000 B -- and the
+    # strict health rim table (a677ad4e1), integration_health_rim
+    # (1024, 3) FP32 = 12,288 B per domain.  An item-by-item diff of the
+    # estimate at 8e170fd66 (these pins, green) and at the 2.9.0 lane tip
+    # shows exactly those two items and nothing else; the sum is
+    # 168,805,348 B.
+    # 3.0.8 re-pin.  These cells skipped on every CPU leg from 2.9.1 to the
+    # 3.0.8 candidate (one test box held the bundle), so six folds moved them
+    # unseen.  An item-by-item estimate dump bisected over the 1,610
+    # first-parent commits from 53d1e072e (these pins, exact) to 4a5f489cf
+    # names each one; the 3.0.8 merges since 3.0.7 moved nothing here.
+    # Per-domain resident deltas, d01..d04 (ny*nx = 50,000 / 200,000 /
+    # 251,001 / 360,000; nz = 49):
+    #   2.9.1 exact chain (a6871814f, a63ebe9c3, forward-merged 5c66532fa):
+    #     WRF history rows P_HYD and RTHRATEN (nz, ny, nx), ACGRDFLX, ACHFX,
+    #     ACLHF, REFD_MAX, SST, SSTSK, SWNORM, XICEM (ny, nx); Morrison's
+    #     ice-to-snow plane replaced by its column work (nz*(ny*nx+1)) and
+    #     LTRUE plane; the interim history_extension stack retired
+    #     (a55e50b85).  +21,400,196 / +85,600,784 / +107,430,780 /
+    #     +154,080,588.
+    #   RRTMGP rows (fix/292-rrtmgp-rows, 037eb2bed): 33 (ny, nx) planes --
+    #     the clear- and all-sky TOA/surface LW and SW fluxes, their 16
+    #     accumulations and COSZEN.  +6,600,000 / +26,400,000 / +33,132,132
+    #     / +47,520,000.
+    #   Whole-step driver (lane/speed2, de768fc27): radiation's RU/RV/RQV/
+    #     RQC share one backing priced at the largest (RV on d01-d02, RU on
+    #     d03-d04), and held KF's RU/RV share one on d01 (cu_physics = 1).
+    #     -39,278,400 / -117,678,400 / -147,686,784 / -211,797,600.
+    #   HAILCAST at grid spacing up to 4 km by default (hailcast_opt = -1,
+    #     97e9a3ca0, via f9695edc6): d02-d04 (dx 4,000 m and finer) carry
+    #     four (nz, ny, nx) hail planes and 17 (ny, nx) hail planes; every
+    #     domain gains SWDDIF, SWDDIR, SWDDNI (04e65faa5).  +600,000 /
+    #     +172,800,000 / +216,864,864 / +311,040,000.
+    #   MF_VX_INV (ny+1, nx) state (0e21ecf29, via f5e393fb8): +201,000 /
+    #     +802,000 / +1,006,008 / +1,442,400.
+    #   Solar eclipse on by default (ra_sw_eclipse = 1; e68c8b472, via
+    #     2b4a531c6) prices ECOBSC, ECMASK, ELAT/ELON_TRACK and its
+    #     initialized flag only when the run window meets a table eclipse
+    #     (EclipseRadiation.for_run, 3.0.8 sweep); 1974-04-03 meets none, so
+    #     this case carries none of them: 0 / 0 / 0 / 0.
+    # Net -10,477,204 / +167,924,384 / +210,747,000 / +302,285,388; each item
+    # is an allocation the default route makes.
+    #   HAILCAST's column workspace (fix/308-memory-leftovers): the stone
+    #     model's seven level arrays left the per-thread frame for one
+    #     (7, nz, 32,768) FP32 slot on each HAILCAST domain: 0 / +44,957,696 x 3.
+    hail_workspace = 4 * 7 * 49 * 32768
+    assert hail_workspace == 44_957_696
+    assert per_domain == {1: 1523343280 - 10477204,
+                          2: 5483131672 + 167924384 + hail_workspace,
+                          3: 6900025776 + 210747000 + hail_workspace,
+                          4: 9872912648 + 302285388 + hail_workspace} == {
+        1: 1512866076, 2: 5696013752, 3: 7155730472, 4: 10220155732}
     nest = {d.grid_id: d.category_bytes("nest") for d in est4.domains}
     assert nest == {1: 0, 2: 103165552, 3: 149390256, 4: 193084928}
     # The post-CQ request includes both simultaneously live nested-force
     # full-field slots.  The shared physical arena still aliases them to
     # distinct dead RK backings when those capacities fit.
-    assert est4.scratch_arena_request_bytes == 9471818140
+    # 3.0.8: +486,804,520 B of request -- Morrison's column work layout
+    # (+3,447,924, 2.9.1) and the HAILCAST planes d02-d04 (+483,356,596).
+    # HAILCAST's column workspace (fix/308-memory-leftovers): one 44,957,696 B
+    # slot requested on each of d02-d04 (+134,873,088).
+    assert est4.scratch_arena_request_bytes == 9471818140 + 486804520 + 134873088
     # Every Smag path requires distinct horizontal face staging; x/m reuse z
     # while y remains independent.  The pre-RK Smag K pair then borrows the
     # later acoustic coefficient backings.  These remove 141,237,600 B and
     # 141,120,000 B of exact physical allocation.
-    assert est4.scratch_arena_bytes == 3315315836
-    # 9,471,818,140 requested - 3,315,315,836 physical = 6,156,502,304 B.
-    assert est4.scratch_arena_saved_bytes == 6156502304
+    # 3.0.8: +216,000,588 B physical (+1,440,588 Morrison, +214,560,000
+    # for the HAILCAST slots the arena admits).
+    # HAILCAST's workspace is one 44,957,696 B physical backing for d02-d04.
+    assert est4.scratch_arena_bytes == 3315315836 + 216000588 + 44957696
+    # 10,093,495,748 requested - 3,576,274,120 physical = 6,517,221,628 B.
+    assert est4.scratch_arena_saved_bytes == 6517221628
     # Omega'' retains its forced boundary column. Domain ownership replaces
     # the unsafe maximum backing with four allocations: sum172,200,200 B,
     # max72,000,000 B, so physical residency increases by100,200,200 B.
@@ -3388,7 +4596,14 @@ def test_estimate_4dom_golden_pins(exp4, est4):
     # g-point CSR the gas tables now upload (see
     # test_estimate_experiment_shared_counting).  Nothing else in residency
     # moved -- the optimisation is a workspace and kernel change.
-    assert est4.resident_bytes == 14708970520
+    # +168,805,348 B: CLDFRA (cf1b03b17) and the rim table (a677ad4e1).
+    # 3.0.8, +399,675,636 B: the folds itemized above, after the arena
+    # backs each shared hail and Morrison slot once (the eclipse planes are
+    # priced only inside an eclipse window, which this case is not).
+    # HAILCAST's column workspace, one 44,957,696 B arena backing
+    # (fix/308-memory-leftovers).
+    assert est4.resident_bytes == (14708970520 + 168_805_348
+                                   + 399_675_636 + 44_957_696) == 15322409200
     # The case configures column_chunk = 6250 (byte-identical to 3125,
     # 33% faster per radiation call); the 3125 numbers stay pinned in the
     # ladder below, so the trade this bought is on the record both ways.
@@ -3406,15 +4621,24 @@ def test_estimate_4dom_golden_pins(exp4, est4):
     rho_bytes = max(4 * dc.run.nz * dc.run.ny * dc.run.nx
                     for dc in exp4.domains)
     assert rho_bytes == 70_560_000
-    assert est4.transient_peak_bytes == 3182840000 + rho_bytes == 3253400000
+    # 3.0.8, +64,665,000 B: the RRTMGP rows' clear-sky column transient at
+    # the 6250 chunk (fix/292-rrtmgp-rows).
+    assert est4.transient_peak_bytes == (
+        3182840000 + rho_bytes + 64_665_000) == 3318065000
     # +3,444,004 B: the four-domain OLR publication total.
     # -1,331,736,416 B against the pre-optimisation pin: the 1,331,750,000 B
     # of workspace the phase change removed, less the 13,584 B of CSR.
-    assert est4.subtotal_bytes == 18611460520 + rho_bytes == 18682020520
+    # +168,805,348 B: CLDFRA (cf1b03b17) and the rim table (a677ad4e1).
+    # +464,340,636 B in 3.0.8: resident +399,675,636 and transient
+    # +64,665,000, as above (the eclipse planes are not in this window).
+    # +44,957,696 B: HAILCAST's column workspace slot (fix/308-memory-leftovers).
+    assert est4.subtotal_bytes == (
+        18611460520 + rho_bytes + 168_805_348 + 464_340_636
+        + 44_957_696) == 19360124200
     assert est4.headroom == pf.forecast_pool_headroom(
         dc.run for dc in exp4.domains) == 1.13
     assert est4.alloc_estimate_bytes == math.ceil(
-        est4.headroom * est4.subtotal_bytes) == 21110683188
+        est4.headroom * est4.subtotal_bytes) == 21876940346
     # Chunk ladder after arena sharing and physics-persistent reclamation.
     # The 1024-descriptor health-slot registration adds 49,168 B/domain to
     # the audited scratch; the pins below are computed on the merged tree.
@@ -3427,8 +4651,15 @@ def test_estimate_4dom_golden_pins(exp4, est4):
     # The ladder FLATTENED with the workspace: the whole rung-to-rung spread
     # is 1.13 x the workspace difference, and the workspace is now 2.85x
     # smaller, so 6250 -> 256 buys 824 MB where it used to buy 2,293 MB.
-    assert ladder == {6250: 21110683188, 3125: 20688373938,
-                      1562: 20477151744, 256: 20300660262}
+    # Every rung also carries ceil(1.13 x 168,805,348) = 190,750,043 B of
+    # CLDFRA (cf1b03b17) and rim table (a677ad4e1), measured per rung.
+    # 3.0.8: every rung carries the folds' resident +399,675,636 B (the
+    # eclipse planes are priced only inside an eclipse window); the
+    # clear-sky transient scales with the chunk (64,665,000 B at 6250).
+    # Every rung carries ceil(1.13 x 44,957,696) of HAILCAST's column
+    # workspace (fix/308-memory-leftovers), within a byte of rounding.
+    assert ladder == {6250: 21876940346, 3125: 21431112971,
+                      1562: 21208127952, 256: 21021807775}
 
 
 def test_d01_calibration_bounds_measured_fixture(exp1):
@@ -3447,12 +4678,20 @@ def test_d01_calibration_bounds_measured_fixture(exp1):
     # of the historical 1.47-GiB peak; the held CLDFRA buffer (RULINGS 1,
     # 2.8.7) adds 9,800,000 B, 1,523,330,992 B or 96.5 %.
     # This comparison does not turn that old run into a new measurement.
-    ratio = est.domains[0].resident_bytes / measured
+    # The six 0-d SCM forcing scalars (24 B) are strict-only too (scm_forcing_fields).
+    # The cap-solar SWDDIR/SWDDNI/SWDDIF history planes add 600,000 B.
+    # paper/conus-suite-exact (2.9.11): the stored MF_VX_INV state plane msfv_inv,
+    # 4*(ny+1)*nx = 201,000 B on this 250x200 grid.
+    # 3.0.8 sweep: no eclipse planes outside an eclipse window, -1,000,000 B.
+    assert est.domains[0].resident_bytes == 1512866076
+    # Compare the recorded pre-intake residency to its historical measurement.
+    # New history carriers are separately priced above; this is no new pool measurement.
+    ratio = 1523343280 / measured
     assert 0.95 <= ratio <= 0.97
 
 
 def test_calibration_constants_pin_the_measurement_record():
-    """CONSISTENCY pins, not validation (shadow F3 / Fable F5): these
+    """CONSISTENCY pins, not validation (review F3 / F5): these
     re-state the two controller measurement records -- the d01 run
     fixture (n0-preflight-baseline.log) and the N0 allocation probe
     (n0-alloc-probe-r2.json) -- so any silent constant edit is visible.
@@ -3544,18 +4783,19 @@ def test_reserve_policy_split_proposals():
         0, pf.CAL_D01_POOL_HELD_BYTES - basis) == 2932339314
 
 
-@requires_4dom_inputs
 def test_n0_probe_projection_flags_stale_calibration_after_exact_aliases(
         exp4, est4):
     """Project retained bytes explicitly; never relabel them a fresh probe.
 
-    The old receipt predates the EOS residual/coefficient arrays and USTM.
-    Its algebra must add their physical allocation once, whereas the
-    estimator applies the current measured forecast margin, 1.13. The rho
-    array was already physically allocated by that probe and is now priced
-    too, so it is not added twice to the receipt. The resulting margin is
-    338,749,914 B. PROBE_POOL_USED_PEAK_BYTES remains the original record;
-    this constructed projection cannot certify a live measured-bound gate.
+    The old receipt predates the EOS residual/coefficient arrays and USTM,
+    and also the CLDFRA publication buffer (cf1b03b17) and the strict health
+    rim table (a677ad4e1). Its algebra must add their physical allocation
+    once, whereas the estimator applies the current measured forecast
+    margin, 1.13. The rho array was already physically allocated by that
+    probe and is now priced too, so it is not added twice to the receipt.
+    The resulting margin is 256,907,958 B. PROBE_POOL_USED_PEAK_BYTES
+    remains the original record; this constructed projection cannot certify
+    a live measured-bound gate.
     """
     # ``PROBE_POOL_USED_PEAK_BYTES`` is a receipt taken at the LIBRARY default
     # chunk, so it must be projected against the default-chunk estimate.
@@ -3568,11 +4808,39 @@ def test_n0_probe_projection_flags_stale_calibration_after_exact_aliases(
         4 * ((dc.run.nz + 1) * dc.run.ny * dc.run.nx + 2 * dc.run.nz)
         for dc in exp4.domains)
     assert added_persistents == 172_201_768
+    # CLDFRA (nz, ny, nx) FP32 plus the (1024, 3) FP32 rim table, per domain.
+    later_persistents = sum(
+        4 * dc.run.nz * dc.run.ny * dc.run.nx + 4 * 1024 * 3
+        for dc in exp4.domains)
+    assert later_persistents == 168_805_348
+    added_persistents += later_persistents
+    # 3.0.8: the receipt also predates everything the six 2.9.1-3.0.0 folds
+    # itemized in test_estimate_4dom_golden_pins priced, so their physical
+    # bytes are added once too: the estimate's subtotal at this default
+    # chunk moved by exactly that sum since those pins (18,477,100,868 B at
+    # 53d1e072e).  2.9.1 exact chain and its retired history stack
+    # +366,505,012; RRTMGP rows +157,504,632 (113,652,132 resident and the
+    # 43,852,500 B clear-sky column transient at chunk 3125); whole-step
+    # shared tendency backings -516,441,184; HAILCAST at <= 4 km and the SW
+    # split +432,508,268; MF_VX_INV +3,451,408; eclipse 0 (its five planes
+    # are priced only when the run window meets an eclipse; 1974-04-03 does
+    # not, 3.0.8 sweep).
+    # HAILCAST's column workspace (fix/308-memory-leftovers) is one arena
+    # slot, (7, 49, 32,768) FP32 = 44,957,696 B.
+    since_pins = (366_505_012 + 157_504_632 - 516_441_184 + 432_508_268
+                  + 3_451_408 + 44_957_696)
+    assert since_pins == est.subtotal_bytes - 18_477_100_868 == 488_485_832
+    added_persistents += since_pins
     projected_used = (pf.PROBE_POOL_USED_PEAK_BYTES + added_persistents
                       - est.dycore_state_saved_bytes
                       - (3035550000 - est.workspace_bytes)
                       - diff6_alias_saved - 141_120_000)
-    assert projected_used - est.alloc_estimate_bytes == 338_749_914
+    # 316,805,219 B before 3.0.8; the folds added 443,528,136 B to both
+    # sides, which the estimator multiplies by the 1.13 margin:
+    # 316,805,219 + 443,528,136 - 501,186,794 (ceil(1.13 x subtotal) moved).
+    # HAILCAST's workspace slot adds 44,957,696 B to both sides, 50,802,196 B
+    # to the estimate with the margin: 259,146,561 + 44,957,696 - 50,802,196.
+    assert projected_used - est.alloc_estimate_bytes == 253_302_061
     legs = pf.evaluate_alloc_gates(
         measured_used_bytes=projected_used,
         estimate_bytes=est.alloc_estimate_bytes,
@@ -3631,7 +4899,6 @@ def test_gate_leg_names_match_the_n0_ledger():
         assert nest_gates.gate("N0", metric).kind == "measured_bound"
 
 
-@requires_4dom_inputs
 def test_recommend_column_chunk_lever(exp4, est4):
     # Comfortably large budget: the CONFIGURED chunk already fits, so the
     # lever recommends it unchanged.
@@ -3684,11 +4951,25 @@ def test_check_cli_estimator_json(capsys):
     # 1,331,750,000 B of chunk workspace the phase change removed at this
     # case's 6250 chunk, less 1.15 x the 13,584 B of gas-table CSR it added.
     # Current subtotal includes rho and uses the measured forecast margin.
+    # +168,805,348 B of subtotal: the CLDFRA publication buffer (cf1b03b17)
+    # and the strict health rim table (a677ad4e1) on all four domains; see
+    # test_estimate_4dom_golden_pins.
+    # 3.0.8, +481,560,656 B of subtotal at this case's 6250 chunk from the
+    # six 2.9.1-3.0.0 folds itemized in test_estimate_4dom_golden_pins
+    # (2.9.1 exact chain +366,505,012; RRTMGP rows +178,317,132, of which
+    # 64,665,000 B is the clear-sky column transient at chunk 6250;
+    # whole-step shared backings -516,441,184; HAILCAST at <= 4 km and the
+    # SW split +432,508,268; MF_VX_INV +3,451,408; the eclipse planes only
+    # inside an eclipse window, which 1974-04-03 is not: 0).  HAILCAST's
+    # column workspace, one (7, 49, 32,768) FP32 arena slot: +44,957,696 B.
     assert payload["alloc_estimate_bytes"] == math.ceil(
-        1.13 * 18682020520) == 21110683188
+        1.13 * (18682020520 + 168805348 + 464340636 + 44957696)) == 21876940346
     # All requested moist-CQ slots are represented; the shared arena aliases
     # their lifetimes without changing the exact physical backing.
-    assert payload["scratch_arena_saved_bytes"] == 6156502304
+    # 3.0.8: +2,007,336 B from Morrison's column work layout (2.9.1) and
+    # +268,796,596 B from the HAILCAST planes d02-d04 share in the arena.
+    # HAILCAST's workspace is requested by d02-d04 and backed once: +89,915,392.
+    assert payload["scratch_arena_saved_bytes"] == 6156502304 + 270803932 + 89915392
     assert payload["dycore_state_saved_bytes"] == 2869112700 - 100_200_200
     assert payload["domains"]["d04"]["by_category"]["nest"] == 193084928
     assert payload["gates"]["alloc_estimate_le_wddm_budget"] is True
@@ -3739,27 +5020,51 @@ def test_check_cli_estimator_json(capsys):
     # re-read compiles it to 3,600 B, so the widest frame this
     # configuration launches is Morrison's 5,120 B and the backing store
     # is (5,120 - 1,024) x 1,536 x 170 = 1,069,547,520 B.
+    # 2.9.0, +125,141,381 B, re-pinned only now because this cell skips on
+    # every machine without the 1974 bundle: the WRF 4.6.1 line-for-line KF
+    # port (26779da4e) keeps 66 column arrays in the workspace, not 52, so
+    # KF's in-flight term is 170 x 256 x 66 x 49 x 4 = 562,974,720 B
+    # (+119,418,880 B), and the 3% retention term follows the alloc
+    # estimate's CLDFRA and rim-table growth (+5,722,501 B).
+    # 3.0.8, +609,589,547 B: HAILCAST runs by default at grid spacing up to
+    # 4 km (97e9a3ca0), so d02-d04 launch the hail module, and its measured
+    # 7,392 B frame is now the widest this configuration launches; the
+    # backing store is (7,392 - 1,024) x 1,536 x 170 = 1,662,812,160 B
+    # (+593,264,640 B over Morrison's), and the 3% retention term follows
+    # the alloc estimate (+16,324,907 B).
+    # 3.0.8, -591,740,574 B (fix/308-memory-leftovers): HAILCAST's
+    # seven level arrays moved into its launcher's workspace, so its frame is
+    # 112 B and Morrison's 5,120 B is again the widest (backing store
+    # 1,069,547,520 B, -593,264,640 B), and the 3% retention term follows the
+    # alloc estimate's one 44,957,696 B workspace slot (+1,524,066 B).
     reference = pf.card_local_memory_profile(None)
     assert payload["reserve_bytes"] == (
-        math.ceil(0.03 * 21110683188) + reference.cuda_context_bytes
-        + 1069547520 + 443555840 + 313344000 + 512 * (1 << 20)
-    ) == 3799585840
+        math.ceil(0.03 * 21876940346) + reference.cuda_context_bytes
+        + 1069547520 + 562974720 + 313344000 + 512 * (1 << 20)
+    ) == 3941992435
     exp_4dom = load_experiment_case(CONFIG_4DOM)[0]
     assert payload["reserve_components"]["device_overhead_bytes"] == (
         reference.cuda_context_bytes + 1069547520
-        + 443555840 + 313344000)
+        + 562974720 + 313344000)
     assert payload["kernel_local_memory_bytes"] == 1069547520
     frames_4dom = pf.kernel_local_frame_bytes(exp_4dom)
     assert frames_4dom["rrtmgp_rte"] == 3600
     assert frames_4dom["morrison"] == max(frames_4dom.values()) == 5120
+    assert frames_4dom["hail"] == 112
     assert "kf" in payload["kernel_modules"]
     assert frames_4dom["kf"] == 512
+    from gpuwm.core.kf import KFWS_SLOTS
+    assert KFWS_SLOTS == 66
     assert pf.kf_column_workspace_bytes(
-        exp_4dom, profile=reference) == 443555840
+        exp_4dom, profile=reference) == 170 * 256 * 66 * 49 * 4 == 562974720
     # Same +349,962,240 B context shift as ``reserve_bytes`` above, the
     # same -308,469,760 B net from the two workspaces and the same
-    # -8,355,840 B from the re-read `rrtmgp_rte` frame.
-    assert payload["run_time_reserve_bytes"] == 6098604658
+    # -8,355,840 B from the re-read `rrtmgp_rte` frame.  +119,418,880 B in
+    # 2.9.0: the KF port's 66-array workspace (26779da4e); this leg's
+    # residual is the pinned fixture basis, so the 3% term does not move it.
+    # +593,264,640 B in 3.0.8: the hail frame's backing store, as above; and
+    # back out again since its column arrays left the stack (fix/308-memory-leftovers).
+    assert payload["run_time_reserve_bytes"] == 6218023538
     assert payload["reserve_components"]["retention_residual_bytes"] == (
         math.ceil(0.03 * payload["alloc_estimate_bytes"]))
 
@@ -3767,7 +5072,12 @@ def test_check_cli_estimator_json(capsys):
 @requires_grib1_bridge
 @requires_4dom_inputs
 def test_check_cli_over_budget_fails_and_names_the_lever(capsys):
-    rc = _run_check(["check", str(CONFIG_4DOM), "--budget-gib", "19.5"])
+    # 20.15 GiB (21,635,897,753 B) sits between this case's 6250 estimate
+    # (21,826,138,150 B) and its 3125 halving (21,380,310,775 B).  At the
+    # old 19.5 GiB no halving fits since the 2.9.1-3.0.0 folds priced
+    # 0.54 GB more (see test_estimate_4dom_golden_pins), and the check says
+    # so instead of naming a lever.
+    rc = _run_check(["check", str(CONFIG_4DOM), "--budget-gib", "20.15"])
     out = capsys.readouterr().out
     assert rc == 1
     # The key is the key; the row is printed in the platform's spelling
@@ -3778,7 +5088,7 @@ def test_check_cli_over_budget_fails_and_names_the_lever(capsys):
             + ": FAIL") in out
     assert "OVER BUDGET" in out
     # The measured 1.13 margin and fully priced rho put 6250 above this
-    # budget.3125 is20,688,373,938 B and is the first halving that fits.
+    # budget; 3125 is 21,399,769,398 B and is the first halving that fits.
     assert "--column-chunk 3125" in out
 
 
@@ -3787,7 +5097,7 @@ def test_check_cli_over_budget_fails_and_names_the_lever(capsys):
 def test_check_over_budget_envelope_exits_nonzero(capsys, monkeypatch):
     """B-1: the report said "exceeds the WDDM budget" and exited 0.
 
-    A node-7 pilot on virgin 1.0.1 read `gpuwm check`'s own sentence --
+    A test host 7 pilot on virgin 1.0.1 read `gpuwm check`'s own sentence --
     "observed peak envelope 12.98 GiB exceeds the WDDM budget 11.64 GiB"
     -- out of a command that exited 0, so every script wrapping it read
     green.  The prose and the exit code cannot disagree; the prose is the
@@ -3813,7 +5123,11 @@ def test_check_over_budget_envelope_exits_nonzero(capsys, monkeypatch):
     # A HARDER verdict outranks it: a failing gate is still 1, and a
     # fail-closed non-evaluable run is still 2.
     rc = _run_check(["check", str(CONFIG_4DOM), "--budget-gib", "19.5"])
-    assert capsys.readouterr().out.count("OVER BUDGET") == 1
+    # One verdict line; the explained lever sentence may also say why the
+    # card is over budget, and that is not a second verdict.
+    verdicts = [line for line in capsys.readouterr().out.splitlines()
+                if re.match(r"card \d+: OVER BUDGET", line)]
+    assert len(verdicts) == 1, verdicts
     assert rc == 1
     import sys
     monkeypatch.setitem(sys.modules, "cupy", None)
@@ -3899,7 +5213,7 @@ def test_check_cli_reports_observed_peak_envelope(capsys, monkeypatch):
     estimate and the measured legs.
 
     The exit code is NOT informational, though: see
-    ``test_check_over_budget_envelope_exits_nonzero``.  A node-7 pilot
+    ``test_check_over_budget_envelope_exits_nonzero``.  A test host 7 pilot
     read this command's rc 0 out of a report whose own text said the
     configuration might not fit.
     """
@@ -3925,9 +5239,16 @@ def test_check_cli_reports_observed_peak_envelope(capsys, monkeypatch):
         payload["alloc_estimate_bytes"]
         + payload["non_pool_device_bytes"]
         + pf.ENVELOPE_UNMODELLED_BYTES
-        + math.ceil(pf.ENVELOPE_PER_NEST_FRACTION
-                    * (len(payload["domains"]) - 1)
-                    * payload["alloc_estimate_bytes"]))
+        + payload["envelope_nest_bytes"])
+    # The nest term: the per-nest fraction of the estimate, or the nest
+    # residue on the share outside the largest domain when that is smaller.
+    assert payload["envelope_nest_bytes"] == pf.nest_envelope_term_bytes(
+        pooled_bytes=payload["alloc_estimate_bytes"],
+        domains=len(payload["domains"]),
+        other_domains_share=payload["envelope_other_domains_share"])
+    assert payload["envelope_nest_bytes"] <= math.ceil(
+        pf.ENVELOPE_PER_NEST_FRACTION * (len(payload["domains"]) - 1)
+        * payload["alloc_estimate_bytes"])
     # ...and strictly below what the retired multiplier would have said.
     assert payload["observed_peak_envelope_bytes"] < int(
         payload["footprint_projection_bytes"] * 1.75)
@@ -4099,9 +5420,16 @@ def test_check_cli_prints_the_linux_envelope_factor_when_on_linux(
         payload["alloc_estimate_bytes"]
         + payload["non_pool_device_bytes"]
         + pf.ENVELOPE_UNMODELLED_BYTES
-        + math.ceil(pf.ENVELOPE_PER_NEST_FRACTION
-                    * (len(payload["domains"]) - 1)
-                    * payload["alloc_estimate_bytes"]))
+        + payload["envelope_nest_bytes"])
+    # The nest term: the per-nest fraction of the estimate, or the nest
+    # residue on the share outside the largest domain when that is smaller.
+    assert payload["envelope_nest_bytes"] == pf.nest_envelope_term_bytes(
+        pooled_bytes=payload["alloc_estimate_bytes"],
+        domains=len(payload["domains"]),
+        other_domains_share=payload["envelope_other_domains_share"])
+    assert payload["envelope_nest_bytes"] <= math.ceil(
+        pf.ENVELOPE_PER_NEST_FRACTION * (len(payload["domains"]) - 1)
+        * payload["alloc_estimate_bytes"])
     # And the projection itself dropped the two Windows-pool constants.
     assert payload["footprint_projection_bytes"] == payload[
         "alloc_estimate_bytes"]
@@ -4131,12 +5459,21 @@ def test_check_cli_legacy_config_wraps(capsys):
     # default-on CQ faces add 29,688,200 B, and the held CLDFRA buffer
     # 9,800,000 B (RULINGS 1). The strict health rim table (a677ad4e1) adds
     # 12,288 B.
-    assert payload["domains"]["d01"]["resident_bytes"] == 1523343280
+    # The six 0-d SCM forcing scalars (24 B) are strict-only too (scm_forcing_fields).
+    # 22aa4243869: check prices the forcing slots a chained `gpuwm go` holds (one
+    # streamed lateral slot for a one-domain, one-card config), not the whole
+    # schedule: 8,899,840 B of boundary tables leave the d01 resident pin.
+    # 04e65faa5ff (cap-solar): the SWDDIR/SWDDNI/SWDDIF split history
+    # planes add 600,000 B.
+    # paper/conus-suite-exact (2.9.11): the stored MF_VX_INV state plane msfv_inv,
+    # 4*(ny+1)*nx = 201,000 B on this 250x200 grid.
+    # 3.0.8 sweep: no eclipse planes outside an eclipse window, -1,000,000 B.
+    assert payload["domains"]["d01"]["resident_bytes"] == 1503966236
 
 
 def test_check_cli_fails_closed_when_nothing_is_evaluable(capsys,
                                                           monkeypatch):
-    """Fable F6 / shadow F5: estimator mode with no budget and no GPU
+    """Review F6 / F5: estimator mode with no budget and no GPU
     verified NOTHING -- the exit code must say so (rc 2), never 0 via
     ``all([])``."""
     import sys
@@ -4186,7 +5523,7 @@ def _stub_cupy(free_bytes, total_bytes=int(31.84 * GIB)):
 
 def test_headroom_abort_still_reports_and_exits_distinctly(capsys,
                                                            monkeypatch):
-    """Fable F1 / shadow F5 fix: a headroom abort before measurement must
+    """Review F1 / F5 fix: a headroom abort before measurement must
     still emit the structured report (estimate-side legs evaluated, abort
     reason recorded) with an exit code DISTINCT from a leg FAIL."""
     import sys
@@ -4550,14 +5887,21 @@ def test_legacy_rrtmg_variant_prices_the_lw_chain_local_frame():
     # "noah_mosaic" joined the same way (2026-09-30): the Noah mosaic column
     # launches only as gpuwm/core/noah_mosaic.py's own -fmad=false unit,
     # priced as noah_mosaic_unit.
+    # "thompson_fork" joined 2026-10-07 the same way: the fork Thompson
+    # column launches only as gpuwm/core/thompson_fork.py's own unit,
+    # priced as thompson_fork_unit.
     covered = frozenset().union(
         *(tu.covers for tu in pf.CHAINED_TRANSLATION_UNIT_FRAMES.values()))
-    assert covered == {
+    # "terrain_drag_gwdo480" joined 2026-11-09 (port/wrf-480-L08): WRF
+    # v4.8.0's gwd_opt = 1 kernel compiles after terrain_drag.cu in its own
+    # unit, priced as terrain_drag_gwdo480_composed.
+    assert covered - {"terrain_drag_gwdo480"} == {
         "rrtmg_sw", "rrtmg_lw_chain", "rrtmg_lw_taugb02_10_11_12",
         "rrtmg_lw_taugb03_05", "rrtmg_lw_taugb06_09",
         "rrtmg_lw_taugb13_16", "p3", "urban_bep_bem",
         "terrain_drag",
-        "rrtmg_lw_chain_coalesced", "rrtmg_lw_zbatched", "noah_mosaic"}
+        "rrtmg_lw_chain_coalesced", "rrtmg_lw_zbatched", "noah_mosaic",
+        "thompson_fork", "gbmpbl", "acm2pbl"}
     assert covered <= pf.UNMEASURED_KERNEL_MODULES
     assert not modules & pf.UNMEASURED_KERNEL_MODULES
 
@@ -4643,6 +5987,43 @@ def test_a_frame_inside_the_default_stack_reserves_nothing():
     assert pf.KERNEL_MAX_LOCAL_SIZE_BYTES["mynn_surface"] == 0
 
 
+def _measured_case(config):
+    """The MYNN four-domain case as it RAN for the measurements these tests replay.
+
+    HAILCAST's default (``hailcast_opt = -1``: on at dx <= 4 km with
+    microphysics) came after those runs, so d02-d04 now launch the hail
+    kernel (a 7,392 B frame) and carry its fields.  The runs measured a
+    binary without it; pricing them with it would compare a different
+    forecast against their numbers.  The default itself is priced by
+    test_hailcast_default_prices_its_frame_on_this_case below.
+    """
+    exp, *rest = load_experiment_case(config)
+    domains = tuple(dataclasses.replace(dc, run=dataclasses.replace(dc.run, hailcast_opt=0))
+                    for dc in exp.domains)
+    return (dataclasses.replace(exp, domains=domains), *rest)
+
+
+@requires_reference_bundle
+def test_hailcast_default_prices_its_frame_on_this_case():
+    """As configured today, d02-d04 (dx <= 4 km) run HAILCAST, and its frame
+    no longer sets the reservation: since its column arrays left the stack
+    (fix/308-memory-leftovers) it is 112 B, under the default stack, and the
+    widest frame this case launches is Morrison's 5,120 B, as with HAILCAST
+    off.  Its 7,392 B frame reserved (7,392 - 1,024) x 261,120 B on the
+    reference card for HAILCAST alone."""
+    from gpuwm.core.hail import enabled
+    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    assert [enabled(dc.run) for dc in exp.domains] == [False, True, True, True]
+    frames = pf.kernel_local_frame_bytes(exp)
+    assert frames["hail"] == 112
+    assert frames["hail"] < pf.MEASURED_LOCAL_MEMORY_PROFILE.default_stack_limit_bytes
+    assert max(frames, key=lambda m: frames[m]) == "morrison"
+    off = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
+    assert pf.kernel_local_memory_bytes(exp) == pf.kernel_local_memory_bytes(off)
+    assert "hail" not in pf.kernel_local_frame_bytes(_measured_case(CONFIG_4DOM_MYNN_KF)[0])
+
+
+
 @requires_reference_bundle
 def test_the_reservation_does_not_grow_with_domain_count():
     """The fingerprint that identified this term: it is a maximum over
@@ -4656,7 +6037,7 @@ def test_the_reservation_does_not_grow_with_domain_count():
     configuration launches.  The invariant this test exists for --
     independence from domain count -- is unchanged through both.
     """
-    exp4 = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp4 = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     exp3 = dataclasses.replace(exp4, domains=exp4.domains[:3])
     assert {dc.run.nz for dc in exp4.domains} == {49}
     assert (pf.kernel_local_memory_bytes(exp3)
@@ -4678,7 +6059,7 @@ def test_the_kf_reservation_stopped_growing_with_the_level_count():
     nothing and OVER-price everything, so it is retired rather than refitted;
     `refl` still carries one and still moves.
     """
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     deeper = dataclasses.replace(exp, domains=tuple(
         dataclasses.replace(dc, run=dataclasses.replace(dc.run, nz=98))
         for dc in exp.domains))
@@ -4688,17 +6069,13 @@ def test_the_kf_reservation_stopped_growing_with_the_level_count():
     # The model that IS still level-specialized still grows with nz.
     refl = pf.LEVEL_SPECIALIZED_KERNEL_FRAMES["refl"]
     assert refl.frame_bytes(98) > refl.frame_bytes(49)
-    # The ceiling is still a REFUSAL and not a silent truncation.  It moved
-    # out of the frame model with the row, to the vertical contract that
-    # every door already runs -- and that is where it names KF by name.
-    from gpuwm.physics_compat import (
-        PhysicsVerticalPreflightError,
-        validate_resolved_physics_vertical_levels)
+    # The 128-level ceiling left with the column workspace: 8c642a1923 lifted
+    # the KF, MSKF, YSU and WSM6 level ceilings, so 129 levels pass the
+    # vertical contract every door runs.
+    from gpuwm.physics_compat import validate_resolved_physics_vertical_levels
 
     over = dataclasses.replace(exp.domains[0].run, nz=129)
-    with pytest.raises(PhysicsVerticalPreflightError,
-                       match=r"Kain-Fritsch cumulus requires 8 <= nz <= 128"):
-        validate_resolved_physics_vertical_levels(over)
+    validate_resolved_physics_vertical_levels(over)
 
 
 def test_the_level_specialized_frame_model_agrees_with_every_measurement():
@@ -4953,9 +6330,8 @@ def test_wsm6_is_priced_at_the_tier_its_launcher_compiles_not_at_a_flat_row():
     moved = (profile.reservation_bytes(9008)
              - profile.reservation_bytes(7216))
     assert moved == 467927040                       # +446.2 MiB, measured
-    # Deeper than the deepest compiled tier is a refusal, not a guess.
-    with pytest.raises(ValueError, match="WSM6 requires 2 <= nz <= 80"):
-        frame(96)
+    # Deeper columns compile a deeper tier, priced upward from the measured row.
+    assert frame(96) == 7216 + 112 * (96 - 64)
     # ... and a scheme that does not launch WSM6 never reaches that bound.
     assert frame(96, mp_physics=10) is None
 
@@ -4992,8 +6368,8 @@ def test_the_tiered_frame_model_agrees_with_the_wsm6_measurements():
     from gpuwm.physics_vertical_contract import WSM6_VERTICAL_LEVEL_BOUNDS
     from gpuwm.core.wsm6_constants import (
         WSM6_VERTICAL_LEVEL_BOUNDS as ladder_bounds)
-    assert WSM6_VERTICAL_LEVEL_BOUNDS == ladder_bounds == (2, 80)
-    assert WSM6_VERTICAL_LEVEL_BOUNDS[1] == WSM6_KERNEL_LEVEL_TIERS[-1]
+    assert WSM6_VERTICAL_LEVEL_BOUNDS == ladder_bounds == (2, None)
+    assert wsm6_level_tier(81) == 96
 
 
 def test_the_six_tornado_les_configs_are_the_ones_this_moves():
@@ -5023,12 +6399,18 @@ def test_the_six_tornado_les_configs_are_the_ones_this_moves():
                for _, wsm6, widest in frames), frames
 
     # WSM6 widest: the total moves by the frame's whole reservation delta.
+    # 97e9a3ca061 (cap-hail): HAILCAST is automatic at dx <= 4 km and its
+    # 7,392-B frame is wider than WSM6's 64-tier 7,216 B, so on a default
+    # domain the 64 rung is hail-priced and the WSM6 tier step is hidden.
+    # The tier is measured on hailcast_opt = 0 domains; the six shipped
+    # configurations above keep HAILCAST on and are still WSM6-widest.
     start = datetime(2021, 12, 10, 3)
     totals = {}
     for nz in (64, 72):
         cfg = RunConfig(nx=400, ny=400, nz=nz, dx=100.0, dy=100.0,
                         ztop=18000.0, dt=0.5, run_seconds=60.0,
-                        moist=True, moist_cq=True, mp_physics=6)
+                        moist=True, moist_cq=True, mp_physics=6,
+                        hailcast_opt=0)
         exp = experiment_from_run_config(cfg, start)
         assert max(pf.kernel_local_frame_bytes(exp),
                    key=pf.kernel_local_frame_bytes(exp).get) == "wsm6"
@@ -5051,7 +6433,7 @@ def test_the_widest_frame_is_no_longer_the_cumulus_kernel():
     the runner-up that never moved.  Nothing MYNN owns has ever been in
     this contest; that is the other half of the claim and it still holds.
     """
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     frames = pf.kernel_local_frame_bytes(exp)
     widest = max(frames, key=lambda m: frames[m])
     assert widest == "morrison"
@@ -5065,13 +6447,15 @@ def test_the_widest_frame_is_no_longer_the_cumulus_kernel():
 
 @requires_reference_bundle
 def test_physics_kernel_modules_fails_closed_on_an_unpriced_selector():
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     d01 = exp.domains[0]
     bogus = dataclasses.replace(
-        d01, run=dataclasses.replace(d01.run, mp_physics=55))
+        d01, run=dataclasses.replace(d01.run, mp_physics=17))
     broken = dataclasses.replace(exp, domains=(bogus,) + exp.domains[1:])
+    # mp_physics = 55 (Jensen-ISHMAEL) gained its row in d765178a42; 17 (the
+    # retired NSSL two-moment-with-CCN number) has none.
     with pytest.raises(ValueError,
-                       match="no kernel-module row for mp_physics=55"):
+                       match="no kernel-module row for mp_physics=17"):
         pf.physics_kernel_modules(broken)
 
 
@@ -5120,8 +6504,11 @@ def test_noahmp_on_an_unread_card_is_priced_from_the_ceiling_and_says_so(monkeyp
     frames = pf.kernel_local_frame_bytes(exp)
     ceiling = prov.composed_frame_ceiling(prov.usable_recordings())
     assert ceiling, "the shipped rows describe this tree"
+    # Since fix/noahmp-small-defects the default options step the selected
+    # (resident) images too, so a unit priced at its selected reading (the
+    # glacier's fused export, 792 B) sits above the composed ceiling (456 B).
     for key in ceiling:
-        assert frames[key] == ceiling[key]
+        assert frames[key] >= ceiling[key]
     reference = pf.MEASURED_LOCAL_MEMORY_PROFILE
     assert pf.kernel_local_memory_bytes(exp) == reference.reservation_bytes(max(frames.values()))
     basis = pf.non_pool_basis(reference, exp)
@@ -5137,7 +6524,7 @@ def test_the_reflectivity_diagnostic_is_priced_only_when_it_can_fire():
     """``refl10cm_*`` is launched from the microphysics drivers'
     history-cadence branch alone.  The 60 s probes behind this model wrote
     their t=0 frames and never launched one."""
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     assert exp.run_seconds == 60.0
     assert not pf.refl_diagnostic_reachable(exp)
     assert "refl" not in pf.physics_kernel_modules(exp)
@@ -5160,7 +6547,7 @@ def test_the_reflectivity_time_bomb_no_longer_moves_the_reservation():
     reproduces the jump; the second shows it gone.
     """
     profile = pf.MEASURED_LOCAL_MEMORY_PROFILE
-    probe = load_experiment_case(CONFIG_4DOM_MYNN_NOCU)[0]
+    probe = _measured_case(CONFIG_4DOM_MYNN_NOCU)[0]
     production = dataclasses.replace(probe, run_seconds=43200.0)
     assert "refl" not in pf.physics_kernel_modules(probe)
     assert "refl" in pf.physics_kernel_modules(production)
@@ -5186,10 +6573,79 @@ def test_the_reflectivity_time_bomb_no_longer_moves_the_reservation():
             == profile.reservation_bytes(5120))
 
 
+#: The four-domain MYNN probes RUN by the binary these tests price, on
+#: 2026-11-29: fix/308-memory-leftovers (HAILCAST's column arrays in its
+#: launcher's workspace, the worker's device probe answered in place), an RTX
+#: 5090 (32,607 MiB, Linux, driver 610.43, NVRTC 13.4.92, 2 MiB in use before
+#: each run), 60 s forecasts through `gpuwm run`, every report status PASS,
+#: the 333 m nest's soil and land cover from the 30-arc-second sets
+#: (``[static.highres] enabled = false``: the source-resolution soil service
+#: refused every request that day; device memory does not depend on it).
+#: ``worker_mib`` is the forecast worker's own device memory and ``device_mib``
+#: the card's, both sampled at 10 Hz by nvidia-smi from outside the process;
+#: ``used``/``held`` are the CuPy pool's peaks read inside the worker.  Each
+#: run held the pool to the estimate's own pool allowance, ``cap`` = alloc +
+#: retention + column workspace (CUPY_GPU_MEMORY_LIMIT), and completed: what
+#: the gate budgets for the pool is enough.  The HAILCAST-off pool peaks are
+#: the 2026-11-28 runs' to the byte (fix/308-unlisted-sweep, ceeb813561: 27,592
+#: and 26,722 MiB worker peaks there, 550 MiB apart from a second KF run: the
+#: run-to-run spread); with HAILCAST at its default those runs peaked 29,622 and
+#: 29,156 MiB, 34 and 226 MiB over their projection, where these peak 28,146
+#: and 27,226, 926 and 1,188 MiB under it: the 1,588 MiB HAILCAST backing store
+#: is gone.  The 0.3-0.5 GB of non-pool memory above context + backing store
+#: those runs left untraced is the module images and the history writer's own
+#: staging, read inside the worker (memGetInfo less the pool every 5 ms): 507
+#: MiB of context grows to 966-998 MiB by step 1, in 4-44 MiB steps at module
+#: loads and history submissions, on both trees and with HAILCAST on or off --
+#: inside the 512 MiB ENVELOPE_UNMODELLED_BYTES every admission envelope adds,
+#: which the projection below leaves out.
+#: The July 2026 rail measurements these cells used to grade came from a
+#: binary whose KF frame was 24,064 B; the "33.99 GB vs 29.10 GB" mismatch that
+#: kept them skipped was that frame priced through _as_built_overhead, not
+#: today's code.
+MEASURED_4DOM_5090 = {
+    (CONFIG_4DOM_MYNN_KF.name, 0): dict(
+        cap=28_068_265_894, worker_mib=27_776, device_mib=27_120,
+        used=21_783_244_288, held=28_014_786_048),
+    (CONFIG_4DOM_MYNN_NOCU.name, 0): dict(
+        cap=27_378_190_408, worker_mib=27_108, device_mib=27_138,
+        used=21_674_480_640, held=27_315_983_360),
+    (CONFIG_4DOM_MYNN_KF.name, -1): dict(
+        cap=28_611_963_101, worker_mib=28_146, device_mib=27_558,
+        used=22_269_111_808, held=28_596_765_184),
+    (CONFIG_4DOM_MYNN_NOCU.name, -1): dict(
+        cap=27_921_887_615, worker_mib=27_226, device_mib=27_640,
+        used=22_160_348_160, held=27_894_483_968),
+}
+#: The same card, measured by tools/vram_reserve_probe.py the same day: a
+#: bare context (NVML) and the reservation law's step from the default
+#: stack to a 4,096 B frame: (4,096 - 1,024) x 1,536 x 170 less 1 MiB.
+MEASURED_5090_CONTEXT_BYTES = 530_579_456
+MEASURED_5090_LAW_STEP_4096 = 801_112_064
+MEASURED_5090_CARD_MIB = 32_607
+
+
+def _measured_variant(config, hailcast_opt):
+    """The case as each measured run configured it: HAILCAST off (the
+    shape July measured, ``_measured_case``) or at today's default."""
+    if hailcast_opt == 0:
+        return _measured_case(config)[0]
+    return load_experiment_case(config)[0]
+
+
+def _projection(exp):
+    estimate = pf.estimate_experiment(exp)
+    reserve = pf.ReservePolicy.n0_alloc(
+        exp, estimate_bytes=estimate.alloc_estimate_bytes)
+    workspace = pf.column_workspace_bytes(
+        exp, profile=pf.card_local_memory_profile(None))
+    return estimate, reserve, workspace
+
+
 def _rail_gate(config, *, rail_mib, other_mib, overhead_bytes=None):
     """The `gpuwm check` rail leg, with the card's occupancy supplied so the
     assertion does not depend on what the desktop happens to be holding."""
-    exp = load_experiment_case(config)[0]
+    exp = _measured_case(config)[0]
     estimate = pf.estimate_experiment(exp)
     reserve = pf.ReservePolicy.n0_alloc(
         exp, estimate_bytes=estimate.alloc_estimate_bytes)
@@ -5205,19 +6661,30 @@ def _rail_gate(config, *, rail_mib, other_mib, overhead_bytes=None):
 
 
 @requires_reference_bundle
-def test_the_old_overhead_constant_passes_the_run_that_breached_the_rail():
-    """FAILING FORM FIRST.
+def test_the_retired_probe_constant_under_reserves_what_this_card_measured():
+    """FAILING FORM FIRST, re-graded on the binary that runs now.
 
-    ``configs/real74_4dom_mynn_norad.toml`` was RUN: 31,130 MiB device-wide
-    against a 29,500 MiB rail, 1,630 MiB over, with 3,381 MiB of desktop on
-    the card.  Preflight reported ``alloc_estimate_le_wddm_budget: PASS``
-    beforehand.  This reproduces that pass with the 2026-07-16 zero-step
-    probe overhead in place, so the fixed gate is never merely assumed to
-    work.
+    The 2026-07-16 zero-step probe constant (1.39 GiB) is the reserve that
+    passed a July run which then breached its rail.  On the card that
+    measured today's runs, a bare CUDA context plus the backing store these
+    cases' widest launched frame reserves (Morrison's 5,120 B, HAILCAST off)
+    is more than that constant, and the overhead the gate charges now is not
+    less than either.  The reservation law itself is the probe's own
+    reading: the step from the default stack to a 4,096 B frame, within the
+    driver's 1 MiB allocation rounding.
     """
-    legs = _rail_gate(CONFIG_4DOM_MYNN_KF, rail_mib=29500, other_mib=3381,
-                      overhead_bytes=pf.PROBE_DEVICE_OVERHEAD_BYTES)
-    assert legs["alloc_estimate_le_wddm_budget"] is True
+    profile = pf.MEASURED_LOCAL_MEMORY_PROFILE
+    assert abs(MEASURED_5090_LAW_STEP_4096 - (
+        (4096 - 1024) * profile.resident_thread_capacity)) <= 2 ** 20
+    reference = pf.card_local_memory_profile(None)
+    for config in (CONFIG_4DOM_MYNN_KF, CONFIG_4DOM_MYNN_NOCU):
+        exp = _measured_case(config)[0]
+        assert max(pf.kernel_local_frame_bytes(exp).values()) == 5120
+        measured = MEASURED_5090_CONTEXT_BYTES + profile.reservation_bytes(5120)
+        assert pf.PROBE_DEVICE_OVERHEAD_BYTES < measured
+        charged = (pf.ReservePolicy.n0_alloc(exp).device_overhead_bytes
+                   - pf.column_workspace_bytes(exp, profile=reference))
+        assert charged >= measured
 
 
 def _as_built_overhead(config):
@@ -5233,7 +6700,7 @@ def _as_built_overhead(config):
     2026-07-26 run as if it had carried no cumulus reservation at all --
     which is the one thing those runs are evidence AGAINST.  No workspace
     term is added for the same reason: the binary that ran had none."""
-    exp = load_experiment_case(config)[0]
+    exp = _measured_case(config)[0]
     modules = pf.physics_kernel_modules(exp)
     as_built = dict.fromkeys(modules, 0)
     as_built.update({m: pf.KERNEL_MAX_LOCAL_SIZE_BYTES[m] for m in modules})
@@ -5254,11 +6721,11 @@ def test_the_measured_overhead_refuses_the_run_that_breached_the_rail():
 
 
 @requires_reference_bundle
-def test_taking_kf_off_the_stack_is_what_lets_the_cumulus_config_through():
+def test_taking_kf_off_the_stack_saved_what_its_frames_say():
     """The same configuration, the same rail, the same desktop occupancy --
     what changed is where `kf.cu` keeps its column arrays.
 
-    Measured, not projected.  `configs/real74_4dom_mynn_norad.toml` was RUN
+    The July measurement behind it: `configs/real74_4dom_mynn_norad.toml` was RUN
     unchanged on 2026-07-26 after the bound was specialized to nz = 49:
     27,216 MiB device-wide peak (NVML, 1 Hz, 112 samples), status complete,
     2,284 MiB under the 29,500 MiB rail, against 31,130 MiB for the same
@@ -5266,9 +6733,9 @@ def test_taking_kf_off_the_stack_is_what_lets_the_cumulus_config_through():
     workspace goes further in the same direction and adds a cost of its own,
     and both legs are priced separately below rather than netted silently.
     """
-    legs = _rail_gate(CONFIG_4DOM_MYNN_KF, rail_mib=29500, other_mib=3381)
-    assert legs["alloc_estimate_le_wddm_budget"] is True
-    # The saving this test measures is the FRAME specialization, so both
+    # Whether the config then fits a given rail is the measured runs' question
+    # (test_the_rail_gate_agrees_with_the_measured_runs); this one prices the
+    # saving.  The saving this test measures is the FRAME specialization, so both
     # sides are priced with the same CUDA context.  They were not, once
     # the context became a per-card term (task 206): the as-built figure
     # keeps the 2026-07 flat constant by construction, and subtracting a
@@ -5276,7 +6743,7 @@ def test_taking_kf_off_the_stack_is_what_lets_the_cumulus_config_through():
     # compile-time-array saving into a saving mixed with an accounting
     # change.  Prices both against the same reference profile.
     reference = pf.card_local_memory_profile(None)
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     saved = (_as_built_overhead(CONFIG_4DOM_MYNN_KF)
              - pf.CUDA_CONTEXT_BYTES
              - (pf.ReservePolicy.n0_alloc(exp).device_overhead_bytes
@@ -5284,28 +6751,44 @@ def test_taking_kf_off_the_stack_is_what_lets_the_cumulus_config_through():
     # Two legs, named.  The RESERVATION leg: 5,738 MiB at KF_KMAX = 128
     # against 1,020 MiB now, because `kf` is under the default stack and
     # `morrison`'s 5,120 B sets the reservation instead -- 4,718 MiB.  The
-    # WORKSPACE leg costs 423 MiB back, which is what the tile of columns
-    # actually in flight holds on this 170-SM reference card.  Net 4,294.
+    # WORKSPACE leg costs 537 MiB back, which is what the tile of columns
+    # actually in flight holds on this 170-SM reference card: 66 column
+    # arrays since the WRF 4.6.1 KF_eta_PARA port (26779da4eb; 423 MiB when
+    # this cell was written, before it skipped).  Net 4,181.
     workspace = pf.kf_column_workspace_bytes(exp, profile=reference)
-    assert round(workspace / 1024 ** 2) == 423
+    assert round(workspace / 1024 ** 2) == 537
     assert round((saved + workspace) / 1024 ** 2) == 4718
-    assert round(saved / 1024 ** 2) == 4294
+    assert round(saved / 1024 ** 2) == 4181
 
 
 @requires_reference_bundle
-def test_the_rail_gate_passes_the_four_domain_run_that_measured_under_it():
-    """``configs/real74_4dom_mynn_norad_nocu.toml`` was RUN: 25,498 MiB
-    device-wide, 4,002 MiB under the rail, same four domains, same
-    861,001 columns."""
-    legs = _rail_gate(CONFIG_4DOM_MYNN_NOCU, rail_mib=29500, other_mib=3464)
-    assert legs["alloc_estimate_le_wddm_budget"] is True
+def test_the_rail_gate_agrees_with_the_measured_runs():
+    """The gate's verdict and the measured peak agree, both ways.
+
+    Under July's 29,500 MiB rail with July's desktop beside it (3,381 and
+    3,464 MiB), both four-domain configs as they run now would breach it --
+    the worker alone peaks at 27,776 / 27,108 MiB -- and the gate refuses
+    both.  On the card that measured them, with nothing else on it, both fit
+    and the gate passes both.  (July's binary fitted the no-cumulus config
+    under that rail at 25,498 MiB; the folds since then made the case
+    larger, see test_estimate_4dom_golden_pins.)
+    """
+    for config, other_mib in ((CONFIG_4DOM_MYNN_KF, 3381),
+                              (CONFIG_4DOM_MYNN_NOCU, 3464)):
+        measured = MEASURED_4DOM_5090[(config.name, 0)]
+        assert measured["worker_mib"] + other_mib > 29500
+        legs = _rail_gate(config, rail_mib=29500, other_mib=other_mib)
+        assert legs["alloc_estimate_le_wddm_budget"] is False, config.name
+        assert measured["device_mib"] < MEASURED_5090_CARD_MIB
+        legs = _rail_gate(config, rail_mib=MEASURED_5090_CARD_MIB, other_mib=2)
+        assert legs["alloc_estimate_le_wddm_budget"] is True, config.name
 
 
 @requires_reference_bundle
 def test_the_rail_never_widens_the_budget():
     """A rail is an ADDITIONAL ceiling.  A rail below what the card would
     hand out must bind; it can never hand out more."""
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_NOCU)[0]
+    exp = _measured_case(CONFIG_4DOM_MYNN_NOCU)[0]
     estimate = pf.estimate_experiment(exp)
     reserve = pf.ReservePolicy.n0_alloc(
         exp, estimate_bytes=estimate.alloc_estimate_bytes)
@@ -5317,35 +6800,94 @@ def test_the_rail_never_widens_the_budget():
 
 
 @requires_reference_bundle
-def test_the_non_pool_projection_brackets_both_measured_runs():
-    """Estimate + non-pool residency, against the two device-wide peaks the
-    runs actually reached (process share = device peak - desktop baseline).
+def test_the_projection_brackets_the_measured_runs():
+    """Estimate + retention + non-pool overhead against the worker's own
+    device peak, for all four measured runs (cumulus on and off, HAILCAST off
+    and at its default), with the pool held to what the gate budgets for it.
 
-    Both peaks were measured on 2026-07-26 by the AS-BUILT binary, before
-    the ``kf``/``refl`` bounds were specialized, so the overhead leg is
-    priced at the unspecialized frames those runs actually compiled to.
+    The pool allowance today is at least the cap each run completed under,
+    the itemized pool covers what the pool used, and the projection lands
+    within 5 % of the peak (the runs over-project by 2.8 to 4.4 %: the
+    reference card's 766 MiB context against this card's 506 MiB, KF's
+    workspace priced at its full tile, and Morrison's 5,120 B module maximum
+    priced as backing store no launched kernel reserves here).  The
+    HAILCAST-default runs measured 34 and 226 MiB above the projection while
+    HAILCAST's 7,392 B frame was on the stack; with its arrays in the
+    workspace they sit 926 and 1,188 MiB under it.  No run under-projects by
+    more than the 550 MiB run-to-run spread.
     """
-    for config, other_mib, device_peak_mib in (
-            (CONFIG_4DOM_MYNN_KF, 3381, 31130),
-            (CONFIG_4DOM_MYNN_NOCU, 3464, 25498)):
-        exp = load_experiment_case(config)[0]
-        estimate = pf.estimate_experiment(exp)
-        reserve = pf.ReservePolicy.n0_alloc(
-            exp, estimate_bytes=estimate.alloc_estimate_bytes)
+    spread = 550 * 2 ** 20
+    for (name, hailcast), measured in MEASURED_4DOM_5090.items():
+        config = (CONFIG_4DOM_MYNN_KF if name == CONFIG_4DOM_MYNN_KF.name
+                  else CONFIG_4DOM_MYNN_NOCU)
+        exp = _measured_variant(config, hailcast)
+        estimate, reserve, workspace = _projection(exp)
+        allowance = (estimate.alloc_estimate_bytes
+                     + reserve.retention_residual_bytes + workspace)
+        assert allowance >= measured["cap"], (name, hailcast)
+        assert measured["held"] <= measured["cap"]
+        assert measured["used"] <= estimate.subtotal_bytes + workspace
         projected = (estimate.alloc_estimate_bytes
                      + reserve.retention_residual_bytes
-                     + _as_built_overhead(config))
-        measured = (device_peak_mib - other_mib) * 1024 ** 2
-        assert abs(projected - measured) / measured < 0.04, config.name
-    # ... and the direction that mattered: the retired model under-projected
-    # the run that breached, which is exactly how it passed it.
-    exp = load_experiment_case(CONFIG_4DOM_MYNN_KF)[0]
+                     + reserve.device_overhead_bytes)
+        peak = measured["worker_mib"] * 2 ** 20
+        assert abs(projected - peak) <= 0.05 * peak, (name, hailcast)
+        assert peak - projected < spread, (name, hailcast)
+    # ... and the direction that mattered: the retired model under-projects
+    # the cumulus run, which is how it passed the July breach.
+    exp = _measured_case(CONFIG_4DOM_MYNN_KF)[0]
     old = (pf.estimate_experiment(exp).alloc_estimate_bytes
            + pf.PROBE_DEVICE_OVERHEAD_BYTES)
-    assert old < (31130 - 3381) * 1024 ** 2
+    assert old < MEASURED_4DOM_5090[(CONFIG_4DOM_MYNN_KF.name, 0)]["worker_mib"] * 2 ** 20
 
 
+def _widest_local_frame(module, names, driver_error):
+    from gpuwm.core.kernels import kernel_local_size_bytes
+
+    widest = 0
+    for name in sorted(set(names)):
+        try:
+            function = module.get_function(name)
+        except driver_error as exc:
+            # The source scan also sees entry points compiled out by #if.
+            if "CUDA_ERROR_NOT_FOUND" not in str(exc):
+                raise
+            continue
+        widest = max(widest, kernel_local_size_bytes(function))
+    return widest
+
+
+def test_frame_scan_propagates_unreadable_kernel_attributes():
+    from types import SimpleNamespace
+
+    class LookupFailure(Exception):
+        pass
+
+    class Module:
+        def get_function(self, name):
+            if name == "disabled":
+                raise LookupFailure("CUDA_ERROR_NOT_FOUND")
+            if name == "broken":
+                raise LookupFailure("CUDA_ERROR_INVALID_IMAGE")
+            if name == "unreadable":
+                return SimpleNamespace(attributes={})
+            return SimpleNamespace(attributes={"local_size_bytes": int(name)})
+
+    # A smaller frame still fits under the ceiling if the largest read fails.
+    module = Module()
+    assert _widest_local_frame(module, ["64", "disabled", "16"], LookupFailure) == 64
+    with pytest.raises(KeyError, match="local_size_bytes"):
+        _widest_local_frame(module, ["16", "unreadable"], LookupFailure)
+    with pytest.raises(LookupFailure, match="CUDA_ERROR_INVALID_IMAGE"):
+        _widest_local_frame(module, ["broken"], LookupFailure)
+
+
+# Marked slow (3.0.15 cut): it compiles all of gpuwm/core/kernels/*.cu plus the
+# logical and production units through NVRTC, so on a cold CuPy cache (every
+# fresh release box) it outlasts the device leg's 900 s pytest-timeout. Its gate
+# is named in tools/battery/must_run_gates.txt with the command that runs it.
 @pytest.mark.gpu
+@pytest.mark.slow
 def test_the_recorded_local_frames_match_the_driver():
     """Regenerate ``KERNEL_MAX_LOCAL_SIZE_BYTES`` from NVRTC + the driver.
 
@@ -5395,8 +6937,7 @@ def test_the_recorded_local_frames_match_the_driver():
     from gpuwm.core.kernels import load_module
 
     kdir = ROOT / "gpuwm" / "core" / "kernels"
-    symbol = re.compile(
-        r'extern\s+"C"\s+__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)')
+    from tools.vram_reserve_probe import _SYMBOL as symbol
     probe = subprocess.run(
         [sys.executable, "-c",
          "import cupy as cp\n"
@@ -5410,11 +6951,24 @@ def test_the_recorded_local_frames_match_the_driver():
 
     observed = {}
     uncompilable = set()
+    from gpuwm.core.kernels import _DEFAULT_SOURCE_MODULES
     for path in sorted(kdir.glob("*.cu")):
-        if path.stem == "noah_mosaic":
+        if path.stem in {f"{m}_default" for m in _DEFAULT_SOURCE_MODULES}:
+            # A default process's text of <module>, compiled and priced
+            # under <module>'s own name (kernels._unit_text).
+            continue
+        if path.stem in pf.PRODUCTION_LOADED_KERNEL_UNITS:
+            # Compiled only through its own loader; measured below
+            # through that loader (preflight.load_production_kernel_unit).
+            continue
+        if path.stem in ("noah_mosaic", "thompson_fork"):
             # Both mosaic launchers have dedicated --fmad=false composed
             # loaders and measured chained rows. The generic C++17 image
             # compiles, but no driver launches it and it has no frame row.
+            # The fork Thompson unit is the same shape: it launches only
+            # through gpuwm/core/thompson_fork.py's own compile, priced as
+            # the chained unit thompson_fork_unit and re-read by
+            # tests/test_thompson_fork_column_gpu.py.
             uncompilable.add(path.stem)
             continue
         try:
@@ -5422,14 +6976,23 @@ def test_the_recorded_local_frames_match_the_driver():
         except Exception:  # noqa: BLE001  -- recorded here, repaired elsewhere
             uncompilable.add(path.stem)
             continue
-        widest = 0
-        for name in sorted(set(symbol.findall(path.read_text()))):
-            try:
-                attributes = module.get_function(name).attributes
-            except Exception:  # noqa: BLE001
-                continue
-            widest = max(widest, int(attributes["local_size_bytes"]))
-        observed[path.stem] = widest
+        observed[path.stem] = _widest_local_frame(
+            module, symbol.findall(path.read_text()), cp.cuda.driver.CUDADriverError)
+    # Logical modules with no committed .cu of their own since slimming wave 3 (lanes 11-13), the same three
+    # tests/test_kernel_frame_recordings.py adds to its source set: ysu and mynn_dmp_sibling compile retained
+    # files under their own names (kernels._unit_text), so they are measured here like any unit;
+    # rrtmg_lw._lw_coalesced_source generates rrtmg_lw_chain_coalesced inside the composed longwave unit, so it
+    # cannot compile alone and stays declared unmeasured.
+    from gpuwm.core.kernels import module_source
+    for logical in ("ysu", "mynn_dmp_sibling"):
+        module = load_module(logical)
+        observed[logical] = _widest_local_frame(
+            module, symbol.findall(module_source(logical)), cp.cuda.driver.CUDADriverError)
+    uncompilable.add("rrtmg_lw_chain_coalesced")
+    for unit in sorted(pf.PRODUCTION_LOADED_KERNEL_UNITS):
+        module, source = pf.load_production_kernel_unit(unit)
+        observed[unit] = _widest_local_frame(
+            module, symbol.findall(source), cp.cuda.driver.CUDADriverError)
     assert uncompilable == set(pf.UNMEASURED_KERNEL_MODULES)
 
     # The shipped table must know about every module that compiled, and
@@ -5574,13 +7137,21 @@ def test_estimate_domain_carries_the_noahmp_transient_items():
         history_interval_s=3600.0, run=cfg, time_step=1))
     names = {item.name: item for item in estimate.items
              if item.name.startswith("noahmp_lsm/")}
+    # Since fix/noahmp-small-defects the default options step the resident
+    # route (noahmp_surface_device.device_route): the device parameter pool,
+    # lookup and census replace the host slab caches.
+    # Since 3.0.12 the Noah-MP CUDA graph (on by default) keeps its working set
+    # on the card between calls; it is priced resident with the caches.
+    resident = {"noahmp_lsm/device_parameter_pool", "noahmp_lsm/device_parameter_lookup",
+                "noahmp_lsm/device_census", "noahmp_lsm/cuda_graph_pool"}
     assert set(names) == {"noahmp_lsm/slab_chunk_transients",
                           "noahmp_lsm/slab_grid_transients",
                           "noahmp_lsm/staged_leaf_batches",
-                          "noahmp_lsm/slab_caches"}
+                          "noahmp_lsm/device_glacier_driver",
+                          "noahmp_lsm/device_parameter_gather",
+                          "noahmp_lsm/feedback_operands"} | resident
     for name, item in names.items():
-        assert item.category == ("physics" if name == "noahmp_lsm/slab_caches"
-                                 else "transient")
+        assert item.category == ("physics" if name in resident else "transient")
         assert item.itemsize == 1
 
 
@@ -5598,9 +7169,13 @@ def test_noahmp_slab_caches_are_priced_resident_per_grid_column():
     base = dict(nz=40, dx=1000.0, dy=1000.0, ztop=16000.0, dt=5.0,
                 run_seconds=0.0, time_step_sound=4, moist=True, mp_physics=6,
                 sf_sfclay_physics=1, bl_pbl_physics=1)
+    # The default options take the resident route (fix/noahmp-small-defects),
+    # whose resident cost is the device parameter pool, not per-column caches.
     assert noahmp_lsm_cache_shapes(RunConfig(
         nx=600, ny=600, sf_surface_physics=4, **base)) == {
-            "noahmp_lsm/slab_caches": (360000, per_column)}
+            "noahmp_lsm/device_parameter_pool": (513, 472),
+            "noahmp_lsm/device_parameter_lookup": (28, 20, 8),
+            "noahmp_lsm/device_census": (4, 8)}
     assert noahmp_lsm_cache_shapes(RunConfig(
         nx=600, ny=600, sf_surface_physics=2, **base)) == {}
 
@@ -5946,9 +7521,18 @@ def test_the_absent_card_profile_is_the_conservative_measured_reference():
     absent-card path now prices against the conservative measured
     reference profile -- the max of known-device intercepts.
     """
-    for gib in (12.0, 16.0, 24.0, 32.0, None, 999.0):
+    for gib in (12.0, 16.0, 24.0, 32.0, None):
         assert (pf.card_local_memory_profile(gib)
                 is pf.MEASURED_LOCAL_MEMORY_PROFILE), gib
+    # Above 32 GiB no 170-SM card exists: a declared 96 GB card is priced
+    # on the RTX PRO 6000's census, the largest of the cards this project
+    # runs there (26 Nov 2026: 20.61 GiB priced on 170 SMs against
+    # 21.31 GiB held on the RTX PRO 6000 by the HRRR suite at 316 x 306 x 49).
+    for gib in (48.0, 96.0, 999.0):
+        assert (pf.card_local_memory_profile(gib)
+                is pf.LARGE_CARD_LOCAL_MEMORY_PROFILE), gib
+    assert (pf.LARGE_CARD_LOCAL_MEMORY_PROFILE.resident_thread_capacity
+            > pf.MEASURED_LOCAL_MEMORY_PROFILE.resident_thread_capacity)
 
 
 @requires_4dom_inputs
@@ -5966,10 +7550,14 @@ def test_absent_card_sizing_is_never_more_optimistic_than_a_present_card(
             name="NVIDIA GeForce RTX 4080", multiprocessor_count=76,
             max_threads_per_multiprocessor=1536),
     )
-    for gib in (12.0, 16.0, 24.0, 32.0):
+    large_devices = known_devices + (
+        pf.DeviceLocalMemoryProfile(       # the rented boxes' RTX PRO 6000
+            name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            multiprocessor_count=188, max_threads_per_multiprocessor=1536),)
+    for gib in (12.0, 16.0, 24.0, 32.0, 96.0):
         absent = pf.non_pool_device_bytes(
             exp4, profile=pf.card_local_memory_profile(gib))
-        for device in known_devices:
+        for device in (large_devices if gib > 32.0 else known_devices):
             present = pf.non_pool_device_bytes(exp4, profile=device)
             assert absent >= present, (
                 f"sizing an absent {gib:g} GiB card priced the non-pool "
@@ -5998,7 +7586,6 @@ def test_declared_budget_sizing_says_it_is_an_estimate_for_absent_hardware(
         pf.MEASURED_LOCAL_MEMORY_PROFILE.name)
 
 
-@requires_4dom_inputs
 def test_ingest_prices_every_domain_in_the_tree(exp1, exp4):
     """v1.4.0 priced this phase on the ROOT alone.
 
@@ -6163,7 +7750,6 @@ def test_the_budget_word_follows_the_platform(capsys, monkeypatch):
     assert "exceeds the WDDM budget" in out
 
 
-@requires_4dom_inputs
 def test_the_small_windows_tier_is_retired_into_the_measured_model():
     """The experimental tier's own advisory asked for exactly one thing:
     a measured peak from a small Windows card.  The 2026-08-19 3080
@@ -6174,7 +7760,7 @@ def test_the_small_windows_tier_is_retired_into_the_measured_model():
     formula: that split is how the wizard and `gpuwm check` returned
     opposite verdicts on the same bytes (task #162).
     """
-    exp = load_experiment_case(CONFIG_4DOM)[0]
+    exp = load_experiment_case(CONFIG_4DOM, require_inputs=False)[0]
     small = pf.estimate_experiment(exp, vram_gib=12.0)
     large = pf.estimate_experiment(exp, vram_gib=32.0)
     unsized = pf.estimate_experiment(exp)
@@ -6335,15 +7921,8 @@ _HOST_MEMORY_CASES = json.loads(
      / "host_memory_cgroup_cases.json").read_text(encoding="utf-8"))["cases"]
 
 
-@pytest.mark.parametrize("case", _HOST_MEMORY_CASES,
-                         ids=[case["name"] for case in _HOST_MEMORY_CASES])
-def test_host_available_bytes_is_capped_by_the_memory_cgroup_it_runs_in(
-        tmp_path, monkeypatch, case):
-    """THE BREAKAGE: MemAvailable inside a container is the host's, and the
-    cap read only the mount root's limit, never what the process had used
-    under it nor a limit on its own scope or slice.  A render planned
-    against that figure ran past the limit and was killed.  The renderer's
-    reader answers the same table (cargo test -p rusty-weather)."""
+def _host_memory_case(tmp_path, monkeypatch, case):
+    """Stage one shared host-memory table row for either reader."""
     import sys
 
     from tilestream import autoplan
@@ -6363,8 +7942,23 @@ def test_host_available_bytes_is_capped_by_the_memory_cgroup_it_runs_in(
     monkeypatch.setattr(autoplan, "_CGROUP_ROOT", str(root))
     monkeypatch.setattr(autoplan, "_PROC_SELF_CGROUP", str(membership))
     monkeypatch.setattr(autoplan, "_PROC_MEMINFO", str(meminfo))
-    # The procfs route, which is the one a container has.
+    # Exercise the procfs route used inside a container.
     monkeypatch.setattr(sys, "platform", "linux")
+
+
+@pytest.mark.parametrize("case", _HOST_MEMORY_CASES,
+                         ids=[case["name"] for case in _HOST_MEMORY_CASES])
+def test_host_available_bytes_is_capped_by_the_memory_cgroup_it_runs_in(
+        tmp_path, monkeypatch, case):
+    """THE BREAKAGE: MemAvailable inside a container is the host's, and the
+    cap read only the mount root's limit, never what the process had used
+    under it nor a limit on its own scope or slice.  A render planned
+    against that figure ran past the limit and was killed.  The renderer's
+    reader answers the same table (cargo test -p rusty-weather)."""
+
+    from tilestream import autoplan
+
+    _host_memory_case(tmp_path, monkeypatch, case)
 
     assert autoplan._cgroup_memory_headroom() == case["headroom"]
     assert pf.host_available_bytes() == case["available"]
@@ -6383,28 +7977,12 @@ def test_the_host_total_is_the_smallest_limit_on_the_process_cgroup_path(
     the mount, the table the renderer's and the MPAS builder's readers
     answer (cargo test -p rw-host-memory, -p rw-mpas)."""
     import re
-    import sys
 
     from gpuwm.core import streaming
     from tilestream import autoplan
 
     assert "limit" in case, "the shared table's case names no limit"
-    root = tmp_path / "cgroup"
-    root.mkdir()
-    for relative, text in case["cgroup"].items():
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("ascii"))
-    meminfo = tmp_path / "meminfo"
-    if case["meminfo"] is not None:
-        meminfo.write_bytes(case["meminfo"].encode("ascii"))
-    membership = tmp_path / "proc-self-cgroup"
-    if case["proc_self_cgroup"] is not None:
-        membership.write_bytes(case["proc_self_cgroup"].encode("ascii"))
-    monkeypatch.setattr(autoplan, "_CGROUP_ROOT", str(root))
-    monkeypatch.setattr(autoplan, "_PROC_SELF_CGROUP", str(membership))
-    monkeypatch.setattr(autoplan, "_PROC_MEMINFO", str(meminfo))
-    monkeypatch.setattr(sys, "platform", "linux")
+    _host_memory_case(tmp_path, monkeypatch, case)
 
     assert autoplan._cgroup_memory_limit() == case["limit"]
     memtotal = int(re.search(r"^MemTotal:\s+(\d+) kB$", case["meminfo"],
@@ -6430,3 +8008,6 @@ def test_shinhong_workspace_pricing_tracks_the_tile_and_levels():
     exp = experiment_from_run_config(
         dataclasses.replace(cfg, bl_pbl_physics=1), datetime(2000, 1, 1))
     assert pf.shinhong_column_workspace_bytes(exp, profile=profile) == 0
+
+# Release census replacements (reviewed against the merged sources).
+# Census: test_nwp_diagnostics_prices_exactly_the_uh_planes is covered by test_nwp_diagnostics_prices_native_windows_and_work.

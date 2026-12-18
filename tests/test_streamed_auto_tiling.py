@@ -119,6 +119,9 @@ top_lid = false
 wrf_rrtmg_compatibility = "wrf-rrtmg-4-4-to-rte-rrtmgp-v2"
 wsm6_hail_opt = 0
 map_proj = 1
+# The recorded run predates HAILCAST's automatic default (hailcast_opt = -1,
+# on at dx <= 4 km, f9695edc63); recorded as it ran.
+hailcast_opt = 0
 
 [tiles]
 mode = "auto"
@@ -388,9 +391,24 @@ def test_the_near_miss_line_quotes_a_step_that_holds_the_measured_one():
     GiB on the plan's 1.15 margin; 3.95 after A163 measured it at 1.13 of
     the subtotal.  Since 06a93aa31 a tile costs less, and read at 0.01 GiB
     steps from 3.60 to 3.99 the declined tiling is 8x9 from 3.88 to 3.90,
-    6x12 above and 6x9 below.)
+    6x12 above and 6x9 below.  The 2.9.2 RRTMGP flux rows moved the
+    resident envelope, and with it that band, to 3.90 through 3.92.)
+
+    Price the card 350 MiB above the resident envelope, leaving a 162 MiB
+    shortfall against the external 512 MiB margin.  This keeps the fixture
+    at the measured near miss as the envelope moves without searching for
+    a card whose answer already matches the assertion below.  (320 MiB
+    until the case was priced as it ran, HAILCAST off: read at 20 MiB steps
+    from +160 to +540 on this tree the declined tiling is 8x9 from +340 to
+    +360 MiB, 3.908 to 3.928 GiB free, the 3.90-3.92 band above; 6x9 below
+    and 6x12 above.)
     """
-    decision, _ = _decide(_wide(), 3.89, _card_5070ti(3.89))
+    exp = _wide()
+    options = streaming.options_for_domain(exp.root, exp.tiles)
+    estimate = streaming.cold_single_domain_admission(
+        exp, machine=_card_5070ti(16), options=options)
+    free = (estimate.peak_envelope_bytes + 350 * 1024 ** 2) / GIB
+    decision, _ = _decide(exp, free, _card_5070ti(free))
     assert not decision.stream, decision.explain()
     declined = decision.detail["tile_road_declined"]
     assert "8x9 tiles (halo 18, 598 of them)" in decision.reason, (
@@ -430,7 +448,7 @@ def test_the_tiling_the_rates_were_measured_on_is_quoted_the_rates():
 #: settled seconds per 15 s step).
 #:
 #: * RTX 5070 Ti under Linux, ``[tiles] max_redundancy = false`` with 3.98
-#:   GiB free (node-4, 2026-09-27): 598 tiles of 9x8 + halo 18, one
+#:   GiB free (test host 4, 2026-09-27): 598 tiles of 9x8 + halo 18, one
 #:   buffer, settled at 20.18 s a step (33.55 s the first).  Auto on the
 #:   same card ran the forecast resident at a median 0.053 s a step.
 _INDEPENDENT_STEPS = [

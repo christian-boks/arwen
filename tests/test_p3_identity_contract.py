@@ -81,6 +81,20 @@ def _run_config_field_names() -> tuple[str, ...]:
     return tuple(f.name for f in dataclasses.fields(RunConfig))
 
 
+def _correct_mode_scoped(name, scheme) -> bool:
+    """A correct-mode key (gpuwm/correct_mode.py) carries its own scope:
+    ``KEY_SCOPE`` drops it from the identity of every domain whose schemes do
+    not read it (gpuwm/core/model.py restart_identity_payload, the checkpoint
+    echo and the public documents), which is this gate's requirement.  The
+    off-scheme refusal does not apply: the mode authors EVERY key in both
+    modes, so an exact run carries ``False`` on keys no selected scheme
+    reads, and refusing that would refuse exact mode itself."""
+    from gpuwm.correct_mode import KEY_SCOPE
+    scope = KEY_SCOPE.get(name)
+    return (scope is not None and scope[0] == "mp_physics"
+            and scheme in scope[1])
+
+
 def _unscoped(field_names) -> list[tuple[str, int]]:
     """Scheme-prefixed fields missing from their scheme's scoped row."""
     offenders = []
@@ -88,7 +102,8 @@ def _unscoped(field_names) -> list[tuple[str, int]]:
         for prefix, scheme in SCHEME_FIELD_PREFIXES.items():
             if not name.startswith(prefix):
                 continue
-            if name not in SCHEME_SCOPED_RUN_FIELDS.get(scheme, ()):
+            if (name not in SCHEME_SCOPED_RUN_FIELDS.get(scheme, ())
+                    and not _correct_mode_scoped(name, scheme)):
                 offenders.append((name, scheme))
     return offenders
 
@@ -174,7 +189,13 @@ def test_every_scheme_scoped_field_is_refused_off_scheme(scheme, field):
     # itself.  Requiring "requires mp_physics=<scheme>" is what separates
     # the off-scheme refusal from every other validation in the function.
     assert field in message
-    assert f"requires mp_physics={scheme}" in message
+    owners = tuple(owner for owner, fields in SCHEME_SCOPED_RUN_FIELDS.items()
+                   if field in fields)
+    # The refusal lists every scheme that reads the field ("requires
+    # mp_physics=14 or mp_physics=16 or ..."), so the owners are named
+    # inside that list rather than each right after "requires".
+    assert "requires mp_physics=" in message
+    assert all(f"mp_physics={owner}" in message for owner in owners)
 
 
 def test_the_off_scheme_assertion_rejects_a_different_validations_message():
@@ -187,8 +208,10 @@ def test_the_off_scheme_assertion_rejects_a_different_validations_message():
     nothing.  This pins that the stronger assertion actually separates the
     two, so the strengthening cannot be quietly undone.
     """
+    # On its own scheme, so the scope check passes and only the VALUE-domain
+    # check can refuse (on mp=8 the off-scheme refusal now fires first).
     base = dict(nx=4, ny=3, nz=8, dx=1000.0, dy=1000.0, ztop=10000.0,
-                dt=10.0, run_seconds=10.0, moist=True, mp_physics=8,
+                dt=10.0, run_seconds=10.0, moist=True, mp_physics=28,
                 sf_sfclay_physics=91, sf_surface_physics=2,
                 bl_pbl_physics=1, num_soil_layers=4, cu_physics=0)
     with pytest.raises(ValueError) as caught:
@@ -197,7 +220,7 @@ def test_the_off_scheme_assertion_rejects_a_different_validations_message():
     message = str(caught.value)
     assert "mp28_aerosol_source" in message      # the weak assertion holds
     assert "28" in message                       # and so does this one
-    assert "requires mp_physics=28" not in message   # the strong one does not
+    assert "requires mp_physics=" not in message   # the strong one does not
 
 
 def test_the_p3_restart_contract_string_is_the_measured_configuration():

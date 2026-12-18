@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from gpuwm.config import ConfigurationRefused
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -11,8 +13,8 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from gpuwm.ingest.wrfinput import (
-    RELOCATION_REQUIREMENT, WrfinputMetadata, check_boundary_coverage,
-    check_grid_agreement, format_scheme_matrix, read_wrfinput_metadata,
+    WrfinputMetadata, check_boundary_coverage,
+    check_grid_agreement, read_wrfinput_metadata,
     wrfbdy_coverage,
 )
 
@@ -55,15 +57,15 @@ class WrfinputRun:
     restart_paths: Mapping[int, Path] | None = None
     restart_clock: object | None = None
     restart_notes: tuple[str, ...] = ()
+    #: What ``--lake-state`` chose, as one sentence for plan review; None
+    #: when the flag was not given (the run keeps lake_state_source=auto).
+    lake_state_note: str | None = None
+    edge_hold: float | None = None
+    edge_advect_minutes: int | None = None
 
     @property
     def grid_ids(self) -> tuple[int, ...]:
         return tuple(sorted(self.restart_paths or self.wrfinput_paths))
-
-    @property
-    def state_paths(self) -> Mapping[int, Path]:
-        """The files each domain's state is restored from."""
-        return self.restart_paths or self.wrfinput_paths
 
 
 def discover_run_directory(directory: str | Path, *, restart: bool = False
@@ -77,7 +79,7 @@ def discover_run_directory(directory: str | Path, *, restart: bool = False
     """
     directory = Path(directory)
     if not directory.is_dir():
-        raise ValueError(
+        raise ConfigurationRefused(
             f"--wrfinput {directory} is not a directory; point it at the "
             "WRF run directory holding wrfinput_d0N, wrfbdy_d01 and "
             "namelist.input")
@@ -102,7 +104,7 @@ def discover_run_directory(directory: str | Path, *, restart: bool = False
             "wrfbdy_d01 (real.exe's lateral boundary values and tendencies; "
             "it is what caps the run length)")
     if absent:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{directory} is not a complete real.exe handoff.  Missing:\n"
             + "\n".join(f"  - {item}" for item in absent))
     if 1 not in inputs and not restart:
@@ -204,13 +206,23 @@ def refuse_latlon_files(metadata: Mapping[int, object]) -> None:
         item = metadata[grid_id]
         value = item.global_attributes.get("MAP_PROJ")
         if value is not None and is_latlon_map_proj(value):
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"{item.path} declares MAP_PROJ={int(float(value))}: "
                 f"{latlon_refusal()}")
 
 
-def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata]) -> str:
+def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata], *,
+                            record_times=None, start_dates: bool = True) -> str:
     """Write the ``&share``/``&geogrid`` facts out of the wrfinput files.
+
+    ``start_dates=False`` writes no ``&share start_date``, so the
+    importer takes every domain's start from ``namelist.input`` alone and
+    the caller checks its input files against those starts itself (the
+    met_em door does, naming the file a domain's start needs).  Breakage
+    it prevents: the met_em door wrote the ROOT's start for every domain
+    here, and the importer then refused a WRF delayed nest (a d02
+    ``start_*`` later than d01's) as a per-domain start mismatch against
+    a namelist.wps the user never wrote.
 
     This is the whole difference between this door and
     ``gpuwm import-namelist``.  A ``real.exe`` handoff has no
@@ -228,7 +240,7 @@ def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata]) -> str:
             name for name in _REQUIRED_LAYOUT_ATTRIBUTES
             if name not in item.global_attributes)
         if missing:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"{item.path} is missing the global attribute(s) {missing} "
                 "that carry the domain layout; real.exe stamps every one "
                 "of them, so this file was not written by real.exe or was "
@@ -236,7 +248,7 @@ def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata]) -> str:
     refuse_latlon_files(metadata)
     map_proj = int(float(root.global_attributes["MAP_PROJ"]))
     if map_proj not in _MAP_PROJ_NAMES:
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{root.path} declares MAP_PROJ={map_proj}, which is not one "
             f"of WPS's {sorted(_MAP_PROJ_NAMES)} "
             f"({', '.join(_MAP_PROJ_NAMES[k] for k in sorted(_MAP_PROJ_NAMES))})")
@@ -269,8 +281,10 @@ def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata]) -> str:
     def parent_id_column():
         """WPS spells the root's parent as ITSELF; WRF spells it 0.
 
-        ``&geogrid parent_id`` is 1 for domain 1 (WPS's own convention,
-        which gpuwm's WPS reader enforces), while ``real.exe`` stamps
+        ``&geogrid parent_id`` is 1 for domain 1 (WPS's own convention;
+        gpuwm's WPS reader also takes 0 and books it as normalized, so
+        writing 1 here keeps the synthesized file free of that advisory),
+        while ``real.exe`` stamps
         ``PARENT_ID = 0`` into the root wrfinput.  Same fact, two
         spellings; this is the one place they meet.  Children carry their
         real parent id through unchanged.
@@ -286,7 +300,9 @@ def synthesize_wps_namelist(metadata: Mapping[int, WrfinputMetadata]) -> str:
         "&share",
         " wrf_core = 'ARW',",
         f" max_dom = {len(ordered)},",
-        " start_date = " + ", ".join(f"'{start}'" for _ in ordered) + ",",
+        *(() if not start_dates else (" start_date = " + ", ".join(
+            f"'{record_times[item.grid_id].strftime('%Y-%m-%d_%H:%M:%S')}'"
+            if record_times is not None else f"'{start}'" for item in ordered) + ",",)),
         "/",
         "",
         "&geogrid",
@@ -340,7 +356,7 @@ def check_projection_agreement(experiment, metadata: Mapping[
         with netcdf_bridge.open_dataset(item.path) as dataset:
             missing = [name for name in ("XLAT", "XLONG") if name not in dataset.variables]
             if missing:
-                raise ValueError(f"{item.path}: missing coordinate evidence {missing}")
+                raise ConfigurationRefused(f"{item.path}: missing coordinate evidence {missing}")
             xlat = np.asarray(dataset.variables["XLAT"][...],
                               dtype=np.float64)
             xlon = np.asarray(dataset.variables["XLONG"][...],
@@ -364,7 +380,7 @@ def check_projection_agreement(experiment, metadata: Mapping[
                 f"  d{domain.grid_id:02d}: max |dlat| = {dlat:.6g} deg, "
                 f"max |dlon| = {dlon:.6g} deg")
     if problems:
-        raise ValueError(
+        raise ConfigurationRefused(
             "the projection reconstituted from the wrfinput global "
             "attributes does not reproduce the grid real.exe wrote into "
             "the same file:\n" + "\n".join(problems)
@@ -383,9 +399,6 @@ def check_projection_agreement(experiment, metadata: Mapping[
 #: terminal.  A row here is the ONLY way a substitution survives this
 #: gate, and adding one is table work rather than another branch.
 #:
-#: * ``use_theta_m`` 1 -> 0: the moist theta_m prognostic is implemented
-#:   nowhere in the engine, and the initial and boundary state is
-#:   recovered exactly on every import route.
 #: * ``fine_input_stream`` 2 -> 0: WRF's delayed-nest-start stream.  The
 #:   child still starts at its declared start time; only the provenance
 #:   of its masked surface state differs
@@ -393,7 +406,6 @@ def check_projection_agreement(experiment, metadata: Mapping[
 #:   function this door, the importer and the RW-WPS support report all
 #:   read the answer from).
 ADMITTED_DECLARED_DIVERGENCES = frozenset({
-    ("use_theta_m", 1, 0),
     ("fine_input_stream", 2, 0),
 })
 
@@ -440,6 +452,29 @@ def producing_wrf_line_and_title(
         metadata[min(metadata)].global_attributes.get("TITLE", "")).strip()
 
 
+def producing_wrf_release(metadata: Mapping[int, WrfinputMetadata]) -> str | None:
+    """The V4 release ("4.6.1") every file's ``TITLE`` names, or None.
+
+    real.exe writes " OUTPUT FROM REAL_EM V4.6.1 PREPROCESSOR" and the
+    hierarchy export " ... V4.6.1-COMPAT DIRECT EXPORTER".  The door hands
+    the release to the importer, which pins the scheme generations that
+    release runs (namelist_import.wrf_release_generations), so a WRF 4.6.1
+    handoff runs WRF 4.6.1's YSU and sun rather than the engine's newest.
+    Files that disagree, a V3 title, or no readable release give None.
+    """
+    import re
+
+    releases = set()
+    for item in metadata.values():
+        title = str(item.global_attributes.get("TITLE", ""))
+        found = re.search(r"\bV(4)\.(\d+)(?:\.(\d+))?", title)
+        releases.add(".".join(part for part in found.groups() if part is not None)
+                     if found else None)
+    if len(releases) != 1:
+        return None
+    return releases.pop()
+
+
 def require_preserved_wrf_selectors(report):
     """A reachable WRF door must not replace an explicit physics package.
 
@@ -456,18 +491,92 @@ def require_preserved_wrf_selectors(report):
                 and item.reason):
             continue
         if item.wrf_value != item.gpuwm_value:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"the requested {item.wrf_name} ({item.key}={item.wrf_value}) has no native implementation; "
                 f"translation would replace it with {item.gpuwm_name} ({item.gpuwm_key}={item.gpuwm_value}). "
                 "Select a supported physics package explicitly in the producing namelist")
+
+
+#: The scheme generation selectors ``--scheme KEY=VALUE`` may name on the
+#: WRF-file door: each picks which pinned source generation of one scheme
+#: runs (WRF-480 port).  Named breakage the list prevents: the door's TOML
+#: is validated by the importer, and an arbitrary key written after that
+#: would bypass every import check; a selector only chooses among kernels
+#: the config validator already knows.  ``ruc_soilprop`` picks the RUC
+#: SOILPROP lineage: the engine default is the operational form, stock WRF
+#: 4.6.1-4.8.0 runs ``wrf_461`` (gpuwm.wrf_reference.REFERENCE_STOCK_SELECTORS),
+#: and the importer infers it for stock 4.6.1. Select it explicitly when
+#: the source version or lineage does not identify that release.
+SCHEME_SELECTORS = frozenset({
+    "solar_generation", "ysu_version", "shinhong_version", "cu_gf_version",
+    "bl_mynn_version", "mynn_sfclay_variant", "gwdo_version",
+    "windfarm_fitch_version", "ntu_version", "udm_version",
+    "urban_water_balance", "noahmp_snow_age", "ruc_soilprop",
+    "qv_relaxation_mass"})
+
+
+def check_scheme_selectors(selectors) -> None:
+    """Refuse a ``--scheme`` key that is not a generation selector."""
+    unknown = sorted(set(selectors or {}) - SCHEME_SELECTORS)
+    if unknown:
+        raise ConfigurationRefused(
+            f"--scheme {', '.join(unknown)}: not a scheme generation selector; "
+            f"the door accepts {sorted(SCHEME_SELECTORS)}")
+
+
+def edge_advection_step(coverage, minutes):
+    """Every reset of the refined clock must coincide with a new segment."""
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        raise ValueError("--edge-advect-minutes requires positive whole minutes")
+    seconds = 60 * minutes
+    for a, b in zip(coverage.times, (*coverage.times[1:], coverage.end)):
+        duration = (b - a).total_seconds()
+        if seconds >= duration or duration % seconds:
+            raise ValueError(f"--edge-advect-minutes must be shorter than and divide "
+                             f"each WRF boundary interval ({duration:g} seconds)")
+    return seconds
+
+
+def add_edge_advection_argument(parser):
+    from gpuwm.cli_numbers import positive_int
+    if "--edge-advect-minutes" not in parser._option_string_actions:
+        parser.add_argument(
+            "--edge-advect-minutes", type=positive_int, metavar="MIN",
+            help="Experimental for WRF inputs, off by default. Advect vapor, "
+                 "potential temperature and winds along edges. MIN must divide "
+                 "each interval. In a 3 km test, 15 min shortened a 209 km "
+                 "rain band to 166 km.")
+
+
+def add_edge_hold_argument(parser):
+    if "--edge-hold" in parser._option_string_actions:
+        return
+
+    from gpuwm.cli_numbers import nonnegative_float
+
+    parser.add_argument(
+        "--edge-hold", type=nonnegative_float, metavar="KM",
+        help="Hydrometeor envelope in km (0 keeps the linear table). With "
+             "WRF inputs, opt into linear GPUWM wrfbdy hydrometeor tables. "
+             "Prepare them with lbc_hydrometeor_envelope_km = 0. Experimental "
+             "Morrison handover derives missing number tables in correct mode. Without "
+             "the flag WRF inputs retain flow-dependent condensate.")
 
 
 def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                          acknowledgements: Sequence[str] = (),
                          rrtmg_variant: str | None = None,
                          thompson_version: str | None = None,
+                         cu_gf_version: str | None = None,
+                         scheme_selectors=None,
+                         urban_ucm_generation: str | None = None,
+                         urban_controls: dict | None = None,
                          check_projection: bool = True,
-                         restart_from: str | Path | None = None) -> WrfinputRun:
+                         restart_from: str | Path | None = None,
+                         edge_hold: float | None = None,
+                         edge_advect_minutes: int | None = None,
+                         lake_state: str | None = None,
+                         lake_state_path: str | Path | None = None) -> WrfinputRun:
     """Read, translate and CHECK one real.exe handoff.  No field is decoded.
 
     Every refusal this door owns fires here, on CPU, before any state
@@ -538,31 +647,38 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                 for grid_id, path in sorted(state_files.items())}
     for grid_id, item in metadata.items():
         if item.grid_id != grid_id:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"{item.path} declares GRID_ID={item.grid_id} but is named "
                 f"for domain {grid_id}; the file and its name disagree "
                 "about which domain it initializes")
     refuse_latlon_files(metadata)
-    identities = {grid_id: read_wrfinput_identity(path, restart=warm)
+    identities = {grid_id: read_wrfinput_identity(path, restart=warm, child=grid_id > 1)
                   for grid_id, path in state_files.items()}
     landuse_identity = None
     for item in metadata.values():
         identity = {key: item.global_attributes.get(key) for key in ('MMINLU', 'NUM_LAND_CAT')}
         if landuse_identity is not None and identity != landuse_identity:
-            raise ValueError('WRF input files disagree on the producing run land-use identity')
+            raise ConfigurationRefused('WRF input files disagree on the producing run land-use identity')
         landuse_identity = identity
-    wps_text = synthesize_wps_namelist(metadata)
+    wps_text = synthesize_wps_namelist(metadata, record_times=(None if warm else {
+        grid_id: identity.start_time for grid_id, identity in identities.items()}))
     line, title = producing_wrf_line_and_title(metadata)
+    if line == "4":
+        line = producing_wrf_release(metadata) or line
     window = None
     if warm:
         window = (restart_clock.simulation_start, namelist_end)
     toml_text, report = _import_with_synthesized_wps(
         wps_text, namelist, inherited_eta=identities[min(identities)].eta_levels,
         restart_window=window, name=name, rrtmg_variant=rrtmg_variant,
+        urban_ucm_generation=urban_ucm_generation, urban_controls=urban_controls,
         acknowledgements=tuple(acknowledgements), landuse_identity=landuse_identity,
         wrfinput_qv_domains=tuple(
             grid_id for grid_id, item in metadata.items()
             if getattr(item, "has_qv", False)),
+        wrfinput_radar_tendency_domains=tuple(
+            grid_id for grid_id, item in metadata.items()
+            if getattr(item, "has_radar_tendency", False)),
         wrf_boundary_use_theta_m=int(metadata[min(metadata)].global_attributes['USE_THETA_M']),
         **({} if line is None else {
             "wrf_version": line,
@@ -584,11 +700,33 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                         if generation == "wrf_44" else ""))
         toml_text = toml_text.replace("[shared]\n", "[shared]\n" + selection, 1)
         toml_text = "# Thompson generation: " + json.dumps(generation_receipt) + "\n" + toml_text
+    if cu_gf_version is not None:
+        import json
+        import re
+        # cu_physics=3's generation. The flag wins over the release the files'
+        # TITLE names (WRF_RELEASE_GENERATIONS), so an existing key is replaced.
+        line = f"cu_gf_version = {json.dumps(cu_gf_version)}"
+        toml_text, count = re.subn(r"(?m)^cu_gf_version\s*=.*$", line, toml_text)
+        if not count:
+            toml_text = toml_text.replace("[shared]\n", "[shared]\n" + line + "\n", 1)
+    if scheme_selectors:
+        # --scheme KEY=VALUE: like --cu-gf-version, each wins over the
+        # release the files' TITLE names, so an existing key is replaced.
+        check_scheme_selectors(scheme_selectors)
+        from gpuwm.verify_exact.replay import set_toml_key
+        for key, value in scheme_selectors.items():
+            toml_text = set_toml_key(toml_text, key, value)
+    if edge_hold is not None:
+        from gpuwm.verify_exact.replay import set_toml_key
+        toml_text = set_toml_key(toml_text, "lbc_hydrometeor_envelope_km", edge_hold)
+    # --lake-state, through the one function the met_em door calls too.
+    from gpuwm.ingest.lake_state import select_lake_state
+    toml_text, lake_state_note = select_lake_state(toml_text, lake_state, lake_state_path)
     experiment = build_experiment(
         tomllib.loads(toml_text), source=f"{directory}:wrfinput")
     kind = "wrfrst" if warm else "wrfinput"
     if len(experiment.domains) != len(metadata):
-        raise ValueError(
+        raise ConfigurationRefused(
             f"{namelist} declares {len(experiment.domains)} domain(s) but "
             f"{directory} carries {kind} files for {sorted(metadata)}; "
             f"WRF writes one {kind} per domain, so one of the two "
@@ -596,7 +734,7 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
     for domain in experiment.domains:
         item = metadata.get(domain.grid_id)
         if item is None:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"{namelist} declares domain {domain.grid_id} but "
                 f"{directory} has no {kind}_d{domain.grid_id:02d}")
         check_grid_agreement(item, domain.run, source=str(namelist))
@@ -616,6 +754,14 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
     if check_projection:
         check_projection_agreement(experiment, metadata)
     coverage = wrfbdy_coverage(bdy)
+    if edge_advect_minutes is not None:
+        step = edge_advection_step(coverage, edge_advect_minutes)
+        if (warm and restart_clock.elapsed_seconds % step != 0
+                and restart_clock.dtbc_seconds >= step):
+            raise ValueError("--edge-advect-minutes cannot reuse a WRF restart "
+                             "clock beyond the refined boundary interval")
+        # Preparation reuse and restart identity must distinguish the knots.
+        toml_text += f"\n# Experimental WRF edge advection step {step} s\n"
     check_boundary_coverage(coverage, experiment.run_seconds,
                             source=str(namelist))
     _check_start_time(experiment, metadata, coverage, source=str(namelist))
@@ -631,7 +777,9 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         substitution_report=report, wps_namelist_text=wps_text,
         restart_paths=(None if restart_paths is None
                        else MappingProxyType(dict(sorted(restart_paths.items())))),
-        restart_clock=restart_clock, restart_notes=restart_notes)
+        restart_clock=restart_clock, restart_notes=restart_notes,
+        lake_state_note=lake_state_note, edge_hold=edge_hold,
+        edge_advect_minutes=edge_advect_minutes)
 
 
 #: WRF's &dynamics base-state constants and their Registry defaults
@@ -734,7 +882,17 @@ def _import_with_synthesized_wps(wps_text: str, namelist: Path, *, inherited_eta
         if edited:
             effective_input = Path(scratch) / "namelist.input"
             effective_input.write_text(text, encoding="utf-8")
-        return import_namelists(wps_path, effective_input, **kwargs)
+            # Trajectory point namelists are sibling authorities, just as
+            # wrf.exe opens them beside the original namelist.input.
+            if (parsed.get("physics", {}).get("traj_opt") or [0])[0] == 1:
+                for point_file in namelist.parent.glob("wrfinput_traj_d[0-9][0-9]"):
+                    (Path(scratch) / point_file.name).write_bytes(point_file.read_bytes())
+        # Both metric mixing values are implemented for real-data input.
+        # The file door checks nonzero idealized base profiles separately;
+        # ordinary importer normalization must not replace an authored value.
+        return import_namelists(wps_path, effective_input,
+                                tslist_path=namelist.resolve().parent / "tslist",
+                                preserve_wrf_mixing=True, wind_input_directory=namelist.resolve().parent, observation_input_root=namelist.parent, **kwargs)
 
 
 def _check_start_time(experiment, metadata, coverage, *, source: str) -> None:
@@ -760,94 +918,8 @@ def _check_start_time(experiment, metadata, coverage, *, source: str) -> None:
             f"  wrfbdy_d01's first boundary record is {coverage.start}, "
             f"{source} starts at {experiment.start_time}")
     if problems:
-        raise ValueError(
+        raise ConfigurationRefused(
             "the initial instant does not agree across the handoff:\n"
             + "\n".join(problems)
             + "\nreal.exe stamped these files for one instant; running "
             "them from another silently shifts the whole forecast.")
-
-
-def format_run_report(run: WrfinputRun) -> str:
-    """The human summary of everything the door established, on CPU."""
-    lines = [
-        f"wrfinput door: {run.directory}",
-        f"  namelist.input   {run.namelist_input}",
-        f"  experiment       {run.experiment.name}",
-        f"  start            {run.experiment.start_time}",
-        f"  run length       {run.experiment.run_seconds:.0f} s",
-    ]
-    clock = getattr(run, "restart_clock", None)
-    if clock is not None:
-        lines.append(
-            f"  warm start       {clock.path.name}: "
-            f"{clock.valid_time:%Y-%m-%d_%H:%M:%S}, step {clock.itimestep} "
-            f"({clock.elapsed_seconds:.0f} s into the simulation)")
-        lines.extend(f"    declared change: {note}" for note in run.restart_notes)
-    for grid_id in run.grid_ids:
-        item = run.metadata[grid_id]
-        lines.append(
-            f"  d{grid_id:02d}  {item.nx} x {item.ny} x {item.nz}, "
-            f"{item.soil_layers} soil layers, "
-            f"mp_physics={item.mp_physics}, "
-            f"sf_surface_physics={item.sf_surface_physics}")
-        if item.mp_physics == 8:
-            lines.append(f"    Thompson generation {run.experiment.domain(grid_id).run.thompson_version}")
-    coverage = run.coverage
-    lines.append(
-        f"  wrfbdy_d01       {len(coverage.times)} record(s), "
-        f"{coverage.forcing_interval_seconds} s cadence, "
-        f"bdy_width {coverage.spec_bdy_width}, "
-        f"covers {coverage.coverage_seconds:.0f} s "
-        f"({coverage.start:%Y-%m-%d_%H:%M:%S} -> "
-        f"{coverage.end:%Y-%m-%d_%H:%M:%S})")
-    lines.append("  LIMITS OF THIS ENTRY POINT")
-    lines.append(
-        "    vertical grid and domain layout are fixed by real.exe; "
-        "ArWen's eta-ladder, per-domain vertical grids and the "
-        "nz=129-256 tier are unavailable for this run")
-    lines.append(
-        f"    run length is capped at {coverage.coverage_seconds:.0f} s by "
-        "wrfbdy_d01 coverage")
-    lines.append("    " + RELOCATION_REQUIREMENT.replace("\n", " "))
-    return "\n".join(lines)
-
-
-def wrfinput_help_epilog() -> str:
-    """The ``--help`` text for ``--wrfinput``: what it is and what it costs."""
-    return (
-        "--wrfinput DIR enters ArWen where WRF's real.exe left off.  DIR is "
-        "a WRF run directory holding wrfinput_d0N, wrfbdy_d01 and "
-        "namelist.input; the namelist supplies the run settings and the "
-        "physics exactly as it does for wrf.exe, and the domain layout and "
-        "projection are read out of the wrfinput global attributes (so no "
-        "namelist.wps is needed).  The translation is `gpuwm "
-        "import-namelist`'s, unchanged.\n"
-        "\n"
-        "WARM START: --restart-from WRFRST continues a WRF run from its "
-        "restart file (wrfrst_d01_<time>, any suffix; DIR defaults to the "
-        "file's own directory), and a namelist.input that says restart = "
-        ".true. restarts from wrf.exe's own file name.  State, soil and "
-        "snow, held radiation, PBL and cumulus persistence, accumulators "
-        "and the clock come from the file; the run ends where the namelist "
-        "ends, and --run-seconds is the window after the restart instant.  "
-        "Restart state ArWen cannot continue is refused by name.\n"
-        "\n"
-        "WHAT THIS ENTRY POINT COSTS -- real.exe already made these "
-        "choices, so ArWen cannot revisit them:\n"
-        "  * the VERTICAL GRID is fixed: eta levels, the hybrid "
-        "coefficients and p_top are read from the file, so ArWen's "
-        "eta-ladder construction, its per-domain vertical grids and its "
-        "nz=129-256 tier are unavailable for such a run;\n"
-        "  * the DOMAIN LAYOUT is fixed: nx, ny, dx, the projection and "
-        "the nest placement are whatever real.exe wrote;\n"
-        "  * RUN LENGTH IS CAPPED by wrfbdy_d01 coverage (its records plus "
-        "one forcing interval), and a longer run is refused at this door, "
-        "naming both numbers, before any integration;\n"
-        "  * the SCHEME SET IS CLOSED -- a wrfinput carries one scheme's "
-        "hydrometeor inventory and one land-surface scheme's soil "
-        "geometry:\n"
-        + format_scheme_matrix() + "\n"
-        "    anything else is refused by name with a remedy.\n"
-        "\n"
-        "WHAT SURVIVES: " + RELOCATION_REQUIREMENT
-    )

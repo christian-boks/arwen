@@ -99,10 +99,12 @@ def test_gas_reference_kernel_retains_base_source():
     from pathlib import Path
     source = (Path(__file__).parents[1] / "gpuwm/core/kernels/rrtmgp_gas.cu").read_text()
     begin = source.index('extern "C" __global__ void rrtmgp_gas_optics_reference(')
-    end = source.index('__device__ __forceinline__ float planck_interp', begin)
+    end = source.index('// END rrtmgp_gas_optics_reference', begin)
     frozen = source[begin:end].replace("rrtmgp_gas_optics_reference(",
                                       "rrtmgp_gas_optics(")
-    assert hashlib.sha256(frozen.encode()).hexdigest() == "2971c4dc38ac19592b469489094f14c7d8f5a9f86059fd7489b50e2272f915d1"
+    # RE-PINNED for 3.0.8 (04): rrtmgp_gas.cu reference-kernel region moved by the differentiation-tool
+    # hooks; forward output identity: OPT-IN-FOLDS-2026-11-25/FOLD-kernels-two-arch.md. Was aa1a307e.
+    assert hashlib.sha256(frozen.encode()).hexdigest() == "04030c7ab826466f7bcf09a529f541bb8c10f7ae57018687b13b4ac25409fcfc"
 
 
 def test_profile_concatenation_matches_retained_expressions():

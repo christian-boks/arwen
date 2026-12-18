@@ -11,6 +11,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sys
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -23,6 +24,14 @@ SCHEMA = "gpuwm-model-presets-v1"
 #: verb that reports blockers, and never blocks a launch: what keeps it
 #: in view is that it is named, not that it refuses.
 DIVERGENCE_KEYS = ("id", "component", "pinned", "runs", "reason", "follow_up")
+#: A runtime row names the package that carries its runners and the release
+#: range they were written for.  THE BREAKAGE THIS PREVENTS (2.9.0 door
+#: audit): with no gpuwm-hex installed, ``preset list`` and ``preset check``
+#: said the preset was launchable with 0 blockers, then ``preset prepare``
+#: stopped with "runner 'hexcore.preset_prepare' is not installed"; and
+#: gpuwm-hex 0.3.3, the newest release a bare ``pip install gpuwm-hex``
+#: could reach, ships neither runner.
+PAIRED_KEYS = ("distribution", "minimum", "below")
 
 
 def load_registry() -> dict:
@@ -56,6 +65,16 @@ def load_registry() -> dict:
             identifiers.append(divergence["id"])
         if len(identifiers) != len(set(identifiers)):
             raise ValueError("model preset requirement and divergence identifiers collide")
+        runtime = row.get("runtime")
+        if runtime is not None:
+            paired = runtime.get("paired_package")
+            if (not isinstance(paired, dict) or set(paired) != set(PAIRED_KEYS)
+                    or not all(isinstance(paired[key], str) and paired[key]
+                               for key in PAIRED_KEYS)
+                    or not _release(paired["minimum"]) < _release(paired["below"])):
+                raise ValueError(
+                    "a model preset runtime row names the package that carries its runners "
+                    "and the release range they were written for")
     return document
 
 
@@ -66,9 +85,118 @@ def preset(name: str) -> dict:
     raise ValueError(f"unknown model preset {name!r}")
 
 
+def _release(version: str) -> tuple[int, ...]:
+    match = re.match(r"\d+(?:\.\d+)*", version)
+    if match is None:
+        raise ValueError(f"not a release version: {version!r}")
+    numbers = [int(part) for part in match.group(0).split(".")]
+    while len(numbers) > 1 and numbers[-1] == 0:
+        numbers.pop()
+    return tuple(numbers)
+
+
+def _in_range(version: str, minimum: str, below: str) -> bool:
+    try:
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        try:
+            return _release(minimum) <= _release(version) < _release(below)
+        except ValueError:
+            return False
+    try:
+        return Version(minimum) <= Version(version) < Version(below)
+    except InvalidVersion:
+        return False
+
+
+def _distribution_version(distribution: str) -> str | None:
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version(distribution)
+    except PackageNotFoundError:
+        return None
+
+
+def _module_error(module: str) -> str | None:
+    """Why ``module`` cannot be imported, or ``None`` when it can be found.
+
+    ``find_spec`` imports the parent packages, so a package whose own import
+    fails is reported with its error rather than as merely absent.
+    """
+    from importlib.util import find_spec
+    try:
+        if find_spec(module) is not None:
+            return None
+        return "it is not installed"
+    except ModuleNotFoundError as error:
+        if error.name and (module == error.name or module.startswith(error.name + ".")):
+            return "it is not installed"
+        return f"importing it fails: {type(error).__name__}: {error}"
+    except Exception as error:  # a broken parent package is a finding, not a crash
+        return f"importing it fails: {type(error).__name__}: {error}"
+
+
+def paired_package(row: dict) -> dict | None:
+    """The package a runtime row runs through, and the installed release."""
+    runtime = row.get("runtime")
+    if runtime is None:
+        return None
+    paired = runtime["paired_package"]
+    installed = _distribution_version(paired["distribution"])
+    requires = f">={paired['minimum']},<{paired['below']}"
+    return {"distribution": paired["distribution"], "requires": requires,
+            "installed": installed,
+            "install": f'pip install "{paired["distribution"]}{requires}"'}
+
+
+def install_blockers(row: dict) -> list[dict]:
+    """What on this machine stops the row's runners, before any GPU is touched.
+
+    A runner that will not import blocks ``prepare`` and ``run`` exactly as an
+    unimplemented requirement does, so ``list`` and ``check`` say so.  A paired
+    package outside the release range the row was written against is not a
+    blocker: the runners import (checked below) and a changed flag stops
+    argparse loudly, so it gets one log line and runs.
+    """
+    paired = paired_package(row)
+    if paired is None:
+        return []
+    runtime = row["runtime"]
+    name, installed = paired["distribution"], paired["installed"]
+    blockers = []
+    if installed is not None and not _in_range(
+            installed, runtime["paired_package"]["minimum"],
+            runtime["paired_package"]["below"]):
+        line = (f"gpuwm preset: {name} {installed} is installed; this preset was "
+                f"measured with {name}{paired['requires']}, so this release is not "
+                "among the measured ones; its runners are used as installed")
+        if line not in _RANGE_NOTED:
+            _RANGE_NOTED.add(line)
+            print(line, file=sys.stderr, flush=True)
+    for key, verb in (("prepare_module", "prepare"), ("runner_module", "run")):
+        module = runtime.get(key)
+        if not module:
+            continue
+        error = _module_error(module)
+        if error is None:
+            continue
+        where = (f"{name} is not installed" if installed is None
+                 else f"{name} {installed} is installed")
+        blockers.append({
+            "id": f"{verb}-runner-importable",
+            "implemented": False,
+            "site": module,
+            "breakage": f"`gpuwm preset {verb}` runs {module}, and {error} ({where})",
+            "remedy": paired["install"]})
+    return blockers
+
+
+_RANGE_NOTED: set[str] = set()
+
+
 def launch_blockers(row: dict) -> list[dict]:
-    return [requirement for requirement in row["requirements"]
-            if not requirement["implemented"]]
+    return ([requirement for requirement in row["requirements"]
+             if not requirement["implemented"]] + install_blockers(row))
 
 
 def declared_divergences(row: dict) -> list[dict]:
@@ -155,11 +283,17 @@ def main(args: argparse.Namespace) -> int:
             for row in load_registry()["presets"]]}, indent=2))
         return 0
     row = preset(args.name)
+    if args.preset_action == "prepare":
+        import subprocess
+        return subprocess.call(prepare_command(row, args))
     if args.preset_action == "run":
         blockers = launch_blockers(row)
-        if blockers and not args.experimental:
+        # --experimental runs past unmet physics requirements; nothing runs past
+        # a runner that is not there.
+        if blockers and (install_blockers(row) or not args.experimental):
             print(json.dumps({"preset": row["id"], "launchable": False,
                               "blockers": blockers,
+                              "paired_package": paired_package(row),
                               "declared_divergences": declared_divergences(row)},
                              indent=2))
             return 3
@@ -177,6 +311,7 @@ def main(args: argparse.Namespace) -> int:
         blockers = launch_blockers(row)
         print(json.dumps({"preset": row["id"], "status": row["status"],
                           "launchable": not blockers, "blockers": blockers,
+                          "paired_package": paired_package(row),
                           "declared_divergences": declared_divergences(row)}, indent=2))
         return 3 if blockers else 0
     text = namelist(row, start=args.start, seconds=args.seconds)
@@ -208,6 +343,13 @@ def register_cli(subparsers) -> None:
     export.add_argument("--seconds", required=True, type=int)
     export.add_argument("--out", type=Path)
     export.set_defaults(func=main)
+    prepare = verbs.add_parser("prepare", help="prepare public inputs through the paired hex package")
+    prepare.add_argument("name")
+    prepare.add_argument("--cycle", required=True, help="UTC YYYYMMDDHH")
+    prepare.add_argument("--mesh", required=True)
+    prepare.add_argument("--hours", type=int, default=6)
+    prepare.add_argument("--out", type=Path, required=True)
+    prepare.set_defaults(func=main)
     run = verbs.add_parser("run", help="run a table-defined configuration through the hex forecast door")
     run.add_argument("name")
     run.add_argument("--experimental", action="store_true",
@@ -220,9 +362,19 @@ def register_cli(subparsers) -> None:
     run.add_argument("--hours", type=float, required=True)
     run.add_argument("--history-every-minutes", type=int, default=60)
     run.add_argument("--card", required=True)
+    run.add_argument("--dt", type=float, default=None,
+                     help="model step in seconds; required for a mesh with no row in "
+                          "the preset, and overrides the row's step otherwise")
     run.add_argument("--fingerprint-every", type=int,
                      help="full-field hash cadence in steps; defaults to each history endpoint")
     run.set_defaults(func=main)
+
+
+def _refuse_on_install_blockers(row: dict) -> None:
+    blockers = install_blockers(row)
+    if blockers:
+        raise ValueError("; ".join(item["breakage"] for item in blockers)
+                         + f"; install the paired package: {blockers[0]['remedy']}")
 
 
 def launch_command(row: dict, args: argparse.Namespace) -> list[str]:
@@ -234,9 +386,9 @@ def launch_command(row: dict, args: argparse.Namespace) -> list[str]:
     import math
     import sys
     runtime = row.get("runtime")
-    if runtime is None or args.mesh not in runtime["meshes"]:
-        raise ValueError("model preset has no runtime row for the requested mesh")
-    settings = runtime["meshes"][args.mesh]
+    if runtime is None:
+        raise ValueError("model preset has no runtime row")
+    settings = mesh_settings(runtime, args.mesh, getattr(args, "dt", None))
     dt = settings["dt_seconds"]
     seconds = args.hours * 3600
     if (not math.isfinite(seconds) or seconds <= 0
@@ -244,15 +396,14 @@ def launch_command(row: dict, args: argparse.Namespace) -> list[str]:
         raise ValueError("hours must contain a positive whole number of model steps")
     datetime.strptime(args.start_time, "%Y-%m-%d_%H:%M:%S")
     root = Path(__file__).resolve().parents[1]
-    tool = root / "tree" / "tools" / "check_samehost_forecast_v841.py"
-    if not tool.is_file():
-        raise ValueError("model preset hex forecast runner is absent from this checkout")
+    module = runtime["runner_module"]
+    _refuse_on_install_blockers(row)
     fingerprint = getattr(args, "fingerprint_every", None)
     if fingerprint is None:
         fingerprint = int(round(args.history_every_minutes * 60 / dt))
     if fingerprint < 1:
         raise ValueError("fingerprint cadence must be positive to retain matched endpoint hashes")
-    command = [sys.executable, str(tool), "--measurement-mint", "--dt", str(dt),
+    command = [sys.executable, "-m", module, "--measurement-mint", "--dt", str(dt),
                "--card", args.card, "--fingerprint-every", str(fingerprint), "--report",
                str(args.out.with_name(args.out.name + ".measurement.json")), "--", "forecast",
                "--mesh", args.mesh, "--physics-suite", runtime["physics_suite"],
@@ -268,3 +419,47 @@ def launch_command(row: dict, args: argparse.Namespace) -> list[str]:
         else:
             command.extend(["--" + flag, str(value)])
     return command
+
+
+def mesh_settings(runtime: dict, mesh: str, dt: float | None) -> dict:
+    """The step and per-mesh options for ``mesh``.
+
+    A mesh with a row uses it (``--dt`` overrides its step).  Any other mesh
+    runs with the step given by ``--dt`` and the per-mesh options (acoustic
+    substeps, radiation interval, convection) of the row whose step is
+    nearest, with one log line; a step too long for the mesh shows as an
+    unstable run, not a wrong-looking one.
+    """
+    rows = runtime.get("meshes", {})
+    if mesh in rows:
+        settings = dict(rows[mesh])
+        if dt is not None:
+            settings["dt_seconds"] = dt
+        return settings
+    if dt is None:
+        raise ValueError(
+            f"mesh {mesh!r} has no row in this preset (rows: {', '.join(sorted(rows))}); "
+            "give its model step with --dt SECONDS")
+    nearest = min(rows, key=lambda name: abs(float(rows[name]["dt_seconds"]) - float(dt)))
+    print(f"gpuwm preset: mesh {mesh!r} is not among the measured ones "
+          f"({', '.join(sorted(rows))}); running it at --dt {dt:g} s with the "
+          f"{nearest} row's options {rows[nearest]['forecast_options']}",
+          file=sys.stderr, flush=True)
+    return {"dt_seconds": dt, "forecast_options": dict(rows[nearest]["forecast_options"])}
+
+
+def prepare_command(row: dict, args: argparse.Namespace) -> list[str]:
+    """Select only the packaged preparation entry and its metadata row."""
+    import sys
+    runtime = row.get("runtime", {})
+    module = runtime.get("prepare_module")
+    if not module:
+        raise ValueError("model preset has no preparation row")
+    if args.mesh not in runtime.get("meshes", {}):
+        print(f"gpuwm preset: mesh {args.mesh!r} is not among the measured ones "
+              f"({', '.join(sorted(runtime.get('meshes', {})))}); preparing it as given",
+              file=sys.stderr, flush=True)
+    _refuse_on_install_blockers(row)
+    return [sys.executable, "-m", module, "--source-profile", runtime["source_profile"],
+            "--physics-suite", runtime["physics_suite"], "--cycle", args.cycle,
+            "--mesh", args.mesh, "--hours", str(args.hours), "--out", str(args.out)]

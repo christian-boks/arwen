@@ -1,5 +1,36 @@
 # Install and verify RW-WPS
 
+## Without an NVIDIA GPU
+
+The base `pip install gpuwm` works without CuPy. Fetching, CPU preparation
+(`gpuwm prep --preprocess-backend cpu`), doctor, rendering existing output,
+and extracting soundings do not require an NVIDIA GPU. NumPy setup states
+support preparation and export; there is no CPU forecast step.
+
+Forecast allocation and `gpuwm.core.dycore.step` require an NVIDIA GPU and
+a driver supporting CUDA 12.x with `pip install 'gpuwm[gpu-cu12]'` (CuPy
+>=14.0 and its CUDA toolkit). Use `gpuwm[gpu-cu13]` on a CUDA-13-only
+system. VRAM depends on the domain and physics; `gpuwm check` sizes the
+configuration. `gpuwm doctor` reports the detected runtime and matching
+extra, and explains this requirement when a device is unavailable.
+
+Direct integrations can display the same named error:
+
+```python
+from gpuwm.forecast_gpu import ForecastGPURequired, require_forecast_gpu
+
+try:
+    require_forecast_gpu()  # before constructing a forecast domain
+except ForecastGPURequired as error:
+    print(error)  # present this message in the application's interface
+```
+
+`DomainState` forecast allocation and `dycore.step` also check this
+requirement. Catch `ForecastGPURequired` around either call to handle an
+unavailable device. CLI forecast commands print the message and exit 2.
+The [CPU walkthrough](public/WITHOUT-A-GPU.md) covers preparing inputs for
+a forecast run on another machine.
+
 RW-WPS does not yet publish a community package. There are two useful
 installation modes: a developer checkout for inspection/tests and a sealed
 Linux or Windows x86-64 runtime archive for real preprocessing. Neither mode
@@ -32,8 +63,12 @@ announces itself, not an automatic fallback), build the terminal workspace
 in `tools/arwen-tui`, the Zarr reader in `tools/zarr_bridge`, the default
 mapped-source decode engine in `tools/rw_wps` and the default velocity
 dealiasing library in `tools/region_global_dealias` with the same locked
-offline command, and
-finish with `gpuwm doctor`, whose exit status the script propagates.
+offline command, build the hydro payload (`tools/nextgen_hydrofabric`),
+forcing (`tools/nextgen_forcing`), gauge verification (`tools/nextgen_verify`) and
+hydro fabric preparation (`tools/hydro_world`, `tools/hydro_world_params`,
+`tools/nextgen_reservoir_prepare`, `tools/hydro_world_init`) and ocean
+preparation (`tools/ocean_prepare`, `tools/rw-bathy`), the wind-turbine table decoder (`tools/wind-table`) and hydro output (`tools/nextgen_output`), and the Icechunk store writer (`tools/rw_icechunk`) and CAM table initialization (`tools/cam_tables`), wave helpers (`tools/waves_data`), digital-filter initialization (`tools/dfi-runtime`), station output (`tools/tslist_bridge`), public aerosol climatology preparation (`tools/aerosol_grid`) and the tropical-cyclone tools (`tools/storm_merge`, `tools/tc_vitals`, `tools/tc_frames_io`, `tools/tc-verify`)
+workspaces (fetching their locked dependencies first), and finish with `gpuwm doctor`, whose exit status the script propagates.
 
 A pip install on Windows x86-64 or Linux x86-64 needs no toolchain for
 either half: the platform wheels for those two carry all of the prebuilt
@@ -50,7 +85,7 @@ coastlines or borders and reports success. A run that finds none says so
 in a `render_basemap_missing` warning event. Both scripts are idempotent: re-running reuses the existing
 `.venv` and the incremental cargo build. Run them from the checkout
 root, or standalone (piped from the raw URL), in which case they clone
-https://github.com/FahrenheitResearch/arwen into `./gpuwm`
+https://github.com/recastsystems/arwen into `./gpuwm`
 (`GPUWM_REPO_URL` overrides the clone source).
 
 **Interpreter.** A new `.venv` is made on free-threaded CPython 3.14t:
@@ -94,15 +129,15 @@ absent.
 POSIX:
 
 ```bash
-git clone https://github.com/FahrenheitResearch/arwen gpuwm && cd gpuwm
+git clone https://github.com/recastsystems/arwen gpuwm && cd gpuwm
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables
-for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias; do
-  (cd "$workspace" && cargo build --release --locked --offline)
+for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
+  (cd "$workspace" && cargo fetch --locked && cargo build --release --locked --offline)
 done
 gpuwm doctor
 ```
@@ -110,15 +145,15 @@ gpuwm doctor
 Windows (PowerShell):
 
 ```powershell
-git clone https://github.com/FahrenheitResearch/arwen gpuwm; cd gpuwm
+git clone https://github.com/recastsystems/arwen gpuwm; cd gpuwm
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -e gpuwm-data
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables
-foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias') {
-  Push-Location $workspace; cargo build --release --locked --offline; Pop-Location
+foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
+  Push-Location $workspace; cargo fetch --locked; cargo build --release --locked --offline; Pop-Location
 }
 gpuwm doctor
 ```
@@ -138,7 +173,7 @@ no Rust costs seconds:
 ./install.sh          # Windows (PowerShell): .\install.ps1
 ```
 
-They build six cargo workspaces, one for every compiled artifact a
+They build nine cargo workspaces, one for every compiled artifact a
 bundle carries, and the gate below judges each one it finds built:
 
 | Workspace | What it builds |
@@ -149,20 +184,41 @@ bundle carries, and the gate below judges each one it finds built:
 | `tools/zarr_bridge` | `rw_zarr` |
 | `tools/rw_wps` | `gpuwm_mapped_engine`, the default mapped-source decode engine |
 | `tools/region_global_dealias` | the default velocity dealiasing library |
+| `tools/nextgen_hydrofabric` | hydro payload transport and source preparation |
+| `tools/nextgen_forcing` | external hydro forcing preparation |
+| `tools/nextgen_verify` | gauge verification |
+| `tools/hydro_world` | `rw_hydro_world`, the hydro door's fabric builder (`--hydro on`) |
+| `tools/hydro_world_params` | `rw_hydro_params`, hydro catchment parameters |
+| `tools/nextgen_reservoir_prepare` | `nextgen-reservoir-prepare`, hydro reservoirs |
+| `tools/hydro_world_init` | `rw_hydro_init`, hydro initial water state |
+| `tools/ocean_prepare` | `rw_ocean`, ocean bathymetry and atmospheric forcing preparation |
+| `tools/rw-bathy` | `rw_bathy`, storm-surge bathymetry ingest and products |
+| `tools/wind-table` | `rw-wind-table`, wind-turbine inventories and WRF Fitch tables (`--wind-farms`) |
+| `tools/nextgen_output` | `rw_nextgen_output`, coupled hydro history, restart and products |
+| `tools/rw_icechunk` | `rw_icechunk`, the optional Icechunk output store writer |
+| `tools/cam_tables` | `rw_cam_tables`, native CAM initialization tables |
+| `tools/waves_data` | `rw_waves_data` and `rw_waves_coupled_prepare`, wave input preparation |
+| `tools/dfi-runtime` | `arwen_dfi`, digital-filter initialization |
+| `tools/tslist_bridge` | `gpuwm_tslist`, station output |
+| `tools/aerosol_grid` | `aerosol-grid` and `public-aerosol-build`, public monthly aerosol climatology |
+| `tools/storm_merge` | `rw_storm_merge`, balanced donor storm-core initialization |
+| `tools/tc_vitals` | `rw_tc_vitals` and `rw_tc_rmw_score`, tropical cyclone vitals and RMW verification |
+| `tools/tc_frames_io` | `tc_frames_io`, canonical TC initialization and storm products |
+| `tools/tc-verify` | `tc-verify`, MET-TC matched tropical cyclone verification |
 
 By hand, POSIX:
 
 ```bash
-for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias; do
-  (cd "$workspace" && cargo build --release --locked --offline)
+for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
+  (cd "$workspace" && cargo fetch --locked && cargo build --release --locked --offline)
 done
 ```
 
 Windows (PowerShell):
 
 ```powershell
-foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias') {
-  Push-Location $workspace; cargo build --release --locked --offline; Pop-Location
+foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
+  Push-Location $workspace; cargo fetch --locked; cargo build --release --locked --offline; Pop-Location
 }
 ```
 
@@ -278,19 +334,19 @@ python -m pytest -q \
   tests/test_native_wrf_distribution.py
 ```
 
-**A pip install needs the tables, and sometimes the native bundle.**  A
+**Tables stage on first use; some installs need the native bundle.** A
 platform wheel (Windows x86-64, Linux x86-64) already contains all of
 the compiled Rust tools and needs no `gpuwm fetch-bridges`. A
 pure-Python wheel or an sdist install contains none, so until
 `gpuwm fetch-bridges` stages them, `gpuwm check`/`run` (ERA5 route) and
 the `rw-wps` GFS/HRRR front doors have nothing to decode GRIB with.
-Every pip install needs `gpuwm fetch-tables`, and `gpuwm doctor` says
-which of the two is still missing:
+The first Thompson forecast stages its missing tables automatically, and
+`gpuwm doctor` says which assets are still missing:
 
 ```bash
 pip install 'gpuwm[all-cu12]'   # or 'gpuwm[all-cu13]' on a CUDA-13-only box
 gpuwm fetch-bridges   # pure-Python wheel or sdist only
-gpuwm fetch-tables
+gpuwm fetch-tables   # optional: stage Thompson tables ahead of the first run
 gpuwm doctor
 ```
 
@@ -305,12 +361,30 @@ alone), an interrupted download resumes or restarts, and `--from DIR`
 stages the same bundle -- or the loose artifacts -- from a local
 directory with identical verification, for air-gapped installs.
 `--dest DIR` stages elsewhere; `GPUWM_BRIDGE_ASSET_URL_BASE` points it
-at a mirror. Two setups aimed at one folder (two terminals, or a run's
+at a mirror.
+
+A platform wheel leaves a few tools out and stages each the first time a
+run needs it (`rw_soundings`, the column and sounding renderer, is one),
+reading only that file from this release's bundle on GitHub. A site that
+cannot reach the release, because it is offline or the release's assets
+are not published yet, copies the bundle zip
+(`gpuwm-bridges-v<version>-<platform>.zip`, beside the wheel in the release
+packet) into a folder and sets `GPUWM_BRIDGE_ASSET_URL_BASE` to that folder.
+Every run then reads the tool from there under the same pins, and so does
+`gpuwm fetch-bridges [--partial --artifact NAME]`; `--from FOLDER` does the
+same for one command. Two setups aimed at one folder (two terminals, or a run's
 automatic refresh beside a manual `gpuwm fetch-bridges`) take turns: the
 second waits for the first to finish, then finds the bundle staged and
 fetches nothing. A folder you cannot write is only checked: a complete
 estate there is reported as verified, and an incomplete one is refused
 with the reason.
+
+That folder serves the bridges and kernel images. `gpuwm fetch-tables`
+(the Thompson tables, `--wif`, `--thompson-fork`) uses it only for a table
+file it holds and otherwise goes to each table's pinned public source. An
+offline site puts the table files it needs in that folder, or stages them
+with `gpuwm fetch-tables [--wif] --from DIR`; a refusal names the file, its
+size and SHA-256, and the folder it looked in.
 
 The release workflow generates those pins before it builds the supported
 PyPI wheel and sdist. The GitHub-generated source `.zip` and `.tar.gz`
@@ -332,10 +406,14 @@ two remedies is true for the machine it runs on.
 
 The wheel and sdist also exclude the two externalized Thompson tables
 (freezeH2O.dat, 243 MiB, and qr_acr_qg_V4.dat, 71 MiB -- together they
-would put the artifacts over PyPI's per-file limit); run
-`gpuwm fetch-tables` once after `pip install gpuwm` to stage them,
-SHA-256-verified, into `~/.gpuwm/tables/thompson` -- outside the
-install, beside `~/.gpuwm/bridges`, because staging inside
+would put the artifacts over PyPI's per-file limit). The first
+`gpuwm go` run selecting Thompson downloads and checks the two tables
+(about 315 MiB) from the pinned release assets into
+`~/.gpuwm/tables/thompson`. `gpuwm fetch-tables` stages them ahead of
+time or offline with `--from DIR`. An explicit
+`GPUWM_THOMPSON_TABLE_ROOT` must already contain the tables; automatic
+staging does not fill a named root. The default staging location is
+outside the install, beside `~/.gpuwm/bridges`, because staging inside
 site-packages meant the next `pip install --upgrade` deleted the
 download without saying so. The staged directory holds the whole
 four-asset set (the two the wheel does carry are copied in beside the
@@ -345,6 +423,44 @@ into site-packages before 1.4 -- keeps reading that one and stages
 nothing.
 `gpuwm doctor` reports exactly which pieces are missing and prints the
 command that fixes each one.
+
+Downstream programs can check tables without starting CUDA or downloading:
+
+```python
+from gpuwm import tables
+
+report = tables.status({"mp_physics": 50, "sf_surface_physics": 2})
+print(report.needed, report.present, report.missing, report.corrupt)
+tables.ensure({"mp_physics": 50}, fetch=False)  # raise a named table error
+tables.ensure({"mp_physics": 8})  # retain verified Thompson first-use staging
+```
+
+These public checks inspect the current bytes on every call. Physics loaders
+reuse verification within a process while the resolved path, size, nanosecond
+modification/change times, inode and device remain unchanged; replacing a table
+invalidates that cache. Admission and checkpoint identities share those digests.
+
+Both helpers accept a `RunConfig`, an experiment, a mapping of physics
+selectors, or family names such as `["p3", "noah", "tempo", "rrtmgp"]`.
+An experiment also includes the tables its real-data land-use initialization reads.
+`present` means the size and SHA-256 match; `ready` means every required file
+is present. Corrupt data raises `tables.CorruptTableAssets`; missing data
+raises `tables.MissingTableAssets`. No scheme is substituted. TEMPO retains
+its verified automatic acquisition and announces each staged file.
+Acquisition failures raise `tables.TableAssetError` with the attempted source
+and the offline staging command.
+
+`gpuwm fetch-tables --schemes p3 noah --from DIR` stages just those families.
+The directory can mirror the package's data layout, contain family
+subdirectories, or hold the files directly. Add `--replace-damaged` to repair
+a corrupt destination: the replacement must pass its pin before the atomic
+install, and a bad source leaves the destination untouched. `GPUWM_TABLE_ROOT`
+selects an isolated packaged-table root with the package's relative data
+layout; existing Thompson, TEMPO and P3 root overrides remain supported.
+For a pinned uncompressed mirror, `GPUWM_TABLE_ASSET_URL_BASE` plus each
+packaged table's relative data path supplies its URL. Failed or interrupted
+downloads never publish a partial table; rerunning safely starts a new
+transfer. Offline failures name the attempted URL and the `--from DIR` route.
 
 High-resolution static geography needs no extra. Its engine is the Rust
 `static-fields` library, which ships in the bridge bundle every install
@@ -393,7 +509,7 @@ observation battery and the demo gallery's basemaps.
 | `gpuwm[gpu-cu13]` | `cupy-cuda13x[ctk]` | running the model on a CUDA-13-only box |
 | `gpuwm[gpu]` | alias of `gpu-cu12` | kept so existing install lines keep working |
 | `gpuwm[render]` | `wrf-rust>=0.2.39` | `gpuwm render`'s matplotlib engine, `gpuwm enprod`, and derived quantities. The default rust engine needs none of it. The floor is 0.2.39 because that is the oldest release with wheels for every supported interpreter (cp310-cp314); no environment marker, nothing skipped |
-| `gpuwm[dev]` | `pytest`, `psutil`, `pyyaml`, `setuptools` | running the test battery (setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |
+| `gpuwm[dev]` | `pytest`, `pyyaml`, `setuptools` | running the test battery (setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |
 | `gpuwm[publish]` | `huggingface_hub` | maintainers only: publishing the WPS_GEOG mirror snapshot. Needs write credentials nobody else has, so it is deliberately outside `[all]` |
 | `gpuwm[all-cu12]` | `gpu-cu12` + `render` | one line for a CUDA 12.x forecasting box |
 | `gpuwm[all-cu13]` | `gpu-cu13` + `render` | one line for a CUDA-13-only forecasting box |
@@ -487,8 +603,8 @@ runtime-based choice.
 CUDA preparation receipts include the measured runtime and CuPy versions.
 
 For the CUDA path, prepare the environment with the CuPy wheel matching
-the box's CUDA major -- `cupy-cuda12x[ctk]>=14.0` on CUDA 12.x,
-`cupy-cuda13x[ctk]>=14.0` on a CUDA-13-only box -- omit
+the box's CUDA major -- `cupy-cuda12x[ctk]>=14.0` (below 14.3) on CUDA 12.x,
+`cupy-cuda13x[ctk]>=14.0` (below 14.3) on a CUDA-13-only box -- omit
 `--skip-gpu`, and verify the runtime receipt generated at install. The
 launcher repeats archive, wheel, bridge, dependency, and selected-backend
 checks rather than trusting an old receipt.
@@ -556,3 +672,5 @@ existing internal `gpuwm.*` module namespace for source compatibility, but its
 distribution identity is `rw-wps` and its sealed payload excludes the model
 driver, supervisor, dycore/physics executors, verification suite, and
 forecast-only data tables.
+
+The optional model-context protocol server installs with `pip install "gpuwm[mcp]"`.

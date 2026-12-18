@@ -36,6 +36,34 @@ pub struct DirectValue {
     pub references: Vec<String>,
 }
 
+/// "field 12 of A and field 40 of B": the messages a record-level refusal
+/// is about, so a damaged or doubled file is named, not only the field.
+pub(crate) fn record_places(records: &[GribRecord], positions: &[usize]) -> String {
+    let places: Vec<String> = positions
+        .iter()
+        .map(|position| format!("field {} of {}", records[*position].index, records[*position].source))
+        .collect();
+    match places.len() {
+        0 => "no message".to_owned(),
+        1 => places[0].clone(),
+        _ => format!("{} and {}", places[..places.len() - 1].join(", "), places[places.len() - 1]),
+    }
+}
+
+/// The distinct files a set of `<path>:<record index>` references came
+/// from, sorted and joined; "no file" when there are none.
+pub(crate) fn reference_files<'a>(references: impl IntoIterator<Item = &'a String>) -> String {
+    let files: std::collections::BTreeSet<&str> = references
+        .into_iter()
+        .map(|reference| reference.rsplit_once(':').map_or(reference.as_str(), |(path, _)| path))
+        .collect();
+    if files.is_empty() {
+        "no file".to_owned()
+    } else {
+        files.into_iter().collect::<Vec<_>>().join(", ")
+    }
+}
+
 /// `mapped_source._DecodedCollection`.
 #[derive(Debug, Clone)]
 pub struct DecodedCollection {
@@ -51,6 +79,12 @@ pub struct DecodedCollection {
     /// other vertical kind (`_DecodedCollection.hybrid_a/hybrid_b`).
     pub hybrid_a: Vec<f64>,
     pub hybrid_b: Vec<f64>,
+    /// The full-plane pressure ladder (hPa, one value per vertical level,
+    /// `window::pressure_levels`) of an `air_pressure` decoded over the
+    /// atmospheric window, taken from each whole plane before its crop
+    /// (`GribRecord::plane_ladder_hpa`).  `None` whenever `air_pressure`
+    /// is held whole, which states its own ladder.  One valid time's slice.
+    pub original_pressure_hpa: Option<Vec<f64>>,
 }
 
 /// `mapped_source._HYBRID_LITERAL_ABS_TOL` / `_REL_TOL`: pv rides IEEE
@@ -69,7 +103,7 @@ fn resolve_hybrid_coefficients(
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let literals = mapping.hybrid_literals()?;
     if !record_pv.is_empty() {
-        if record_pv.len() % 2 != 0 {
+        if !record_pv.len().is_multiple_of(2) {
             return Err(frame_invalid(format!(
                 "pv coordinate list length {} is not an even A+B split",
                 record_pv.len()
@@ -164,6 +198,18 @@ pub fn resolve_hybrid_literals_only(
 
 /// `mapped_source._assemble_grib`.
 pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<DecodedCollection> {
+    assemble_grib_within(mapping, records, None)
+}
+
+/// [`assemble_grib`] for records of which some were decoded over the
+/// atmospheric window `(rows, columns)` of the canonical grid
+/// (`DecodeStream::decode_window`): their grid-relative winds are rotated
+/// with the rotation of those cells.
+pub fn assemble_grib_within(
+    mapping: &Mapping,
+    records: &[GribRecord],
+    window: Option<([usize; 2], [usize; 2])>,
+) -> Result<DecodedCollection> {
     if records.is_empty() {
         return Err(selector_unmatched("no mapped GRIB records were decoded"));
     }
@@ -199,11 +245,88 @@ pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<Decode
         ));
     }
 
+
+    // Some regular-grid publications pad a rotated regional footprint with
+    // missing values. The intersection of selected field masks supplies the footprint. Keep the
+    // largest fully finite rectangle; all other field validations still apply.
+    let horizontal = mapping.doc.get("coordinates").and_then(|v|v.get("horizontal")).unwrap_or(&Node::Null);
+    if horizontal.get("normalization").and_then(Node::as_str)==Some("largest_common_finite_rectangle") {
+        if window.is_some() {return Err(frame_invalid("finite-rectangle normalization precedes atmospheric windowing"));}
+        let mut positions:Vec<usize>=matched.values().flatten().copied().collect();
+        positions.sort_unstable();positions.dedup();
+        let first=&records[positions[0]];let ny=first.latitude.len();let nx=first.longitude.len();
+        if positions.iter().any(|i|records[*i].values.shape()!=[ny,nx] || records[*i].latitude!=first.latitude || records[*i].longitude!=first.longitude) {
+            return Err(frame_invalid("finite rectangle requires one grid per decode batch; decode moving grids independently"));
+        }
+        let masks:Vec<_>=positions.iter().map(|i|records[*i].values.as_slice().ok_or_else(||frame_invalid("anchor must be contiguous"))).collect::<Result<_>>()?;
+        let mut heights=vec![0usize;nx];let mut best=(0usize,0usize,0usize,0usize,0usize);
+        for y in 0..ny {
+            for x in 0..nx {heights[x]=if masks.iter().all(|m|m[y*nx+x].is_finite()){heights[x]+1}else{0};}
+            let mut stack:Vec<usize>=Vec::new();
+            for x in 0..=nx {
+                let h=if x==nx{0}else{heights[x]};
+                while stack.last().is_some_and(|i|heights[*i]>h) {
+                    let k=stack.pop().unwrap();let left=stack.last().map_or(0,|i|i+1);let area=heights[k]*(x-left);
+                    if area>best.0 {best=(area,y+1-heights[k],y+1,left,x);}
+                }
+                stack.push(x);
+            }
+        }
+        let (_,y0,y1,x0,x1)=best;
+        if y1-y0<3 || x1-x0<3 {return Err(frame_invalid("finite rectangle is smaller than three cells"));}
+        if y0!=0 || y1!=ny || x0!=0 || x1!=nx {
+            use rayon::prelude::*;
+            let normalized=crate::threads::install(||records.par_iter().map(|r| {
+                if r.latitude!=first.latitude || r.longitude!=first.longitude || r.values.shape()!=[ny,nx] {
+                    return Err(frame_invalid("finite rectangle requires all records on the anchor grid"));
+                }
+                let mut out=r.clone();out.latitude=r.latitude[y0..y1].to_vec();out.longitude=r.longitude[x0..x1].to_vec();
+                out.values=r.values.slice(ndarray::s![y0..y1,x0..x1]).to_owned().into_dyn();
+                out.grid_fingerprint=format!("{}:finite-rectangle:{y0}:{y1}:{x0}:{x1}",r.grid_fingerprint);
+                Ok(out)
+            }).collect::<Vec<Result<GribRecord>>>());
+            return assemble_grib(mapping,&crate::threads::in_order(normalized)?);
+        }
+    }
+
     let selected: Vec<usize> = matched.values().flatten().copied().collect();
     let fingerprints: BTreeSet<&str> = selected
         .iter()
         .map(|position| records[*position].grid_fingerprint.as_str())
         .collect();
+    if fingerprints.len() != 1 && mapping.doc.get("coordinates")
+        .and_then(|n| n.get("horizontal")).and_then(|n| n.get("normalization"))
+        .and_then(|n| n.as_str()) == Some("coarsest_exact_subset") {
+        // A declared nested-grid publication retains every level on the
+        // coarsest published lattice. No interpolated coordinates or values.
+        use rayon::prelude::*;
+        let coarse = selected.iter().map(|i| &records[*i])
+            .min_by_key(|r| r.latitude.len() * r.longitude.len()).unwrap();
+        let mut unique = selected.clone(); unique.sort_unstable(); unique.dedup();
+        let normalized = crate::threads::install(|| unique.par_iter().map(|i| {
+            let record = &records[*i];
+            let axis = |source: &[f64], target: &[f64], longitude: bool| -> Result<Vec<usize>> {
+                target.iter().map(|v| {
+                    let indices: Vec<usize> = source.iter().enumerate().filter_map(|(j, x)| {
+                        let equal = if longitude { x.rem_euclid(360.0) == v.rem_euclid(360.0) } else { x == v };
+                        equal.then_some(j)
+                    }).collect();
+                    if indices.len() != 1 { return Err(frame_invalid("mixed-grid normalization requires one exact source cell per target coordinate")); }
+                    Ok(indices[0])
+                }).collect()
+            };
+            let y = axis(&record.latitude, &coarse.latitude, false)?;
+            let x = axis(&record.longitude, &coarse.longitude, true)?;
+            if record.values.ndim() != 2 { return Err(frame_invalid("mixed-grid GRIB record must have two horizontal dimensions")); }
+            let mut out = record.clone();
+            out.values = record.values.select(ndarray::Axis(0), &y).select(ndarray::Axis(1), &x);
+            out.latitude = coarse.latitude.clone(); out.longitude = coarse.longitude.clone();
+            out.grid_fingerprint = coarse.grid_fingerprint.clone();
+            Ok(out)
+        }).collect::<Vec<Result<GribRecord>>>());
+        let normalized = crate::threads::in_order(normalized)?;
+        return assemble_grib(mapping, &normalized);
+    }
     if fingerprints.len() != 1 {
         return Err(frame_invalid(
             "selected GRIB fields do not share one source grid",
@@ -337,12 +460,14 @@ pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<Decode
             level_sets.insert(levels.iter().map(|value| value.to_bits()).collect());
             chosen = Some(levels);
         }
-        if level_sets.len() != 1 {
+        if level_sets.len() > 1 {
             return Err(frame_invalid(
                 "GRIB atmospheric fields do not share one complete vertical inventory",
             ));
         }
-        chosen.expect("one level set")
+        // A surface-only contribution carries no atmospheric ladder.
+        // Full atmospheric completeness remains a composition/target check.
+        chosen.unwrap_or_default()
     };
 
     let (hybrid_a, hybrid_b) = if mapping.vertical_kind()? == "hybrid_sigma_pressure" {
@@ -414,13 +539,12 @@ pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<Decode
         let (value, cycle) = slot?;
         let (valid_time, member, _field_name) = *key;
         let cycle_key = (*valid_time, member.clone());
-        if let Some(existing) = cycles.get(&cycle_key) {
-            if *existing != cycle {
+        if let Some(existing) = cycles.get(&cycle_key)
+            && *existing != cycle {
                 return Err(frame_invalid(format!(
                     "mapped GRIB fields mix source cycles at {valid_time}"
                 )));
             }
-        }
         cycles.insert(cycle_key, cycle);
         direct.insert((*key).clone(), value);
     }
@@ -429,16 +553,50 @@ pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<Decode
     let direct = apply_landmask_water_missing(mapping, direct)?;
     let declaration = mapping.grid_declaration()?;
     let direct = if declaration.rotates_winds() {
-        rotate_grid_relative_winds(
-            direct,
-            declaration
-                .parameters
-                .as_ref()
-                .expect("a rotating declaration carries parameters"),
-        )?
+        rotate_grid_relative_winds(direct, &declaration, window)?
     } else {
         direct
     };
+
+    // The whole-plane ladder of an air_pressure decoded over the window,
+    // in the vertical order its planes were stacked in: the frame states
+    // it where the full decode states the medians of its whole planes.
+    let mut original_pressure_hpa: Option<Vec<f64>> = None;
+    for ((_time, _member, name), group) in &matched {
+        if name != "air_pressure" {
+            continue;
+        }
+        let ladders: Vec<Option<f64>> =
+            group.iter().map(|position| records[*position].plane_ladder_hpa).collect();
+        if ladders.iter().all(Option::is_none) {
+            continue;
+        }
+        if original_pressure_hpa.is_some() || ladders.iter().any(Option::is_none) {
+            return Err(frame_invalid(
+                "air_pressure decoded over the atmospheric window must state a \
+                 whole-plane ladder value for every record of one valid time",
+            ));
+        }
+        let mut by_level: BTreeMap<u64, f64> = BTreeMap::new();
+        for (position, ladder) in group.iter().zip(&ladders) {
+            let level = records[*position].level_value;
+            if by_level.insert(level.to_bits(), ladder.expect("checked above")).is_some() {
+                return Err(frame_invalid(format!(
+                    "duplicate air_pressure GRIB level {level} decoded over the window"
+                )));
+            }
+        }
+        let ladder: Option<Vec<f64>> = vertical_values
+            .iter()
+            .map(|level| by_level.get(&level.to_bits()).copied())
+            .collect();
+        original_pressure_hpa = Some(ladder.ok_or_else(|| {
+            frame_invalid(
+                "air_pressure decoded over the atmospheric window does not state \
+                 a whole-plane ladder value on every level of the frame",
+            )
+        })?);
+    }
 
     Ok(DecodedCollection {
         latitude,
@@ -449,6 +607,7 @@ pub fn assemble_grib(mapping: &Mapping, records: &[GribRecord]) -> Result<Decode
         grid_fingerprint,
         hybrid_a,
         hybrid_b,
+        original_pressure_hpa,
     })
 }
 
@@ -533,7 +692,7 @@ fn choose_ladder(declared: &[f64], eras: &[Vec<f64>], carried: &[BTreeSet<u64>])
             .copied()
             .filter(|level| members.contains(&level.to_bits()))
             .collect();
-        if fits(&ladder) && best.as_ref().map_or(true, |chosen| ladder.len() > chosen.len()) {
+        if fits(&ladder) && best.as_ref().is_none_or(|chosen| ladder.len() > chosen.len()) {
             best = Some(ladder);
         }
     }
@@ -629,7 +788,8 @@ fn assemble_one_field(
                 }
                 if chosen.len() != 1 {
                     return Err(frame_invalid(format!(
-                        "duplicate GRIB messages for scalar field {field_name} at {valid_time}"
+                        "duplicate GRIB messages for scalar field {field_name} at {valid_time}: {}",
+                        record_places(records, &chosen)
                     )));
                 }
                 used.push(chosen[0]);
@@ -663,7 +823,8 @@ fn assemble_one_field(
                             continue;
                         }
                         return Err(frame_invalid(format!(
-                            "duplicate {field_name} GRIB level {level} at {valid_time}"
+                            "duplicate {field_name} GRIB level {level} at {valid_time}: {}",
+                            record_places(records, &[earlier_position, *position])
                         )));
                     }
                 }
@@ -678,6 +839,20 @@ fn assemble_one_field(
                 } else {
                     None
                 };
+                let upper_boundary = field.raw.field("published_levels")
+                    .and_then(|n| n.get("absent")).and_then(|n| n.as_str())
+                    == Some("nearest_upper_boundary");
+                let boundary = if upper_boundary {
+                    if field_name != "specific_humidity" || mapping.vertical_kind()? != "pressure" {
+                        return Err(frame_invalid("upper boundary extension requires pressure-level specific_humidity"));
+                    }
+                    let levels = field.published_levels()?.unwrap();
+                    let top = levels.iter().copied().min_by(f64::total_cmp).unwrap();
+                    if vertical_values.iter().any(|v| !levels.contains(v) && *v >= top) {
+                        return Err(frame_invalid("upper boundary extension cannot fill interior or lower levels"));
+                    }
+                    Some(*by_level.get(&top.to_bits()).ok_or_else(|| frame_invalid("published upper boundary level is absent"))?)
+                } else { None };
                 let zero_levels: BTreeSet<u64> = match &published {
                     Some(published) => vertical_values
                         .iter()
@@ -708,9 +883,12 @@ fn assemble_one_field(
                 if (!missing.is_empty() && !completes) || !extra.is_empty() {
                     let missing = crate::refusal::python_float_list_repr(&missing);
                     let extra = crate::refusal::python_float_list_repr(&extra);
+                    let files: std::collections::BTreeSet<&str> =
+                        group.iter().map(|position| records[*position].source.as_str()).collect();
                     return Err(selector_unmatched(format!(
                         "{field_name} vertical coverage mismatch; missing={missing}, \
-                         extra={extra}"
+                         extra={extra}; its records at {valid_time} come from {}",
+                        files.into_iter().collect::<Vec<_>>().join(", ")
                     )));
                 }
                 absent_levels = missing.len();
@@ -735,7 +913,14 @@ fn assemble_one_field(
                             ordered.push(level_values);
                         }
                         None if zero_levels.contains(&level.to_bits()) => {
-                            ordered.push(ArrayD::from_elem(plane.clone(), 0.0))
+                            if let Some((position, rank)) = boundary {
+                                let values=scaled(position,rank);
+                                if values.iter().any(|v| !v.is_finite()) {
+                                    return Err(frame_invalid("upper boundary field contains non-finite data"));
+                                }
+                                used.push(position);
+                                ordered.push(values);
+                            } else { ordered.push(ArrayD::from_elem(plane.clone(), 0.0)); }
                         }
                         None => ordered.push(ArrayD::from_elem(plane.clone(), f64::NAN)),
                     }
@@ -772,7 +957,7 @@ fn assemble_one_field(
                         .iter()
                         .enumerate()
                         .filter(|(_index, selector)| {
-                            selector_matches(selector, &identity, &source_format)
+                            selector_matches(selector, &identity, source_format)
                         })
                         .map(|(index, _)| index)
                         .collect();
@@ -784,10 +969,11 @@ fn assemble_one_field(
                             hits.len()
                         )));
                     }
-                    if by_selector.insert(hits[0], *position).is_some() {
+                    if let Some(earlier) = by_selector.insert(hits[0], *position) {
                         return Err(frame_invalid(format!(
-                            "duplicate {field_name} GRIB soil selector {} at {valid_time}",
-                            hits[0]
+                            "duplicate {field_name} GRIB soil selector {} at {valid_time}: {}",
+                            hits[0],
+                            record_places(records, &[earlier, *position])
                         )));
                     }
                 }
@@ -983,7 +1169,7 @@ pub fn apply_landmask_water_missing(
 ) -> Result<BTreeMap<DirectKey, DirectValue>> {
     let mut masked_names: Vec<String> = Vec::new();
     for field in mapping.fields()? {
-        if field.missing_kind()? == "landmask_water" {
+        if ["landmask_water", "landmask_zero_water"].contains(&field.missing_kind()?) {
             masked_names.push(field.name.clone());
         }
     }
@@ -1031,12 +1217,15 @@ pub fn apply_landmask_water_missing(
         for name in present {
             let key = (valid_time, member.clone(), name.clone());
             let value = &direct[&key];
+            let zero_water = mapping.field(name)?.missing_kind()? == "landmask_zero_water";
             let mut masked = value.values.as_standard_layout().to_owned();
             let cells = water.len();
             let total = masked.len();
             for (position, cell) in masked.iter_mut().enumerate() {
                 if water[position % cells] {
-                    *cell = f64::NAN;
+                    *cell = if zero_water { 0.0 } else { f64::NAN };
+                } else if zero_water && !cell.is_finite() {
+                    return Err(frame_invalid(format!("{name} has missing land values under landmask_zero_water")));
                 }
             }
             debug_assert_eq!(total % cells, 0, "a masked field is whole horizontal planes");
@@ -1046,6 +1235,11 @@ pub fn apply_landmask_water_missing(
                 DirectValue {
                     values: masked,
                     missing_count,
+                    references: if zero_water {
+                        let mut references = value.references.clone();
+                        references.push("missing_policy:landmask_zero_water:land_fraction_threshold_0.5".into());
+                        references
+                    } else { value.references.clone() },
                     ..value.clone()
                 },
             ));
@@ -1061,9 +1255,41 @@ pub fn apply_landmask_water_missing(
 /// `mapped_source._rotate_grid_relative_winds`.
 pub fn rotate_grid_relative_winds(
     direct: BTreeMap<DirectKey, DirectValue>,
-    parameters: &crate::model::LambertParameters,
+    declaration: &crate::model::GridDeclaration,
+    window: Option<([usize; 2], [usize; 2])>,
 ) -> Result<BTreeMap<DirectKey, DirectValue>> {
-    let (sina, cosa) = crate::lambert::declared_grid_rotation(parameters);
+    let (ny, nx) = declaration
+        .projected_shape()
+        .expect("a rotating declaration carries parameters");
+    // The family's own rotation field, over the whole grid or a window of
+    // it: the Lambert cone angle, or the rotated lattice's bearing.
+    let rotation_within = |rows: [usize; 2], columns: [usize; 2]| -> (Vec<f64>, Vec<f64>) {
+        if declaration.is_polar() {
+            let parameters = declaration
+                .parameters
+                .as_ref()
+                .expect("a polar declaration carries parameters");
+            crate::polar::declared_grid_rotation_within(parameters, rows, columns)
+        } else if declaration.is_mercator() {
+            let parameters = declaration
+                .parameters
+                .as_ref()
+                .expect("a mercator declaration carries parameters");
+            crate::mercator::declared_grid_rotation_within(parameters, rows, columns)
+        } else if let Some(parameters) = &declaration.parameters {
+            crate::lambert::declared_grid_rotation_within(parameters, rows, columns)
+        } else {
+            let parameters = declaration
+                .rotated
+                .as_ref()
+                .expect("a rotating declaration carries parameters");
+            crate::rotated::declared_grid_rotation_within(parameters, rows, columns)
+        }
+    };
+    // Each rotation is computed on first need: the whole grid's for a pair
+    // decoded whole, the window's cells for a pair decoded over the window.
+    let mut whole: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut windowed: Option<(Vec<f64>, Vec<f64>)> = None;
     // Same reasoning as the landmask: the rotated components are
     // computed first and written into the map this was handed.  Only
     // the wind pairs change, and copying every other field to rewrite
@@ -1104,39 +1330,74 @@ pub fn rotate_grid_relative_winds(
                 )));
             }
             let shape = u.values.shape();
-            if shape[rank - 2] != parameters.ny as usize
-                || shape[rank - 1] != parameters.nx as usize
-            {
-                return Err(frame_invalid(format!(
-                    "({u_name}, {v_name}) at {valid_time} do not share the \
-                     declared grid shape"
-                )));
-            }
+            let plane_shape = [shape[rank - 2], shape[rank - 1]];
+            let (sina, cosa) = if plane_shape == [ny, nx] {
+                &*whole.get_or_insert_with(|| rotation_within([0, ny], [0, nx]))
+            } else {
+                match window {
+                    Some((rows, columns))
+                        if plane_shape == [rows[1] - rows[0], columns[1] - columns[0]] =>
+                    {
+                        &*windowed.get_or_insert_with(|| rotation_within(rows, columns))
+                    }
+                    _ => {
+                        return Err(frame_invalid(format!(
+                            "({u_name}, {v_name}) at {valid_time} do not share the \
+                             declared grid shape"
+                        )));
+                    }
+                }
+            };
             let cells = sina.len();
             let u_values = array::contiguous(&u.values);
             let v_values = array::contiguous(&v.values);
-            let mut earth_u = u.values.as_standard_layout().to_owned();
-            let mut earth_v = v.values.as_standard_layout().to_owned();
-            for (position, cell) in earth_u.iter_mut().enumerate() {
-                let plane = position % cells;
-                *cell = u_values[position] * cosa[plane] - v_values[position] * sina[plane];
-            }
-            for (position, cell) in earth_v.iter_mut().enumerate() {
-                let plane = position % cells;
-                *cell = v_values[position] * cosa[plane] + u_values[position] * sina[plane];
-            }
+            // Cell by cell, each from its own two inputs and its plane's
+            // rotation, so the cells are computed on every core and
+            // collected in position order: the same arithmetic in the
+            // same order per cell, the same bytes.  Named breakage: the
+            // two loops ran on one core, about 1.3 s of every 3 km CONUS
+            // native-level valid time, and `..u.clone()` copied each wind
+            // component whole only to replace its values.
+            let (earth_u, earth_v): (Vec<f64>, Vec<f64>) = crate::threads::install(|| {
+                use rayon::prelude::*;
+                let earth_u = (0..u_values.len()).into_par_iter().map(|position| {
+                    let plane = position % cells;
+                    u_values[position] * cosa[plane] - v_values[position] * sina[plane]
+                }).collect();
+                let earth_v = (0..v_values.len()).into_par_iter().map(|position| {
+                    let plane = position % cells;
+                    v_values[position] * cosa[plane] + u_values[position] * sina[plane]
+                }).collect();
+                (earth_u, earth_v)
+            });
+            let earth_u = ArrayD::from_shape_vec(ndarray::IxDyn(u.values.shape()), earth_u)
+                .map_err(|error| frame_invalid(format!("rotated {u_name}: {error}")))?;
+            let earth_v = ArrayD::from_shape_vec(ndarray::IxDyn(v.values.shape()), earth_v)
+                .map_err(|error| frame_invalid(format!("rotated {v_name}: {error}")))?;
             rotated.push((
                 u_key,
                 DirectValue {
+                    name: u.name.clone(),
+                    valid_time: u.valid_time,
+                    member: u.member.clone(),
+                    source_cycle: u.source_cycle,
+                    axes: u.axes.clone(),
                     values: earth_u,
-                    ..u.clone()
+                    missing_count: u.missing_count,
+                    references: u.references.clone(),
                 },
             ));
             rotated.push((
                 v_key,
                 DirectValue {
+                    name: v.name.clone(),
+                    valid_time: v.valid_time,
+                    member: v.member.clone(),
+                    source_cycle: v.source_cycle,
+                    axes: v.axes.clone(),
                     values: earth_v,
-                    ..v.clone()
+                    missing_count: v.missing_count,
+                    references: v.references.clone(),
                 },
             ));
         }
@@ -1276,6 +1537,7 @@ mod tests {
             latitude: vec![10.0, 11.0],
             longitude: vec![20.0, 21.0, 22.0],
             grid_fingerprint: "grid".to_owned(),
+            plane_ladder_hpa: None,
         }
     }
 
@@ -1289,6 +1551,47 @@ mod tests {
             records.push(pressure_record(records.len(), 2, 2, *level));
         }
         records
+    }
+
+
+    #[test]
+    fn mixed_grids_require_explicit_exact_coarsest_subset() {
+        let mapping = pressure_mapping("");
+        let mut records = pressure_records(&[1000.0,5000.0,10000.0], &[1000.0,5000.0,10000.0]);
+        for record in records.iter_mut().filter(|r| r.level_value != 1000.0) {
+            record.latitude = vec![10.0,10.5,11.0];
+            record.longitude = vec![20.0,20.5,21.0,21.5,22.0];
+            record.values = ndarray::Array::from_shape_fn((3,5), |(y,x)| (10*y+x) as f64).into_dyn();
+            record.grid_fingerprint = "fine".into();
+        }
+        assert!(assemble_grib(&mapping, &records).is_err());
+        let mut doc = mapping.doc.to_value();
+        doc["coordinates"]["horizontal"] = serde_json::json!({"normalization":"coarsest_exact_subset"});
+        let mut mapping = mapping;
+        mapping.doc = crate::node::Node::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let assembled = assemble_grib(&mapping, &records).unwrap();
+        assert_eq!(assembled.latitude, vec![10.0,11.0]);
+        assert_eq!(assembled.longitude, vec![20.0,21.0,22.0]);
+        let temperature = assembled.direct.iter().find(|((_,_,name),_)| name=="air_temperature").unwrap().1;
+        assert_eq!(temperature.values[[1,1,2]],24.0);
+        records[1].longitude[4] = 22.1;
+        assert!(assemble_grib(&mapping, &records).is_err());
+    }
+
+    #[test]
+    fn a_surface_contribution_has_no_invented_vertical_ladder() {
+        let mut mapping = pressure_mapping("");
+        let mut doc = mapping.doc.to_value();
+        doc["coordinates"]["vertical"]["levels"] = serde_json::json!([]);
+        let mut field=doc["fields"]["air_temperature"].clone();
+        field["source_axes"]=serde_json::json!(["y","x"]);
+        field["target_axes"]=serde_json::json!(["y","x"]);
+        doc["fields"]=serde_json::json!({"land_fraction":field});
+        mapping.doc = crate::node::Node::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let records=vec![pressure_record(0,0,0,0.0)];
+        let assembled=assemble_grib(&mapping,&records).unwrap();
+        assert!(assembled.vertical_values.is_empty());
+        assert_eq!(assembled.direct.len(),1);
     }
 
     const ERA: &str = r#", "era_ladders": [[5000, 10000]]"#;
@@ -1336,10 +1639,9 @@ mod tests {
         let mapping = pressure_mapping(ERA);
         let records = pressure_records(&[1000.0, 10000.0], &[1000.0, 10000.0]);
         let refusal = assemble_grib(&mapping, &records).unwrap_err();
-        assert_eq!(
-            refusal.message,
-            "air_temperature vertical coverage mismatch; missing=[5000.0], extra=[]"
-        );
+        // The sentence of record, then the file the records came from.
+        assert!(refusal.message.starts_with("air_temperature vertical coverage mismatch; missing=[5000.0], extra=[]; its records at "), "{}", refusal.message);
+        assert!(refusal.message.ends_with(" come from <test>"), "{}", refusal.message);
     }
 
     #[test]
@@ -1347,10 +1649,9 @@ mod tests {
         let mapping = pressure_mapping("");
         let records = pressure_records(&[5000.0, 10000.0], &[5000.0, 10000.0]);
         let refusal = assemble_grib(&mapping, &records).unwrap_err();
-        assert_eq!(
-            refusal.message,
-            "air_temperature vertical coverage mismatch; missing=[1000.0], extra=[]"
-        );
+        // The sentence of record, then the file the records came from.
+        assert!(refusal.message.starts_with("air_temperature vertical coverage mismatch; missing=[1000.0], extra=[]; its records at "), "{}", refusal.message);
+        assert!(refusal.message.ends_with(" come from <test>"), "{}", refusal.message);
     }
 
     #[test]
@@ -1423,6 +1724,25 @@ mod tests {
     }
 
     #[test]
+    fn upper_humidity_boundary_extends_only_above_the_published_column() {
+        let mut mapping = partly_published_mapping("");
+        let text = serde_json::to_string(&mapping.doc.to_value()).unwrap()
+            .replace("cloud_water_mixing_ratio", "specific_humidity")
+            .replace("\"zero\"", "\"nearest_upper_boundary\"");
+        mapping.doc = crate::node::Node::parse(text.as_bytes()).unwrap();
+        let all = [1000.0, 5000.0, 10000.0];
+        let records = partly_published_records(&all, &[5000.0, 10000.0]);
+        let collection = assemble_grib(&mapping, &records).unwrap();
+        let humidity = field_named(&collection, "specific_humidity");
+        assert!(humidity.values.index_axis(ndarray::Axis(0), 0).iter().all(|v| *v == 5000.0));
+        assert_eq!(humidity.values[ndarray::IxDyn(&[2, 0, 0])], 10000.0);
+        assert!(assemble_grib(&mapping, &partly_published_records(&all, &[10000.0])).is_err());
+        let bad = text.replace("[5000,10000]", "[1000,10000]");
+        mapping.doc = crate::node::Node::parse(bad.as_bytes()).unwrap();
+        assert!(assemble_grib(&mapping, &partly_published_records(&all, &[1000.0, 10000.0])).is_err());
+    }
+
+    #[test]
     fn a_field_published_on_part_of_the_ladder_is_zero_on_the_rest() {
         let mapping = partly_published_mapping("");
         let all = [1000.0, 5000.0, 10000.0];
@@ -1441,15 +1761,25 @@ mod tests {
     }
 
     #[test]
+    fn record_refusals_name_the_message_and_file() {
+        let records = pressure_records(&[1000.0, 10000.0], &[1000.0, 10000.0]);
+        let named = record_places(&records, &[0, 1]);
+        assert_eq!(named, format!("field {} of <test> and field {} of <test>", records[0].index, records[1].index));
+        assert_eq!(record_places(&records, &[]), "no message");
+        let references = vec!["/a/x.grib2:3".to_owned(), "/b/y.grib2:1".to_owned(), "/a/x.grib2:9".to_owned()];
+        assert_eq!(reference_files(&references), "/a/x.grib2, /b/y.grib2");
+        assert_eq!(reference_files(&Vec::<String>::new()), "no file");
+    }
+
+    #[test]
     fn a_published_level_the_file_leaves_out_still_refuses_by_name() {
         let mapping = partly_published_mapping("");
         let all = [1000.0, 5000.0, 10000.0];
         let records = partly_published_records(&all, &[10000.0]);
         let refusal = assemble_grib(&mapping, &records).unwrap_err();
-        assert_eq!(
-            refusal.message,
-            "cloud_water_mixing_ratio vertical coverage mismatch; missing=[5000.0], extra=[]"
-        );
+        // The sentence of record, then the file the records came from.
+        assert!(refusal.message.starts_with("cloud_water_mixing_ratio vertical coverage mismatch; missing=[5000.0], extra=[]; its records at "), "{}", refusal.message);
+        assert!(refusal.message.ends_with(" come from <test>"), "{}", refusal.message);
     }
 
     #[test]

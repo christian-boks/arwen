@@ -79,6 +79,10 @@ def manifest():
                 row(f"gpuwm-{VERSION}.tar.gz"),
                 row(f"gpuwm_data-{VERSION}-py3-none-any.whl"),
                 row(f"gpuwm_data-{VERSION}.tar.gz"),
+                row(f"gpuwm_kernels-{VERSION}-py3-none-any.whl"),
+                row(f"gpuwm_kernels-{VERSION}.tar.gz"),
+                row(f"gpuwm_kernels_startup-{VERSION}-py3-none-any.whl"),
+                row(f"gpuwm_kernels_startup-{VERSION}.tar.gz"),
             ]
         },
     }
@@ -126,17 +130,10 @@ def test_manifest_pin_refuses_missing_invalid_or_conflicting_identity(publicatio
         publication.manifest_pin(explicit, event)
 
 
-@pytest.mark.parametrize("second_pin", [PIN, OTHER_PIN])
+@pytest.mark.parametrize("second_pin", [PIN, OTHER_PIN, "not-a-sha"])
 def test_duplicate_release_markers_are_ambiguous_even_with_explicit_pin(publication, second_pin):
     event = event_with_pin()
     event["release"]["body"] += f"<!-- arwen-publication-sha256: {second_pin} -->"
-    with pytest.raises(publication.PublicationError):
-        publication.manifest_pin(PIN, event)
-
-
-def test_a_malformed_second_release_marker_is_not_ignored(publication):
-    event = event_with_pin()
-    event["release"]["body"] += "<!-- arwen-publication-sha256: not-a-sha -->"
     with pytest.raises(publication.PublicationError):
         publication.manifest_pin(PIN, event)
 
@@ -160,30 +157,22 @@ def test_manifest_refuses_another_schema_commit_repository_or_tag(publication, m
         load(publication, manifest)
 
 
-@pytest.mark.parametrize("missing", [
-    f"gpuwm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
-    f"gpuwm-{VERSION}-py3-none-win_amd64.whl",
-    f"gpuwm_data-{VERSION}.tar.gz",
+@pytest.mark.parametrize("section,key,missing", [
+    ("pypi", "artifacts", f"gpuwm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl"),
+    ("pypi", "artifacts", f"gpuwm-{VERSION}-py3-none-win_amd64.whl"),
+    ("pypi", "artifacts", f"gpuwm_data-{VERSION}.tar.gz"),
+    ("github", "assets", f"gpuwm-bridges-{TAG}-linux-x86_64.zip"),
+    ("github", "assets", f"gpuwm-bridges-{TAG}-win-x86_64.zip"),
+    ("github", "assets", "bridge-bundle-manifest.json"),
 ])
-def test_manifest_refuses_incomplete_pypi_set(publication, manifest, missing):
-    manifest["pypi"]["artifacts"] = [item for item in manifest["pypi"]["artifacts"] if item["filename"] != missing]
+def test_manifest_refuses_incomplete_asset_set(publication, manifest, section, key, missing):
+    manifest[section][key] = [item for item in manifest[section][key] if item["filename"] != missing]
     with pytest.raises(publication.PublicationError):
         load(publication, manifest)
 
 
 def test_manifest_refuses_same_count_but_wrong_distribution_version(publication, manifest):
     manifest["pypi"]["artifacts"][0] = row("gpuwm-9.8.8-py3-none-any.whl")
-    with pytest.raises(publication.PublicationError):
-        load(publication, manifest)
-
-
-@pytest.mark.parametrize("missing", [
-    f"gpuwm-bridges-{TAG}-linux-x86_64.zip",
-    f"gpuwm-bridges-{TAG}-win-x86_64.zip",
-    "bridge-bundle-manifest.json",
-])
-def test_manifest_refuses_missing_native_asset_contract(publication, manifest, missing):
-    manifest["github"]["assets"] = [item for item in manifest["github"]["assets"] if item["filename"] != missing]
     with pytest.raises(publication.PublicationError):
         load(publication, manifest)
 
@@ -350,7 +339,7 @@ def test_index_wait_rejects_a_complete_response_after_its_deadline(publication, 
 
 def metadata_fixture(tmp_path, *, project="gpuwm", readme="Prepared release documentation.\n", archive_kind="wheel"):
     repo = tmp_path / "repo"
-    project_root = repo / "gpuwm-data" if project == "gpuwm-data" else repo
+    project_root = repo if project == "gpuwm" else repo / project
     package = project.replace("-", "_")
     source_dir = project_root / package
     source_dir.mkdir(parents=True)
@@ -358,8 +347,8 @@ def metadata_fixture(tmp_path, *, project="gpuwm", readme="Prepared release docu
     (source_dir / "__init__.py").write_bytes(source)
     (project_root / "README.md").write_text(readme, encoding="utf-8")
     config = f'[project]\nname = "{project}"\nreadme = "README.md"\n'
-    if project == "gpuwm-data":
-        config += 'dynamic = ["version"]\n[tool.setuptools.dynamic]\nversion = {file = ["gpuwm_data/VERSION"]}\n'
+    if project != "gpuwm":
+        config += f'dynamic = ["version"]\n[tool.setuptools.dynamic]\nversion = {{file = ["{package}/VERSION"]}}\n'
         (source_dir / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
     else:
         config += f'version = "{VERSION}"\n'
@@ -381,9 +370,10 @@ def metadata_fixture(tmp_path, *, project="gpuwm", readme="Prepared release docu
     return repo, artifact
 
 
-def test_metadata_accepts_companion_dynamic_version_file(publication, tmp_path):
-    repo, wheel = metadata_fixture(tmp_path, project="gpuwm-data")
-    result = publication.check_metadata(wheel, "gpuwm-data", VERSION, repo)
+@pytest.mark.parametrize("project", ["gpuwm-data", "gpuwm-kernels", "gpuwm-kernels-startup"])
+def test_metadata_accepts_companion_dynamic_version_file(publication, tmp_path, project):
+    repo, wheel = metadata_fixture(tmp_path, project=project)
+    result = publication.check_metadata(wheel, project, VERSION, repo)
     assert result["version"] == VERSION
 
 
@@ -538,12 +528,14 @@ def _pin_bundle_only(pins, platform="linux-x86_64"):
 
 
 def test_an_on_demand_artifact_is_pinned_in_the_bundle_and_absent_from_the_wheel(publication, tmp_path):
-    """2.8.9 r1: both platform wheels were over the 100,000,000-byte per-file
-    limit, so three artifacts stay in the bundle and its pins and leave the wheel."""
+    """2.9.1: the 2.9.0 Linux wheel was 96,049,884 bytes of PyPI's 100,000,000
+    per file, so the observation-stream doors stay in the bundle and its pins
+    and leave the wheel; the first door that needs one stages it."""
     wheel, pins = native_wheel_fixture(tmp_path)
+    result = publication.check_embedded_natives(wheel, pins, "linux-x86_64", set())
     pins = _pin_bundle_only(pins)
-    result = publication.check_embedded_natives(wheel, pins, "linux-x86_64", {"rw_simradar"})
-    assert result == {"platform": "linux-x86_64", "artifacts": 2}
+    excused = publication.check_embedded_natives(wheel, pins, "linux-x86_64", {"rw_simradar"})
+    assert result == excused == {"platform": "linux-x86_64", "artifacts": 2}
 
 
 def test_a_wheel_missing_a_pinned_artifact_is_not_excused_unless_the_source_declares_it(publication, tmp_path):
@@ -559,18 +551,68 @@ def test_an_on_demand_artifact_must_be_pinned_or_fetch_cannot_install_it(publica
         publication.check_embedded_natives(wheel, pins, "linux-x86_64", {"rw_simradar"})
 
 
-def test_a_wheel_embedding_an_on_demand_artifact_is_refused(publication, tmp_path):
-    """The size the omission bought would silently come back."""
+# Replaces test_a_wheel_exclusion_is_refused (45256c630): the six observation-
+# stream doors are on-demand bundle artifacts again, so a wheel exclusion is no
+# longer refused outright; what stays refused is a declaration that disagrees
+# with the wheel, here a wheel-carried artifact declared on demand.
+def test_a_wheel_carrying_an_on_demand_artifact_is_refused(publication, tmp_path):
+    """The declaration and the wheel must agree both ways."""
     wheel, pins = native_wheel_fixture(tmp_path)
+    carried = pins["platforms"]["linux-x86_64"]["binaries"][0]["artifact"]
     with pytest.raises(publication.PublicationError, match="wheel-carried part of the proven bundle"):
-        publication.check_embedded_natives(wheel, pins, "linux-x86_64", {"netcdf_writer"})
+        publication.check_embedded_natives(wheel, pins, "linux-x86_64", {carried})
 
 
 def test_the_on_demand_set_is_read_from_the_tagged_declaration(publication):
     from gpuwm import bridge_assets
     repo = Path(__file__).resolve().parents[1]
-    assert publication.on_demand_artifacts(repo) == {a.name for a in bridge_assets.on_demand_artifacts()}
-    assert publication.on_demand_artifacts(repo) == {"rw_simradar", "rw_mlexport", "rw_globe_pack"}
+    # The last five are the default-on hydro door's provider tools, declared on
+    # demand by e81d769e735 (2.9.3 improve-1, default-on hydro never attached).
+    assert publication.on_demand_artifacts(repo) == {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_prepbufr", "rw_madis",
+                                                    "rw_radar_feeds", "rw_mrms", "rw_stage4", "rw_asos", "rw_goes",
+                                                    "rw_opera", "rw_soundings", "rw_nextgen_verify",
+                                                    "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric",
+                                                    "nextgen-reservoir-prepare", "rw_hydro_init",
+                                                    # 3.0.14: the opt-in NCEP suite programs.
+                                                    "rw_rrfs_upp", "rw_ncep_products", "rw_href",
+                                                    # 2.9.4 capability lanes, declared on demand: ocean
+                                                    # preparation (cap-waves-couple), ocean SST verification
+                                                    # (cap-slab-ocean), ice observation binding (cap-fzra),
+                                                    # storm-surge bathymetry (cap-surge).
+                                                    "rw_ocean", "rw_ocean_verify", "rw_ice_verify",
+                                                    "rw_bathy",
+                                                    # 2.9.4 (PyPI per-file limit): verification and
+                                                    # post-run doors no forecast reaches.
+                                                    "rw_hail", "rw_airnow", "rw_scoreboard",
+                                                    "rw_tc_fields", "rw_fire_indices",
+                                                    # Post-2.9.4 native Rust hydro output.
+                                                    "rw_nextgen_output",
+                                                    # 2.9.9 (PyPI per-file limit): the probability renderer.
+                                                    "rw_probgrid",
+                                                    # 2.9.10 (PyPI per-file limit): the Icechunk writer and
+                                                    # the gpuwm-hex RRFS init binaries.
+                                                    "rw_icechunk", "rw_mpas_init_v831",
+                                                    "rw_mpas_gsl_oro",
+                                                    # 2.9.11 (PyPI per-file limit): opt-in simulated
+                                                    # radar, ML export, the wind-farm table decoder
+                                                    # and the hydro door's payload library.
+                                                    "rw_simradar", "rw_mlexport", "rw-wind-table",
+                                                    "nextgen_hydrofabric",
+                                                    # 3.0 opt-in preparation and observation helpers.
+                                                    "rw_fddaobs", "rw_waves_data",
+                                                    "rw_waves_coupled_prepare",
+                                                    # 3.0 hurricane line: verification tools.
+                                                    "rw_tc_rmw_score", "tc-verify",
+                                                    # 3.0 SIZE-01 (PyPI per-file limit).
+                                                    "rw_history_grib2", "rw_odim", "rw_mpas_static",
+                                                    "rw_mpas_lbc", "rw_mpas_convert",
+                                                    "rw_mpas_geometry", "rw_mpas_mesh",
+                                                    "rw_storm_merge", "rw_tc_vitals",
+                                                    "public-aerosol-build", "aerosol-grid"} == {
+        a.name for a in bridge_assets.on_demand_artifacts()}
+    # The global worker's packer stays in the wheel: a global run without it
+    # builds its statics natively (about 2,000 s at T255).
+    assert {"rw_globe_pack"} <= {a.name for a in bridge_assets.wheel_artifacts()}
 
 
 @pytest.mark.parametrize("mutation", ["missing-native", "changed-native", "extra-native", "missing-manifest", "wrong-platform", "wrong-artifact", "wrong-kind", "changed-manifest-hash", "duplicate-manifest-row"])
@@ -622,3 +664,64 @@ def test_python_inventory_refuses_an_omission_or_excluded_probe(publication, tmp
     repo, wheel = python_inventory_fixture(tmp_path, mutation)
     with pytest.raises(publication.PublicationError):
         publication.check_python_inventory(wheel, repo, "gpuwm")
+
+
+def declaration_only_fixture(tmp_path, declared=True):
+    """A `docs` namespace package whose wheel payload is its package-data, beside a manifest that ships its examples."""
+    repo, wheel = metadata_fixture(tmp_path)
+    with (repo / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write('\n[tool.setuptools.packages.find]\ninclude = ["gpuwm", "gpuwm.*", "docs"]\nnamespaces = true\n'
+                     '[tool.setuptools.package-data]\ndocs = ["seam.md"]\n')
+    (repo / "setup.py").write_text(
+        'DEVELOPMENT_MODULE_GLOBS: dict[str, tuple[str, ...]] = {}\n'
+        + ('DECLARATION_ONLY_DATA_PACKAGES: tuple[str, ...] = ("docs",)\n' if declared else '')
+        + 'raise AssertionError("inventory must inspect setup.py without executing it")\n',
+        encoding="utf-8",
+    )
+    (repo / "MANIFEST.in").write_text("recursive-include docs *.md *.py\n", encoding="utf-8")
+    (repo / "docs" / "examples").mkdir(parents=True)
+    (repo / "docs" / "seam.md").write_text("contract\n", encoding="utf-8")
+    (repo / "docs" / "examples" / "client.py").write_bytes(b'"""An example, shipped by the sdist."""\n')
+    source = b'"""Required runtime module."""\n'
+    (repo / "gpuwm/core.py").write_bytes(source)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("gpuwm/core.py", source)
+        archive.writestr("docs/seam.md", "contract\n")
+    return repo, wheel
+
+
+def test_python_inventory_follows_a_declaration_only_data_package(publication, tmp_path):
+    """2.9.2 cut: the verifier expected docs/integration-kit/examples/*.py from MANIFEST.in
+    while setup.py's build_py ships the docs package's declaration only."""
+    repo, wheel = declaration_only_fixture(tmp_path)
+    publication.check_python_inventory(wheel, repo, "gpuwm")
+
+
+def test_python_inventory_still_expects_manifest_examples_without_the_declaration(publication, tmp_path):
+    repo, wheel = declaration_only_fixture(tmp_path, declared=False)
+    with pytest.raises(publication.PublicationError):
+        publication.check_python_inventory(wheel, repo, "gpuwm")
+
+
+@pytest.mark.parametrize("size,accepted", [
+    (100_344_077, True),   # 3.0.11's Linux wheel: past 100,000,000 B, under the cap
+    (104_857_600, True),   # the cap itself: Warehouse refuses only file_size > the limit
+    (104_857_601, False),
+])
+def test_the_size_gate_is_pypis_own_100_mib(publication, manifest, size, accepted):
+    """3.0.11: this gate read PyPI's cap as 100,000,000 B and refused the packet's 100,344,077 B Linux wheel, which
+    PyPI accepts (Warehouse: MAX_FILESIZE = 100 * ONE_MIB; an upload is refused only when file_size > the limit)."""
+    name = f"gpuwm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl"
+    next(item for item in manifest["pypi"]["artifacts"] if item["filename"] == name)["bytes"] = size
+    if accepted:
+        assert isinstance(load(publication, manifest), dict)
+    else:
+        with pytest.raises(publication.PublicationError, match="exceeds PyPI's per-file cap of 104,857,600 B"):
+            load(publication, manifest)
+
+
+def test_the_publisher_and_the_release_verifier_read_one_cap(publication):
+    """At 3.0.11 the two readings of the cap diverged: the verifier was fixed and this gate still refused the packet."""
+    from tools import verify_release_artifacts
+
+    assert publication.PYPI_FILE_CAP_BYTES == verify_release_artifacts.PYPI_FILE_CAP_BYTES == 100 * 1024 * 1024

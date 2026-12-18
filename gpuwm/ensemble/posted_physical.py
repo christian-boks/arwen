@@ -24,6 +24,7 @@ import uuid
 from gpuwm.ensemble.physical_fields import validate_field_contract
 from gpuwm.ensemble.physical_store import NativePhysicalStore, digest_file
 from gpuwm.ensemble.recipes import RECIPE_KINDS, RecipeMember, SourceRecipe, SourceTrajectory
+from gpuwm.ensemble.physical_fields import canonical_json as _canonical
 
 HEAD_SCHEMA = "gpuwm-ensemble-posted-physical-head.v1"
 FRAME_SCHEMA = "gpuwm-ensemble-posted-physical-frame.v1"
@@ -36,10 +37,6 @@ INPUT_BINDING_SCHEMA = "gpuwm-ensemble-posted-physical-input.v1"
 SOURCE_SEAL_SCHEMA = "gpuwm-ensemble-posted-source-seal.v1"
 PROVIDER_SEAL_SCHEMA = "gpuwm-ensemble-posted-provider-seal.v1"
 SOURCE_AUTHORITY_KEY = "posted_physical_source_authority"
-
-
-def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _digest(value):
@@ -803,6 +800,10 @@ class PostedPhysicalProvider:
         self.streams = dict(streams)
         self.recipe = recipe
         self.amplitude, self.cpu_bridge, self.workers = amplitude, cpu_bridge, workers
+        #: The member's physics mode, which decides how a model-level donor's
+        #: columns are assembled; each preparation sets it from its own
+        #: configuration (None: this process's default).
+        self.physics_mode = None
         self.root = None
         self.prepared_roots = {}
         self.prepared_headpins = {}
@@ -1021,7 +1022,8 @@ class PostedPhysicalProvider:
             operator = RecenteredPhysicalPreparation(
                 windows[self.recipe.base.identity],
                 {value.identity: windows[value.identity] for value in self.recipe.donor_population},
-                amplitude=self.amplitude, cpu_bridge=self.cpu_bridge, workers=self.workers)
+                amplitude=self.amplitude, cpu_bridge=self.cpu_bridge, workers=self.workers,
+                physics_mode=self.physics_mode)
             selected = {known[index].trajectory.identity: path for index, path in outputs.items()}
             if len(selected) != len(outputs):
                 raise ValueError("posted recipe repeats a selected donor trajectory")

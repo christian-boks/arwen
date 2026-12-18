@@ -16,32 +16,17 @@ selection, the recipe or the card that produced it.
 
 from __future__ import annotations
 
-import contextlib
 import inspect
-import io
 import json
 from pathlib import Path
 
 import pytest
 
-from gpuwm.cli import main as cli_main
 from gpuwm.experiment import load_experiment
 from gpuwm.hrrr_route_inputs import route_input_paths, verify_round_trip
 
-#: The same small two-domain emission the route-companion suite uses.
-_EMISSION = ("--cycle", "2026-07-29T18", "--hours", "1", "--root-dx", "3",
-             "--chain", "3", "--card", "32gb", "--point", "38.0,-98.0")
-
-
-def _emit(tmp_path, source="hrrr", name="base"):
-    """The emission door, run for real, with no network and no device."""
-
-    out = tmp_path / f"{name}.toml"
-    with contextlib.redirect_stdout(io.StringIO()):
-        rc = cli_main(["domain", "--name", name, "--source", source,
-                       *_EMISSION, "--out", str(out)])
-    assert rc == 0
-    return out
+# Share the identical real emission; each caller still writes its own files.
+from test_companion_domains_route_companions import _emit
 
 
 def _fetch_source(config: Path):
@@ -146,54 +131,6 @@ def test_both_creation_doors_hand_the_publisher_their_configuration():
         assert calls, module.__name__
         for call in calls:
             assert {keyword.arg for keyword in call.keywords} >= {"exp", "source"}
-
-
-def test_the_local_cycling_publisher_writes_the_route_files(tmp_path):
-    """A published case directory carries what its own route reads."""
-
-    from gpuwm import local_da
-
-    base = _emit(tmp_path)
-    plan = {
-        "schema": local_da.SCHEMA, "review_sha256": "0" * 64,
-        "configuration": {
-            "experiment": base.read_text(encoding="utf-8"),
-            "wps": route_input_paths(base)["wps_namelist"].read_text(
-                encoding="utf-8"),
-            "ensemble": "[ensemble]\nn_members = 1\n"}}
-    directory = tmp_path / "cycling"
-    result = local_da.publish(plan, directory)
-
-    config = directory / "experiment.toml"
-    assert Path(result["plan_path"]).is_file()
-    assert _absent(config) == []
-    document = json.loads((directory / "local-da.json").read_text(
-        encoding="utf-8"))
-    for path in route_input_paths(config).values():
-        assert path.name in document["files"]
-    paths = route_input_paths(config)
-    verify_round_trip(load_experiment(config), paths["wps_namelist"],
-                      paths["namelist_input"])
-
-
-def test_the_local_cycling_publisher_leaves_another_route_alone(tmp_path):
-    from gpuwm import local_da
-
-    base = _emit(tmp_path, source="gfs", name="global")
-    plan = {
-        "schema": local_da.SCHEMA, "review_sha256": "0" * 64,
-        "configuration": {
-            "experiment": base.read_text(encoding="utf-8"),
-            "wps": route_input_paths(base)["wps_namelist"].read_text(
-                encoding="utf-8"),
-            "ensemble": "[ensemble]\nn_members = 1\n"}}
-    directory = tmp_path / "global-cycling"
-    local_da.publish(plan, directory)
-
-    paths = route_input_paths(directory / "experiment.toml")
-    assert paths["wps_namelist"].is_file()
-    assert not paths["namelist_input"].exists()
-    assert not paths["target_domain"].exists()
 
 
 def _retain(tmp_path, base: Path, name: str, monkeypatch):

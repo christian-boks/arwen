@@ -143,7 +143,7 @@ def test_the_route_default_is_the_strongest_admissible_full_radiation_suite():
     """
     from gpuwm.hrrr_route_inputs import route_physics_problems
     from gpuwm.physics_compat import SINGLE_DOMAIN_PHYSICS_PROFILES
-    # 4193eb0da, lane/286-fork-mynn: select the HRRR GSD4.1 composition.
+    # 4193eb0da, development branch: select the HRRR GSD4.1 composition.
     assert ROUTE_DEFAULT_PHYSICS_PROFILE == (
         "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1")
     admissible = [profile for profile in SINGLE_DOMAIN_PHYSICS_PROFILES
@@ -157,7 +157,7 @@ def test_the_route_default_is_the_strongest_admissible_full_radiation_suite():
     # radiation streams on, no cumulus at its 3 km grid.  Which 4/4
     # implementation runs is a setting this assertion does not read.
     switches = single_domain_runtime_switches(ROUTE_DEFAULT_PHYSICS_PROFILE)
-    # 4193eb0da, lane/286-fork-mynn: the named HRRR route now selects
+    # 4193eb0da, development branch: the named HRRR route now selects
     # MP28/GSD4.1/RUC. Source authority is not numerical certification.
     assert int(switches["mp_physics"]) == 28
     assert int(switches["bl_pbl_physics"]) == 5
@@ -506,7 +506,7 @@ def test_first_local_night_time_both_directions():
 #
 # Measured 2026-08-09 on 1.8.7: `gpuwm domain --physics-profile <asymmetric>`
 # over a night window wrote acknowledgements = [<ack>] into the emitted file
-# by itself.  lane/advisory made that emission speak; speaking is necessary
+# by itself.  the advisory change made that emission speak; speaking is necessary
 # and not sufficient, because the FILE still carried a statement its owner
 # had never made, and every later reader of the file -- `check`, `run`, `go`,
 # run-plan, both prepared runners -- reads the file and not the terminal.
@@ -607,16 +607,28 @@ def test_wizard_door_negative_controls_still_emit_without_any_ack(tmp_path):
                     "--cycle", "2026-08-05T00", "--hours", "6",
                     "--out", str(hrrr)]) == 0
     assert _loaded(hrrr).acknowledgements == ()
-    # The static owner intentionally declares the HRRR source in this
-    # one-file case. Keep it in the file and use the canonical load seam.
-    from gpuwm.static.source_defaults import source_static_defaults
+    # This point root is 12 km on a cone centred on the point, not the HRRR
+    # row's cone, so since f0acb58ada7 (development branch:
+    # no [static] source emitted for a HRRR grid off the row cone) the door
+    # writes no [static] table: the metadata default stays a DEFAULT and
+    # takes the WPS_GEOG fallback instead of becoming a declared source that
+    # refuses the grid.  Both load seams build it, and a [static] table the
+    # file does carry is still validated key by key.
+    from gpuwm.static.source_defaults import (defaulted_source_fallback,
+                                              source_static_defaults,
+                                              with_source_static_defaults)
     raw = tomllib.loads(hrrr.read_text())
-    assert raw["static"] == source_static_defaults("hrrr")
+    assert "static" not in raw
+    assert defaulted_source_fallback(source_static_defaults("hrrr")["source"],
+                                     raw["projection"])["used"] == "WPS_GEOG"
+    # Loaded, the default takes no field of the file there, only HRRR's soil
+    # texture datasets, so the 12 km grid is still not refused.
+    assert with_source_static_defaults(raw, "hrrr")["static"] == {
+        "source": "hrrr-conus-v4", "source_fields": ["recipe"]}
     assert experiment_from_text(hrrr.read_text(), source=str(hrrr)).root.run.mp_physics == 28
-    with pytest.raises(ValueError, match="static"):
-        build_experiment(_raw(hrrr.read_text()), source="bare-wizard-case")
-    invalid = hrrr.read_text().replace(
-        "[static]\n", "[static]\nnot_a_static_key = true\n", 1)
+    assert build_experiment(_raw(hrrr.read_text()),
+                            source="bare-wizard-case").root.run.mp_physics == 28
+    invalid = hrrr.read_text() + "\n[static]\nnot_a_static_key = true\n"
     with pytest.raises(ValueError, match="not_a_static_key"):
         experiment_from_text(invalid, source=str(hrrr))
 
@@ -687,7 +699,6 @@ def test_no_shipped_door_defaults_to_an_asymmetric_pairing():
     nocturnal.
     """
     from gpuwm.domain_interactive import DEFAULT_PHYSICS_PROFILE_BY_SOURCE
-    from tools.da_nowcast import NOWCAST_DEFAULT_PHYSICS_PROFILE
 
     doors = {
         "gpuwm domain (era5)": resolved_physics_profile("era5", None),
@@ -699,7 +710,6 @@ def test_no_shipped_door_defaults_to_an_asymmetric_pairing():
             DEFAULT_PHYSICS_PROFILE_BY_SOURCE["gfs"],
         "gpuwm domain --interactive (hrrr)":
             DEFAULT_PHYSICS_PROFILE_BY_SOURCE["hrrr"],
-        "tools.da_nowcast": NOWCAST_DEFAULT_PHYSICS_PROFILE,
     }
     asymmetric = {}
     for door, profile in doors.items():
@@ -713,78 +723,5 @@ def test_no_shipped_door_defaults_to_an_asymmetric_pairing():
     retired = single_domain_runtime_switches(WSM6_PROFILE_ID)
     assert int(retired["ra_sw_physics"]) > 0
     assert int(retired["ra_lw_physics"]) == 0
-    # And the profile that replaced it resolves through the gate the
-    # nowcast's own runner applies, on every source it can run on --
-    # a default the runner would refuse is not a fix.
-    from gpuwm.prepared_single_domain_forecast import (
-        SUPPORTED_SOURCES, _profile_runtime_switches)
-
-    for source in sorted(SUPPORTED_SOURCES):
-        switches = _profile_runtime_switches(
-            source, NOWCAST_DEFAULT_PHYSICS_PROFILE)
-        assert int(switches["ra_lw_physics"]) == 4, source
-        assert int(switches["ra_sw_physics"]) == 4, source
-        # No cumulus: the nowcast runs convection-permitting grids.
-        assert int(switches["cu_physics"]) == 0, source
-
-
-def test_the_nowcast_doors_all_bind_the_same_default():
-    """One owner for the number, because 1.7.1 proved the alternative."""
-    from tools.da_nowcast import NOWCAST_DEFAULT_PHYSICS_PROFILE
-    from tools.da_nowcast_auto import (
-        NOWCAST_DEFAULT_PHYSICS_PROFILE as auto_default)
-
-    assert auto_default == NOWCAST_DEFAULT_PHYSICS_PROFILE
-    assert NOWCAST_DEFAULT_PHYSICS_PROFILE == ROUTE_DEFAULT_PHYSICS_PROFILE
-    import argparse
-    from tools import da_nowcast, da_nowcast_auto, da_nowcast_launcher
-
-    # Exercise each actual CLI registration, including the launcher sibling.
-    root_parser = da_nowcast.build_parser()
-    run_parser = next(action for action in root_parser._actions
-                      if isinstance(action, argparse._SubParsersAction)).choices["run"]
-    auto_parser = argparse.ArgumentParser()
-    da_nowcast_auto.add_run_arguments(auto_parser)
-    launcher_parser = argparse.ArgumentParser()
-    da_nowcast_launcher.add_common(launcher_parser)
-    for parser in (run_parser, auto_parser, launcher_parser):
-        assert parser.get_default("physics_profile") == NOWCAST_DEFAULT_PHYSICS_PROFILE
-    archived = "thompson-mp8-ysu-mm5-noah-rte-rrtmgp-v1"
-    args = root_parser.parse_args([
-        "run", "--site", "qqqq", "--window-end", "latest", "--out", "case",
-        "--physics-profile", archived])
-    assert args.physics_profile == archived
-
-
-def test_nowcast_default_change_does_not_requalify_archived_measurements():
-    """Existing measured records retain their actual physics composition."""
-    import argparse
-    import hashlib
-    import json
-    from pathlib import Path
-    from tools import da_nowcast, da_nowcast_auto, da_nowcast_launcher
-
-    archived = "wsm6-ysu-mm5-noah-no-radiation-v1"
-    fixture = Path(__file__).resolve().parent / "fixtures/nowcast_archived_physics.json"
-    payload = fixture.read_bytes()
-    # 7db661c65, lane/286-staging-repair: preserve the historical receipt
-    # composition in public tests; release snapshots exclude evidence/**.
-    assert hashlib.sha256(payload).hexdigest() == (
-        "dfff21eccbb9309af3c3421e3952e740e4bc302eb400137566341457021255e6")
-    provenance = json.loads(payload)
-    assert provenance["schema"] == "gpuwm-nowcast.archived-physics-provenance.v1"
-    assert len(provenance["receipts"]) == 2
-    assert {receipt["physics_profile"] for receipt in provenance["receipts"]} == {archived}
-    assert da_nowcast_launcher.REFERENCE["physics_profile"] == archived
-    assert "does not qualify current" in da_nowcast_launcher.REFERENCE["caveat"]
-
-    root_parser = da_nowcast.build_parser()
-    run_parser = next(action for action in root_parser._actions
-                      if isinstance(action, argparse._SubParsersAction)).choices["run"]
-    auto_parser = argparse.ArgumentParser()
-    da_nowcast_auto.add_run_arguments(auto_parser)
-    for parser in (run_parser, auto_parser):
-        help_text = " ".join(parser.format_help().split())
-        assert "WSM6/Dudhia" in help_text
-        assert "longwave off" in help_text
-        assert "remeasurement" in help_text
+    # The storm-nowcast doors named above were removed with the local data
+    # assimilation in gpuwm 3.0.3.

@@ -30,6 +30,7 @@ pub mod error;
 pub mod extra;
 pub mod fields;
 pub mod geog;
+pub mod gwdo_wps281;
 pub mod highres;
 pub mod interp;
 pub mod npz;
@@ -37,12 +38,15 @@ pub mod projection;
 pub mod raster;
 pub mod sampler;
 pub mod sfire;
+pub mod landfire;
 pub mod sfire_debug;
 pub mod sfire_ideal;
 pub mod smooth;
+pub mod snow_optics;
 #[cfg(test)]
 pub(crate) mod testsupport;
 pub mod types;
+pub mod wetland;
 
 pub use error::StaticError;
 pub use types::{Field, FieldSet, Grid2, Stack3};
@@ -60,3 +64,9 @@ pub const HALO: usize = 3;
 pub const GCELL_RATIO: f64 = 4.0;
 /// Metres per degree of a great circle on the WPS sphere.
 pub const M_PER_DEG: f64 = EARTH_RADIUS_M * std::f64::consts::PI / 180.0;
+
+pub mod fire_ignition;
+
+pub mod snow_shapes;
+pub mod snow_aging;
+pub mod snow_optics_sets;

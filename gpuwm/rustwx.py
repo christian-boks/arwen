@@ -68,6 +68,15 @@ CHEM_PRODUCT_ROWS = (
 #: Executable base name of the vendored batch renderer.
 RENDERER_NAME = "rw_wrfbatch"
 
+#: The built-in render themes the shipped renderer resolves by name
+#: (rustwx-render theme.rs ``RenderTheme::builtin_names``), for a caller that
+#: picks a theme per run before anything renders.  ``woof-light-tc`` is the
+#: WOOF look with the tropical-cyclone wind ladder (bands on 34, 50, 64, 83,
+#: 96, 113 and 137 kt, to 180 kt) and isobars every 4 hPa from 880 hPa.  A
+#: caller names a theme only when it is listed here: an unknown name is a
+#: THEME_ERROR, and every map of the run falls back to the plain default look.
+RENDER_THEMES = ("default", "light", "dark", "woof-light", "woof-dark", "tc", "woof-light-tc")
+
 #: How a native renderer line opens when it tells the reader something
 #: about the pictures themselves -- a subtitle it had to cut, a record it
 #: had to start over -- rather than reporting progress.
@@ -75,7 +84,7 @@ NATIVE_WARNING_PREFIXES = ("warning:", "WARNING ")
 
 SIMULATED_RADAR_ABI = (
     "rw_simradar --request REQUEST.json schema=simulated-radar.request/v1 "
-    "manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1"
+    "manifest=simulated-radar.manifest/v1 volume_paths=v1 scene_shapes=v1 bands=v1"
 )
 CANONICAL_RADAR_ABI = (
     "native-atmosphere.columns/v1 temperature=temperature_k "
@@ -83,7 +92,6 @@ CANONICAL_RADAR_ABI = (
 )
 
 VERIFICATION_ENV = "GPUWM_RW_VERIFY"
-VERIFICATION_ABI = "gpuwm.verify-visuals.request.v1"
 
 
 def find_verification_binary() -> Path | None:
@@ -147,6 +155,24 @@ def _verification_run(arguments: list[str], *, timeout: float) -> dict:
         record = json.loads(result.stdout)
     except ValueError as error:
         raise RuntimeError("native observation verification returned no JSON receipt") from error
+    return record
+
+
+def verify_lightning_counts(request: dict, *, receipt_path: Path, timeout=900) -> dict:
+    """Verify stored LTG1/2/3 and PR92 against native GLM total-flash counts.
+
+    The request declares contiguous observed coverage, its geographic footprint,
+    and the native invariant grid used for cell areas. Rust reads and scores it.
+    """
+    from gpuwm.verification_visuals import _atomic_json
+
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    request_path = receipt_path.with_name(receipt_path.stem + ".request.json")
+    _atomic_json(request_path, request)
+    record = _verification_run(["--request", str(request_path)], timeout=timeout)
+    if record.get("schema") != "gpuwm.lightning-verification.receipt.v1":
+        raise RuntimeError("native lightning verification returned an incompatible receipt")
+    _atomic_json(receipt_path, record)
     return record
 
 
@@ -280,18 +306,8 @@ def _simulated_radar_remedy() -> str:
 
 def simulated_radar_binary() -> Path | None:
     """Resolve the native radar simulator through the standard artifact paths."""
-    filename = executable_name("rw_simradar")
     override = os.environ.get(SIMULATED_RADAR_ENV)
-    root = Path(__file__).resolve().parent.parent
-    candidates = ([Path(override)] if override else []) + [
-        crate_dir() / "target" / "release" / filename,
-        crate_dir() / "target" / "debug" / filename,
-        root / "libexec" / "bridges" / filename,
-        packaged_bridge_dir() / filename,
-        default_bridge_dir() / filename,
-        *legacy_bridge_candidates(filename),
-    ]
-    for candidate in candidates:
+    for candidate in _candidates(SIMULATED_RADAR_ENV, "rw_simradar"):
         if candidate.is_file():
             return bridges.accept_resolved(candidate.resolve())
         if override and candidate == Path(override):
@@ -311,10 +327,17 @@ def require_simulated_radar_binary() -> Path:
     stale binary otherwise surfaced only when the first history landed.
     """
     binary = simulated_radar_binary()
+    if (binary is None and not os.environ.get(SIMULATED_RADAR_ENV)
+            and bridges.fetch_on_demand("rw_simradar")):
+        # On demand since 2.9.11 (PyPI per-file limit): pinned in this
+        # release's bundle, staged by the first door that needs it.
+        binary = simulated_radar_binary()
     if binary is None:
+        failure = bridges.on_demand_failure("rw_simradar")
         raise SimulatedRadarRefusal(
             "rw_simradar is not installed, so [simulated_radar] cannot write "
-            "a radar volume.\n" + _simulated_radar_remedy())
+            "a radar volume" + (f" ({failure})" if failure else "") + ".\n"
+            + _simulated_radar_remedy())
     try:
         probe = subprocess.run([str(binary), "--abi"], capture_output=True, text=True,
                                timeout=60, env=renderer_env())
@@ -369,8 +392,64 @@ def canonical_radar_scene(source_path: Path, *, outdir: Path) -> Path:
     return target
 
 
+#: NEXRAD Level II stores a ray's date as a 16-bit day count from 1970-01-01 (1970-01-01 to 2149-06-06), so a radar
+#: volume valid outside it cannot be written as Level II. The bounds keep a day's margin for a volume's own scan time.
+#: THE BREAKAGE THIS PREVENTS: a regional forecast from an ERA5 start of 1944-09-14 12Z with radar in the formats
+#: level2 and cfradial2 stopped at its first volume (rw_simradar: "time -798292800000 ms since 1970 is outside the
+#: Level II dates"), twice, with no map written.
+LEVEL2_FIRST_VALID = (1970, 1, 2)
+LEVEL2_LAST_VALID = (2149, 6, 5)
+_LEVEL2_NOTED: set = set()
+
+
+def level2_dates_config(config: dict, history_paths) -> dict:
+    """``config`` without ``level2`` when a history is valid outside Level II's dates.
+
+    The valid time is read from the history's name (``wrfout_dNN_YYYY-MM-DD_HH:MM:SS``, the name every writer of this
+    package gives, private radar snapshots included). The volumes are written in the other formats asked for, or as
+    CfRadial2 when Level II was the only one, and the change is said once per process on stderr. A name that carries
+    no time is left to the native command, which still refuses such a date by name.
+    """
+    import re
+    from datetime import datetime, timezone
+
+    formats = list(config.get("formats") or ())
+    if "level2" not in formats:
+        return config
+    first = datetime(*LEVEL2_FIRST_VALID, tzinfo=timezone.utc)
+    last = datetime(*LEVEL2_LAST_VALID, tzinfo=timezone.utc)
+    outside = []
+    for path in history_paths:
+        match = re.search(r"_(\d{4})-(\d{2})-(\d{2})_(\d{2})[:_](\d{2})[:_](\d{2})", Path(path).name)
+        if match:
+            valid = datetime(*map(int, match.groups()), tzinfo=timezone.utc)
+            if not first <= valid <= last:
+                outside.append(valid)
+    if not outside:
+        return config
+    kept = [name for name in formats if name != "level2"] or ["cfradial2"]
+    key = (tuple(formats), tuple(kept))
+    if key not in _LEVEL2_NOTED:
+        _LEVEL2_NOTED.add(key)
+        print(f"note: simulated radar: NEXRAD Level II carries dates from 1970 to 2149 only, so the radar volumes "
+              f"valid {min(outside):%Y-%m-%d %H:%MZ} are written as {', '.join(kept)} without Level II",
+              file=sys.stderr, flush=True)
+    return {**config, "formats": kept}
+
+
+def native_failure_text(stderr: str | None) -> str:
+    """A native command's failure lines: its stderr without the warning lines :func:`relay_native_warnings` prints.
+
+    THE BREAKAGE THIS PREVENTS: a radar refusal read "simulated radar: warning: the right subtitle does not fit the
+    plot width ..." because the refusal quoted the whole stderr, a layout warning first; the cause (the Level II date)
+    sat on the second line, and the failure was read as caused by the warning.
+    """
+    return "\n".join(line for line in (stderr or "").splitlines()
+                     if not line.startswith(NATIVE_WARNING_PREFIXES)).strip()
+
+
 def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=None,
-                   binary: Path | None = None, started=None) -> dict:
+                   binary: Path | None = None, started=None, events=None) -> dict:
     """Pass durable histories to Rust and return its committed run inventory.
 
     All field reads, beam sampling, file encoding, hashing and PPI rendering
@@ -381,6 +460,8 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
     executable (:func:`require_simulated_radar_binary`), so a live forecast
     probes it once rather than per history. ``started`` is called with the
     native ``Popen`` so a forecast stopping early can terminate it.
+    ``events``, when supplied, collects the native JSON execution events,
+    including reused and newly committed domain-times for this call.
     """
     import json
     import tempfile
@@ -392,6 +473,7 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
         raise ValueError("simulated radar needs at least one durable history file")
     outdir = Path(outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    config = level2_dates_config(config, [*paths, *(volume_paths or ())])
     request = {"schema": "simulated-radar.request/v1", "history_paths": paths,
                "outdir": str(outdir), "config": config}
     if volume_paths is not None:
@@ -415,12 +497,17 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
     relay_native_warnings(stderr)
     if process.returncode:
         raise SimulatedRadarRefusal(
-            "simulated radar: " + (stderr.strip() or
+            "simulated radar: " + (native_failure_text(stderr) or
             f"native command exited {process.returncode}") + "\n" + SIMULATED_RADAR_NEXT)
     manifest_path = outdir / "radar" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != "simulated-radar.manifest/v1" or manifest.get("simulated") is not True:
         raise RuntimeError("native radar command did not commit a simulated volume manifest")
+    if events is not None:
+        for line in _stdout.splitlines():
+            event = json.loads(line)
+            if isinstance(event, dict):
+                events.append(event)
     return manifest
 
 
@@ -524,9 +611,12 @@ RENDERER_ABI_MARKER = (
     "mesh:\tmeshdiff:\tselectable_slugs\t"
     "gpuwm-rw-wrfbatch-layout-v1\t--layout\tauto\tfixed\t"
     "--size-class\t--scale\t--pair-sheet\t"
-    "gpuwm-rw-wrfbatch-difference-v1\t--diff-against\t--diff-inputs-json\t"
+    "gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t"
     "--diff-label-a\t--diff-label-b\t--diff-labels\t"
-    "--diff-sheet\tDIFFERENCE")
+    "--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\t"
+    "gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t"
+    "gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
+    "obs_radar_lowest_tilt\tobs_radar_composite")
 
 #: The generic product families, read OUT of the pinned marker rather
 #: than listed again beside it.  The marker is the contract a built
@@ -570,7 +660,29 @@ GENERIC_VAR_PREFIX = "var:"
 #: NAMED slug is a promise, and a door that forwards one the catalog
 #: has just refused gets the renderer's whole-invocation failure.
 GROUP_KEYWORDS = frozenset(
-    {"all", "direct", "derived", "heavy", "windowed", "variables"})
+    {"all", "direct", "derived", "heavy", "windowed", "variables", "experimental", "percentile"})
+
+#: The keyword that draws the experimental products (3.0.15, opt-in): the renderer's experimental rows
+#: (rustwx-products plot_design::EXPERIMENTAL_ROWS: the single run's winter maps by precipitation type, the 24 h
+#: snowfalls, the NBM-ratio snowfall) and the ensemble's winter types (batch_products.EXPERIMENTAL_THRESHOLDS).
+#: ``all`` draws none of them; ``all,experimental`` draws both sets.
+EXPERIMENTAL_KEYWORD = "experimental"
+
+#: The keyword that draws the ensemble percentile maps (experimental, opt-in): the 10th, 25th, 50th, 75th and 90th
+#: percentiles across members (batch_products.PERCENTILE_LEVELS), ``ens_pct<NN>_<field>``. It names no single-run
+#: product: :func:`single_run_products` takes it out of what the single-run renderer is given, so
+#: ``--products all,percentile`` draws the single run's ``all`` with any renderer build.
+PERCENTILE_KEYWORD = "percentile"
+
+
+def single_run_products(products: str) -> str:
+    """``products`` without the ensemble-only ``percentile`` keyword (the spelling unchanged when it has none)."""
+
+    terms = product_spec_terms(products or "")
+    kept = [term for term in terms if term.strip().casefold() != PERCENTILE_KEYWORD]
+    if len(kept) == len(terms) or not kept:
+        return products
+    return ",".join(kept)
 
 #: The keyword that draws every stored 2-D variable no named product
 #: draws.  ``all`` is the NAMED products the frames can draw and nothing
@@ -849,12 +961,10 @@ def basemap_remedy() -> str:
     return companion_reinstall_command()
 
 
-def renderer_candidates() -> tuple[Path, ...]:
-    """Deterministic candidate paths for the renderer, best first."""
-
-    filename = executable_name(RENDERER_NAME)
+def _candidates(env_var: str, name: str) -> tuple[Path, ...]:
+    filename = executable_name(name)
     candidates: list[Path] = []
-    override = os.environ.get(RENDERER_ENV)
+    override = os.environ.get(env_var)
     if override:
         candidates.append(Path(override))
     root = Path(__file__).resolve().parent.parent
@@ -867,6 +977,15 @@ def renderer_candidates() -> tuple[Path, ...]:
         *legacy_bridge_candidates(filename),
     ))
     return tuple(candidates)
+
+
+def renderer_candidates() -> tuple[Path, ...]:
+    """Deterministic candidate paths for the renderer, best first."""
+
+    return _candidates(RENDERER_ENV, RENDERER_NAME)
+
+
+_ANNOUNCED_RENDERERS: set[Path] = set()
 
 
 def find_renderer() -> Path | None:
@@ -886,7 +1005,11 @@ def find_renderer() -> Path | None:
     override = os.environ.get(RENDERER_ENV)
     for candidate in renderer_candidates():
         if candidate.is_file():
-            return bridges.accept_resolved(candidate.resolve())
+            selected = bridges.accept_resolved(candidate.resolve())
+            if selected not in _ANNOUNCED_RENDERERS:
+                print(f"renderer: selected {selected}", file=sys.stderr)
+                _ANNOUNCED_RENDERERS.add(selected)
+            return selected
         if override and candidate == Path(override):
             raise FileNotFoundError(
                 f"{RENDERER_ENV} names a missing file: {candidate}.  "
@@ -928,7 +1051,65 @@ def renderer_env() -> dict[str, str]:
             if assets.is_dir():
                 env["RUSTWX_BASEMAP_DIR"] = str(assets)
                 break
+    # The renderer's default map label ("WOOF <version>") is read at run time,
+    # so a version-only release reuses the native renderer unchanged. The
+    # executing package is the authority: a value left in the caller's
+    # environment by another install must not label this one's maps.
+    try:
+        from gpuwm.provenance import UNKNOWN_VERSION
+        from gpuwm.provenance_gate import executing_version
+        version = executing_version()
+    except Exception:  # noqa: BLE001
+        version = None
+    if version and version != UNKNOWN_VERSION:
+        env["GPUWM_ENGINE_VERSION"] = version
+    else:
+        # Unknown here: the bare WOOF label, never another install's number.
+        env.pop("GPUWM_ENGINE_VERSION", None)
     return env
+
+
+def raster_device_env(env: dict[str, str]) -> tuple[dict[str, str], str]:
+    """Hand the renderer's CUDA raster fill an explicit card; say which.
+
+    The Rust renderer fills map rasters on a CUDA card
+    (``rustwx-render/src/rasterize_cuda.rs``) and on the CPU only when no
+    card opens or ``RUSTWX_RASTER_DEVICE=cpu`` is set. Left alone it took
+    CUDA's device 0 with nothing saying so. Here the card is the first one
+    ``CUDA_VISIBLE_DEVICES`` exposes (``RUSTWX_RASTER_DEVICE=<n>`` picks
+    another visible one); a card lease that names its cards only in
+    the host card queue (:mod:`gpuwm.core.card_queue`) is turned into
+    ``CUDA_VISIBLE_DEVICES``; with no
+    card visible the fill is pinned to the CPU. Returns the environment
+    and one line naming the choice.
+    """
+
+    env = dict(env)
+    explicit = env.get("RUSTWX_RASTER_DEVICE", "").strip()
+    if explicit.lower() == "cpu":
+        return env, "raster fills on the CPU (RUSTWX_RASTER_DEVICE=cpu)"
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    from gpuwm.core.card_queue import queue_value
+
+    leased = (queue_value("CARDS", env) or "").strip()
+    if visible is None and leased:
+        env["CUDA_VISIBLE_DEVICES"] = visible = leased
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    if visible is not None and visible.strip() in ("", "-1"):
+        env["RUSTWX_RASTER_DEVICE"] = "cpu"
+        return env, ("raster fills on the CPU (CUDA_VISIBLE_DEVICES exposes "
+                     "no card)")
+    ordinal = int(explicit) if explicit.isdigit() else 0
+    tail = ("; the CPU draws them if that card does not open, and "
+            "RUSTWX_RASTER_DEVICE=cpu keeps them there")
+    if visible is None:
+        return env, (f"raster fills on CUDA device {ordinal}: no card is "
+                     "assigned (CUDA_VISIBLE_DEVICES unset), so set "
+                     "CUDA_VISIBLE_DEVICES to choose one" + tail)
+    cards = [card.strip() for card in visible.split(",") if card.strip()]
+    card = cards[ordinal] if ordinal < len(cards) else f"#{ordinal}"
+    return env, (f"raster fills on CUDA card {card} (visible device "
+                 f"{ordinal} of CUDA_VISIBLE_DEVICES={visible})" + tail)
 
 
 def probe_renderer(path: Path) -> tuple[bool, str]:
@@ -1041,7 +1222,8 @@ def list_products(renderer: Path, wrfout: Path, *, store_root: Path,
 
 
 def catalog_rows(renderer: Path, wrfouts, *, store_root: Path,
-                 heavy: bool = False, products: str | None = None
+                 heavy: bool = False, products: str | None = None,
+                 save_import: Path | None = None,
                  ) -> tuple[list[tuple[str, str, str, str, str]], str]:
     """The same listing, with each row's machine code: (rows, summary).
 
@@ -1058,7 +1240,7 @@ def catalog_rows(renderer: Path, wrfouts, *, store_root: Path,
     """
 
     return _catalog_listing(renderer, wrfouts, store_root=store_root,
-                            heavy=heavy, products=products)
+                            heavy=heavy, products=products, save_import=save_import)
 
 
 #: The longest command line a renderer is started with.  Windows starts
@@ -1071,9 +1253,21 @@ def catalog_rows(renderer: Path, wrfouts, *, store_root: Path,
 COMMAND_LINE_BUDGET = 32_000
 
 #: Options whose value is a path the renderer opens.
-_PATH_OPTIONS = ("--store-root", "--out-dir", "--overlays", "--annotate")
+_PATH_OPTIONS = ("--store-root", "--out-dir", "--overlays", "--annotate",
+                 "--save-import", "--from-import")
 #: Environment names whose value is a path the renderer opens.
-_PATH_ENV = ("RUSTWX_BASEMAP_DIR", "RUSTWX_ASSETS_DIR", "RUSTWX_THEME")
+_PATH_ENV = ("RUSTWX_BASEMAP_DIR", "RUSTWX_ASSETS_DIR", "RUSTWX_THEME",
+             "RUSTWX_DIFFERENCE_TABLE")
+
+#: The difference bars' table, by environment
+#: (``rustwx_render::difference::DIFFERENCE_TABLE_ENV``): ``table`` (the
+#: built-in table, the default), ``auto`` (every bar fitted to its own
+#: difference) or the path of a JSON file whose top-level keys replace the
+#: built-in table's.  ``gpuwm render --diff-table`` sets it for the
+#: differences it draws.  Under every setting a table bar that would draw
+#: every cell in its neutral colour is fitted to the difference instead.
+DIFFERENCE_TABLE_ENV = "RUSTWX_DIFFERENCE_TABLE"
+DIFFERENCE_TABLE_CHOICES = ("table", "auto")
 
 #: The renderer's radar colour set, by environment: ``standard`` (the radar
 #: tables) or ``classic`` (the reflectivity ladder and blue-red velocity
@@ -1081,7 +1275,60 @@ _PATH_ENV = ("RUSTWX_BASEMAP_DIR", "RUSTWX_ASSETS_DIR", "RUSTWX_THEME")
 #: reads it (``rustwx_render::RADAR_COLORS_ENV``); ``gpuwm render
 #: --radar-colors`` sets it for the renders it starts.
 RADAR_COLORS_ENV = "RUSTWX_RADAR_COLORS"
-RADAR_COLOR_SETS = ("standard", "classic")
+
+#: A product's fixed value range and colour ladder, by environment:
+#: ``;``-separated ``PRODUCT=LOW:HIGH[:STEP]`` and ``PRODUCT=NAME|FILE``
+#: rows (``rw_wrfbatch --range`` / ``--ladder``; the format of a ladder
+#: file and the built-in names are in ``docs/public/RENDER-OVERLAYS.md``).
+#: ``gpuwm render --range/--ladder`` sets them for the renders it starts,
+#: so every worker and sibling binary draws the same bar.
+RANGES_ENV = "RUSTWX_RANGES"
+LADDERS_ENV = "RUSTWX_LADDERS"
+
+#: NEXRAD level II volumes (files or folders, ``;``-separated) the
+#: renderer grids onto each frame for ``var:obs_radar_lowest_tilt`` and
+#: ``var:obs_radar_composite``. ``gpuwm render --radar-volumes`` sets it.
+RADAR_VOLUMES_ENV = "RUSTWX_RADAR_VOLUMES"
+
+
+def radar_volumes_env(volumes) -> dict[str, str]:
+    """The environment row for ``--radar-volumes`` values, paths made
+    absolute; nothing given returns nothing."""
+    paths = []
+    for value in volumes or ():
+        for part in str(value).replace(",", ";").split(";"):
+            if part.strip():
+                paths.append(str(Path(part.strip()).resolve()))
+    return {RADAR_VOLUMES_ENV: ";".join(paths)} if paths else {}
+
+
+def scale_override_env(ranges, ladders) -> dict[str, str]:
+    """The environment rows for ``--range``/``--ladder`` values.
+
+    A ladder given as a file is made absolute, because the renderer may run
+    in another folder.  Nothing given returns nothing, so a render that
+    names neither runs exactly as before.
+    """
+    env: dict[str, str] = {}
+    rows = []
+    for row in ranges or ():
+        if "=" not in row:
+            raise ValueError(f"--range {row!r} is not PRODUCT=LOW:HIGH[:STEP]")
+        rows.append(row.strip())
+    if rows:
+        env[RANGES_ENV] = ";".join(rows)
+    rows = []
+    for row in ladders or ():
+        if "=" not in row:
+            raise ValueError(f"--ladder {row!r} is not PRODUCT=NAME|FILE")
+        product, spec = row.split("=", 1)
+        spec = spec.strip()
+        if Path(spec).is_file():
+            spec = str(Path(spec).resolve())
+        rows.append(f"{product.strip()}={spec}")
+    if rows:
+        env[LADDERS_ENV] = ";".join(rows)
+    return env
 
 
 def _names_a_file(value: str) -> bool:
@@ -1189,7 +1436,8 @@ def list_products_series(renderer: Path, wrfouts, *, store_root: Path,
 
 
 def _catalog_listing(renderer: Path, wrfouts, *, store_root: Path,
-                     heavy: bool = False, products: str | None = None
+                     heavy: bool = False, products: str | None = None,
+                     save_import: Path | None = None,
                      ) -> tuple[list[tuple[str, str, str, str, str]], str]:
     """One parse of the renderer's catalog mode, for both accessors."""
     inputs = [Path(path) for path in wrfouts]
@@ -1206,7 +1454,9 @@ def _catalog_listing(renderer: Path, wrfouts, *, store_root: Path,
     if heavy:
         command.append("--heavy")
     if products is not None:
-        command.extend(["--products", products])
+        command.extend(["--products", single_run_products(products)])
+    if save_import is not None:
+        command.extend(["--save-import", str(save_import)])
     command.extend(str(path) for path in inputs)
     try:
         with _series_command(command, len(inputs), renderer_env()) as fitted:
@@ -1802,6 +2052,18 @@ PRESSURE_VOLUME_CEILING_CLAUSE = "host memory ceiling"
 PRESSURE_VOLUME_ABSENT_FIELD_CLAUSE = "variable not found"
 PRESSURE_LEVEL_FAMILY = "pressure-level products"
 
+#: The snowfall windows the engine accumulates over a frame's history
+#: (``PRODUCTS`` in ``rw-wrfbatch/src/snowfall.rs``), and how its note says
+#: one was not built.  Such a product leaves an ``all`` request without a
+#: ``SKIPPED`` line, like the pressure-level family.  THE BREAKAGE: a host
+#: removed earlier history frames to save disk, and the windows that need
+#: them vanished from the pictures with nothing in the render summary
+#: naming the frame they needed; the engine's note names it.
+SNOWFALL_WINDOW_SLUGS = frozenset((
+    "snowfall_window", "snow_10to1_window", "snow_kuchera_window", "snow_nbm_window",
+    "snowfall_liquid_equivalent", "snow_depth_total", "snow_depth_change"))
+SNOWFALL_UNAVAILABLE_CLAUSE = " unavailable: "
+
 
 def import_note_skip(note: str, inputs) -> tuple[str, str] | None:
     """An import note that took products out of the render, as a skip row.
@@ -1816,13 +2078,46 @@ def import_note_skip(note: str, inputs) -> tuple[str, str] | None:
     is a skip except one whose frame does not store the 3-D fields the
     volumes are built from: matching the ceiling's words alone left a
     panic in the volume builder as silent as the ceiling had been.
+    A snowfall window the engine could not build (its history lacks a
+    frame it needs) is a skip of that product, with the engine's note,
+    which names the missing frame, as its reason.
     ``None`` for every other note.
     """
 
+    slug, clause, _ = note.partition(SNOWFALL_UNAVAILABLE_CLAUSE)
+    if clause and slug in SNOWFALL_WINDOW_SLUGS:
+        return slug, frame_attributed(note, inputs)
     if (not note.startswith(PRESSURE_VOLUME_OMITTED_NOTE)
             or PRESSURE_VOLUME_ABSENT_FIELD_CLAUSE in note):
         return None
     return PRESSURE_LEVEL_FAMILY, frame_attributed(note, inputs)
+
+
+def run_cf_renderer(renderer: Path, source: Path, *, variable: str,
+                    out_dir: Path, valid: str | None = None,
+                    bounds: str | None = None, table: Path | None = None,
+                    contours: str | None = None, contour_file: Path | None = None,
+                    observation: Path | None = None,
+                    observation_variable: str | None = None,
+                    overlays: Path | None = None, size: tuple[int, int] | None = None,
+                    receipt: Path | None = None, theme: str | None = None) -> int:
+    """Native CF planes, overlays and observation sheets. All data work is Rust."""
+    command = [str(renderer), "--cf", str(source), "--variable", variable,
+               "--out-dir", str(out_dir)]
+    for flag, value in (("--valid", valid), ("--bounds", bounds),
+                        ("--cf-table", table), ("--contours", contours),
+                        ("--contour-file", contour_file),
+                        ("--observation", observation),
+                        ("--observation-variable", observation_variable),
+                        ("--overlays", overlays), ("--receipt", receipt)):
+        if value is not None:
+            command.extend((flag, str(value)))
+    if size is not None:
+        command.extend(("--width", str(size[0]), "--height", str(size[1])))
+    env = renderer_env()
+    if theme is not None:
+        env["RUSTWX_THEME"] = theme
+    return subprocess.run(command, env=env, check=False).returncode
 
 
 def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
@@ -1840,6 +2135,11 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
                  section_size: tuple[int, int] | None = None,
                  section_top_km: float | None = None,
                  fills: list | None = None,
+                 from_import: Path | None = None,
+                 bounds: str | None = None,
+                 scales=None,
+                 scale_hold: Path | None = None,
+                 layout_scale: float | None = None,
                  ) -> tuple[list[Path], list[str],
                             list[tuple[str, str]]]:
     """Render one wrfout file into ``out_dir``; (written, failures, skipped).
@@ -1873,14 +2173,55 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
         annotate=annotate, streamlines=streamlines, theme=theme,
         section=section, isotherms=isotherms,
         section_across_km=section_across_km, section_size=section_size,
-        section_top_km=section_top_km, fills=fills)
+        section_top_km=section_top_km, fills=fills, from_import=from_import,
+        bounds=bounds, scales=scales, scale_hold=scale_hold,
+        layout_scale=layout_scale)
 
 
 RESIDENT_ENSEMBLE_ABI = (
     "gpuwm-rw-wrfbatch-resident-ensemble-v2\tCDF5\tmean\tspread\tmin\tmax\tprobability\tpaintball\tpostage\tfraction\ttyped-diagnostic\tRENDERED\tFAILED")
 
 CPU_ENSEMBLE_REDUCTION_ABI = (
-    "gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\tmember-order\tsha256")
+    "gpuwm-ensemble-diagnostic-reduce.v1\tf32-words\tf64-two-pass\tmember-order\tsha256\tmember-weights-v1")
+
+
+#: The capability token rw_ensbatch's --ensemble-products-abi line carries when its build reduces (the CPU reducer's
+#: optional ``percentile_bits``) and draws (``ens_pct<NN>_<field>``) ensemble percentiles. Neither ABI line above
+#: changes: an older Python accepts a newer binary, and a newer Python asks for percentiles only from a binary that
+#: lists this token (ensemble_percentile_unavailable).
+ENSEMBLE_PERCENTILE_TOKEN = "percentile"
+
+_PERCENTILE_PROBES: dict = {}
+
+
+def ensemble_percentile_unavailable(renderer: Path | None = None) -> str | None:
+    """None when the resolved rw_ensbatch reduces and draws ensemble percentiles, else the reason it does not.
+
+    Breakage it prevents: a newer Python sending ``percentile_bits`` to an older reducer (its request refuses unknown
+    fields) failed every hour's products; the percentiles are left out instead and listed unavailable.
+    """
+    try:
+        resolved = find_ensemble_product_renderer(renderer)
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"no rw_ensbatch to ask: {error}"
+    if resolved is None:
+        return "no rw_ensbatch found; build it from this source tree"
+    try:
+        stat = Path(resolved).stat()
+        key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    except OSError as error:
+        return f"rw_ensbatch {resolved} cannot be read: {error}"
+    if key not in _PERCENTILE_PROBES:
+        try:
+            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True,
+                                   timeout=_PROBE_TIMEOUT_S, env=renderer_env())
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"rw_ensbatch {resolved} did not answer --ensemble-products-abi: {error}"
+        tokens = probe.stdout.strip().split("\t")[1:] if probe.returncode == 0 else []
+        _PERCENTILE_PROBES[key] = (None if ENSEMBLE_PERCENTILE_TOKEN in tokens else
+            f"rw_ensbatch {resolved} has no ensemble percentiles (no '{ENSEMBLE_PERCENTILE_TOKEN}' in its "
+            "--ensemble-products-abi line); build rw_ensbatch and rw_wrfbatch from this source tree")
+    return _PERCENTILE_PROBES[key]
 
 
 def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
@@ -1890,11 +2231,13 @@ def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
     this aggregate contract into the same Rust implementation, preserving
     typed diagnostic words and rendered bytes.
     """
-    override = os.environ.get("GPUWM_ENSEMBLE_RENDERER")
+    override_name = ("GPUWM_RW_ENSBATCH" if os.environ.get("GPUWM_RW_ENSBATCH")
+                     else "GPUWM_ENSEMBLE_RENDERER")
+    override = os.environ.get(override_name)
     if override:
         selected = Path(override)
         if not selected.is_file():
-            raise FileNotFoundError(f"GPUWM_ENSEMBLE_RENDERER names a missing file: {selected}; "
+            raise FileNotFoundError(f"{override_name} names a missing file: {selected}; "
                 "point it at the built rw_ensbatch binary or unset the override")
         return bridges.accept_resolved(selected.resolve())
     filename = executable_name("rw_ensbatch")
@@ -1905,15 +2248,41 @@ def find_ensemble_product_renderer(renderer: Path | None = None) -> Path | None:
         sibling = renderer.with_name(filename)
         if sibling.is_file():
             return bridges.accept_resolved(sibling.resolve())
-    root = Path(__file__).resolve().parent.parent
-    for candidate in (crate_dir() / "target" / "release" / filename,
-            crate_dir() / "target" / "debug" / filename,
-            root / "libexec" / "bridges" / filename,
-            packaged_bridge_dir() / filename, default_bridge_dir() / filename,
-            *legacy_bridge_candidates(filename)):
+    for candidate in _candidates(override_name, "rw_ensbatch"):
         if candidate.is_file():
             return bridges.accept_resolved(candidate.resolve())
     return renderer
+
+
+class RendererPairRefused(RuntimeError, ValueError):
+    """rw_ensbatch refused its sibling rw_wrfbatch: the two are not from one build.
+
+    A RuntimeError for the callers that already catch one, and a ValueError so the
+    ``gpuwm`` refusal boundary prints it as one line with exit 2. Breakage it prevents:
+    ``gpuwm ensemble-products`` with a mismatched pair ended in a Python traceback
+    whose last line was this refusal (rc 1)."""
+
+
+def _sibling_refusal(result) -> None:
+    """Raise the launcher's own one-line refusal when rw_ensbatch stopped on its sibling rw_wrfbatch.
+
+    Breakage it prevents: a mismatched pair was refused as "lacks the Rust CPU ensemble reduction
+    contract; build rw_ensbatch", which names neither binary that differs."""
+    if result.returncode:
+        line = next((text.strip() for text in (result.stderr or "").splitlines() if text.strip()), "")
+        if "sibling rw_wrfbatch" in line:
+            raise RendererPairRefused(line)
+
+
+def require_matched_renderer_pair(renderer: Path) -> None:
+    """Refuse a mismatched rw_ensbatch / rw_wrfbatch pair before any reduction or output.
+
+    Breakage it prevents: ``gpuwm ensemble-products`` reduced the first frame on the
+    GPU and wrote its product files before the first map draw met the refusal."""
+    probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
+                           capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
+                           env=renderer_env())
+    _sibling_refusal(probe)
 
 
 def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
@@ -1925,6 +2294,7 @@ def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     environment["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run([str(renderer), "--ensemble-diagnostic-reduce-abi"],
         capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S, env=environment)
+    _sibling_refusal(result)
     if result.returncode or result.stdout.strip() != CPU_ENSEMBLE_REDUCTION_ABI:
         raise RuntimeError("the native artifact lacks the Rust CPU ensemble reduction contract; "
             "build rw_ensbatch from this source tree before starting the forecast")
@@ -1952,14 +2322,35 @@ def product_source_label() -> str:
     return f"WOOF {version}"
 
 
+def run_cyclone_product_renderer(renderer: Path, manifest: Path):
+    """Native moving-grid tracks, stamps, animation and weighted wind swaths."""
+    import json
+    schema = json.loads(Path(manifest).read_text()).get("schema")
+    mode = "--tc-accumulator" if schema == "gpuwm.tc-accumulator.v1" else "--cyclone-products"
+    result = subprocess.run([str(renderer), mode, str(manifest)],
+                            capture_output=True, text=True, env=renderer_env())
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or 'Rust cyclone products failed')
+    written = [line.split('\t', 1)[1] for line in result.stdout.splitlines() if line.startswith('RENDERED\t')]
+    if not written or any(not Path(path).is_file() for path in written):
+        raise RuntimeError('Rust cyclone products returned no durable pictures')
+    return {'maps': written, 'manifest': str(manifest), 'renderer': str(renderer)}
+
+
 def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
                                   out_dir: Path, fields=(), domain="d01",
-                                  width=1200, height=900, source_label=None,
+                                  width=None, height=None, source_label=None,
                                   products=("mean", "spread", "min", "max", "prob", "paintball", "postage")):
     """Draw pre-reduced resident probability planes without member histories.
 
     The native mode reads the ensemble CDF5 contract directly. It never
     imports a fabricated WRF frame or recalculates ensemble reductions.
+
+    With no ``width``/``height`` each map's canvas is planned from its domain,
+    as that domain's control maps are; a sheet that tiles maps names a size.
+    Breakage this prevents (a 10-member HRRR ensemble, 14 Dec 2026): every
+    site ensemble map was a fixed 1200 x 900 canvas, so its two domains sat as
+    boxes inside it beside their 968 x 796 and 978 x 786 control maps.
     """
     renderer = find_ensemble_product_renderer(renderer)
     if source_label is None:
@@ -1967,12 +2358,24 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
                            capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
                            env=renderer_env())
-    if probe.returncode or probe.stdout.strip() != RESIDENT_ENSEMBLE_ABI:
+    _sibling_refusal(probe)
+    advertised = probe.stdout.strip().split("\t")
+    required = RESIDENT_ENSEMBLE_ABI.split("\t")
+    # S2S renderers add window/projection capabilities to this same contract.
+    # Keep the version and every base capability mandatory, allowing extras.
+    if (probe.returncode or advertised[0] != required[0]
+            or not set(required[1:]).issubset(advertised[1:])):
         raise RuntimeError("the Rust renderer lacks the resident ensemble product contract; build rw_ensbatch from this source tree")
+    lacking = [kind for kind in ("nmep", "lpmm", "percentile") if kind in products and kind not in advertised[1:]]
+    if lacking:
+        raise RuntimeError(f"the Rust renderer has no {'/'.join(lacking)} ensemble maps; build rw_ensbatch from this source tree")
     command = [str(renderer), "--ensemble-products", str(product_frame),
                "--out-dir", str(out_dir), "--domain", str(domain),
-               "--width", str(width), "--height", str(height),
                "--source-label", str(source_label), "--products", ",".join(products)]
+    if width is not None:
+        command.extend(("--width", str(width)))
+    if height is not None:
+        command.extend(("--height", str(height)))
     if fields:
         command.extend(("--fields", ",".join(fields)))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2000,7 +2403,50 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
         raise RuntimeError("; ".join(failures))
     if not written or any(not path.is_file() for path in written):
         raise RuntimeError("resident probability render completed without all reported map files")
+    _fold_ensemble_georefs(Path(out_dir), result.stdout)
     return written, result.stdout
+
+
+def _fold_ensemble_georefs(out_dir: Path, stdout: str) -> None:
+    """Each drawn map's transform (the renderer's ``GEOREF<TAB>path<TAB>json`` lines) into ``out_dir``'s
+    ``render-georef.json``, keyed by the map's path under ``out_dir``, as every other render door records it.
+    THE BREAKAGE THIS CLOSES: ensemble product maps carried no transform, so a click on one could not become a
+    latitude and longitude (no soundings on 2,016 maps of a 20-member branched ensemble). Best effort: a record
+    not written never fails the maps it describes."""
+    import json
+    from gpuwm import render_georef
+    panels = {}
+    for line in stdout.splitlines():
+        if not line.startswith("GEOREF\t"):
+            continue
+        try:
+            _, path, text = line.split("\t", 2)
+            key = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(out_dir))).as_posix()
+            panels[key] = json.loads(text)
+        except (ValueError, OSError):
+            continue
+    if panels:
+        render_georef.fold(out_dir, {"schema": render_georef.GEOREF_SCHEMA, "panels": panels,
+                                     "without_georeference": []})
+
+
+def compose_ensemble_sheet(renderer: Path, rows, output: Path, *, title, valid_time):
+    """Compose already rendered panels with the Rust renderer's sheet layout."""
+    import json
+    import tempfile
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = {"rows": [[str(Path(p).resolve()) for p in row] for row in rows],
+                  "output": str(output.resolve()), "title": str(title),
+                  "valid_time": str(valid_time)}
+    with tempfile.TemporaryDirectory(prefix="ensemble-sheet-", dir=output.parent) as scratch:
+        request = Path(scratch) / "request.json"
+        request.write_text(json.dumps(descriptor))
+        result = subprocess.run([str(renderer), "--ensemble-sheet", str(request)],
+                                capture_output=True, text=True, env=renderer_env())
+    if result.returncode or not output.is_file():
+        raise RuntimeError(result.stderr.strip() or "Rust ensemble sheet produced no image")
+    return output
 
 
 def read_ensemble_diagnostic_rows(renderer: Path, path: Path, field: str, *, row: int, rows: int):
@@ -2036,7 +2482,7 @@ def read_ensemble_diagnostic_rows(renderer: Path, path: Path, field: str, *, row
 
 
 def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
-                                valid_time, requests, inventory, scratch_directory):
+                                valid_time, requests, inventory, scratch_directory, member_weights=None):
     """Transport exact native CPU product words without Python field math."""
     import json
     import hashlib
@@ -2057,7 +2503,13 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
             "fields": [{"field": item.field,
                 "threshold_bits": np.asarray(item.thresholds, np.float32).view(np.uint32).tolist(),
                 "comparison": item.comparison, "paintball": item.paintball,
-                "spaghetti": item.spaghetti, "postage_stamp": item.postage_stamp} for item in requests]}
+                "spaghetti": item.spaghetti, "postage_stamp": item.postage_stamp,
+                # Experimental percentiles: named only when asked, so a default request is byte-identical.
+                **({"percentile_bits": np.asarray(item.percentiles, np.float32).view(np.uint32).tolist()}
+                   if getattr(item, "percentiles", ()) else {})} for item in requests]}
+        if member_weights is not None:
+            from gpuwm.ensemble.member_weights import validate_weights
+            request["member_weights"] = list(validate_weights(member_weights, len(member_order)))
         request_path.write_text(json.dumps(request, allow_nan=False) + "\n", encoding="utf-8")
         buffers = directory / "buffers"
         environment = renderer_env()
@@ -2071,6 +2523,8 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
         if (receipt.get("schema") != "gpuwm-ensemble-diagnostic-reduce.v1"
                 or receipt.get("members") != len(member_order) or receipt.get("shape") != list(shape)):
             raise RuntimeError("Rust CPU ensemble reduction returned an incompatible roster or grid")
+        if member_weights is not None and receipt.get("member_weights") != list(member_weights):
+            raise RuntimeError("Rust CPU ensemble reduction did not confirm the declared member weights")
         outputs = {}
         for row in receipt.get("buffers", ()):
             name = row.get("name")
@@ -2085,7 +2539,9 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
                     or row.get("bytes") != spec["payload_bytes"] or path.stat().st_size != spec["payload_bytes"]):
                 raise RuntimeError("Rust CPU ensemble reduction returned an incompatible typed product buffer")
             def revision(stat):
-                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                # Not the change time: a hard link, chmod or attribute moves it without a byte changing
+                # (gpuwm.output_identity._same_content), and the words are checked against their SHA-256 below.
+                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
             with path.open("rb") as source:
                 before = revision(os.fstat(source.fileno()))
                 values = np.fromfile(source, dtype=dtype).reshape(spec["shape"])
@@ -2126,9 +2582,20 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
                         section_size: tuple[int, int] | None = None,
                         section_top_km: float | None = None,
                         fills: list | None = None,
+                        from_import: Path | None = None,
+                        threads: int | None = None,
+                        bounds: str | None = None,
+                        scales=None,
+                        scale_hold: Path | None = None,
+                        layout_scale: float | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """One invocation over a whole wrfout SERIES, into ONE store.
+
+    ``scales`` (``--scale`` terms) and ``scale_hold`` (the run folder's
+    ``colour-scales``) reach the renderer by environment
+    (:func:`gpuwm.colour_scales.environment`): the user's fixed scales, and
+    the folder where the run holds each map's scale from its first frame.
 
     ``rw_wrfbatch``'s CLI has always taken ``wrfout...``; what this adds
     is a Python caller that uses it.  :func:`run_renderer` renders one
@@ -2171,11 +2638,16 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
         str(renderer),
         "--store-root", str(store_root),
         "--out-dir", str(out_dir),
-        "--products", products,
+        "--products", single_run_products(products),
         "--frames", frames,
     ]
+    if from_import is not None:
+        command.extend(("--from-import", str(from_import)))
     # The default canvas follows the domain's shape. Pixel dimensions
-    # explicitly request a fixed canvas for callers that tile panels.
+    # request a canvas that wide and that tall for callers that tile
+    # panels; a header the canvas would cut is laid out whole on more rows,
+    # and the tilers (postage pages, comparison sheets) place such a
+    # taller panel with its map at the others' height.
     if (width is None) != (height is None):
         raise ValueError(
             "a render size is a width AND a height, or neither for the "
@@ -2183,6 +2655,9 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     if width is not None:
         command.extend(("--layout", "fixed", "--width", str(width),
                         "--height", str(height)))
+    elif layout_scale is not None:
+        # The domain-shaped canvas, this many times its standard size.
+        command.extend(("--scale", repr(float(layout_scale))))
     if heavy:
         command.append("--heavy")
     if source_label:
@@ -2207,6 +2682,11 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     # engine's own default look is what it draws.
     if theme is not None:
         command.extend(("--theme", str(theme)))
+    # A zoomed view: the map frame drawn over W,E,S,N degrees, laid out by
+    # the engine (title, colour bar and basemap at the canvas's own size).
+    # ``None`` adds no argument, so the native-grid picture is unchanged.
+    if bounds is not None:
+        command.extend(("--bounds", str(bounds)))
     # The vertical-section line for ``xsec:`` products, its isotherm set
     # and the optional across-line frame; every one is engine grammar,
     # forwarded verbatim so the engine's own refusals name the mistake.
@@ -2236,7 +2716,15 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
         command.extend(("--section-top-km", repr(float(section_top_km))))
     command.extend(str(path) for path in inputs)
     try:
-        with _series_command(command, len(inputs), renderer_env()) as fitted:
+        from gpuwm import colour_scales
+
+        environment = colour_scales.environment(
+            renderer_env(), scales=scales, hold=scale_hold)
+        if threads is not None:
+            if type(threads) is not int or threads < 1:
+                raise ValueError("renderer threads must be a positive integer")
+            environment['RAYON_NUM_THREADS'] = str(threads)
+        with _series_command(command, len(inputs), environment) as fitted:
             command, cwd, env = fitted
             result = subprocess.run(
                 command, capture_output=True, text=True, errors="replace",
@@ -2352,6 +2840,8 @@ def run_renderer_difference(renderer: Path,
                             streamlines: bool | None = None,
                             width: int | None = None,
                             height: int | None = None,
+                            difference_table: str | None = None,
+                            bounds: str | None = None,
                             ) -> tuple[list[Path], list[str],
                                        list[tuple[str, str]], list[dict]]:
     """Draw products as run A minus run B for one valid time.
@@ -2361,6 +2851,8 @@ def run_renderer_difference(renderer: Path,
     the native renderer selects run B's matching valid time. Windowed
     products retain earlier frames on both sides. Return pictures,
     failures, skips and native difference range receipts.
+    ``difference_table`` is the :data:`DIFFERENCE_TABLE_ENV` value this
+    render alone draws with (``None`` leaves the caller's environment).
     """
 
     inputs_a = ([Path(wrfout_a)] if isinstance(wrfout_a, (str, os.PathLike))
@@ -2390,6 +2882,8 @@ def run_renderer_difference(renderer: Path,
                         "--height", str(height)))
     if sheet:
         command.append("--diff-sheet")
+    if bounds is not None:
+        command.extend(("--bounds", str(bounds)))
     if source_label:
         command.extend(("--source-label", source_label))
     if theme is not None:
@@ -2400,9 +2894,12 @@ def run_renderer_difference(renderer: Path,
         command.extend(("--annotate", str(annotate)))
     if streamlines is not None:
         command.append("--streamlines" if streamlines else "--barbs")
+    env = renderer_env()
+    if difference_table:
+        env[DIFFERENCE_TABLE_ENV] = difference_table
     try:
         with _difference_command(command, inputs_a, inputs_b,
-                                 renderer_env()) as fitted:
+                                 env) as fitted:
             command, env = fitted
             result = subprocess.run(
                 command, capture_output=True, text=True, errors="replace", env=env)
@@ -2442,6 +2939,7 @@ def run_renderer_difference(renderer: Path,
 __all__ = [
     "CARGO_BUILD_HINT", "COMMAND_LINE_BUDGET", "RENDERER_ABI_MARKER",  # noqa: F822 -- module __getattr__
     "DIFFERENCE_EVENT", "parse_difference_line", "run_renderer_difference",
+    "DIFFERENCE_TABLE_ENV", "DIFFERENCE_TABLE_CHOICES",
     "RENDERER_ENV", "fit_series_command",
     "NATIVE_WARNING_PREFIXES", "relay_native_warnings",
     "RENDERER_NAME", "basemap_dir",
@@ -2463,3 +2961,46 @@ __all__ = [
     "SECTION_MIN_LENGTH_KM",
     "SECTION_FILL_EVENT", "parse_section_fill",
 ]
+
+
+def run_hubwind_renderer(renderer: Path, manifest: Path, *, theme: str | None = None):
+    """Native WRF columns, table power, time statistics, tower verification and maps."""
+    env = renderer_env()
+    if theme is not None:
+        env["RUSTWX_THEME"] = theme
+    result = subprocess.run([str(renderer), '--hubwind-request', str(manifest)],
+                            capture_output=True, text=True, env=env)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or 'Rust hubwind products failed')
+    maps = [line.split('\t', 1)[1] for line in result.stdout.splitlines()
+            if line.startswith('RENDERED\t')]
+    # A picture with no valid value (NO VALID TI / NO VALID DATA) is on disk
+    # so a reader sees why, and is reported apart: never counted as drawn.
+    undrawn = [tuple(line.split('\t', 2)[1:]) for line in result.stdout.splitlines()
+               if line.startswith('UNDRAWN\t')]
+    receipts = [line.split('\t', 1)[1] for line in result.stdout.splitlines()
+                if line.startswith('RECEIPT\t')]
+    if len(receipts) != 1 or not Path(receipts[0]).is_file():
+        raise RuntimeError('native hubwind renderer did not return its receipt')
+    if any(not Path(path).is_file() for path in maps):
+        raise RuntimeError('native hubwind renderer returned missing pictures')
+    if any(len(row) != 2 for row in undrawn):
+        raise RuntimeError('native hubwind renderer returned a malformed undrawn row')
+    return {'maps': maps, 'undrawn': [(path, reason) for path, reason in undrawn],
+            'receipt': receipts[0], 'renderer': str(renderer), 'request': str(manifest)}
+
+
+def run_solar_product_renderer(renderer: Path, request: Path):
+    """Native solar computation, NOAA verification and production maps."""
+    result = subprocess.run([str(renderer), "--solar-products", str(request)],
+                            capture_output=True, text=True, env=renderer_env())
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Rust solar products failed')
+    specification = __import__('json').loads(request.read_text())
+    receipt = Path(specification['out']) / 'receipt.json'
+    if not receipt.is_file():
+        raise RuntimeError('Rust solar products returned no receipt')
+    maps = [line.split('\t', 1)[1] for line in result.stdout.splitlines() if line.startswith('RENDERED\t')]
+    if any(not Path(path).is_file() for path in maps):
+        raise RuntimeError('Rust solar products returned a missing picture')
+    return {'maps': maps, 'receipt': str(receipt), 'renderer': str(renderer)}

@@ -42,8 +42,13 @@ def _profile(
     contributing_provenances: Mapping[str, Mapping[str, str]] | None = None,
     input_normalizer: str | None = None,
     normalization: str | None = None,
+    mapping_stem: str | None = None,
 ) -> Mapping[str, object]:
     """One packaged profile: file names, byte pins, and its two roles.
+
+    ``mapping_stem`` names a mapping another profile already ships, when two
+    compositions read the same source through one mapping (an RRFS member
+    with and without its companion's condensate).
 
     ``data_role``/``provenance_role`` repeat what the composition document
     declares in ``supplements.terrain_height`` (or, for a cross-source
@@ -133,7 +138,7 @@ def _profile(
     return MappingProxyType({
         "source_format": source_format,
         "files": MappingProxyType({
-            "mapping": f"{stem}.mapping.json",
+            "mapping": f"{mapping_stem or stem}.mapping.json",
             "composition": f"{stem}.composition.json",
             "provenance": f"{stem}.provenance.json",
             **({"normalization": f"{stem}.normalization.json"}
@@ -158,14 +163,39 @@ def _profile(
 
 
 _PACKAGED_PROFILES = MappingProxyType({
+    "gefs-reforecast-grib2-v1": _profile(
+        "rw-wps-gefs-reforecast-grib2", source_format="grib2",
+        mapping="576de4015f181e72b63b9afb7e6c50e08772cbb9ff009efa74c38c255a252e87", composition="593368d096f71277706214d0cf1ab6898ac0bd428a71bb64be9049c982225d92", provenance="20bd3d3641cbade7948114b08cae950153173f28e464567c6b560cbfbcc9c45c",
+        data_role="gefs_member_in_band_surface", provenance_role="gefs_member_in_band_surface_provenance",
+        contributing_mappings={'land_mapping': {'file': 'rw-wps-gefs-retrospective-land.mapping.json', 'sha256': '55af957db69d20353833dc4f47a8b270cb164e8c7abe5c8bbcd4ce96c4449df2'}, 'seaice_mapping': {'file': 'rw-wps-ncep-r1-seaice-netcdf.mapping.json', 'sha256': '754251fa04dedae5dff4ff65bc040546871a82951424431c5de240f2850caa9b'}},
+        contributing_provenances={'land_provenance': {'file': 'rw-wps-gefs-retrospective-land.provenance.json', 'sha256': 'e9660dffeb7f622f1d10162302f5694d9c40e44f8566bab12f426d12f1e8b4c3'}, 'seaice_provenance': {'file': 'rw-wps-ncep-r1-seaice-netcdf.provenance.json', 'sha256': '50313934795556e2bccbd3ed1f9e81d7c780fc8cb52abbc6ce4219b37f045266'}},
+    ),
+
     "ecmwf-ens-open-grib2-v1": _profile(
         "rw-wps-ecmwf-ens-open-grib2",
         source_format="grib2",
-        mapping="f24b41cd53e8da762cdc1bbd786d0a43f231a246e93347f0b3f07090c7423d09",
-        composition="bd8a748fb20f9709cca13490a806f3b6b6cbf4eca72fafb1189758557fc3b53f",
+        mapping="e60114f2949e80df748d2d9fd1955aec3c1c2471db19b5ecf665712383806740",
+        composition="a58313084790807306ddca80fa1009d5187c2485aff3596a0ba1330d8940f9b5",
         provenance="e6127a3c9da1ba3834a529c135a177d3652d80bbb2c5c7ca68891e8c87d0bec3",
         data_role="ecmwf_open_data_in_band_surface",
         provenance_role="ecmwf_open_data_in_band_surface_provenance",
+        # Sea ice: the ENS open data publishes thickness only, never a
+        # concentration, so every member start had no sea ice anywhere.
+        # The composition binds sea_ice_fraction to the same cycle's GFS
+        # analysis ICEC (the route's declared gfs f000 donor), nearest
+        # 0.25-degree cell, as ecmwf-open-data-oper-grib2-v1 does.
+        contributing_mappings={
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
+            },
+        },
     ),
 
     # Native global ICON carries its coordinates in separate GDT-101
@@ -222,6 +252,34 @@ _PACKAGED_PROFILES = MappingProxyType({
         data_role="twentycrv3_netcdf_recovered_invariant",
         provenance_role="twentycrv3_netcdf_recovered_invariant_provenance",
     ),
+    # A gpuwm-hex run as an ArWen parent: the export door's frames on a
+    # regular lat-lon window (region-latlon: or global-mesh), decoded on
+    # the parent's own MPAS model levels, as many as the frame carries (55
+    # on the default suites, 59 on hrrrv5).  Terrain is in band (HGT in
+    # every frame).
+    "hex-history-netcdf-v1": _profile(
+        "rw-wps-hex-history-netcdf",
+        source_format="netcdf",
+        mapping="12eb1754e6a40bae1352850ddd36528c0ade3919f29e4afd98be88c4060f93c6",
+        composition="bbd2c5b52f13ee8f1ebfac8a138fd109ae883877d5d6fee3a5684172bec8d875",
+        provenance="701358a08bbbefaf991af412431da9c2984123fa7d155ffbc1c661c34746aec9",
+        data_role="hex_in_band_surface",
+        provenance_role="hex_in_band_surface_provenance",
+    ),
+    # The same hex export from a run on a RUC land surface (the RRFS v2 and
+    # hrrrv5 suites): its TSLB/SMOIS carry RUC's nine soil nodes, which the
+    # composition samples at the Noah layer midpoints as the HRRR, RAP and
+    # RRFS profiles do.  Chosen for a hex-global preparation by the frames'
+    # own soil_layers_stag (PROFILE_VARIANTS below), never by the caller.
+    "hex-history-ruc9-netcdf-v1": _profile(
+        "rw-wps-hex-history-ruc9-netcdf",
+        source_format="netcdf",
+        mapping="1b337391df6ea4f1044a39feba74bdbd469317cba2adb7d808364dc140c4bda6",
+        composition="4c8bdf3c1825d3822ce95728a475271d0b8efe07af6562f9112b5b4113e1799a",
+        provenance="5c6a57df515684126fc4957ca783db1ed3a936693336aeda347dbab2e5817942",
+        data_role="hex_in_band_surface",
+        provenance_role="hex_in_band_surface_provenance",
+    ),
     # HRRR's public pressure-level product (wrfprs), decoded through the
     # generic mapped route: the Lambert CONUS grid, grid-relative wind
     # rotation and nine-node RUC soil are all TABLE DATA in these three
@@ -268,8 +326,8 @@ _PACKAGED_PROFILES = MappingProxyType({
     "hrrr-native-grib2-v1": _profile(
         "rw-wps-hrrr-native-grib2", source_format="grib2",
         mapping="b8227dfb5a30165661f8268bd2b8b45d7040d9f71dd49103054df14f82320a0d",
-        composition="ec1ac78cf4e301863bd0b8e7099d265e73c700a00be5c1c759cfa80a04f1015c",
-        provenance="99c6f704b6c783bbd70672bcf2ecc23752a82a6d902a03f05b16c774d3ca4c77",
+        composition="3197e0372f333489cdfb017246cdf4809647229ffde97c8ec928639ee52daf87",
+        provenance="23f05eb17c5d3373c118df6d3ea84a97530f7e9c386bfae9ae37f34fffd44495",
         data_role="soil_surface_data",
         provenance_role="soil_surface_provenance",
         contributing_provenances={
@@ -288,6 +346,41 @@ _PACKAGED_PROFILES = MappingProxyType({
                 "sha256": "adefc1d166ab4932616d91e206542e527b9c38e9a7e4e72ba8e04a9404049f8a",
             },
         },
+    ),
+    # RAP's wrfprs product on its own rotated lat-lon lattice (GDT 3.32769,
+    # 953 x 834 at 0.121833 degrees, all of North America at 13 km): the
+    # awip32 row's 39-level ladder, surface fields, in-band terrain and
+    # nine-node RUC soil, with the rotated family carrying the grid and
+    # the grid-relative wind rotation.  wrfprs publishes specific humidity
+    # on every level (awip32 only RH), and the profile reads that record.
+    "rap-wrfprs-grib2-v1": _profile(
+        "rw-wps-rap-wrfprs-grib2", source_format="grib2",
+        mapping="d7afb7b9f865440a35d8a2fa4c93d5a94edb6a00567cae7168d1900aee336169",
+        composition="3acaffb6acb82d01ff778c629928d9ebf684622961a554bd0a719549bc1b825d",
+        provenance="0b5fd7ba5305b0a170c5ea57fc53d9b05d6f998d204ef9fe4a5b1e9815aae746",
+        data_role="rap_wrfprs_in_band_surface",
+        provenance_role="rap_wrfprs_in_band_surface_provenance",
+    ),
+    # The same wrfprs objects with RAP's condensate (cloud, ice, rain, snow,
+    # graupel on pressure levels) and 2 m relative humidity: the state form.
+    "rap-wrfprs-state-grib2-v1": _profile(
+        "rw-wps-rap-wrfprs-state-grib2", source_format="grib2",
+        mapping="e87cce58138600ab614aa298f47c0f10d1e81c88ac4251d710e4a62b488605e1",
+        composition="cac95e62b6f7d79adf76f85806442313e62fd74311c91add6b38e0cb0ecf1bbc",
+        provenance="0b5fd7ba5305b0a170c5ea57fc53d9b05d6f998d204ef9fe4a5b1e9815aae746",
+        data_role="rap_wrfprs_in_band_surface",
+        provenance_role="rap_wrfprs_in_band_surface_provenance",
+    ),
+    # RAP's wrfnat product on the same rotated lattice: the rap-native
+    # row's fifty hybrid levels, hydrometeors and aerosol numbers over
+    # the whole North American domain.
+    "rap-wrfnat-grib2-v1": _profile(
+        "rw-wps-rap-wrfnat-grib2", source_format="grib2",
+        mapping="86191d238cb71075ac1b80cda25c1ed5cb3ce44e400652ef47b2d8b85d0b30c1",
+        composition="a22e253d5ae072f26d9383de5a439711b0a6005bc1147b3e5ab20e145d8382ef",
+        provenance="b1732dd7d4a2bbaeaa545db11d0a2850a3f7cde10cf6a0fa503447f4f7924515",
+        data_role="rap_wrfnat_in_band_surface",
+        provenance_role="rap_wrfnat_in_band_surface_provenance",
     ),
     # RAP's awip32 product (AWIPS grid 221, 32 km Lambert, all of North
     # America): the one public RAP product that carries the complete
@@ -308,6 +401,80 @@ _PACKAGED_PROFILES = MappingProxyType({
         data_role="rap_awip32_in_band_surface",
         provenance_role="rap_awip32_in_band_surface_provenance",
     ),
+    # HRRR Alaska wrfprs: HRRR's own pressure-level product on its 3 km
+    # polar-stereographic Alaska grid (GDT 3.20), the hrrr-prs contract on
+    # that grid with its own wrfsfc vegetation donor.
+    "hrrr-ak-prs-grib2-v1": _profile(
+        "rw-wps-hrrr-ak-prs-grib2",
+        source_format="grib2",
+        mapping="881ddf6981aae3432649701d4958ed404cbe959c1b7ea857456b4f1b460ea4f1",
+        composition="d44609556f8bbaf7dca1667ba0e4d6c9d433ebbe3250592845df8b9975bbb501",
+        provenance="42e67a2e55b9cf46b8d4717b5eba7acceb1229f46ec8ccfa65f7a933679774af",
+        data_role="hrrr_ak_prs_in_band_surface",
+        provenance_role="hrrr_ak_prs_in_band_surface_provenance",
+        contributing_provenances={
+            "vegetation_surface_provenance": {
+                "file": "rw-wps-hrrr-ak-surface-vegetation-grib2.provenance.json",
+                "sha256": "fd0467ae52e1b019ab4d00b3a3b1695d1aa2fe0273f7242f16552c5f9fbe6dad",
+            },
+        },
+        contributing_mappings={
+            "vegetation_surface_mapping": {
+                "file": "rw-wps-hrrr-ak-surface-vegetation-grib2.mapping.json",
+                "sha256": "37ff7d8fe571f04b0c035ad04db6051c6a7d7030c5c689ef44f0cd4afafdee7a",
+            },
+        },
+    ),
+    # NCEP's NAM analysis on AWIPS grid 218 (12 km Lambert, CONUS), the
+    # 6-hourly analysis series research cases re-run from: 39 pressure
+    # levels, the surface/2 m/10 m state, in-band terrain, LAND/ICEC and
+    # the four-layer Noah soil column (the GFS layer records).  2 m
+    # humidity is RH and rides the declared 2 m RH derivation.  Selectors
+    # were read from real 2012-03-02 12Z bytes through grib2_inventory;
+    # the files NCAR's archive renames .awphys00.tm00.grib2 from 2017-03-21
+    # 12Z (complex packing, 396 messages) carry each of them once: read on
+    # 2017-03-21 12Z, 2018-05-01, 2021-12-10, 2021-12-11 and 2025-03-14.
+    "nam218-analysis-grib2-v1": _profile(
+        "rw-wps-nam218-analysis-grib2",
+        source_format="grib2",
+        mapping="fa61deb8c43daf5006ff6d7e298c45f0272ddd3925c9787a5a2f589e6b759b29",
+        composition="51c21c37b8fba2925bf063eaa556b85b8a9f29c95d83f8a0015a68f24707cf0f",
+        provenance="b4b9827b25a2fac309de68699b924b505f5f5f5eca5239287b99625ed9b4a6ec",
+        data_role="nam218_in_band_surface",
+        provenance_role="nam218_in_band_surface_provenance",
+    ),
+    # NAM 12 km forecasts (the `nam` source): the nam218 contract with a
+    # 3 h boundary spacing; the awphys forecast files carry the analysis
+    # files' records on the same grid.
+    "nam218-forecast-grib2-v1": _profile(
+        "rw-wps-nam218-forecast-grib2",
+        source_format="grib2",
+        mapping="4ba41ac2ac67a84277c679b896ccba0e67394da9369f9a1e1dc6497323b926bb",
+        composition="51c21c37b8fba2925bf063eaa556b85b8a9f29c95d83f8a0015a68f24707cf0f",
+        provenance="91dd9693aac8bfe9466c5f43a5912c9cef58c1dd7990e719f71e6f76010ec64d",
+        data_role="nam218_in_band_surface",
+        provenance_role="nam218_in_band_surface_provenance",
+    ),
+    # NCEP's North American Regional Reanalysis on AWIPS grid 221 (the RAP
+    # awip32 grid, 32 km Lambert), GRIB1: 29 pressure levels, the surface,
+    # 2 m and 10 m state and the four-layer Noah soil column, 3-hourly from
+    # 1979.  Terrain and the land mask live only in NARR's fixed-field file,
+    # bound as a static broadcast.  Winds are earth-relative (measured).
+    "narr-221-grib1-v1": _profile(
+        "rw-wps-narr-221-grib1",
+        source_format="grib1",
+        mapping="29eec0b066e0f5c1206aa4d8e540537a6babaa60d52917437b6257c4f2028401",
+        composition="70008af8d99d9c5d628386d11186d50e8579adaca81992dc67b91e44f787a6be",
+        provenance="670bc662b46547b4e3cd45f29625298a57ce62fb6b6f0fded0360157d993dc9d",
+        data_role="narr_fixed_data",
+        provenance_role="narr_fixed_provenance",
+        contributing_mappings={
+            "narr_fixed_mapping": {
+                "file": "rw-wps-narr-fixed-grib1.mapping.json",
+                "sha256": "ac2180e9c0e91939385f4c8abab75da48ced222a644437f590a3a80a12b955d1",
+            },
+        },
+    ),
     # ECCC's GDPS (GEM global) 15 km regular lat-lon GRIB2 product on MSC
     # Datamart: 33 pressure levels, surface/2m/10m state, a single
     # 0-10 cm ISBA soil layer, and the once-per-cycle analysis
@@ -319,10 +486,39 @@ _PACKAGED_PROFILES = MappingProxyType({
         "rw-wps-gem-gdps-grib2",
         source_format="grib2",
         mapping="093f2286700f539baa33b425e0d2a2f30a8622bbff3918f588c189b2c1c3f9fa",
-        composition="13d7e4ca06f8012cfd252c03d70d9fae69d2e18b9b51975445d70a506e1d90ed",
+        composition="2f1c6e6b9690a76fab1cd26b2d79d92eb16d5b83613f41a0816bdf92963c2dbf",
         provenance="823e07b38677e3c0c83da984637a4fda83d1eb09be2401cb4e0a9e433820de22",
         data_role="gdps_analysis_invariant_surface",
         provenance_role="gdps_analysis_invariant_surface_provenance",
+    ),
+    # ECCC's HRDPS (GEM continental 2.5 km) on MSC Datamart: the GDPS
+    # field set on a ROTATED lat-lon lattice (GDT 3.1, declared in the
+    # mapping's grid block, grid-relative winds rotated at decode), 28
+    # pressure levels (1015..50 hPa), in-band terrain at every lead, the
+    # land mask and ice analysis as analysis-lead invariants, the
+    # published snow water equivalent and the single 0-10 cm soil layer.
+    # Selectors were read from real 2026-10-28 12Z bytes.
+    "gem-hrdps-grib2-v1": _profile(
+        "rw-wps-gem-hrdps-grib2",
+        source_format="grib2",
+        mapping="885828516f5d8ded6ae2bc1afd6595ac504d1813213fe71e946f42d25539474a",
+        composition="8da5a4f42ce632e20ec0550b5ddffe4d049786f6378a2f6d1bf278168604bfea",
+        provenance="d16a0f90fbc165a7aca15294599c95326d9e62d0087356a0da024e56143bf954",
+        data_role="hrdps_in_band_surface",
+        provenance_role="hrdps_in_band_surface_provenance",
+    ),
+    # ECCC's RDPS (GEM regional 10 km): GDPS's 33-level field set and
+    # analysis-lead invariants (orography, land mask, ice analysis) on a
+    # rotated lat-lon lattice (GDT 3.1).  Selectors read from real
+    # 2026-10-28 12Z bytes.
+    "gem-rdps-grib2-v1": _profile(
+        "rw-wps-gem-rdps-grib2",
+        source_format="grib2",
+        mapping="325055fb5e2bd9bd5ccdf232aa1e7ca57751a85d8417518ba154665231b4798e",
+        composition="6dd41fe302bf29e499a7faadd012808055d001537d1d053e2c259ee1fa0dfdc1",
+        provenance="00493610974d7d6f26d256aa2c7ea199f4cc043a7b6d70fbacf3d7e7b01c5420",
+        data_role="rdps_analysis_invariant_surface",
+        provenance_role="rdps_analysis_invariant_surface_provenance",
     ),
     # ECMWF's AIFS single deterministic forecast (open data, 0.25-degree
     # GDT-0 GRIB2): the reduced AI-model field set as TABLE DATA.  The
@@ -343,8 +539,8 @@ _PACKAGED_PROFILES = MappingProxyType({
     "aifs-single-grib2-v1": _profile(
         "rw-wps-aifs-single-grib2",
         source_format="grib2",
-        mapping="1dec5755c55c2a527e7545bc6add7ce11beddc9fdd51c7f6ea95a8c7083d1a85",
-        composition="eccaa63a5b025c91378f005d88d93b411e9fc07724c75328a2460065590abbf7",
+        mapping="4f30cce175e902799077f0d69905e25b6d6fca38ccdccf6fd067c07b6d624e42",
+        composition="3e5d36143454b46c3fb8bf59d7ff7eba401d80606aa7fb65e99ef97e813a3426",
         provenance="26e16197183f4d2b6dffc9c732b9d18933ae26118b40d61617663a1355557f2c",
         data_role="aifs_single_in_band_surface",
         provenance_role="aifs_single_in_band_surface_provenance",
@@ -355,6 +551,20 @@ _PACKAGED_PROFILES = MappingProxyType({
                     "99adc3a8894c2d19ba37d6da6d53418a95dcf32c2b1094b86"
                     "e8ccd1feecb7b02"
                 ),
+            },
+            # Sea ice: AIFS publishes no sea-ice field at any lead, so
+            # every start had no sea ice anywhere.  The composition binds
+            # sea_ice_fraction to the same cycle's GFS analysis ICEC (the
+            # route's declared gfs f000 donor), nearest 0.25-degree cell.
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
             },
         },
     ),
@@ -368,11 +578,28 @@ _PACKAGED_PROFILES = MappingProxyType({
     "ecmwf-open-data-oper-grib2-v1": _profile(
         "rw-wps-ecmwf-open-data-oper-grib2",
         source_format="grib2",
-        mapping="95ff9698d9db7f346f3973333936e58fda5860c9f2e4f76da76b2ed2c1284185",
-        composition="3bd9c9cc25c74b53169b586e9d9ff499aeef3f512ef35c8dd551fd769fdfe5c1",
+        mapping="e3637e86c9998a1e49197206a13b7e5338651ae70f8efd5ebd7c8a4dfcffb6fb",
+        composition="cae4f4c02cb2a730bd8430891743220c4a7f9c036175b01584ee876151c89bd2",
         provenance="c574a07fb303620eab432eea89dad3e765ccd510d965f2b0734c4e278d435b8b",
         data_role="ecmwf_open_data_in_band_surface",
         provenance_role="ecmwf_open_data_in_band_surface_provenance",
+        # Sea ice: ECMWF open data publishes thickness only, never a
+        # concentration (0.25- and 0.1-degree indexes checked 2026-10-28),
+        # so every IFS start had no sea ice anywhere.  The composition
+        # binds sea_ice_fraction to the same cycle's GFS analysis ICEC (the
+        # route's declared gfs f000 donor), nearest 0.25-degree cell.
+        contributing_mappings={
+            "seaice_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+        contributing_provenances={
+            "seaice_provenance": {
+                "file": "rw-wps-gfs-analysis-seaice.provenance.json",
+                "sha256": "2ced4ae3b2d6f8974fd9a259b97bf18483f972b41e66ff1b112b297468b0af64",
+            },
+        },
     ),
     # NCEP's GDAS analysis-cycle pgrb2 at 0.25 degrees: record-for-record
     # the GFS pgrb2 catalogue (696/696 at f000, MEASURED), arriving at a
@@ -385,6 +612,25 @@ _PACKAGED_PROFILES = MappingProxyType({
     # and the one analysis-stamped product has no land surface at all.
     # Selectors were authored from real 2026-08-17 06Z bytes through the
     # converged grib-core inventory.
+    "gfs-pressure-grib2-v1": _profile(
+        "rw-wps-gfs-pressure-grib2", source_format="grib2",
+        mapping="1693f961d657924e1bb557b71aa17c5b16105894259fd347398cb0db9573485d",
+        composition="821c95afc8ec03e455a89620949c3690155600d7d99824d1755c93ac420eb246",
+        provenance="1f2cc7f3504befed0f1d511f209cf4c322757a109107966c6c35f7da7722459f",
+        data_role="native_surface", provenance_role="native_surface_provenance",
+    ),
+    "hafs-pressure-grib2-v1": _profile(
+        "rw-wps-hafs-pressure-grib2", source_format="grib2",
+        mapping="256c57a3ccb25c585259bce9d7f6a66aacfcc7b4ea804af2e49306c51e599438",
+        composition="6f0d7210cc83e105b97ea2a8d423f3af6b02d3f0d2838bd7cf66e483eaf1d705",
+        provenance="04a3a2c333943fcbcd7096078d0f1949a87b7e1be0886d1a8fabfbc86b5913e6",
+        data_role="native_surface", provenance_role="native_surface_provenance",
+        contributing_mappings={"physical_analysis_surface_mapping": {
+            "file": "rw-wps-earth2-gdas-donor.mapping.json",
+            "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1"}},
+        contributing_provenances={"physical_analysis_surface_provenance": {
+            "file": "rw-wps-hafs-surface-donor.provenance.json", "sha256": "51f4431a24c2e2f78baf04ff22462b793ca6bf433b61065565aee1c26761c58c"}},
+    ),
     "gdas-pgrb2-0p25-grib2-v1": _profile(
         "rw-wps-gdas-pgrb2-0p25-grib2",
         source_format="grib2",
@@ -414,6 +660,181 @@ _PACKAGED_PROFILES = MappingProxyType({
         composition="39953c876827616ee0142a26729a2d9813d062ca9350500e0d232a901cd00b41",
         provenance="7199ecd0f94c06d8c1d98829ebf66f24a78905ccc6cf52643aeba6e2f2979fad",
         composition_state="pending_cross_source",
+    ),
+    # NVIDIA Earth-2 model output (FourCastNet 3, SFNO, Pangu, Aurora,
+    # FengWu, GraphCast, AIFS through earth2studio) as Earth2Studio's
+    # NetCDF4Backend writes it: one variable per field and level, (time,
+    # lead_time, lat, lon), no units in the file (the mapping's
+    # producer_attributes carries Earth2Studio's lexicon).  The land
+    # surface these models do not publish is borrowed from the ERA5
+    # analysis at the forecast's initialization (ARCO, keyless) through the
+    # cross-source composition, as the AIGFS hybrid borrows it from GDAS.
+    # Authored from gpuwm/authorities/earth2-models.v1.json by
+    # tools/author_earth2_profile.py; proven on real FCN3 bytes 2026-10-19.
+    "earth2-stormcast-hrrr-netcdf-v1": _profile(
+        "rw-wps-earth2-stormcast-hrrr-netcdf",
+        source_format="netcdf",
+        mapping="bd9435782a2f7e0315419a89f2b584ef9d663ee1bd4833fa02d5a0215a3f997c",
+        composition="41c3cefb12cda90c50f19777a5e35238ae93eca19e5f32f1686d0214061b0dd3",
+        provenance="c49ac5b2da4e02631d44d61bb210f63e992f8c243388937f57f2695e314598f1",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-hrrr-native-donor.mapping.json",
+                "sha256": "d97b028807c5ac090a95674c10e508dd0598b30b82336f971c57b781d2f12634",
+            },
+        },
+    ),
+    "earth2-stormcast-conus-hrrr-netcdf-v1": _profile(
+        "rw-wps-earth2-stormcast-conus-hrrr-netcdf",
+        source_format="netcdf",
+        mapping="e54a5a39bf69a38fdefdbc14afb3c3db45811d053e97f4ff75179cebd845a89d",
+        composition="41c3cefb12cda90c50f19777a5e35238ae93eca19e5f32f1686d0214061b0dd3",
+        provenance="20e1eeb5e9ec1bac254fb77e3ba670b8e961ba6d58ba6845c9e4bfe6af3d1847",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-hrrr-native-donor.mapping.json",
+                "sha256": "d97b028807c5ac090a95674c10e508dd0598b30b82336f971c57b781d2f12634",
+            },
+        },
+    ),
+    "earth2-pl13-q-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-q-netcdf",
+        source_format="netcdf",
+        mapping="814639a651cb44d861489c46c583921ccccccfac51a06cd1a3c390b8ef4441b2",
+        composition="8b88da8dd45e6d2067babdd3706df8b3c11321fcc5d7ea02a479360b3564871b",
+        provenance="ab7aa121392c15667befc84351431431c49604055705e711e70d5f3e89b1a7cb",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-era5-arco-netcdf-donor.mapping.json",
+                "sha256": "fc6d7a02be6610e29b8f4da8c723c3ce32a55407a4fd70543ab81bf2c7034682",
+            },
+        },
+    ),
+    "earth2-sparse-r-netcdf-v1": _profile(
+        "rw-wps-earth2-sparse-r-netcdf",
+        source_format="netcdf",
+        mapping="e7207f7f3819cb6cf6b0e312f85fdf17fbc7db628762fda0ac04aec3e077cfaa",
+        composition="1b028d4da5d95189344c49b215b9fb303000767d7464a9f23af6cf1e5eb11cd6",
+        provenance="0204d362fe49f9d0d2be9b8358f8245798654771a2a13f1cabc9ea57fd163b08",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-era5-arco-netcdf-donor.mapping.json",
+                "sha256": "fc6d7a02be6610e29b8f4da8c723c3ce32a55407a4fd70543ab81bf2c7034682",
+            },
+        },
+    ),
+    "earth2-pl13-q-gfs-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-q-gfs-netcdf",
+        source_format="netcdf",
+        mapping="7ce88cdbf032252329e166ef2a7c465de93a9dbdfab076d80fafd32bbc59e9f2",
+        composition="3f5ce2527fb36a2d85db1d0f1d46a55c81e6dcca01a0ec3aff7fa2e533313b11",
+        provenance="80777b61866d834251b9ca7985f45ea828b2c2b2100167b189048f2202173ddf",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+    ),
+    "earth2-pl13-q-ifs-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-q-ifs-netcdf",
+        source_format="netcdf",
+        mapping="3880baab923f8ca07bbb059795a086142fd76f26a5258e9e96f2b241061ef8d6",
+        composition="4ceec22d014ece8c8dc663e1f977ccc7ca193223ae225371ed033e71a84fac8b",
+        provenance="72e860df39577f20a196ee02b48ecd0ca5c802522af4f1ab3bc7b4aee8bd03cc",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-ifs-donor.mapping.json",
+                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+            },
+        },
+    ),
+    "earth2-sparse-r-gfs-netcdf-v1": _profile(
+        "rw-wps-earth2-sparse-r-gfs-netcdf",
+        source_format="netcdf",
+        mapping="36bbacf994db8edbea01b91d1c4532a9891837e88acf55ffdd48cd262bf5f56a",
+        composition="f8ca19754a1e5cec8f5878975df6cccba3ed1a1e175ff8c7a8560cf27e45c933",
+        provenance="2e29f28ea798f1e67e334ba0e29f43875bb3b2097391ab463485573f0a21ade1",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+    ),
+    "earth2-sparse-r-ifs-netcdf-v1": _profile(
+        "rw-wps-earth2-sparse-r-ifs-netcdf",
+        source_format="netcdf",
+        mapping="baf137c563208c250ee9f7aa13d9fdc1519830e668dd47afa4a65c17a8fddbfc",
+        composition="9fd1eae2df0c6ec3da2c4dfe51228816ab0450ca50f5e52b00bfcd22b4fcfa92",
+        provenance="cbb4079023cbb7e35a8eb17c0b9814ec76e132d37c0e62b7c85afae8ce3d53d6",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-ifs-donor.mapping.json",
+                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+            },
+        },
+    ),
+    "earth2-pl13-rh-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-rh-netcdf",
+        source_format="netcdf",
+        mapping="abceb83c784e6749fd650af10463b2b23bee32f86b1b5829d71fd60fae9c773d",
+        composition="8b88da8dd45e6d2067babdd3706df8b3c11321fcc5d7ea02a479360b3564871b",
+        provenance="e7e4ead6b5e269ebbba8682461f37815bffe9b4804607af1526b242006fe65d9",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-era5-arco-netcdf-donor.mapping.json",
+                "sha256": "fc6d7a02be6610e29b8f4da8c723c3ce32a55407a4fd70543ab81bf2c7034682",
+            },
+        },
+    ),
+    "earth2-pl13-rh-gfs-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-rh-gfs-netcdf",
+        source_format="netcdf",
+        mapping="3113c80d149eec08dd3747a2955bd281c2746fbe394da41d584356253c458dad",
+        composition="3f5ce2527fb36a2d85db1d0f1d46a55c81e6dcca01a0ec3aff7fa2e533313b11",
+        provenance="3df59fd76ffcac01aa98d431fa77cd591b951012b9e9856f28af9bdc5db92e7e",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-gdas-donor.mapping.json",
+                "sha256": "e24542b3a9747c37614451d29eb4047b5f17f6068e3e63c299a2cc5367d8d8a1",
+            },
+        },
+    ),
+    "earth2-pl13-rh-ifs-netcdf-v1": _profile(
+        "rw-wps-earth2-pl13-rh-ifs-netcdf",
+        source_format="netcdf",
+        mapping="129661c93e1ba1017ca3030db89551b8d7144b4dd4d1fbd5a4fd6eacb55c5685",
+        composition="4ceec22d014ece8c8dc663e1f977ccc7ca193223ae225371ed033e71a84fac8b",
+        provenance="1dd4542a617245af8640da504f5a9a31d2d10bc72fbd9834aeaa71923e36c67e",
+        data_role="physical_analysis_surface_data",
+        provenance_role="physical_analysis_surface_provenance",
+        contributing_mappings={
+            "physical_analysis_surface_mapping": {
+                "file": "rw-wps-earth2-ifs-donor.mapping.json",
+                "sha256": "ac39bd4c9a59a5bc2e7fded1863d70c8bcb4e163367c6b187f62ca8bbc5cbb04",
+            },
+        },
     ),
     # The AIGFS HYBRID: the same operational NOMADS atmosphere (every
     # selector still pins subcenter=0 against the S3/EAGLE imposter) made
@@ -466,6 +887,24 @@ _PACKAGED_PROFILES = MappingProxyType({
     # answers only how a verified member's FIELDS decode.  Selectors
     # were authored from real 2026-08-17 00Z bytes through the converged
     # grib-core inventory.
+    "gefs-v11-flat-grib2-v1": _profile(
+        "rw-wps-gefs-v11-flat-grib2",
+        source_format="grib2",
+        mapping="dd6a686fbcc739ec30369b377abb4148a1fdc742145d928a2ca4f9c6f740b6c8",
+        composition="20b454f08f5a6a1995e9c3051cfd75c0f7a87948038794a7df5df9c96b554658",
+        provenance="8659bf35897a1c35a01fce996f5ce5c5682701c2198944485bce3947baf03dd0",
+        data_role="gefs_member_in_band_surface",
+        provenance_role="gefs_member_in_band_surface_provenance",
+    ),
+    "gefs-v11-grib2-v1": _profile(
+        "rw-wps-gefs-v11-grib2",
+        source_format="grib2",
+        mapping="ff6560082eaec715934a35fecc8d84be6226d62f012a70f03ffe2fa61a6ac599",
+        composition="65fa7756915f178d96ac67455f381caba3d466c2b33efe86eaeedf54d542a4fc",
+        provenance="815a4bee91429d90d29a1a172f9e7e2e1479e7538cb3fa5e5c2fde0eb1b69739",
+        data_role="gefs_member_in_band_surface",
+        provenance_role="gefs_member_in_band_surface_provenance",
+    ),
     "gefs-ensemble-grib2-v1": _profile(
         "rw-wps-gefs-ensemble-grib2",
         source_format="grib2",
@@ -475,13 +914,17 @@ _PACKAGED_PROFILES = MappingProxyType({
         data_role="gefs_member_in_band_surface",
         provenance_role="gefs_member_in_band_surface_provenance",
     ),
-    # DWD open data's ICON-EU regular-lat-lon product set through the
-    # generic mapped route: field-per-file bz2 GRIB2 objects, the 20-level
-    # pressure ladder, once-per-cycle invariant FR_LAND/HSURF, and the
-    # TERRA soil column (temperature at nine depth nodes, water as
+    # DWD open data's ICON-EU through the generic mapped route: the
+    # 20-level pressure ladder, once-per-cycle invariant FR_LAND/HSURF, and
+    # the TERRA soil column (temperature at nine depth nodes, water as
     # column-integrated mass over the eight layers whose midpoints are
     # those interior nodes).  Selectors were authored from real
     # 2026-08-17 00Z bytes through the converged grib-core inventory.
+    # From 2026-12-01 DWD publishes ICON-EU on its native grid-62 mesh
+    # only, so the profile is normalized first by the same GDT-101 stage
+    # as ICON global; the remapped intermediates carry the regular-window
+    # names and the same product sections, so the mapping, composition and
+    # provenance documents (and their digests) are unchanged.
     "icon-eu-regular-grib2-v1": _profile(
         "rw-wps-icon-eu-regular-grib2",
         source_format="grib2",
@@ -490,6 +933,8 @@ _PACKAGED_PROFILES = MappingProxyType({
         provenance="79ed94eee82ef0dc90b0e5b4ea79ce437f9006aa80d873bc297542002421fa57",
         data_role="icon_eu_invariant_surface",
         provenance_role="icon_eu_invariant_surface_provenance",
+        input_normalizer="icon-eu-gdt101-pressure-v1",
+        normalization="62b84fbee56cb69e6f327296fdbf7e67820bf9a09fe0cfce5720bf29e2258f1a",
     ),
     # NCEP's operational AI global ensemble member state (Project EAGLE,
     # 0.25-degree GDT-0 GRIB2, 13 pressure levels), completed by a
@@ -541,6 +986,15 @@ _PACKAGED_PROFILES = MappingProxyType({
     # against the live operational cycle (2026-08-17 00Z) through the
     # converged grib-core inventory: 19 of 19 fields, exactly one record
     # each per valid time, pair disjoint.
+    "rrfs-prslev-2dfld-state-grib2-v1": _profile(
+        "rw-wps-rrfs-prslev-2dfld-state-grib2",
+        source_format="grib2",
+        mapping="339ec07260c3c4202f72b3de2f9c3112cce59189252835af69fbb52e9511b698",
+        composition="b57bc35aa7d210fc51011164f0e4f826e1e9f8e0f348c930ccf0037bd923a41b",
+        provenance="e364f22ec917bfd991ec3bb756aa49b697d03c7cd425d40a35501dd769f279de",
+        data_role="rrfs_prslev_2dfld_in_band_surface",
+        provenance_role="rrfs_prslev_2dfld_in_band_surface_provenance",
+    ),
     "rrfs-prslev-2dfld-grib2-v1": _profile(
         "rw-wps-rrfs-prslev-2dfld-grib2",
         source_format="grib2",
@@ -549,6 +1003,135 @@ _PACKAGED_PROFILES = MappingProxyType({
         provenance="e364f22ec917bfd991ec3bb756aa49b697d03c7cd425d40a35501dd769f279de",
         data_role="rrfs_prslev_2dfld_in_band_surface",
         provenance_role="rrfs_prslev_2dfld_in_band_surface_provenance",
+    ),
+    # One RRFS ensemble MEMBER from the public rrfsens subset, completed by
+    # its DECLARED COMPANION: the deterministic prslev+2dfld pair of the
+    # same cycle, decoded through the deterministic RRFS mapping above as
+    # a pinned contributing authority.  The member subset stops at 250 hPa
+    # and has no soil, skin temperature or land mask.  Every member field
+    # pins product definition template 1, so the member's own decode never
+    # mixes runs; the composition's companion row stacks the companion's
+    # 14 levels above 250 hPa onto the member's columns and lends the land
+    # state through the ordinary field_sources grammar.  The composition
+    # receipt names which levels and fields came from which run.  Without
+    # the companion's files there is no soil state and the model top sits
+    # above the data, and the front door refuses with the row's words.
+    "rrfs-ens-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-grib2",
+        source_format="grib2",
+        mapping="f58e747dd82dc80cd6d58f3c60eaa19f3bb4ec133bd4d4b769cdd9966b428e01",
+        composition="242d529a511e21bbb2a62195a49320b1547fb4f606cd03e58d0af5d4a776b7b6",
+        provenance="e1c3997fb2b0e24cfcc671347d3cd6aea68af7f39523e5bc86040a87102649e9",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-grib2.provenance.json",
+                "sha256": "e364f22ec917bfd991ec3bb756aa49b697d03c7cd425d40a35501dd769f279de",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-grib2.mapping.json",
+                "sha256": "6b89a9d1eed5ad8868505e5560301599736837340ca2fb8d87dd4fdf872d68cb",
+            },
+        },
+    ),
+    # The same member-with-companion contract on the three further domains
+    # NOAA publishes members on (Alaska 3 km polar-stereographic, Hawaii and
+    # Puerto Rico 2.5 km Mercator), each with the deterministic RRFS pair of
+    # its own domain as companion.  Derived from the CONUS documents by
+    # specs/rrfs-ens-domains.profile-spec.json: the grid and names differ,
+    # the record contract does not.
+    "rrfs-ens-ak-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-ak-grib2",
+        source_format="grib2",
+        mapping="129893c091bd3d9ded2627a342c2afa485da909c3bf58253fe987fef69712449",
+        composition="376b9e15f27f264d34a1f8c5c1bf79a524d2a77e084670116f14997699bb4045",
+        provenance="5f5a63f6866f91b0950bd22b7d2d9414400049b6f4b36870cce50aa6628a1c0e",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-ak-grib2.provenance.json",
+                "sha256": "ba273649f1b8efa2b21754aa5fd41159ab4bc06d5e25c9d6a94452ad5df2e2f2",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-ak-grib2.mapping.json",
+                "sha256": "351d25a3a76a9b336249ea7054081e301b7fa32b18580897a4380b2f04742210",
+            },
+        },
+    ),
+    "rrfs-ens-hi-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-hi-grib2",
+        source_format="grib2",
+        mapping="4a02a7c77d225cea72e5262723e11ff32be5706834221369e8ae564ab23469fc",
+        composition="867ad2b9c9252b347fa57cfe405e14aff929a95b48a13cb28ed94f40e44c4127",
+        provenance="eb449444d7512c439ec09fc43ee7394619c0a373aec428875ce0abb8edf85e20",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-hi-grib2.provenance.json",
+                "sha256": "6b9eb5f845d408eb68f731a144f40d675c077731d1c94722cd368a64b679d655",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-hi-grib2.mapping.json",
+                "sha256": "6396ce9ee7875cb00f37e679f94e7ed0ee807ec9d8b7f4957e1795d17eac130c",
+            },
+        },
+    ),
+    "rrfs-ens-pr-member-companion-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-pr-grib2",
+        source_format="grib2",
+        mapping="85d7d803eea01c31808b779a14a1e04c82aa072f630d97e0497f9762849c9213",
+        composition="80156e099472350e501799f2cc43da02813f516dd2c1314f3df65edceb0a787e",
+        provenance="f308a47edb3a29ed13ccf290ea73acc469c3d9936e92e680cd9ec82243f946cd",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-pr-grib2.provenance.json",
+                "sha256": "cef8a35648fdd4c08483e8022ed4e64de004a96d3849a696590728c7367ee9c0",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
+                "sha256": "f37a3289846f6039e5e516bee361eb6930527d27b38cd1ed520a71ac6c353e5d",
+            },
+        },
+    ),
+    # The same member and companion, with the companion's condensate lent:
+    # the deterministic run's cloud water, ice, rain, snow and graupel are
+    # taken level for level at every level of the composed column (the
+    # member publishes none), read through the deterministic hex-state
+    # mapping.  Opt-in: the member's own start stays dry as published.
+    "rrfs-ens-member-companion-condensate-grib2-v1": _profile(
+        "rw-wps-rrfs-ens-member-companion-condensate-grib2",
+        source_format="grib2",
+        mapping_stem="rw-wps-rrfs-ens-member-companion-grib2",
+        mapping="f58e747dd82dc80cd6d58f3c60eaa19f3bb4ec133bd4d4b769cdd9966b428e01",
+        composition="bdda8ad0caa7cff71f65a2acea84bd2206824e51dfd6abd9c4c3d984ea12150f",
+        provenance="f4af7da7771441cae1d16401a253ccb718831c596a7080228e89c6f0f7826855",
+        data_role="rrfs_ens_member_in_band_surface",
+        provenance_role="rrfs_ens_member_in_band_surface_provenance",
+        contributing_provenances={
+            "rrfs_ens_companion_provenance": {
+                "file": "rw-wps-rrfs-prslev-2dfld-state-grib2.provenance.json",
+                "sha256": "e364f22ec917bfd991ec3bb756aa49b697d03c7cd425d40a35501dd769f279de",
+            },
+        },
+        contributing_mappings={
+            "rrfs_ens_companion_mapping": {
+                "file": "rw-wps-rrfs-prslev-2dfld-state-grib2.mapping.json",
+                "sha256": "339ec07260c3c4202f72b3de2f9c3112cce59189252835af69fbb52e9511b698",
+            },
+        },
     ),
     # ERA5 on its NATIVE 137 hybrid sigma-pressure model levels -- the
     # first shipped profile whose vertical coordinate is not a pressure
@@ -572,12 +1155,17 @@ _PACKAGED_PROFILES = MappingProxyType({
     # zero everywhere.
     # Proven on real 2026-05-30 CDS bytes: both
     # engines byte-identical on air_pressure and geopotential_height
-    # (max ULP 0) and a preparation to rc 0.
+    # (max ULP 0) and a preparation to rc 0 -- for a donor on the same
+    # lattice as the atmosphere.  When the two CDS files sit on lattices
+    # shifted by part of a cell (corners off the 0.25 lattice), the
+    # donor is regridded by the native engine (bilinear, mask-aware,
+    # nearest for the land mask; one donor step of edge allowance) and
+    # the receipt says so (era5-137 grid mismatch, 2026-11-10).
     "era5-model-level-l137-grib2-v1": _profile(
         "rw-wps-era5-model-level-l137-grib2",
         source_format="grib2",
         mapping="65cfca7fc9fc6be102c796bd481126fe9e22491df8342fbaa1ff54b087fb09c6",
-        composition="eab1fcd5c10a746ebdaf269e910e08ea77a40d0db9789539423cbda477201e62",
+        composition="f8018559badbe5d974f19406d2b33b1d60942b726c58ced2d08fbcb20cf3833f",
         provenance="3c6477f94c1ab3428c5f3f1d6fb29c57ca9620dfecf41d600ca165df8609da7c",
         data_role="physical_analysis_surface_data",
         provenance_role="physical_analysis_surface_provenance",
@@ -609,6 +1197,18 @@ _PACKAGED_MEMBER_GRAMMARS = MappingProxyType({
         "file": "rw-wps-rrfs-ops-subset-grib2.members.json",
         "sha256": "2924d472498e298b01cf3a34fe876a950803b1007be8a22e7b639c13a82ad217",
     }),
+    "rrfs-ops-subset-ak-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-ak-grib2.members.json",
+        "sha256": "288d6ba7a6bc895a6b38e8a13ae8322884f091a6928667d4fe595b517946501e",
+    }),
+    "rrfs-ops-subset-hi-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-hi-grib2.members.json",
+        "sha256": "24d58b5234d5cd8befaa41f05de7b2de74342f44c09e70f01722d94f35805fc2",
+    }),
+    "rrfs-ops-subset-pr-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-rrfs-ops-subset-pr-grib2.members.json",
+        "sha256": "a52c9dbbcbb943308eb115122027c70ca81b4f2c5df7b6e4b3b709b93ca6d3d7",
+    }),
     "ecmwf-ens-open-grib2-members-v1": MappingProxyType({
         "file": "rw-wps-ecmwf-ens-open-grib2.members.json",
         "sha256": "f5e3103d949b1851171bdad56e19203c2716170fa77c5003728324cda7104167",
@@ -620,6 +1220,16 @@ _PACKAGED_MEMBER_GRAMMARS = MappingProxyType({
     # (geavg/gespr) share the member directories and filename pattern.
     # Every declared value was measured from real 2026-08-17 00Z bytes
     # through the extended grib-core inventory.
+    "gefs-v11-flat-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-gefs-v11-flat-grib2.members.json",
+        "sha256": "c6eb2d709eb1be7641c41cedfeb43c2441918abd980ecde1931ff3882fc0cd5f",
+    }),
+    "gefs-reforecast-grib2-members-v1": MappingProxyType({'file': 'rw-wps-gefs-reforecast-grib2.members.json', 'sha256': 'fe51794a16335247b4b177fe6901ff5b8f66b94ebbde1e716407351a2ebaca10'}),
+    "gefs-reforecast-weekly-grib2-members-v1": MappingProxyType({'file': 'rw-wps-gefs-reforecast-weekly-grib2.members.json', 'sha256': 'cf8668dff0ca704ac0382a24990212b91c236160a550a392d7c1d430203b3bd1'}),
+    "gefs-v11-grib2-members-v1": MappingProxyType({
+        "file": "rw-wps-gefs-v11-grib2.members.json",
+        "sha256": "cd18697dffe60a37ec7cd968460eb51595286c63e6add20f465076be334aa593",
+    }),
     "gefs-ensemble-grib2-members-v1": MappingProxyType({
         "file": "rw-wps-gefs-ensemble-grib2.members.json",
         "sha256": (
@@ -916,6 +1526,88 @@ def packaged_authority_sha256(profile_id: str) -> Mapping[str, str]:
     """One profile's immutable SHA-256 contract, without touching disk."""
 
     return packaged_profile(profile_id)["sha256"]   # type: ignore[return-value]
+
+
+#: Packaged profiles a source's profile hands its preparation to when the
+#: source's own files say they are laid out another way.  One source can
+#: write more than one layout: a gpuwm-hex export carries the soil column
+#: of the land surface its run used, Noah's four layers or RUC's nine
+#: nodes, under one source id.  Each variant is a full profile of its own
+#: (three pinned documents); the front door picks the one whose layered
+#: soil selectors the first input file satisfies, and the forecast runner
+#: accepts a preparation bound to any of them by its composition pin.
+#: THE BREAKAGE THIS PREVENTS (a recorded run, 2026-11-10): an
+#: ArWen downscale of a hex run on the RRFS v2 suite was refused at prep,
+#: "soil_temperature selector layer_value=10.0 matches 0 entries of
+#: 'soil_layers_stag' ([0.0, 0.5, 3.0, 7.5, ...])", because the only
+#: hex-history profile named Noah's layers.
+PROFILE_VARIANTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "hex-history-netcdf-v1": ("hex-history-ruc9-netcdf-v1",),
+})
+
+
+def packaged_profile_family(profile_id: str) -> tuple[str, ...]:
+    """The profile and its layout variants, the profile itself first."""
+
+    return (profile_id, *PROFILE_VARIANTS.get(profile_id, ()))
+
+
+def packaged_variant_for_composition(profile_id: str, composition_sha256: str) -> str:
+    """The member of ``profile_id``'s family whose composition is pinned at
+    ``composition_sha256``; ``profile_id`` itself when none is (its own
+    checks then refuse the preparation as before)."""
+
+    for member in packaged_profile_family(profile_id):
+        if packaged_authority_sha256(member)["composition"] == composition_sha256:
+            return member
+    return profile_id
+
+
+def _layer_selectors(profile_id: str) -> dict[str, set[float]]:
+    """``{layer_dimension: {layer_value, ...}}`` over the profile's soil column."""
+
+    composition = json.loads(packaged_authorities(profile_id)["composition"].read_text(encoding="utf-8"))
+    soil = composition.get("soil_layers") or {}
+    wanted: dict[str, set[float]] = {}
+    for row in [*soil.get("source_layers", ()), *soil.get("source_nodes", ())]:
+        for selector in (row.get("selectors") or {}).values():
+            if isinstance(selector, Mapping) and "layer_value" in selector and "layer_dimension" in selector:
+                wanted.setdefault(str(selector["layer_dimension"]), set()).add(float(selector["layer_value"]))
+    return wanted
+
+
+def packaged_variant_for_inputs(profile_id: str, files) -> str:
+    """The member of ``profile_id``'s family whose layered soil selectors the
+    first readable input file answers exactly: every value it names is on the
+    file's layer coordinate, and the coordinate holds no other.  ``profile_id``
+    when it has no variants, no file can be read yet, or none matches (its own
+    decode then refuses with the coordinate it found)."""
+
+    family = packaged_profile_family(profile_id)
+    if len(family) == 1:
+        return profile_id
+    first = next((Path(f) for f in files or () if Path(f).is_file()), None)
+    if first is None:
+        return profile_id
+    # The layer coordinates are decoded in Rust like every other NetCDF read
+    # (gpuwm.netcdf_bridge).  A file the bridge cannot read -- or no bridge
+    # -- leaves the profile as named, and its own decode refuses with why.
+    from gpuwm.netcdf_bridge import Dataset, NetcdfBridgeMissing, NetcdfDecodeError
+    try:
+        from gpuwm.io.netcdf_serialization import netcdf4_session  # one thread in HDF5 at a time
+        with netcdf4_session(), Dataset(first) as dataset:
+            names = [name for name in dataset.variables if name in dataset.dimensions]
+            dataset.prefetch(names)
+            coordinates = {name: {float(v) for v in dataset.variables[name][:].ravel().tolist()}
+                           for name in names}
+    except (OSError, KeyError, ValueError, TypeError,
+            NetcdfBridgeMissing, NetcdfDecodeError):
+        return profile_id
+    for member in family:
+        wanted = _layer_selectors(member)
+        if wanted and all(coordinates.get(dim) == values for dim, values in wanted.items()):
+            return member
+    return profile_id
 
 
 def packaged_contributing_sha256(profile_id: str) -> Mapping[str, str]:

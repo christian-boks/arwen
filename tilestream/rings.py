@@ -358,9 +358,6 @@ class RingPlan:
     def ntiles(self) -> int:
         return len(self.specs)
 
-    def bands_of(self, tile: int) -> list[Band]:
-        return [b for b in self.bands if b.tile == tile]
-
     def cells_by_kind(self) -> dict[str, int]:
         out = {k: 0 for k in self.kinds}
         for b in self.bands:
@@ -787,7 +784,8 @@ class _BlockList:
         rt = _gather._runtime()
         parms = self._parms
         addr = self._addr
-        memcpy3d = rt.memcpy3DAsync
+        from gpuwm.hip_runtime import memcpy3d_function
+        memcpy3d = memcpy3d_function(rt)
         stream_ptr = int(getattr(stream, "ptr", stream))
         pointer = _gather.array_pointer
         to_arena = self.direction == "save"

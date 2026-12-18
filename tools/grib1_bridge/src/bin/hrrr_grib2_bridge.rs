@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+use rayon::prelude::*;
 
 const HYBRID_LEVEL_TYPE: u8 = 105;
 const SOIL_LEVEL_TYPE: u8 = 106;
@@ -113,24 +114,69 @@ const OPTIONAL_HYBRID_SPECS: [HybridSpec; 2] = [
 ];
 
 /// Optional native-level records. Requests come from --extras, never defaults.
-const EXTRA_SPECS: [HybridSpec; 3] = [
+///
+/// QNC/QNI/QNR are HRRR's own analyzed Thompson number concentrations (cloud
+/// droplets NCONCD 0/6/28, cloud ice NCCICE 0/6/29, rain SPNCR 0/1/100, all
+/// kg-1 on the 50 hybrid levels).  An HRRR start that carries HRRR's mass
+/// but diagnoses the numbers from it is not HRRR's state; the names are the
+/// WPS names the RRFS fork's case 7/9 read (mpas_init_atm_cases.F:5007-5009).
+///
+/// OMEGA is HRRR's own vertical velocity (VVEL 0/2/8, Pa s-1, signed) on the
+/// 50 hybrid levels.  WRF's real leaves W at zero; an HRRR start without it
+/// begins with no vertical motion anywhere (gpuwm.ingest.real
+/// CARRIED_VERTICAL_VELOCITY_POLICY carries it as W).
+const EXTRA_SPECS: [HybridSpec; 7] = [
     HybridSpec { name: "MASSDEN", parameter: Parameter { discipline: 0, category: 20, number: 0 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
     HybridSpec { name: "PMTF", parameter: Parameter { discipline: 0, category: 13, number: 193 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
     HybridSpec { name: "PMTC", parameter: Parameter { discipline: 0, category: 13, number: 192 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
+    HybridSpec { name: "QNC", parameter: Parameter { discipline: 0, category: 6, number: 28 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
+    HybridSpec { name: "QNI", parameter: Parameter { discipline: 0, category: 6, number: 29 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
+    HybridSpec { name: "QNR", parameter: Parameter { discipline: 0, category: 1, number: 100 }, earlier_parameters: &[], nonnegative: true, require_any_positive: false },
+    HybridSpec { name: "OMEGA", parameter: Parameter { discipline: 0, category: 2, number: 8 }, earlier_parameters: &[], nonnegative: false, require_any_positive: false },
 ];
 
+/// Optional single-level records, requested through the same --extras list.
+/// RH2 is HRRR's 2 m relative humidity (0/1/1 at 2 m above ground, percent),
+/// the record the RAP/HRRR Vtable maps to RH at 200100: MPAS case 7 forms
+/// its first-guess q2 from that record alone, so a start without it has
+/// q2 = 0 everywhere.
+const EXTRA_SURFACE_SPECS: [SurfaceSpec; 1] = [SurfaceSpec {
+    name: "RH2",
+    parameter: Parameter { discipline: 0, category: 1, number: 1 },
+    level_type: 103,
+    level_value: 2.0,
+    nonnegative: true,
+}];
+const EXTRA_SURFACE_UNITS: [&str; 1] = ["%"];
+
+#[cfg(test)]
 fn requested_extras(text: &str) -> Result<Vec<HybridSpec>, Box<dyn Error>> {
-    let mut result = Vec::new();
+    let (hybrid, surface) = requested_extra_sets(text)?;
+    if let Some(spec) = surface.first() {
+        return Err(format!("extra {} is a single-level record, not a hybrid one", spec.name).into());
+    }
+    Ok(hybrid)
+}
+
+/// The --extras list, split into the hybrid and the single-level tables.
+fn requested_extra_sets(text: &str) -> Result<(Vec<HybridSpec>, Vec<SurfaceSpec>), Box<dyn Error>> {
+    let mut hybrid: Vec<HybridSpec> = Vec::new();
+    let mut surface: Vec<SurfaceSpec> = Vec::new();
     for name in text.split(',') {
-        let spec = EXTRA_SPECS.iter().find(|spec| spec.name == name)
-            .ok_or_else(|| format!("unknown extra {name:?}: no numeric selector exists to prevent decoding the wrong tracer"))?;
-        if result.iter().any(|item: &HybridSpec| item.name == name) {
+        if hybrid.iter().any(|item| item.name == name) || surface.iter().any(|item| item.name == name) {
             return Err(format!("duplicate extra {name}: would duplicate the manifest inventory").into());
         }
-        result.push(*spec);
+        if let Some(spec) = EXTRA_SPECS.iter().find(|spec| spec.name == name) {
+            hybrid.push(*spec);
+        } else if let Some(spec) = EXTRA_SURFACE_SPECS.iter().find(|spec| spec.name == name) {
+            surface.push(*spec);
+        } else {
+            return Err(format!("unknown extra {name:?}: no numeric selector exists to prevent decoding the wrong tracer").into());
+        }
     }
-    result.sort_by_key(|spec| spec.name);
-    Ok(result)
+    hybrid.sort_by_key(|spec| spec.name);
+    surface.sort_by_key(|spec| spec.name);
+    Ok((hybrid, surface))
 }
 
 const HYBRID_SPECS: [HybridSpec; 11] = [
@@ -389,6 +435,56 @@ const SURFACE_SPECS: [SurfaceSpec; 11] = [
         nonnegative: true,
     },
 ];
+
+/// The PBL height the cycle's own forecast carried into this analysis
+/// (HPBL, WMO 0/3/18, surface), read when the wrfnat publishes it.  An HRRR
+/// f00 is a cycled state: its wrfinput holds the background forecast's
+/// PBLH, so NOAA's f00 products (the GUST message, every PBL-depth
+/// product) see a boundary layer.  A cold start that seeds zero, as real.exe
+/// does, wrote PBLH = 0 at every point of the initial history, so the f00
+/// gust was the bare 10 m wind (measured 2026-10-21 06Z: WOOF f00 gust
+/// 2.6 m/s weaker than the same wrf-rust gust on NOAA's own f00 state,
+/// where PBLH averaged 347 m).  Optional: a file without it selects exactly
+/// the records it always did, and the run keeps the stock zero.
+///
+/// The low, middle and high cloud cover the cycle carries (LCDC, MCDC,
+/// HCDC, WMO 0/6/3-5 on the layer surfaces 214/224/234, percent) seed the
+/// initial CLDFRA's cover the same way: the wrfnat publishes no 3-D cloud
+/// fraction, and HRRR's cover is mostly MYNN subgrid cloud that a start
+/// state does not hold (2026-10-21 06Z: the radiation's own cloud fraction
+/// of the start state gave a column-maximum mean of 6 % against NOAA's 54 %).
+const OPTIONAL_SURFACE_SPECS: [SurfaceSpec; 4] = [
+    SurfaceSpec {
+        name: "PBLH",
+        parameter: Parameter { discipline: 0, category: 3, number: 18 },
+        level_type: SURFACE_LEVEL_TYPE,
+        level_value: 0.0,
+        nonnegative: true,
+    },
+    SurfaceSpec {
+        name: "LCDC",
+        parameter: Parameter { discipline: 0, category: 6, number: 3 },
+        level_type: 214,
+        level_value: 0.0,
+        nonnegative: true,
+    },
+    SurfaceSpec {
+        name: "MCDC",
+        parameter: Parameter { discipline: 0, category: 6, number: 4 },
+        level_type: 224,
+        level_value: 0.0,
+        nonnegative: true,
+    },
+    SurfaceSpec {
+        name: "HCDC",
+        parameter: Parameter { discipline: 0, category: 6, number: 5 },
+        level_type: 234,
+        level_value: 0.0,
+        nonnegative: true,
+    },
+];
+/// Units the gate declares for each optional surface field, in table order.
+const OPTIONAL_SURFACE_UNITS: [&str; 4] = ["m", "%", "%", "%"];
 
 // Optional analyzed fields carried beside the soil subset. The fetch source
 // metadata declares which records it appends; selection is numeric here.
@@ -656,11 +752,43 @@ fn inventory_atmosphere(
     expected_cycle: &str,
     forecast_hour: u32,
     extras: &[HybridSpec],
+    surface_extras: &[SurfaceSpec],
     analyzed_aerosol: bool,
 ) -> Result<AtmosInventory, Box<dyn Error>> {
     let file = Grib2File::open(path)?;
-    inventory_atmosphere_with_extras(
-        &file.messages, expected_cycle, forecast_hour, extras, analyzed_aerosol)
+    let mut inventory = inventory_atmosphere_with_extras(
+        &file.messages, expected_cycle, forecast_hour, extras, analyzed_aerosol)?;
+    select_surface_extras(&file.messages, expected_cycle, forecast_hour, surface_extras, &mut inventory)?;
+    Ok(inventory)
+}
+
+/// A requested single-level extra must be published exactly once, on the
+/// hybrid grid: requested and absent is a refusal, never a silent gap.
+fn select_surface_extras(
+    messages: &[Grib2Message], expected_cycle: &str, forecast_hour: u32,
+    surface_extras: &[SurfaceSpec], inventory: &mut AtmosInventory,
+) -> Result<(), Box<dyn Error>> {
+    for spec in surface_extras {
+        let description = format!("{} level type {} value {}", spec.name, spec.level_type, spec.level_value);
+        let index = unique_match(messages, &description, |message| {
+            parameter_matches(message, spec.parameter)
+                && message.product.template == 0
+                && message.product.level_type == spec.level_type
+                && level_matches(message.product.level_value, spec.level_value)
+        })?;
+        let message = &messages[index];
+        validate_message_common(message, expected_cycle, forecast_hour)?;
+        if inventory.grid != GridFingerprint::from_grid(&message.grid) {
+            return Err(format!("extra {description} grid differs from the hybrid grid").into());
+        }
+        inventory.selected.push(SelectedField {
+            index,
+            variable: spec.name,
+            level_value: spec.level_value,
+            parameter: spec.parameter,
+        });
+    }
+    Ok(())
 }
 
 /// A test inventory as a configuration that requests the analyzed aerosol
@@ -692,7 +820,7 @@ fn inventory_atmosphere_with_extras(
     let mut selected = Vec::with_capacity((HYBRID_SPECS.len() + extras.len()) * N_HYBRID_LEVELS + SURFACE_SPECS.len());
     let mut common_grid: Option<GridFingerprint> = None;
     for spec in HYBRID_SPECS.iter().chain(extras.iter()) {
-        let parameter = published_parameter(messages, &spec);
+        let parameter = published_parameter(messages, spec);
         for level in 1..=N_HYBRID_LEVELS {
             let description = format!("{} hybrid level {level}", spec.name);
             let index = unique_match(messages, &description, |message| {
@@ -791,6 +919,30 @@ fn inventory_atmosphere_with_extras(
             level_value: spec.level_value,
             parameter: spec.parameter,
         });
+    }
+    for spec in OPTIONAL_SURFACE_SPECS {
+        let matches: Vec<usize> = messages.iter().enumerate().filter(|(_, message)| {
+            parameter_matches(message, spec.parameter)
+                && message.product.template == 0
+                && message.product.level_type == spec.level_type
+                && level_matches(message.product.level_value, spec.level_value)
+        }).map(|(index, _)| index).collect();
+        if matches.len() > 1 {
+            return Err(format!("duplicate optional surface {} in atmosphere input: indices {matches:?}", spec.name).into());
+        }
+        if let Some(&index) = matches.first() {
+            let message = &messages[index];
+            validate_message_common(message, expected_cycle, forecast_hour)?;
+            if common_grid.as_ref() != Some(&GridFingerprint::from_grid(&message.grid)) {
+                return Err(format!("optional surface {} grid differs from the hybrid grid", spec.name).into());
+            }
+            selected.push(SelectedField {
+                index,
+                variable: spec.name,
+                level_value: spec.level_value,
+                parameter: spec.parameter,
+            });
+        }
     }
     Ok(AtmosInventory {
         source_grid: messages[selected[0].index].grid.clone(),
@@ -892,6 +1044,35 @@ fn inventory_soil(
         forecast_hour,
         grid: common_grid.ok_or("empty soil inventory")?,
     })
+}
+
+/// The optional surface fields an atmosphere inventory selected, in table order.
+fn optional_surface_fields(inventory: &AtmosInventory) -> Vec<&'static str> {
+    OPTIONAL_SURFACE_SPECS
+        .iter()
+        .filter(|spec| inventory.selected.iter().any(|field| field.variable == spec.name))
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Declared with its unit, so the reader binds exactly what was written.
+fn optional_surface_gate_lines(inventory: &AtmosInventory) -> Vec<String> {
+    let fields = optional_surface_fields(inventory);
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let units = fields
+        .iter()
+        .map(|name| {
+            let index = OPTIONAL_SURFACE_SPECS.iter().position(|spec| spec.name == *name).unwrap();
+            format!("{name}={}", OPTIONAL_SURFACE_UNITS[index])
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        format!("optional_surface_fields\t{}", fields.join(",")),
+        format!("optional_surface_units\t{units}"),
+    ]
 }
 
 /// The optional hybrid fields an atmosphere inventory selected, in table order.
@@ -1041,6 +1222,11 @@ fn manifest_row(
     stats: Stats,
     filename: &str,
 ) -> String {
+    // Every decoded record passes here once, on its way into the manifest,
+    // so this is where a record set to 1 says so on the decode log.
+    if let Some(line) = overshoot_line(role, variable, level_value, &stats) {
+        eprintln!("{line}");
+    }
     format!(
         "{role}\t{index}\t{variable}\t{level_value}\t{level_type}\t{drt}\t{bitmap}\t{}\t{}\t{}\t{}\t{}\t{filename}\t{}\t{}\t{}\t{}\t{}",
         stats.count,
@@ -1057,11 +1243,42 @@ fn manifest_row(
 struct Stats {
     minimum: f64,
     maximum: f64,
+    /// Preserve the pre-crop hydrometeor completeness check over the source.
+    any_positive_in_source: bool,
     count: usize,
     /// Cells clamped back onto a physical bound they overshot by no more
     /// than this record's own packing step.
     clamped: ClampTally,
+    /// The subset of `clamped` that sat above a unit-fraction ceiling by
+    /// more than the packing step but no more than [`SATURATION_OVERSHOOT`]:
+    /// the analysis's own value, set to 1 and reported in one line.
+    overshoot: ClampTally,
     fill: gpuwm_preprocess_cpu::missing_value_chain::Counts,
+}
+
+/// How far above 1 a unit fraction (soil moisture, land or ice fraction)
+/// may sit in the analysis itself and still be read as "saturated".
+///
+/// HRRR's land-ice cells (MODIS class 15) run the RUC land model's ice
+/// column, whose soil moisture is 1 by definition; while it rains, the
+/// analysis writes 1.01 to 1.02 in the top four soil levels of a few such
+/// cells.  On 2022-03-05 22Z and 23Z: three land-ice cells in eastern
+/// Kansas, SOILW 1.02 at 0 m and 1.01 at 0.01, 0.04 and 0.1 m, packed at
+/// 0.01, so two steps past the bound.  The land model reads such a value
+/// as min(max(0, smois - qmin), dqm) with dqm = 1 on ice, i.e. as 1, so
+/// clamping here hands the model what it would use anyway.  A unit error
+/// (percent: 100), a missing-value flag read as data (9.999e20) or a wrong
+/// record (a temperature: 250+) is far past this and still refuses.
+const SATURATION_OVERSHOOT: f64 = 0.05;
+
+/// A record with more than this share of its present cells above 1 is a
+/// field read at the wrong scale, not saturation: every saturated cell of
+/// it (HRRR writes SOILW = 1 on its ~675,000 water cells) would sit above
+/// the bound.  Refused, whatever the size of the excursion.
+const SATURATION_OVERSHOOT_MAX_SHARE: f64 = 0.01;
+
+impl Stats {
+    fn source_has_positive(&self) -> bool { self.any_positive_in_source }
 }
 
 /// The physical bounds a variable is held to, and how far past each the
@@ -1105,6 +1322,39 @@ fn decode_crop_write(
     nonnegative: bool,
     unit_fraction: bool,
 ) -> Result<Stats, Box<dyn Error>> {
+    let (bytes, stats) =
+        decode_crop(message, message_index, window, variable, nonnegative, unit_fraction)?;
+    writer.write_all(&bytes)?;
+    Ok(stats)
+}
+
+/// One record decoded and cropped to the window's FP32 little-endian bytes.
+/// Pure in its inputs, so records decode on all cores at once and are then
+/// written in their fixed order: the bytes are the serial loop's bytes.
+/// The error is its text (`Send`), the same text the serial loop reported.
+fn decode_crop(
+    message: &Grib2Message,
+    message_index: usize,
+    window: Window,
+    variable: &str,
+    nonnegative: bool,
+    unit_fraction: bool,
+) -> Result<(Vec<u8>, Stats), String> {
+    let mut out = Vec::with_capacity(window.nx() * window.ny() * 4);
+    decode_crop_into(message, message_index, &mut out, window, variable, nonnegative, unit_fraction)
+        .map(|stats| (out, stats))
+        .map_err(|error| error.to_string())
+}
+
+fn decode_crop_into(
+    message: &Grib2Message,
+    message_index: usize,
+    writer: &mut Vec<u8>,
+    window: Window,
+    variable: &str,
+    nonnegative: bool,
+    unit_fraction: bool,
+) -> Result<Stats, Box<dyn Error>> {
     validate_window(window, &GridFingerprint::from_grid(&message.grid))?;
     validate_crop_payload(message, message_index, variable, window)?;
     let context = payload_context(message, message_index, variable, window);
@@ -1119,10 +1369,15 @@ fn decode_crop_write(
         )
         .into());
     }
-    // Anchor first, judge second: the tolerance ceiling is a fraction of
-    // the magnitude this record's own data occupies, which is only known
-    // once the whole field has been read.
+    // Preserve the field-wide finite check and tolerance anchor. A crop-only
+    // scale could lower the packing tolerance in a dry window and refuse
+    // values the original decoder clamped. Only the bound verdict below is
+    // crop-local. The caller includes its remapping halo in this window;
+    // integer-lattice missing-value donors need no additional halo.
     let mut scale = 0.0f64;
+    let mut any_positive_in_source = false;
+    let mut present = 0usize;
+    let mut above_one = 0usize;
     for (cell, value) in values.iter().copied().enumerate() {
         if !value.is_finite() {
             if message.bitmap.as_ref().map(|mask| !mask[cell]).unwrap_or(false) {
@@ -1131,6 +1386,9 @@ fn decode_crop_write(
             return Err(format!("{context}: non-finite present value at source row {}, column {}; bitmap does not mark it missing", cell / nx, cell % nx).into());
         }
         scale = scale.max(value.abs());
+        any_positive_in_source |= value > 0.0;
+        present += 1;
+        above_one += usize::from(value > 1.0);
     }
     let bounds = value_bounds(nonnegative, unit_fraction, scale);
     let quantum = decode_quantum(
@@ -1138,10 +1396,15 @@ fn decode_crop_write(
         message.data_rep.binary_scale,
         message.data_rep.decimal_scale,
     );
+    // Field-wide, so the verdict does not depend on how small the crop is.
+    let overshoot_allowed = unit_fraction
+        && above_one as f64 <= SATURATION_OVERSHOOT_MAX_SHARE * present as f64;
     let mut minimum = f64::INFINITY;
     let mut maximum = f64::NEG_INFINITY;
     let mut clamped = ClampTally::default();
-    for value in values.iter_mut() {
+    let mut overshoot = ClampTally::default();
+    for row in values.chunks_exact_mut(nx).skip(window.j_start).take(window.ny()) {
+      for value in &mut row[window.i_start..=window.i_end] {
         if !value.is_finite() { continue; }
         match bounds.check(*value, quantum) {
             BoundVerdict::Inside => {}
@@ -1152,14 +1415,39 @@ fn decode_crop_write(
                 *value = bound;
                 clamped.record(excursion);
             }
+            BoundVerdict::Refuse { excursion, .. }
+                if overshoot_allowed
+                    && *value > bounds.maximum
+                    && excursion <= SATURATION_OVERSHOOT + 4.0 * f64::EPSILON =>
+            {
+                *value = bounds.maximum;
+                clamped.record(excursion);
+                overshoot.record(excursion);
+            }
             BoundVerdict::Refuse {
                 excursion,
                 tolerance,
             } => {
+                let why = if unit_fraction && *value > bounds.maximum
+                    && excursion <= SATURATION_OVERSHOOT + 4.0 * f64::EPSILON
+                {
+                    format!(
+                        "{above_one} of the record's {present} cells are above {} (more \
+                         than {}%: a field at the wrong scale, not saturation)",
+                        bounds.maximum, SATURATION_OVERSHOOT_MAX_SHARE * 100.0
+                    )
+                } else if unit_fraction && *value > bounds.maximum {
+                    format!(
+                        "up to {} above {} is read as saturation and set to {}; this is \
+                         farther (a unit, a missing-value flag or a wrong record)",
+                        SATURATION_OVERSHOOT, bounds.maximum, bounds.maximum
+                    )
+                } else {
+                    "a bound-kissing value is clamped, this one is not".to_string()
+                };
                 return Err(format!(
                     "{variable} value {value} outside [{},{}] by {excursion} \
-                     (quantization tolerance {tolerance}); a bound-kissing value \
-                     is clamped, this one is not",
+                     (quantization tolerance {tolerance}); {why}; {context}",
                     bounds.minimum, bounds.maximum
                 )
                 .into());
@@ -1167,6 +1455,7 @@ fn decode_crop_write(
         }
         minimum = minimum.min(*value);
         maximum = maximum.max(*value);
+      }
     }
     let mut fill = gpuwm_preprocess_cpu::missing_value_chain::Counts::default();
     // The output window lies on the native integer lattice. Preserve the
@@ -1199,9 +1488,25 @@ fn decode_crop_write(
     Ok(Stats {
         minimum,
         maximum,
-        count: values.len(),
+        any_positive_in_source,
+        count: window.nx() * window.ny(),
         clamped,
+        overshoot,
         fill,
+    })
+}
+
+/// The one line a record whose analysis sat above a unit-fraction ceiling
+/// gets: how many cells were set to 1, and the largest value read.
+fn overshoot_line(role: &str, variable: &str, level_value: f64, stats: &Stats) -> Option<String> {
+    (stats.overshoot.clamps > 0).then(|| {
+        format!(
+            "{role} {variable} level {level_value}: {} cell(s) above 1 in the analysis set to 1 \
+             (largest {}); up to {} above 1 is read as saturation",
+            stats.overshoot.clamps,
+            1.0 + stats.overshoot.max_excursion,
+            SATURATION_OVERSHOOT
+        )
     })
 }
 
@@ -1215,6 +1520,8 @@ fn atmosphere_nonnegative(variable: &str) -> bool {
         .or_else(|| {
             SURFACE_SPECS
                 .iter()
+                .chain(OPTIONAL_SURFACE_SPECS.iter())
+                .chain(EXTRA_SURFACE_SPECS.iter())
                 .find(|spec| spec.name == variable)
                 .map(|spec| spec.nonnegative)
         })
@@ -1253,34 +1560,52 @@ fn write_atmosphere(
             Some(BufWriter::new(File::create(output.join(format!("{}.mask", spec.name)))?))
         } else { None };
         let mut any_positive = false;
-        for selected in inventory
+        // Every level of this variable decodes at once (one record per
+        // core); bytes and manifest rows are then written in level order.
+        let fields: Vec<&SelectedField> = inventory
             .selected
             .iter()
             .filter(|field| field.variable == spec.name)
-        {
-            let message = file
-                .messages
-                .get(selected.index)
-                .ok_or("selected atmosphere index disappeared on reopen")?;
-            let stats = decode_crop_write(
-                message,
-                selected.index,
-                &mut writer,
-                window,
-                spec.name,
-                spec.nonnegative,
-                unit_fraction(spec.name),
-            )?;
-            if let Some(mask_writer) = &mut mask_writer {
-                let nx = message.grid.nx as usize;
-                for j in window.j_start..=window.j_end {
-                    for i in window.i_start..=window.i_end {
-                        let present = message.bitmap.as_ref().map(|mask| mask[j * nx + i]).unwrap_or(true);
-                        mask_writer.write_all(&[u8::from(present)])?;
+            .collect();
+        type DecodedHybrid = Result<(Vec<u8>, Option<Vec<u8>>, Stats), String>;
+        let decoded: Vec<DecodedHybrid> = fields
+            .par_iter()
+            .map(|selected| {
+                let message = file
+                    .messages
+                    .get(selected.index)
+                    .ok_or("selected atmosphere index disappeared on reopen")?;
+                let (bytes, stats) = decode_crop(
+                    message,
+                    selected.index,
+                    window,
+                    spec.name,
+                    spec.nonnegative,
+                    unit_fraction(spec.name),
+                )?;
+                let mask = needs_mask.then(|| {
+                    let nx = message.grid.nx as usize;
+                    let mut mask_bytes = Vec::with_capacity(window.nx() * window.ny());
+                    for j in window.j_start..=window.j_end {
+                        for i in window.i_start..=window.i_end {
+                            let present = message.bitmap.as_ref().map(|mask| mask[j * nx + i]).unwrap_or(true);
+                            mask_bytes.push(u8::from(present));
+                        }
                     }
-                }
+                    mask_bytes
+                });
+                Ok((bytes, mask, stats))
+            })
+            .collect();
+        for (selected, result) in fields.into_iter().zip(decoded) {
+            let (bytes, mask, stats) = result?;
+            let message = &file.messages[selected.index];
+            writer.write_all(&bytes)?;
+            drop(bytes);
+            if let (Some(mask_writer), Some(mask)) = (&mut mask_writer, mask) {
+                mask_writer.write_all(&mask)?;
             }
-            any_positive |= stats.maximum > 0.0;
+            any_positive |= stats.source_has_positive();
             writeln!(
                 manifest,
                 "{}",
@@ -1307,27 +1632,38 @@ fn write_atmosphere(
             .into());
         }
     }
-    for spec in SURFACE_SPECS {
-        let selected = inventory
-            .selected
-            .iter()
-            .find(|field| field.variable == spec.name)
-            .ok_or_else(|| format!("selected surface {} disappeared", spec.name))?;
-        let message = file
-            .messages
-            .get(selected.index)
-            .ok_or("selected surface index disappeared on reopen")?;
+    // The surface records decode together, then are written in spec order.
+    type DecodedSurface<'a> = Result<(&'a SelectedField, Vec<u8>, Stats), String>;
+    let decoded: Vec<DecodedSurface<'_>> = SURFACE_SPECS
+        .par_iter()
+        .map(|spec| {
+            let selected = inventory
+                .selected
+                .iter()
+                .find(|field| field.variable == spec.name)
+                .ok_or_else(|| format!("selected surface {} disappeared", spec.name))?;
+            let message = file
+                .messages
+                .get(selected.index)
+                .ok_or("selected surface index disappeared on reopen")?;
+            let (bytes, stats) = decode_crop(
+                message,
+                selected.index,
+                window,
+                spec.name,
+                atmosphere_nonnegative(spec.name),
+                unit_fraction(spec.name),
+            )?;
+            Ok((selected, bytes, stats))
+        })
+        .collect();
+    for (spec, result) in SURFACE_SPECS.iter().zip(decoded) {
+        let (selected, bytes, stats) = result?;
+        let message = &file.messages[selected.index];
         let path = output.join(format!("{}.f32le", spec.name));
         let mut writer = BufWriter::new(File::create(&path)?);
-        let stats = decode_crop_write(
-            message,
-            selected.index,
-            &mut writer,
-            window,
-            spec.name,
-            atmosphere_nonnegative(spec.name),
-            unit_fraction(spec.name),
-        )?;
+        writer.write_all(&bytes)?;
+        drop(bytes);
         writer.flush()?;
         // Q2 keeps its post-hoc ceiling: one kg/kg of water vapour is a
         // plausibility limit, not a saturating one, so no quantization
@@ -1336,6 +1672,36 @@ fn write_atmosphere(
         if spec.name == "Q2" && stats.maximum > 1.0 {
             return Err(format!("{role} {} exceeds one: {}", spec.name, stats.maximum).into());
         }
+        writeln!(
+            manifest,
+            "{}",
+            manifest_row(
+                role,
+                selected.index,
+                spec.name,
+                selected.level_value,
+                message.product.level_type,
+                message.data_rep.template,
+                message.bitmap.is_some(),
+                stats,
+                &path.file_name().unwrap().to_string_lossy(),
+            )
+        )?;
+    }
+    for spec in OPTIONAL_SURFACE_SPECS.iter().chain(EXTRA_SURFACE_SPECS.iter()) {
+        let Some(selected) = inventory.selected.iter().find(|field| field.variable == spec.name) else {
+            continue;
+        };
+        let message = file
+            .messages
+            .get(selected.index)
+            .ok_or("selected optional surface index disappeared on reopen")?;
+        let (bytes, stats) = decode_crop(
+            message, selected.index, window, spec.name, spec.nonnegative, unit_fraction(spec.name))?;
+        let path = output.join(format!("{}.f32le", spec.name));
+        let mut writer = BufWriter::new(File::create(&path)?);
+        writer.write_all(&bytes)?;
+        writer.flush()?;
         writeln!(
             manifest,
             "{}",
@@ -1368,17 +1734,25 @@ fn write_soil(
     for variable in ["SOILT", "SOILW"] {
         let path = output.join(format!("{variable}.f32le"));
         let mut writer = BufWriter::new(File::create(&path)?);
-        for selected in inventory
+        let fields: Vec<&SelectedField> = inventory
             .selected
             .iter()
             .filter(|field| field.variable == variable)
-        {
-            let message = file
-                .messages
-                .get(selected.index)
-                .ok_or("selected soil index disappeared on reopen")?;
-            let stats =
-                decode_crop_write(message, selected.index, &mut writer, window, variable, true, unit_fraction(variable))?;
+            .collect();
+        let decoded: Vec<Result<(Vec<u8>, Stats), String>> = fields
+            .par_iter()
+            .map(|selected| {
+                let message = file
+                    .messages
+                    .get(selected.index)
+                    .ok_or("selected soil index disappeared on reopen")?;
+                decode_crop(message, selected.index, window, variable, true, unit_fraction(variable))
+            })
+            .collect();
+        for (selected, result) in fields.into_iter().zip(decoded) {
+            let (bytes, stats) = result?;
+            let message = &file.messages[selected.index];
+            writer.write_all(&bytes)?;
             writeln!(
                 manifest,
                 "{}",
@@ -1397,13 +1771,21 @@ fn write_soil(
         }
         writer.flush()?;
     }
-    for selected in &inventory.optional_surface {
-        let message = file.messages.get(selected.index)
-            .ok_or("selected optional surface index disappeared on reopen")?;
+    let decoded: Vec<Result<(Vec<u8>, Stats), String>> = inventory
+        .optional_surface
+        .par_iter()
+        .map(|selected| {
+            let message = file.messages.get(selected.index)
+                .ok_or("selected optional surface index disappeared on reopen")?;
+            decode_crop(message, selected.index, window, selected.variable, true, false)
+        })
+        .collect();
+    for (selected, result) in inventory.optional_surface.iter().zip(decoded) {
+        let (bytes, stats) = result?;
+        let message = &file.messages[selected.index];
         let path = output.join(format!("{}.f32le", selected.variable));
         let mut writer = BufWriter::new(File::create(&path)?);
-        let stats = decode_crop_write(message, selected.index, &mut writer, window,
-            selected.variable, true, false)?;
+        writer.write_all(&bytes)?;
         if stats.maximum > 100.0 {
             return Err(format!("{} exceeds 100 percent", selected.variable).into());
         }
@@ -1437,6 +1819,40 @@ fn write_atomic_signal(path: &Path, lines: &[String]) -> Result<(), Box<dyn Erro
     drop(writer);
     fs::rename(temporary, path)?;
     Ok(())
+}
+
+/// Replace `path` with `bytes` so a concurrent reader sees the old file or
+/// the new one, never a prefix: a unique temp beside it, flushed and synced,
+/// then renamed over it.  Windows refuses the rename while a reader holds
+/// the target open without delete sharing (Python's `open`), so it is
+/// retried for a few seconds there; a POSIX rename never waits.
+fn replace_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    let name = path.file_name().ok_or("atomic replace target has no file name")?;
+    let temporary = path.with_file_name(format!(
+        ".{}.replace-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    {
+        let mut file = File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    let mut attempts = 0u32;
+    loop {
+        match fs::rename(&temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if cfg!(windows) && attempts < 200
+                && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        }
+    }
 }
 
 fn clone_tree_for_publish(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
@@ -1700,15 +2116,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let process_started = Instant::now();
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut extras = Vec::new();
+    let mut surface_extras: Vec<SurfaceSpec> = Vec::new();
     // --analyzed-aerosol: the caller's configuration reads the analyzed
     // aerosol pair (gpuwm.preparation_assets.analyzed_aerosol_domains), so
     // QNWFA/QNIFA are selected when published.  Absent, they never are.
     let mut analyzed_aerosol = false;
     loop {
         match args.first().map(String::as_str) {
-            Some("--extras") if extras.is_empty() => {
+            Some("--extras") if extras.is_empty() && surface_extras.is_empty() => {
                 if args.len() < 2 { return Err("--extras needs a comma-separated selector list to prevent an ambiguous inventory".into()); }
-                extras = requested_extras(&args[1])?;
+                (extras, surface_extras) = requested_extra_sets(&args[1])?;
                 args.drain(..2);
             }
             Some("--analyzed-aerosol") if !analyzed_aerosol => {
@@ -1847,17 +2264,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut atmosphere_inventories = Vec::with_capacity(inventoried);
     let mut soil_inventories = Vec::with_capacity(inventoried);
-    for input in &inputs[..inventoried] {
-        atmosphere_inventories.push(inventory_atmosphere(
-            &input.atmosphere,
-            &expected_cycle,
-            input.forecast_hour, &extras, analyzed_aerosol,
-        )?);
-        soil_inventories.push(inventory_soil(
-            &input.soil,
-            &expected_cycle,
-            input.forecast_hour,
-        )?);
+    // Every lead's two files are read and inventoried at once; the results
+    // are taken in lead order, so the first failure reported is the one the
+    // serial loop reported.
+    let inventories: Vec<(Result<AtmosInventory, String>, Result<SoilInventory, String>)> =
+        inputs[..inventoried]
+            .par_iter()
+            .map(|input| {
+                rayon::join(
+                    || {
+                        inventory_atmosphere(
+                            &input.atmosphere,
+                            &expected_cycle,
+                            input.forecast_hour, &extras, &surface_extras, analyzed_aerosol,
+                        )
+                        .map_err(|error| error.to_string())
+                    },
+                    || {
+                        inventory_soil(&input.soil, &expected_cycle, input.forecast_hour)
+                            .map_err(|error| error.to_string())
+                    },
+                )
+            })
+            .collect();
+    for (atmosphere, soil) in inventories {
+        atmosphere_inventories.push(atmosphere?);
+        soil_inventories.push(soil?);
     }
     let atmosphere_reference = &atmosphere_inventories[0];
     let soil_reference = &soil_inventories[0];
@@ -1930,9 +2362,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("PMSL donor coverage must include every requested forcing time".into());
     }
     let optional_hybrid = optional_hybrid_fields(atmosphere_reference);
-    let payload_files = 24 + extras.len() + usize::from(supplemented != 0)
+    let payload_files = 24 + extras.len() + surface_extras.len() + usize::from(supplemented != 0)
         + soil_reference.optional_surface.len()
-        + optional_hybrid.len();
+        + optional_hybrid.len()
+        + optional_surface_fields(atmosphere_reference).len();
 
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let stem = output
@@ -1979,14 +2412,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             writeln!(gate, "supplement_alignment\texact_primary_grid_and_source_time")?;
             writeln!(gate, "supplement_units\tPMSL=Pa")?;
         }
-        if !extras.is_empty() {
-            writeln!(gate, "extra_fields\t{}", extras.iter().map(|spec| spec.name).collect::<Vec<_>>().join(","))?;
+        if !extras.is_empty() || !surface_extras.is_empty() {
+            let names = extras.iter().map(|spec| spec.name).chain(surface_extras.iter().map(|spec| spec.name));
+            writeln!(gate, "extra_fields\t{}", names.collect::<Vec<_>>().join(","))?;
             for spec in &extras {
                 writeln!(gate, "extra_{}\tPASS discipline={} category={} parameter={} level_type=105", spec.name, spec.parameter.discipline, spec.parameter.category, spec.parameter.number)?;
+            }
+            for spec in &surface_extras {
+                let unit = EXTRA_SURFACE_SPECS.iter().position(|item| item.name == spec.name)
+                    .map(|index| EXTRA_SURFACE_UNITS[index]).unwrap_or("");
+                writeln!(gate, "extra_{}\tPASS discipline={} category={} parameter={} level_type={} level_value={} units={unit}", spec.name, spec.parameter.discipline, spec.parameter.category, spec.parameter.number, spec.level_type, spec.level_value)?;
             }
         }
         writeln!(gate, "hybrid_levels\t{N_HYBRID_LEVELS}")?;
         for line in optional_hybrid_gate_lines(atmosphere_reference) {
+            writeln!(gate, "{line}")?;
+        }
+        for line in optional_surface_gate_lines(atmosphere_reference) {
             writeln!(gate, "{line}")?;
         }
         if !soil_reference.optional_surface.is_empty() {
@@ -2066,8 +2508,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let cancelled = AtomicBool::new(false);
         let errors = Mutex::new(Vec::<String>::new());
         std::thread::scope(|scope| {
+            let mut handles = Vec::new();
             for _ in 0..decode_workers.min(inputs.len()) {
-                scope.spawn(|| loop {
+                handles.push(scope.spawn(|| loop {
                     if cancelled.load(Ordering::Acquire) {
                         break;
                     }
@@ -2095,7 +2538,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 wait_admitted(directory, input, &cancelled)?;
                                 let atmosphere = inventory_atmosphere(
                                         &input.atmosphere, &expected_cycle, hour, &extras,
-                                        analyzed_aerosol)?;
+                                        &surface_extras, analyzed_aerosol)?;
                                 let soil = inventory_soil(&input.soil, &expected_cycle, hour)?;
                                 compare_atmosphere_inventory(atmosphere_reference, &atmosphere, hour)?;
                                 compare_soil_inventory(soil_reference, &soil, hour)?;
@@ -2162,8 +2605,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         errors.lock().unwrap().push(format!("f{hour:02}: {error}"));
                         break;
                     }
-                });
+                }));
             }
+            gpuwm_preprocess_cpu::parallel::join_all(handles);
         });
         let errors = errors.into_inner().unwrap();
         if !errors.is_empty() {
@@ -2182,7 +2626,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Counters are reduced in lead order, after every decoder finished.
         // Early streaming consumers see the policy; the completed gate and
         // its sealed hash carry the final counts for all leads.
-        let mut gate = fs::OpenOptions::new().append(true).open(partial.join("gate.txt"))?;
+        //
+        // The completed gate replaces the early one whole (temp + rename),
+        // never by appending in place.  A streaming consumer re-reads
+        // gate.txt for every lead while this runs; the unbuffered append
+        // issued one write per format piece, so a reader could see
+        // "aerosol_QNWFA_" with no tab yet and refuse "malformed gate.txt
+        // line 23/25" (36-member HRRR ensemble, members 13 and 33,
+        // 2026-10-24).  A reader now sees the early gate or the final one.
+        drop(gate);
+        let gate_path = partial.join("gate.txt");
+        let mut completed = fs::read_to_string(&gate_path)?;
         let text = fs::read_to_string(partial.join("inventory.tsv"))?;
         for variable in OPTIONAL_HYBRID_NAMES {
             let mut total = gpuwm_preprocess_cpu::missing_value_chain::Counts::default();
@@ -2196,9 +2650,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             for (stage, count) in [("masked", total.masked), ("nearest_neighbor", total.nearest_neighbor),
                 ("four_pt", total.four_pt), ("average_4pt", total.average_4pt), ("zero", total.zero)] {
-                writeln!(gate, "aerosol_{variable}_{stage}\t{count}")?;
+                completed.push_str(&format!("aerosol_{variable}_{stage}\t{count}\n"));
             }
         }
+        replace_file_atomically(&gate_path, completed.as_bytes())?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -2268,6 +2723,242 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dry_crop_keeps_positive_source_guard_field_wide() {
+        let mut record = bitmap_record(None);
+        record.raw_data = vec![0, 0, 5, 0, 0, 0, 0, 0, 0];
+        let window = Window { i_start: 0, i_end: 1, j_start: 0, j_end: 0 };
+        let (bytes, stats) = decode_crop(&record, 0, window, "QG", true, false).unwrap();
+        assert_eq!(bytes, vec![0u8; 8]);
+        assert_eq!(stats.maximum, 0.0);
+        assert!(stats.source_has_positive());
+        record.raw_data.fill(0);
+        let (_, stats) = decode_crop(&record, 0, window, "QG", true, false).unwrap();
+        assert!(!stats.source_has_positive());
+    }
+
+    #[test]
+    #[ignore = "requires the retained public archive message"]
+    fn archived_graupel_dry_crop_has_positive_source() {
+        let path = env::var("HRRR_GRAUPEL_MESSAGE").expect("HRRR_GRAUPEL_MESSAGE");
+        let file = Grib2File::open(&path).unwrap();
+        let message = &file.messages[0];
+        let northeast = Window { i_start: 1314, i_end: 1792, j_start: 557, j_end: 1035 };
+        let (bytes, stats) = decode_crop(message, 0, northeast, "QG", true, false).unwrap();
+        assert!(bytes.iter().all(|v| *v == 0));
+        assert_eq!(stats.maximum, 0.0);
+        assert!(stats.source_has_positive());
+    }
+
+    #[test]
+    fn crop_bounds_excludes_unread_cells_and_keeps_included_refusal() {
+        let mut record = bitmap_record(None);
+        record.data_rep.decimal_scale = 2;
+        // 1.01 in one of nine cells: more than 1% of the record above 1 is
+        // a field at the wrong scale, so the cell refuses wherever it is read.
+        record.raw_data[0] = 101;
+        let window = Window { i_start: 1, i_end: 2, j_start: 0, j_end: 2 };
+        let (bytes, stats) = decode_crop(&record, 0, window, "SOILW", true, true).unwrap();
+        let expected: Vec<u8> = [0.02f32, 0.03, 0.05, 0.06, 0.08, 0.09]
+            .iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(stats.count, 6);
+        assert_eq!(stats.maximum, 0.09);
+        let includes_bad = Window { i_start: 0, i_end: 1, j_start: 0, j_end: 1 };
+        let error = decode_crop(&record, 0, includes_bad, "SOILW", true, true).unwrap_err();
+        assert!(error.contains("SOILW value 1.01 outside [0,1]"), "{error}");
+    }
+
+    #[test]
+    fn dry_crop_preserves_field_anchored_quantization_clamp() {
+        let mut record = bitmap_record(None);
+        record.data_rep.bits_per_value = 16;
+        record.data_rep.reference_value = -1.0;
+        record.data_rep.decimal_scale = 6;
+        record.raw_data = [0u16, 2, 65535, 2, 2, 2, 2, 2, 2]
+            .iter().flat_map(|value| value.to_be_bytes()).collect();
+        let window = Window { i_start: 0, i_end: 1, j_start: 0, j_end: 0 };
+        let (bytes, stats) = decode_crop(&record, 0, window, "QCLOUD", true, false).unwrap();
+        let expected: Vec<u8> = [0.0f32, 1.0e-6]
+            .iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(stats.clamped.clamps, 1);
+        assert_eq!(stats.count, 2);
+        // The dry crop alone would narrow the existing quantum tolerance.
+        assert!(matches!(value_bounds(true, false, 1.0e-6).check(-1.0e-6, 1.0e-6),
+            BoundVerdict::Refuse { .. }));
+    }
+
+    /// Real anonymous HRRR soil message, retained separately with URL and SHA256.
+    /// The native Northeast source window already includes the remapper halo.
+    /// Run with HRRR_SOIL_MESSAGE=/path/to/message.grib2 cargo test ... --ignored.
+    #[test]
+    #[ignore = "requires the retained public archive message"]
+    fn archived_crop_bounds_regression() {
+        let path = env::var("HRRR_SOIL_MESSAGE").expect("HRRR_SOIL_MESSAGE");
+        let file = Grib2File::open(&path).unwrap();
+        assert_eq!(file.messages.len(), 1);
+        let message = &file.messages[0];
+        let values = unpack_message(message).unwrap();
+        assert_eq!(values[921 * message.grid.nx as usize + 558], 1.01);
+        let northeast = Window { i_start: 1314, i_end: 1792, j_start: 557, j_end: 1035 };
+        let (bytes, stats) = decode_crop(message, 0, northeast, "SOILW", true, true).unwrap();
+        assert_eq!(bytes.len(), 479 * 479 * 4);
+        assert_eq!(stats.count, 479 * 479);
+        assert!(stats.minimum >= 0.0 && stats.maximum <= 1.0);
+        // The one cell at 1.01 is ten packing steps past 1, inside the
+        // saturation allowance: it is read as saturated and set to 1.
+        let reservoir = Window { i_start: 557, i_end: 559, j_start: 920, j_end: 922 };
+        let (bytes, inside) = decode_crop(message, 0, reservoir, "SOILW", true, true).unwrap();
+        assert_eq!(inside.overshoot.clamps, 1);
+        assert_eq!(f32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1.0);
+        println!("Northeast {} cells PASS [{},{}]; included source cell set to 1: {:?}",
+            stats.count, stats.minimum, stats.maximum,
+            overshoot_line("soil", "SOILW", message.product.level_value, &inside));
+    }
+
+    /// The record that stopped every start from HRRR 2022-03-05 22Z: SOILW
+    /// at 0 m, cut whole from the public hrrr.t22z.wrfprsf00.grib2 (message
+    /// 561, bytes 251060606-251771813 of the object on noaa-hrrr-bdp-pds).
+    /// Run with HRRR_SOIL_OVERSHOOT_MESSAGE=/path/to/message.grib2 cargo
+    /// test ... --ignored.
+    #[test]
+    #[ignore = "requires the retained public archive message"]
+    fn archived_land_ice_soil_overshoot_is_set_to_one() {
+        let path = env::var("HRRR_SOIL_OVERSHOOT_MESSAGE").expect("HRRR_SOIL_OVERSHOOT_MESSAGE");
+        let file = Grib2File::open(&path).unwrap();
+        assert_eq!(file.messages.len(), 1);
+        let message = &file.messages[0];
+        let nx = message.grid.nx as usize;
+        let values = unpack_message(message).unwrap();
+        // Three land-ice cells in eastern Kansas, 38.9-39.2N 95.4W.
+        for (j, i) in [(545usize, 961usize), (553, 958), (554, 958)] {
+            assert_eq!(values[j * nx + i], 1.02, "j={j} i={i}");
+        }
+        assert_eq!(values.iter().filter(|v| **v > 1.0).count(), 3);
+        let whole = Window { i_start: 0, i_end: nx - 1, j_start: 0, j_end: message.grid.ny as usize - 1 };
+        let (bytes, stats) = decode_crop(message, 0, whole, "SOILW", true, true).unwrap();
+        assert_eq!(stats.clamped.clamps, 3);
+        assert!((stats.clamped.max_excursion - 0.02).abs() < 1.0e-9);
+        assert_eq!(stats.maximum, 1.0);
+        let at = |j: usize, i: usize| {
+            let k = (j * nx + i) * 4;
+            f32::from_le_bytes(bytes[k..k + 4].try_into().unwrap())
+        };
+        assert_eq!(at(545, 961), 1.0);
+        println!("{}", overshoot_line("soil", "SOILW", 0.0, &stats).unwrap());
+    }
+
+    /// A 20 x 20 SOILW record packed as HRRR packs its top soil levels (one
+    /// step 0.01): dry soil 0.09-0.25, open water at exactly 1, and the
+    /// 2022-03-05 22Z land-ice value 1.02 in `wet` cells.
+    fn soil_record(wet: &[usize], extra: Option<(usize, u8)>) -> Grib2Message {
+        let mut record = bitmap_record(None);
+        record.grid.nx = 20;
+        record.grid.ny = 20;
+        record.data_rep.decimal_scale = 2;
+        record.data_rep.section5_num_data_points = 400;
+        record.raw_data = (0..400usize)
+            .map(|cell| if cell >= 380 { 100 } else { 9 + (cell % 17) as u8 })
+            .collect();
+        for cell in wet {
+            record.raw_data[*cell] = 102;
+        }
+        if let Some((cell, raw)) = extra {
+            record.raw_data[cell] = raw;
+        }
+        record
+    }
+
+    #[test]
+    fn a_land_ice_cell_two_steps_above_one_is_set_to_one() {
+        let record = soil_record(&[45, 213, 233], None);
+        let whole = Window { i_start: 0, i_end: 19, j_start: 0, j_end: 19 };
+        let (bytes, stats) = decode_crop(&record, 0, whole, "SOILW", true, true).unwrap();
+        assert_eq!(stats.clamped.clamps, 3);
+        assert!((stats.clamped.max_excursion - 0.02).abs() < 1.0e-9);
+        assert_eq!(stats.maximum, 1.0);
+        for cell in [45usize, 213, 233] {
+            assert_eq!(f32::from_le_bytes(bytes[cell * 4..cell * 4 + 4].try_into().unwrap()), 1.0);
+        }
+        // Water stays exactly 1 and dry soil is untouched.
+        assert_eq!(f32::from_le_bytes(bytes[390 * 4..390 * 4 + 4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.09);
+        // The same record is read the same way through any crop.
+        let corner = Window { i_start: 3, i_end: 7, j_start: 1, j_end: 3 };
+        let (_, inside) = decode_crop(&record, 0, corner, "SOILW", true, true).unwrap();
+        assert_eq!(inside.clamped.clamps, 1);
+    }
+
+    #[test]
+    fn the_decode_log_names_the_cells_set_to_one_and_the_largest_value() {
+        let record = soil_record(&[45, 213, 233], None);
+        let whole = Window { i_start: 0, i_end: 19, j_start: 0, j_end: 19 };
+        let (_, stats) = decode_crop(&record, 0, whole, "SOILW", true, true).unwrap();
+        assert_eq!(stats.overshoot.clamps, 3);
+        let line = overshoot_line("soil", "SOILW", 0.0, &stats).unwrap();
+        assert!(line.starts_with("soil SOILW level 0: 3 cell(s) above 1"), "{line}");
+        assert!(line.contains("(largest 1.02)"), "{line}");
+        // A record only a packing step past 1 gets no line: that is rounding.
+        let mut quiet = stats;
+        quiet.overshoot = ClampTally::default();
+        assert!(overshoot_line("soil", "SOILW", 0.0, &quiet).is_none());
+    }
+
+    #[test]
+    fn far_above_one_or_too_many_cells_above_one_still_refuses() {
+        let whole = Window { i_start: 0, i_end: 19, j_start: 0, j_end: 19 };
+        // 1.06: past the 0.05 read as saturation.
+        let error = decode_crop(&soil_record(&[45], Some((46, 106))), 0, whole, "SOILW", true, true)
+            .unwrap_err();
+        assert!(error.contains("SOILW value 1.06"), "{error}");
+        assert!(error.contains("a unit, a missing-value flag or a wrong record"), "{error}");
+        assert!(error.contains("SOILW level"), "{error}");
+        // Percent where a fraction belongs.
+        let mut percent = soil_record(&[], None);
+        percent.data_rep.decimal_scale = 0;
+        let error = decode_crop(&percent, 0, whole, "SOILW", true, true).unwrap_err();
+        assert!(error.contains("SOILW value 9 outside [0,1]"), "{error}");
+        assert!(error.contains("a unit, a missing-value flag or a wrong record"), "{error}");
+        // Five of 400 cells (1.25 %) above 1: a field at the wrong scale.
+        let error = decode_crop(&soil_record(&[1, 2, 3, 4, 5], None), 0, whole, "SOILW", true, true)
+            .unwrap_err();
+        assert!(error.contains("5 of the record's 400 cells are above 1"), "{error}");
+        // Four of 400 (1 %) is still saturation.
+        assert!(decode_crop(&soil_record(&[1, 2, 3, 4], None), 0, whole, "SOILW", true, true).is_ok());
+        // The floor is unchanged: below 0 by more than a packing step refuses.
+        let mut negative = soil_record(&[], None);
+        negative.data_rep.reference_value = -2.0;
+        negative.raw_data[7] = 0;
+        let error = decode_crop(&negative, 0, whole, "SOILW", true, true).unwrap_err();
+        assert!(error.contains("SOILW value -0.02"), "{error}");
+        assert!(error.contains("a bound-kissing value is clamped, this one is not"), "{error}");
+        // A field with no unit ceiling is not touched by the allowance.
+        let (_, stats) = decode_crop(&soil_record(&[45], None), 0, whole, "SOILT", true, false).unwrap();
+        assert_eq!(stats.clamped.clamps, 0);
+        assert_eq!(stats.maximum, 1.02);
+    }
+
+    #[test]
+    #[ignore = "requires the retained public archive roundoff message"]
+    fn archived_one_quantum_soil_roundoff_clamps() {
+        let path = env::var("HRRR_SOIL_ROUNDOFF_MESSAGE").expect("HRRR_SOIL_ROUNDOFF_MESSAGE");
+        let file = Grib2File::open(&path).unwrap();
+        assert_eq!(file.messages.len(), 1);
+        let message = &file.messages[0];
+        let values = unpack_message(message).unwrap();
+        assert_eq!(values[998 * message.grid.nx as usize + 1332], 1.0010000000000001);
+        let northeast = Window { i_start: 1314, i_end: 1792, j_start: 557, j_end: 1035 };
+        let (bytes, stats) = decode_crop(message, 0, northeast, "SOILW", true, true).unwrap();
+        assert_eq!(stats.clamped.clamps, 1);
+        assert_eq!(stats.maximum, 1.0);
+        let index = ((998 - 557) * 479 + (1332 - 1314)) * 4;
+        assert_eq!(f32::from_le_bytes(bytes[index..index + 4].try_into().unwrap()), 1.0);
+        assert!(matches!(value_bounds(true, true, 1.002).check(1.002, 0.001),
+            BoundVerdict::Refuse { .. }));
+        println!("Archived one-quantum SOILW cell clamps to 1; two quanta still refused");
+    }
+
     fn bitmap_record(mask: Option<Vec<bool>>) -> Grib2Message {
         let mut record = canonical_record(PMTF, HYBRID_LEVEL_TYPE, 1.0, 0);
         record.grid.nx = 3;
@@ -2285,7 +2976,12 @@ mod tests {
 
     fn bitmap_crop(record: &Grib2Message, variable: &str, window: Window)
         -> Result<(Vec<u8>, Stats), String> {
-        let path = std::env::temp_dir().join(format!("bitmap-check-{}-{}.f32le",
+        // The clock alone is not a unique name: the bitmap tests run on parallel threads of one
+        // process, and on Windows two calls can read the same tick, so one test removed the file
+        // the other was about to read (3.0.0 pass 7, R8: NotFound here). A counter makes it unique.
+        static NEXT_BITMAP_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_BITMAP_SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("bitmap-check-{}-{}-{serial}.f32le",
             std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let mut writer = BufWriter::new(File::create(&path).unwrap());
         let result = decode_crop_write(record, 17, &mut writer, window, variable, true, false);
@@ -2352,16 +3048,17 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn completed_publication_retains_staging_and_canonical_survives_cleanup() {
+    fn publication_root(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gpuwm-hrrr-publish-test-{}-{unique}",
-            std::process::id()
-        ));
+        std::env::temp_dir().join(format!("{prefix}-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn completed_publication_retains_staging_and_canonical_survives_cleanup() {
+        let root = publication_root("gpuwm-hrrr-publish-test");
         let partial = root.join(format!(".native-bridge.partial-{}", std::process::id()));
         let nested = partial.join("atmosphere-f00");
         let output = root.join("native-bridge");
@@ -2391,14 +3088,7 @@ mod tests {
 
     #[test]
     fn non_streaming_publication_transfers_tree_without_hidden_leak() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gpuwm-hrrr-direct-publish-test-{}-{unique}",
-            std::process::id()
-        ));
+        let root = publication_root("gpuwm-hrrr-direct-publish-test");
         let partial = root.join(format!(".native-bridge.partial-{}", std::process::id()));
         let output = root.join("native-bridge");
         fs::create_dir_all(partial.join("atmosphere-f00")).unwrap();
@@ -2417,14 +3107,7 @@ mod tests {
 
     #[test]
     fn publication_failure_cleans_direct_but_retains_streaming_owner_tree() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gpuwm-hrrr-publish-failure-test-{}-{unique}",
-            std::process::id()
-        ));
+        let root = publication_root("gpuwm-hrrr-publish-failure-test");
         let output = root.join("native-bridge");
         fs::create_dir_all(&output).unwrap();
 
@@ -2691,6 +3374,40 @@ mod tests {
     }
 
     #[test]
+    fn a_file_publishing_layer_cloud_cover_has_it_selected_and_gated() {
+        let mut records = wrfnat_records(CIMIXR, 0);
+        for spec in OPTIONAL_SURFACE_SPECS {
+            records.push(canonical_record(spec.parameter, spec.level_type, spec.level_value, 0));
+        }
+        let inventory = inventory_atmosphere_messages(&records, CYCLE, 0).unwrap();
+        assert_eq!(optional_surface_fields(&inventory), vec!["PBLH", "LCDC", "MCDC", "HCDC"]);
+        assert_eq!(inventory.selected.len(), 565);
+        assert_eq!(optional_surface_gate_lines(&inventory), vec![
+            "optional_surface_fields\tPBLH,LCDC,MCDC,HCDC",
+            "optional_surface_units\tPBLH=m,LCDC=%,MCDC=%,HCDC=%"]);
+    }
+
+    #[test]
+    fn a_file_publishing_hpbl_has_it_selected_and_gated() {
+        let mut records = wrfnat_records(CIMIXR, 0);
+        let spec = OPTIONAL_SURFACE_SPECS[0];
+        records.push(canonical_record(spec.parameter, spec.level_type, spec.level_value, 0));
+        let inventory = inventory_atmosphere_messages(&records, CYCLE, 0).unwrap();
+        assert_eq!(optional_surface_fields(&inventory), vec!["PBLH"]);
+        assert_eq!(inventory.selected.len(), 562);
+        assert_eq!(optional_surface_gate_lines(&inventory), vec![
+            "optional_surface_fields\tPBLH", "optional_surface_units\tPBLH=m"]);
+        // Without it: the 561 records and no declaration, as before.
+        let plain = inventory_atmosphere_messages(&wrfnat_records(CIMIXR, 0), CYCLE, 0).unwrap();
+        assert!(optional_surface_fields(&plain).is_empty());
+        assert!(optional_surface_gate_lines(&plain).is_empty());
+        // Twice is refused rather than one silently chosen.
+        records.push(canonical_record(spec.parameter, spec.level_type, spec.level_value, 0));
+        let error = inventory_atmosphere_messages(&records, CYCLE, 0).unwrap_err().to_string();
+        assert!(error.contains("duplicate optional surface PBLH"), "{error}");
+    }
+
+    #[test]
     fn half_the_aerosol_number_pair_is_refused() {
         let records = with_aerosol_numbers(wrfnat_records(CIMIXR, 0), &OPTIONAL_HYBRID_SPECS[..1]);
         let error = inventory_atmosphere_messages(&records, CYCLE, 0).unwrap_err().to_string();
@@ -2887,11 +3604,13 @@ mod tests {
             Stats {
                 minimum: 0.0,
                 maximum: 1.0,
+                any_positive_in_source: true,
                 count: 4,
                 clamped: ClampTally {
                     clamps: 2,
                     max_excursion: 1.9073486328125e-9,
                 },
+                overshoot: ClampTally::default(),
                 fill: Default::default(),
             },
             "SOILW.f32le",
@@ -2985,6 +3704,30 @@ mod tests {
         .unwrap();
         assert!(wait_admitted(&root, &input, &open).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hrrr_numbers_and_two_metre_humidity_are_requestable_extras() {
+        let (hybrid, surface) = requested_extra_sets("QNR,RH2,QNC,QNI").unwrap();
+        assert_eq!(hybrid.iter().map(|spec| spec.name).collect::<Vec<_>>(), vec!["QNC", "QNI", "QNR"]);
+        assert_eq!(hybrid[0].parameter, Parameter { discipline: 0, category: 6, number: 28 });
+        assert_eq!(hybrid[1].parameter, Parameter { discipline: 0, category: 6, number: 29 });
+        assert_eq!(hybrid[2].parameter, Parameter { discipline: 0, category: 1, number: 100 });
+        assert_eq!(surface.len(), 1);
+        assert_eq!((surface[0].name, surface[0].level_type, surface[0].level_value), ("RH2", 103, 2.0));
+        assert!(requested_extra_sets("RH2,RH2").is_err());
+        assert!(requested_extra_sets("QNC,RH3").is_err());
+        assert!(requested_extras("RH2").is_err());
+    }
+
+    #[test]
+    fn hrrr_vertical_velocity_is_a_signed_requestable_extra() {
+        let specs = requested_extras("QNR,OMEGA,QNC,QNI").unwrap();
+        assert_eq!(specs.iter().map(|spec| spec.name).collect::<Vec<_>>(), vec!["OMEGA", "QNC", "QNI", "QNR"]);
+        assert_eq!(specs[0].parameter, Parameter { discipline: 0, category: 2, number: 8 });
+        assert!(!specs[0].nonnegative && !specs[0].require_any_positive);
+        assert!(requested_extras("OMEGA,OMEGA").is_err());
+        assert!(requested_extras("VVEL").is_err());
     }
 
     #[test]

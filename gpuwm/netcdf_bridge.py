@@ -28,11 +28,14 @@ readers drift apart without anyone noticing.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import Future
 from typing import Mapping
 
 import numpy as np
@@ -125,37 +128,63 @@ def netcdf_candidates() -> tuple[Path, ...]:
     return tuple(candidates)
 
 
+def reader_abi_problem(path: Path) -> str | None:
+    """Check once per binary, including after an in-place reinstall."""
+    try:
+        info = path.stat()
+    except OSError as error:
+        return f"cannot be inspected ({error})"
+    return _probe_reader(path, (info.st_ino, info.st_mtime_ns, info.st_size))
+
+
+@lru_cache(maxsize=8)
+def _probe_reader(path: Path, identity: tuple[int, int, int]) -> str | None:
+    """Older readers have the dtype marker but no stored words."""
+    from gpuwm.bridges import bridge_abi_matches, ensure_executable, quiet_loader_errors
+
+    if not bridge_abi_matches(NETCDF_NAME, path)[0]:
+        return "lacks the water_layer_conversion and source_soil_recovery reader contract"
+    try:
+        with quiet_loader_errors():
+            reply = subprocess.run(
+                [str(ensure_executable(path)), "--abi"], capture_output=True,
+                timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return "cannot report its capabilities with --abi"
+    available = reply.stdout.decode("ascii", errors="replace").split()
+    required = (INVENTORY_SCHEMA, DUMP_SCHEMA, "water_layer_conversion",
+                "source_soil_recovery", "stored_words_record_v1", "stored_words_v1",
+                "dump_window_v1", "dump_sample_window_v1", "dump_sample_window_masked_v1")
+    for token in required:
+        if token not in available:
+            return f"lacks reader capability {token}"
+    return None
+
+
 def find_netcdf_bin() -> Path | None:
-    """First candidate that can supply numeric and character records, or None.
+    """First candidate, or None. A stale reader must never select another copy.
 
     An environment override naming a missing file is a hard error:
     explicit configuration must fail loudly, not fall through.
     """
 
     override = os.environ.get(NETCDF_ENV)
-    incompatible = []
     for candidate in netcdf_candidates():
         if candidate.is_file():
             resolved = accept_resolved(candidate.resolve())
-            from gpuwm.bridges import bridge_abi_matches
-            compatible, _ = bridge_abi_matches(NETCDF_NAME, resolved)
-            if not compatible:
-                incompatible.append(resolved)
-                if override and candidate == Path(override):
-                    break
-                continue
+            problem = reader_abi_problem(resolved)
+            if problem:
+                raise NetcdfDecodeError(
+                    f"The NetCDF reader {NETCDF_NAME} at {resolved} {problem}. "
+                    "This input route requires numeric and character records, "
+                    "including WRF Times. Replace it with this release's reader.\n"
+                    + netcdf_remedy())
             return resolved
         if override and candidate == Path(override):
             raise FileNotFoundError(
                 f"{NETCDF_ENV} names a missing file: {candidate}.  Point it "
                 f"at a built {NETCDF_NAME} binary, or unset {NETCDF_ENV} to "
                 f"use the resolution ladder.")
-    if incompatible:
-        raise NetcdfDecodeError(
-            f"The NetCDF reader at {incompatible[0]} cannot supply the numeric "
-            "and character records, layer water conversion and source-layer soil recovery this input route requires, including "
-            "WRF Times. Replace it with this release's reader.\n"
-            + netcdf_remedy())
     return None
 
 
@@ -386,6 +415,11 @@ class Variable:
     def _load(self) -> None:
         if self._values is not None:
             return
+        held = (_beside_values(self._dataset.path, self.name)
+                if (self._raw, self._scale) == _DEFAULT_POLICY else None)
+        if held is not None:
+            self._values, self._times = held
+            return
         self._values, self._times = self._dataset._decode(
             self.name, raw=self._raw, scale=self._scale)
 
@@ -424,11 +458,20 @@ class Variable:
         return values
 
     def read_sample_window(self, *, i0: float, ni: int, j0: float, nj: int,
-                           method: str) -> np.ndarray:
-        """Same-spacing nearest/bilinear sampling in Rust after CF decoding."""
+                           method: str, mask: str | None = None) -> np.ndarray:
+        """Same-spacing nearest/bilinear sampling in Rust after CF decoding.
+
+        ``bilinear-masked`` names a class field of the same file in
+        ``mask`` (a land mask): each output point averages only the source
+        points of its own class, as WPS interpolates land-only fields.
+        """
         sample = {"i0": float(i0), "ni": int(ni), "j0": float(j0),
                   "nj": int(nj), "method": method}
-        if (method not in {"nearest", "bilinear"}
+        if (method == "bilinear-masked") != bool(mask):
+            raise ValueError(f"{self.name}: bilinear-masked sampling and a mask go together")
+        if mask:
+            sample["mask"] = str(mask)
+        if (method not in {"nearest", "bilinear", "bilinear-masked"}
                 or not np.isfinite([sample["i0"], sample["j0"]]).all()
                 or min(sample["i0"], sample["j0"]) < 0
                 or min(sample["ni"], sample["nj"]) <= 0):
@@ -623,6 +666,8 @@ class Dataset:
                     raise ValueError("exact and sampled windows cannot be combined")
                 command += ["--sample-window={i0:.17g}:{ni},{j0:.17g}:{nj}".format(**sample_window),
                             f"--sample-method={sample_window['method']}"]
+                if sample_window.get("mask"):
+                    command.append(f"--sample-mask={sample_window['mask']}")
             names = [name] if isinstance(name, str) else list(name)
             command += [os.fspath(self.path), os.fspath(out), *names]
             _run(command,
@@ -677,7 +722,9 @@ class Dataset:
         if window is not None and record.get("window") != list(window):
             raise NetcdfDecodeError(
                 f"{NETCDF_NAME} did not acknowledge the requested window; rebuild the reader")
-        if sample_window is not None and record.get("sample_window") != sample_window:
+        if sample_window is not None and (
+                record.get("sample_window") != {k: v for k, v in sample_window.items() if k != "mask"}
+                or record.get("sample_mask") != sample_window.get("mask")):
             raise NetcdfDecodeError(
                 f"{NETCDF_NAME} did not acknowledge the requested sampled window; rebuild the reader")
         dtype = record.get("dtype", "<f8")
@@ -703,6 +750,58 @@ class Dataset:
         )
         return values, times
 
+    def stored_words(self, names, *, record=None) -> dict[str, np.ndarray]:
+        """Read stored numeric or character words in one Rust process.
+
+        Unlike promoted CF reads, this preserves integer bits and NaN payloads.
+        Python maps the bridge output using its declared dtype and shape only.
+        """
+        names = list(dict.fromkeys(names))
+        if record is not None and (type(record) is not int or record < 0):
+            raise ValueError("stored-word record must be a nonnegative integer")
+        if not names:
+            return {}
+        shapes = {}
+        for name in names:
+            variable = self.variables[name]
+            shape = variable.shape
+            if record is not None:
+                if (not shape or variable.dimensions[0] != "Time"
+                        or record >= shape[0]):
+                    raise ValueError(f"{name}: record {record} requires an in-range leading Time axis")
+                shape = (1, *shape[1:])
+            shapes[name] = shape
+        with tempfile.TemporaryDirectory(prefix="gpuwm-netcdf-words-") as temporary:
+            out = Path(temporary)
+            command = ["stored-words"] if record is None else ["stored-words-record", str(record)]
+            _run([os.fspath(self._executable), *command, os.fspath(self.path),
+                  os.fspath(out), *names], what=f"stored-word read failed for {self.path}", file=self.path)
+            document = json.loads((out / "metadata.json").read_text("utf-8"))
+            if document.get("schema") != "gpuwm-rw-netcdf-stored-words-v1":
+                raise NetcdfDecodeError("stored-word bridge schema mismatch; rebuild rw_netcdf")
+            if record is not None and document.get("record") != record:
+                raise NetcdfDecodeError("stored-word bridge returned a different Time record")
+            records = document.get("variables", [])
+            if len(records) != len(names) or [r.get("name") for r in records] != names:
+                raise NetcdfDecodeError("stored-word bridge returned different variables")
+            arrays = {}
+            for record in records:
+                name = record["name"]
+                variable = self.variables[name]
+                dtype = np.dtype(record["dtype"])
+                shape = tuple(record["shape"])
+                expected_dtype = np.dtype("S1") if variable.is_character else variable.dtype
+                if dtype != expected_dtype or shape != shapes[name]:
+                    raise NetcdfDecodeError(f"{name}: stored-word dtype or shape changed")
+                filename = str(record["filename"])
+                if Path(filename).name != filename:
+                    raise NetcdfDecodeError("stored-word filename leaves output directory")
+                data = np.fromfile(out / filename, dtype=dtype)
+                if data.size != int(np.prod(shapes[name], dtype=np.int64)):
+                    raise NetcdfDecodeError(f"{name}: stored-word extent changed")
+                arrays[name] = data.reshape(shape)
+            return arrays
+
     def prefetch(self, names) -> int:
         """Decode several variables in one ``rw_netcdf`` run and cache them.
 
@@ -719,12 +818,119 @@ class Dataset:
             if variable._values is not None:
                 continue
             groups.setdefault((variable._raw, variable._scale), []).append(name)
+        runs = 0
         for (raw, scale), group in groups.items():
+            if (raw, scale) == _DEFAULT_POLICY and _BESIDE:
+                left = []
+                for name in group:
+                    held = _beside_values(self.path, name)
+                    if held is None:
+                        left.append(name)
+                    else:
+                        self.variables[name]._values, self.variables[name]._times = held
+                group = left
+                if not group:
+                    continue
             decoded = self._decode(group, raw=raw, scale=scale)
+            runs += 1
             for name in group:
                 variable = self.variables[name]
                 variable._values, variable._times = decoded[name]
-        return len(groups)
+        return runs
+
+
+#: A variable's policy until a reader switches it: CF masking and scaling on (``(raw, scale)``).
+_DEFAULT_POLICY = (False, True)
+#: Whole-file decodes started beside other work (:func:`decode_beside`), by the file's state:
+#: a Future of ``{name: (values, times)}`` (None when the decode failed or the file moved).
+_BESIDE_LOCK = threading.Lock()
+_BESIDE: dict[tuple, Future] = {}
+
+
+def _file_state(path) -> tuple:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def decode_beside(path: Path | str) -> None:
+    """Decode every variable of ``path`` under the default policy on a host thread, for a reader that will.
+
+    Breakage it prevents (single-core law, 2026-10-29: DA member legs on
+    gpuwm 2.9.9 spent ~26 s at ~1 core before the engine started): a cycling-restart leg's worker decoded
+    its run's wrfinput (1.25 GB) and wrfbdy on its main thread only after the analysis door had finished,
+    although neither depends on anything the door writes.  Started at the leg's start
+    (``gpuwm.leg_server``), the decode runs beside the door; a later default-policy read of the file in
+    the same state (:meth:`Dataset.prefetch`, :meth:`Variable._load`) takes each variable's decoded
+    values instead of decoding it again: the same decoder, flags and post-processing, so the same values.
+    Each variable is handed out once.  A file whose state moved (device, inode, size, modification or
+    change time) is never served; a decode that fails is forgotten and the reader decodes as before.
+    :func:`forget_beside` drops what nobody took."""
+
+    try:
+        state = _file_state(path)
+    except OSError:
+        return
+    with _BESIDE_LOCK:
+        if state in _BESIDE:
+            return
+        future: Future = Future()
+        _BESIDE[state] = future
+
+    def run():
+        try:
+            dataset = Dataset(path)
+            names = list(dataset.variables)
+            decoded = dict(dataset._decode(names, raw=False, scale=True)) if names else {}
+            if _file_state(path) != state:
+                decoded = None
+        except BaseException:  # noqa: BLE001 - the reader decodes the file itself and meets the error
+            decoded = None
+        future.set_result(decoded)
+
+    threading.Thread(target=run, name="netcdf-decode-beside", daemon=True).start()
+
+
+def _beside_values(path, name: str):
+    """``(values, times)`` of ``name`` from a :func:`decode_beside` of ``path`` in its current state (waiting
+    for it), handed out once; None otherwise."""
+
+    if not _BESIDE:
+        return None
+    try:
+        state = _file_state(path)
+    except OSError:
+        return None
+    with _BESIDE_LOCK:
+        future = _BESIDE.get(state)
+    if future is None:
+        return None
+    decoded = future.result()
+    if not decoded:
+        return None
+    with _BESIDE_LOCK:
+        return decoded.pop(name, None)
+
+
+def keep_only_beside(paths) -> None:
+    """Forget every :func:`decode_beside` result except those of ``paths`` in their current state: a leg's
+    start drops what an earlier leg kept (a failed or refused leg keeps its decodes for its retry)."""
+
+    keep = set()
+    for path in paths:
+        try:
+            keep.add(_file_state(path))
+        except OSError:
+            pass
+    with _BESIDE_LOCK:
+        for key in [key for key in _BESIDE if key not in keep]:
+            del _BESIDE[key]
+
+
+def forget_beside() -> None:
+    """Drop every :func:`decode_beside` result nobody took (a leg that ended)."""
+
+    with _BESIDE_LOCK:
+        _BESIDE.clear()
 
 
 #: Decoded float64 bytes one ``rw_netcdf`` run hands back to a reader that

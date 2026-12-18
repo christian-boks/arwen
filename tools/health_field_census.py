@@ -109,6 +109,16 @@ class DeviceAlreadyImportedError(RuntimeError):
     """The real CuPy is loaded, so the host backend cannot be guaranteed."""
 
 
+
+class _CensusCumulus:
+    """Allocation-free stand-in for the callable and GD driver binding."""
+    def bind_driver(self, driver):
+        pass
+
+    def __call__(self, **kwargs):
+        return None
+
+
 def install_host_array_backend() -> None:
     """Bind ``cupy`` to NumPy for this interpreter, or refuse.
 
@@ -254,6 +264,8 @@ def _attach_driver(state, cfg, start_time: datetime, latitude_deg: float,
     them the census would understate a real run's steady state.
     """
     import gpuwm.core.physics as physics_mod
+    from contextlib import ExitStack
+    from unittest.mock import patch
     from gpuwm.config import radiation_enabled, radiation_scheme_ids
 
     grid = np.zeros((cfg.ny, cfg.nx), dtype=np.float64)
@@ -273,12 +285,33 @@ def _attach_driver(state, cfg, start_time: datetime, latitude_deg: float,
     # measured unchanged.
     lw_scheme, _sw_scheme = radiation_scheme_ids(cfg)
     census_glw = None if lw_scheme > 0 else physics_mod.DECLARED_CONSTANT_GLW_WM2
+    allocation_patches = ExitStack()
+    px_inputs = {}
+    if int(cfg.sf_surface_physics) == 7:
+        from gpuwm.core import pxlsm_runtime, kernels
+        allocation_patches.enter_context(patch.object(pxlsm_runtime, "prepare_pxlsm", lambda nlcat: None))
+        original_kernel = kernels.get_kernel
+        def compile_only(module, symbol, *args, **kwargs):
+            if (module, symbol) != ("pxlsm_driver", "pxlsm_post"):
+                return original_kernel(module, symbol, *args, **kwargs)
+            def refuse_launch(*args, **kwargs):
+                raise AssertionError("health census cannot launch a PX kernel")
+            return refuse_launch
+        allocation_patches.enter_context(patch.object(kernels, "get_kernel", compile_only))
+        landusef = np.zeros((24, cfg.ny, cfg.nx), np.float32)
+        soilcbot = np.zeros((16, cfg.ny, cfg.nx), np.float32)
+        landusef[9] = 1.0
+        soilcbot[5] = 1.0
+        px_inputs = dict(landusef=landusef, soilcbot=soilcbot)
     try:
         driver = physics_mod.initialize_physics(
             state, cfg, landmask=1.0, tsk=290.0, soil_temperature=285.0,
-            soil_moisture=0.30, ivgtyp=10, isltyp=6, glw=census_glw,
+            soil_moisture=0.30, ivgtyp=10, isltyp=6, glw=census_glw, **px_inputs,
+            thermal_inertia=0.04 if int(cfg.sf_surface_physics) == 1 else None,
+            # PX cold start writes existing arrays and does not affect counts.
+            lsm_cold_start=int(cfg.sf_surface_physics) != 7,
             radiation=(lambda **kw: None) if radiation_enabled(cfg) else None,
-            cumulus=(lambda **kw: None) if cfg.cu_physics else None,
+            cumulus=_CensusCumulus() if cfg.cu_physics else None,
             radiation_start_time=start_time,
             radiation_latitude=grid + latitude_deg,
             radiation_longitude=grid + longitude_deg,
@@ -286,6 +319,7 @@ def _attach_driver(state, cfg, start_time: datetime, latitude_deg: float,
             noahmp_latitude=grid + latitude_deg,
             noahmp_longitude=grid + longitude_deg)
     finally:
+        allocation_patches.close()
         for name, function in cold_starts.items():
             setattr(physics_mod, name, function)
 
@@ -491,7 +525,7 @@ def family_breakdown(names) -> dict[str, int]:
 def load_any_experiment(path: Path):
     """Load an experiment TOML with or without a ``[case_data]`` table.
 
-    ``[case_data]`` is popped and DISCARDED rather than validated.  The
+    Companion tables are validated by the production experiment loader. The
     descriptor inventory is a property of the configuration's shape, not of
     whether this machine happens to hold the case's forcing files, and
     ``load_experiment_case`` refuses to return an experiment whose declared
@@ -502,17 +536,12 @@ def load_any_experiment(path: Path):
     census reads (dimensions, nest topology, per-domain physics, spec_bdy_
     width, run_seconds) comes from the validated ``ExperimentConfig``.
     """
-    import tomllib
-
     from gpuwm.config import load_config
-    from gpuwm.experiment import (build_experiment, experiment_from_run_config,
+    from gpuwm.experiment import (load_experiment, experiment_from_run_config,
                                   is_experiment_toml)
 
     if is_experiment_toml(path):
-        with open(path, "rb") as handle:
-            raw = tomllib.load(handle)
-        raw.pop("case_data", None)
-        return build_experiment(raw, source=str(path))
+        return load_experiment(path)
     return experiment_from_run_config(load_config(path), datetime(1970, 1, 1))
 
 
@@ -664,8 +693,15 @@ def selection_from_key(key: str) -> "Selection":
 
 #: Exception types the production configuration/driver validators use to say
 #: "no user can run this".  Anything else escaping a measurement is a failure
-#: of the census and must not be filed as a refusal.
-_REFUSAL_TYPES = (ValueError, NotImplementedError, KeyError, TypeError)
+#: of the census and must not be filed as a refusal.  ``MissingTableAssets``
+#: is the run's own refusal of a scheme whose pinned tables this install does
+#: not hold (RCON's initialized table stream is not shipped since 3.0.2 made
+#: it a selectable option); the run stops on it before any step, so it is a
+#: refusal here too, not a census failure.
+from gpuwm.table_assets import MissingTableAssets  # noqa: E402
+
+_REFUSAL_TYPES = (ValueError, NotImplementedError, KeyError, TypeError,
+                  MissingTableAssets)
 
 
 def _is_ceiling_breach(exc: BaseException) -> bool:
@@ -733,7 +769,14 @@ def _domain_clocks(experiment) -> dict:
     return resolve_clock(experiment).clocks()
 
 
-def experiment_census(path: Path, selections=None) -> dict:
+def _census_selection_batch(item):
+    path, selections = item
+    install_host_array_backend()
+    return experiment_census(path, selections=selections)
+
+
+def experiment_census(path: Path, selections=None, *, workers=1,
+                      progress=None) -> dict:
     """Measure every selectable combination on every domain of ``path``.
 
     Combinations the production validators reject (an LSM without a surface
@@ -744,6 +787,9 @@ def experiment_census(path: Path, selections=None) -> dict:
 
     Combinations that go OVER the ceiling are recorded in ``over_ceiling``,
     never in ``rejected``.
+
+    An optional ``progress(completed, total, batch_report)`` callback runs
+    in the parent after each parallel batch, without changing the report.
     """
     from gpuwm.core.health import FSBM_HEALTH_FIELDS, MAX_HEALTH_FIELDS
     from gpuwm.core.preflight import (DEFAULT_FORCING_INTERVAL_SECONDS,
@@ -757,6 +803,43 @@ def experiment_census(path: Path, selections=None) -> dict:
     clocks = _domain_clocks(experiment)
     if selections is None:
         selections = selectable_matrix(experiment.domains[0].run)
+
+    if workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        selections = list(selections)
+        # The admitted matrix now has over 100,000 points. Re-loading the
+        # experiment and probing all scalar axes for EACH point repeated
+        # hundreds of config validations even for a refused selection.
+        # Share that report metadata within a bounded batch. Every domain
+        # still runs its own unchanged constructors and health walk.
+        batches = [selections[start:start + 64]
+                   for start in range(0, len(selections), 64)]
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            parts = []
+            completed = 0
+            for batch, part in zip(batches, pool.map(
+                    _census_selection_batch,
+                    ((path, batch) for batch in batches), chunksize=1)):
+                parts.append(part)
+                completed += len(batch)
+                if progress is not None:
+                    progress(completed, len(selections), part)
+        report = dict(parts[0])
+        for key in ("rows", "rejected", "over_ceiling", "own_ceiling_rows"):
+            report[key] = [row for part in parts for row in part[key]]
+        shared = [row for row in report["rows"]
+                  if row["ceiling"] == report["max_health_fields"]]
+        worst = max(shared, key=lambda row: row["peak"]) if shared else None
+        report["worst_selection"] = None if worst is None else worst["selection"]
+        report["worst_count"] = 0 if worst is None else worst["peak"]
+        report["headroom"] = report["max_health_fields"] - report["worst_count"]
+        expected = [selection.key() for selection in selections]
+        actual = [row["selection"] for row in report["rows"] + report["rejected"]]
+        actual += [row["selection"] for row in report["over_ceiling"]
+                   if row["selection"] not in actual]
+        if sorted(expected) != sorted(actual):
+            raise RuntimeError("parallel census lost or duplicated a matrix selection")
+        return report
 
     rows = []
     rejected = []
@@ -870,6 +953,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("config", type=Path,
                         help="experiment TOML to measure")
+    parser.add_argument("--workers", type=int, default=1, choices=range(1, 17),
+                        help="independent CPU constructors, maximum 16; no GPU")
     parser.add_argument("--json", action="store_true",
                         help="emit the full census as JSON")
     parser.add_argument("--breakdown", action="store_true",
@@ -901,10 +986,10 @@ def _measure(args) -> int:
         experiment = load_any_experiment(args.config)
         anchor = selection_from_key(args.around)
         sample = neighbourhood_sample_matrix(experiment.domains[0].run, anchor)
-        census = experiment_census(args.config, selections=sample)
+        census = experiment_census(args.config, selections=sample, workers=args.workers)
         census["sampled_around"] = anchor.key()
     else:
-        census = experiment_census(args.config)
+        census = experiment_census(args.config, workers=args.workers)
         census["sampled_around"] = None
     if args.json:
         json.dump(census, sys.stdout, indent=2, sort_keys=True)

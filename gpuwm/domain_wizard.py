@@ -24,8 +24,9 @@ GRIB1 route, i.e. ERA5 today.  GFS/HRRR downloads (``gpuwm fetch``) feed
 the ``rw-wps``/``gpuwm-wrf-init`` native initialization front door, which
 consumes the same ``[experiment]``/``[[domain]]`` tables but not
 ``[case_data]``.  The wizard therefore emits ``[case_data]`` only for
-``--source era5`` and prints the exact accurate next step for every source
-instead of pretending a pipeline exists.
+``--source era5``. An explicit geography root is saved in that table for
+ERA5 and in ``[static].geog_root`` for every other source, so the printed
+next command uses the same tree without another flag.
 
 Sizing conventions (all documented, none silent):
 
@@ -67,6 +68,7 @@ from __future__ import annotations
 
 from gpuwm.physics_registry import canonical_template_id
 
+import argparse
 import json
 import hashlib
 import math
@@ -97,9 +99,10 @@ from gpuwm.core.preflight import (CUDA_CONTEXT_BYTES,
                                   estimate_phases,
                                   profile_from_device_probe,
                                   unknown_platform_note)
-from gpuwm.cli_numbers import positive_float, positive_int
+from gpuwm.cli_numbers import positive_float, positive_float_list, positive_int
 from gpuwm.experiment import ExperimentConfig, build_experiment
-from gpuwm.explain import explain_enabled, muted_warnings, warn
+from gpuwm.explain import (each_warning_once, explain_enabled,
+                           muted_warnings, warn)
 from gpuwm.fetch import parse_cycle
 from gpuwm.physics_compat import (ASYMMETRIC_RADIATION_NOCTURNAL_ACK,
                                   CONSTANT_DOWNWARD_LONGWAVE_ACK,
@@ -129,6 +132,7 @@ from gpuwm.physics_menu import (WIZARD_PHYSICS_PROFILES,
 from gpuwm.grid_requirements import FIFTH_ORDER_STENCIL_AXIS, boundary_axis
 from gpuwm.source_adapters import (get_source_adapter, source_adapters,
                                    source_forcing_interval_seconds,
+                                   wizard_cadence_named_source_ids,
                                    wizard_planable_source_ids)
 # config_source_coverage_refusal and its geometry live in source_coverage so
 # the RW-WPS wheel, which excludes this module, can review a config too.
@@ -162,6 +166,10 @@ KNOWN_CARD_VRAM_GIB = {
     "a6000": 48.0, "a5000": 24.0, "a4000": 16.0, "a40": 48.0,
     "a30": 24.0, "a10": 24.0, "a100": 40.0, "h100": 80.0, "h200": 141.0,
     "l40s": 48.0, "l40": 48.0, "l4": 24.0, "t4": 16.0, "v100": 16.0,
+    # RTX PRO 6000 Blackwell (Server, Workstation and Max-Q editions): the
+    # card reports 97,887 MiB, 95.6 GiB (measured on a 4-card host,
+    # 3 Dec 2026), under the 96 GB on the box.
+    "pro6000": 95.6,
 }
 
 _CARD_SIZE_IN_NAME = re.compile(r"(\d+(?:\.\d+)?)\s*gi?b\b")
@@ -438,7 +446,7 @@ def vram_reserve_gib(vram_gib: float) -> float:
     plus the widest launched kernel's local-memory backing store plus a
     retention residual, which lands at 3.5-3.6 GiB on exactly those 12
     and 16 GiB cards.  Sizing a layout against a 3.0 GiB reserve and then
-    handing it to a preflight applying 3.55 is how a node-7 pilot got a
+    handing it to a preflight applying 3.55 is how a test host G pilot got a
     wizard-certified config whose own check said the envelope did not
     fit.  4.0 -- the figure the 24 GiB tier already uses -- clears the
     measured reserve on both small tiers with about 0.45 GiB to spare.
@@ -456,13 +464,9 @@ def vram_reserve_gib(vram_gib: float) -> float:
 #: are oracle-gated against the pinned WRF v4.6.1 module_llxy.F
 #: (tests/test_projection_oracle.py).
 MERCATOR_MAX_LAT, LAMBERT_MAX_LAT = 25.0, 60.0
-#: Cells of clearance between the domain footprint and the projection
-#: pole; a domain containing (or touching) the pole is refused -- the
-#: lat-lon source interpolation and static-tile windowing are not
-#: pole-capable (genuine limit, not a projection-math one).  The number
-#: and the measurement that reads it live beside the projection math
-#: (:mod:`gpuwm.static.projection`), because plan review refuses the
-#: same footprint and the two answers have to be one answer.
+#: Clearance from the Lambert projection pole, shared with plan review.
+#: Polar stereographic supports a cap containing its hemisphere's pole;
+#: its forcing and static windows retain periodic longitude donors.
 _POLE_CLEARANCE_CELLS = POLE_CLEARANCE_CELLS
 
 #: Cells of pole clearance the point FIT sizes to, as distinct from the
@@ -549,6 +553,69 @@ def point_extent_argument(value: str) -> float:
             f"--point-extent-km must be a finite positive number of "
             f"kilometres, got {value!r}")
     return extent
+
+
+def root_grid_argument(value: str) -> tuple[int, int]:
+    """``--grid NXxNY`` as two whole numbers of root cells (west-east, south-north)."""
+
+    import argparse as _argparse
+
+    m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(value))
+    if m is None:
+        raise _argparse.ArgumentTypeError(
+            f"--grid takes the root grid as NXxNY in cells (e.g. 500x500), "
+            f"got {value!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def forced_root_grid(projection: dict, ratios, grid: tuple[int, int], *,
+                     source: str, root_dx_m: float,
+                     profile: str | None) -> list[tuple[int, int]]:
+    """The root at exactly ``grid`` cells, in place of the fitted size.
+
+    For a reader who needs a stated grid rather than the largest one the
+    card holds (the square grids of a scaling series, a grid copied from
+    another record).  Until this option the grid was set by editing ``nx``
+    and ``ny`` in the TOML and ``e_we`` and ``e_sn`` in the WPS namelist
+    after the wizard, and every figure the wizard derives from the grid --
+    the forcing area, the memory check, the printed extent -- described the
+    fitted grid, not the edited one.  Here every one of them is derived
+    from this grid.  Refused, each by the breakage it prevents:
+
+    * a ladder with nests: their placement is computed inside the fitted
+      root, and a root of another size would put them elsewhere;
+    * an axis below the smallest the authored boundary tables and
+      advection stencil hold (:func:`polygon_minimum_axis`);
+    * a root the source does not cover, or whose forcing box no single
+      crop serves -- the same two refusals the fit applies to its own
+      candidates.
+
+    The memory check of the written file (``gpuwm check``, run by the
+    wizard as for every emission) is what admits the grid on the card.
+    """
+
+    nx, ny = (int(v) for v in grid)
+    if ratios:
+        raise ValueError(
+            f"--grid {nx}x{ny} sets one root domain, and this ladder has "
+            f"{len(ratios) + 1} domains whose nests are placed inside the "
+            "fitted root; give --root-dx KM with no --chain for one domain")
+    floor = polygon_minimum_axis(profile)
+    if min(nx, ny) < floor:
+        raise ValueError(
+            f"--grid {nx}x{ny}: each axis needs at least {floor} cells for "
+            "this suite's boundary zones and advection stencil")
+    refusal = source_coverage_refusal(
+        projection, nx, ny, source=source, root_dx_m=root_dx_m,
+        target_option="--point")
+    if refusal is None and not _footprint_contains_pole(
+            projection, nx, ny, root_dx_m):
+        refusal = fetch_crop_refusal(
+            projection, nx, ny, source=source, root_dx_m=root_dx_m,
+            target_option="--point")
+    if refusal is not None:
+        raise ValueError(f"--grid {nx}x{ny}: {refusal}")
+    return [(nx, ny)]
 
 
 def refuse_point_extent_on_polygon(point_extent_km, polygon) -> None:
@@ -689,7 +756,7 @@ def planable_sources() -> tuple[str, ...]:
     return wizard_planable_source_ids()
 
 
-def resolve_source(raw: str) -> str:
+def resolve_source(raw: str, *, cadence_h: int | None = None) -> str:
     """RAW (an id or a registry alias) as the canonical source id.
 
     Fail-closed in three named ways, because "invalid choice: 'rap'" is a
@@ -701,9 +768,16 @@ def resolve_source(raw: str) -> str:
     * a registered row with no runnable route says what the row says about
       itself, so the reader learns the state of that model rather than the
       state of this parser;
-    * a registered runnable row with no declared forcing cadence names the
-      missing fact, because emitting ``interval_seconds`` for it would be a
-      guess about boundary times the source may never publish.
+    * a registered runnable row with no declared forcing cadence plans
+      only with ``cadence_h`` (the caller's ``--cadence HOURS``): its
+      spacing is whatever the history files it is handed carry, so the
+      caller names it and that number becomes the ``interval_seconds``
+      written.  Without one the refusal names the flag, because emitting
+      a guessed ``interval_seconds`` would ask the preparation for
+      boundary times the inputs may not carry.  Breakage: ``gpuwm domain
+      --source hex-global`` exited 2 even with ``--cadence 3``, so the
+      documented ``gpuwm prep --source hex-global`` line had no config to
+      point at (2.9.2 hex-as-source door test).
     """
 
     try:
@@ -723,16 +797,41 @@ def resolve_source(raw: str) -> str:
                if adapter.composition_requirement else "")
             + f".  A configuration emitted for it could not be prepared by "
               f"anything; plan with one of {', '.join(planable_sources())}")
-    if adapter.forcing_interval_seconds is None:
+    if adapter.forcing_interval_seconds is None and cadence_h is None:
         raise ValueError(
-            f"--source {adapter.source_id}: this route's boundary cadence "
-            "comes from the mapping document a caller supplies, not from "
-            "the registry, so this door has no interval_seconds to write "
-            "and the namelist.wps it emitted would name boundary times the "
-            "inputs may not carry.  Plan with the named source your mapping "
-            f"describes ({', '.join(planable_sources())}), or author the "
-            "namelist beside the mapping")
-    return adapter.source_id
+            f"--source {adapter.source_id}: this source declares no native "
+            "boundary cadence (its spacing is whatever the history files "
+            "you hand `gpuwm prep` carry), so this door has no "
+            "interval_seconds to write until you name it: pass --cadence "
+            "HOURS, the spacing of those files (a gpuwm-hex export written "
+            "every 3 h is --cadence 3).  The sources that declare their own "
+            f"cadence ({', '.join(planable_sources())}) need no --cadence")
+    from gpuwm.source_adapters import canonical_source_token
+    return canonical_source_token(raw)
+
+
+def _cadence_minutes_interval(args) -> int | None:
+    """The sub-hourly boundary interval ``--cadence-minutes`` names, in seconds.
+
+    A whole number of hours is folded into ``--cadence`` (the same config
+    as before, byte for byte), so only a sub-hourly spacing comes back.
+
+    THE BREAKAGE THIS PREVENTS (Hex with Regional, 2026-10-29): a nest
+    under a hex parent could only be forced hourly, though the parent
+    writes every 15 minutes.  The hourly boundary faded a storm that moved
+    along the nest's south edge in at its 13:00 position from 12:00, and
+    the 1 km nest grew a 40-55 dBZ band in its edge rows.
+    """
+
+    minutes = getattr(args, "cadence_minutes", None)
+    if minutes is None:
+        return None
+    if getattr(args, "cadence", None) is not None:
+        raise ValueError("give --cadence HOURS or --cadence-minutes MINUTES, not both")
+    if minutes % 60 == 0:
+        args.cadence = minutes // 60
+        return None
+    return int(minutes) * 60
 
 
 def source_has_fetch_front_door(source: str) -> bool:
@@ -747,7 +846,7 @@ def source_has_fetch_front_door(source: str) -> bool:
 
     from gpuwm.fetch import fetch_front_door_sources
 
-    return source in fetch_front_door_sources()
+    return get_source_adapter(source).source_id in fetch_front_door_sources()
 
 
 def source_credential_notes(source: str) -> list[str]:
@@ -814,6 +913,90 @@ def source_reaches_forecast_leads(source: str) -> bool:
     return get_source_adapter(source).max_forecast_hour > 0
 
 
+def _named_cycle_horizon(source: str, cycle) -> int | None:
+    """The last lead a NAMED cycle forecasts by its own ladder, or None.
+
+    The source's cycle grid (its registry row's, else its fetch route's
+    ladders, :meth:`gpuwm.source_cycles.CycleGrid.horizon`): GEFS runs its
+    00Z cycle to f840 and its 06, 12 and 18Z cycles to f384.  None for
+    ``latest``, no cycle, a cycle that does not parse (the door's own
+    cycle parse refuses it by name later), or a grid that declares no
+    per-cycle horizon.
+    """
+
+    if cycle is None or str(cycle).strip().lower() == "latest":
+        return None
+    try:
+        when = cycle if isinstance(cycle, datetime) else parse_cycle(str(cycle), source)
+        from gpuwm.source_cycles import cycle_grid_for
+
+        grid = cycle_grid_for(source)
+    except (ValueError, KeyError, ImportError, TypeError):
+        return None
+    return None if grid is None else grid.horizon(when)
+
+
+def forecast_start_hour_refusal(source: str, start_hour: int,
+                                hours: float, cycle=None) -> str | None:
+    """Why a run of ``hours`` cannot begin at lead f{start_hour}, or None.
+
+    One spelling for every door that takes ``--forecast-start-hour`` (the
+    domain wizard and ``--recipe``), asked from the source's registry row
+    before any cycle is resolved or byte fetched.  A NAMED ``cycle`` is
+    held to the lesser of the registry horizon and its own ladder's
+    (:func:`_named_cycle_horizon`): the registry row declares the longest
+    any cycle forecasts (gefs 840, its 00Z cycle), and a 06Z GEFS window
+    past f384 is refused here naming f384, not at the fetch.
+    """
+
+    if start_hour < 0:
+        return "--forecast-start-hour must be a nonnegative forecast lead"
+    if start_hour and not source_reaches_forecast_leads(source):
+        return (
+            f"--forecast-start-hour: {source} publishes no forecast "
+            "leads (its registry row declares max_forecast_hour = 0), so "
+            "every time in it is an analysis at its own valid time and "
+            "there is no lead to begin at; name the analysis time you want "
+            "with --cycle")
+    horizon = get_source_adapter(source).max_forecast_hour
+    own = _named_cycle_horizon(source, cycle)
+    if horizon and own:
+        horizon = min(horizon, own)
+    if horizon and start_hour + hours > horizon:
+        # Named here, from the source's own declared horizon, rather than
+        # after the acquisition.  gdas stops at f009 and rap at f051; a
+        # window that walks past either is a window the product never
+        # published, and it used to be discovered by whichever stage first
+        # went looking for the missing lead.
+        return (
+            f"--hours {hours} beginning at f{start_hour:03d} reaches "
+            f"f{start_hour + hours:03d}, past {source}'s declared "
+            f"f{horizon:03d} horizon; shorten the window, start earlier, or "
+            "choose a source with a longer forecast")
+    return None
+
+
+def _ladder_serves_offset(source: str, start_hour: int, cadence: int,
+                          hours: float | None, cycle: datetime | None) -> bool:
+    """Whether SOURCE must keep its own spacing (its preparation refuses 1 h)
+    and its route ladder publishes every lead start, start + cadence, ...
+    through the window's end, on the named cycle (any cycle hour without)."""
+    forcing = getattr(get_source_adapter(source), "forcing_interval_seconds", None)
+    if not forcing or forcing <= 3600:
+        return False
+    from gpuwm import fetch_routes
+    route = fetch_routes.table_route(source)
+    if route is None:
+        return False
+    when = cycle or datetime(2000, 1, 1, 0)
+    try:
+        published = set(fetch_routes.ladder_for(route, when))
+    except (KeyError, ValueError):
+        return False
+    steps = math.ceil(float(hours) / cadence) if hours else 0
+    return all(start_hour + k * cadence in published for k in range(steps + 1))
+
+
 def _fetch_cadence_h(source: str, start_hour: int,
                      hours: float | None = None, *,
                      cycle: datetime | None = None) -> int | None:
@@ -850,6 +1033,14 @@ def _fetch_cadence_h(source: str, start_hour: int,
     if cadence is None:
         return cadence
     if start_hour and start_hour % cadence:
+        if _ladder_serves_offset(source, start_hour, cadence, hours, cycle):
+            # A source whose preparation takes only whole multiples of its
+            # own spacing (gfs-pressure: 3 h), on a ladder that publishes
+            # every lead of this window from this start (GFS 0.25 hourly to
+            # f120), keeps its spacing.  Breakage it closes: an HRRR 17Z
+            # start under GFS 12Z edges (start lead f005) was given a 1 h
+            # cadence its preparation always refuses.
+            return cadence
         # Hourly divides every integer lead, and is the only other cadence
         # these sources publish.
         return 1
@@ -919,12 +1110,9 @@ DEFAULT_RESTART_INTERVAL_S = 3600.0
 _MIN_SCALE, _MAX_SCALE = 0.55, 64.0
 
 #: The nine WPS_GEOG dataset directories the static builder opens (the
-#: ``default`` geog_data_res selector; gpuwm/static/build.py).
-GEOG_DATASETS = (
-    "topo_gmted2010_30s", "modis_landuse_20class_30s_with_lakes",
-    "soiltype_top_30s", "soiltype_bot_30s", "greenfrac_fpar_modis",
-    "lai_modis_10m", "albedo_modis", "maxsnowalb_modis", "soiltemp_1deg",
-)
+#: ``default`` geog_data_res selector; gpuwm/static/build.py), relative to
+#: the geog root -- one list, kept by gpuwm.geog_assets.
+from gpuwm.geog_assets import WRF_DEFAULT_GEOG_DIRS as GEOG_DATASETS  # noqa: E402
 
 #: Certified 49-mass-level vertical coordinate (50 full eta levels) --
 #: the reference configuration's ladder.  Eta is normalized, so one
@@ -1011,6 +1199,10 @@ _SHARED_GRID_AND_DYNAMICS = {
     # audience reads UH products, so the UP_HELI_MAX running-max
     # diagnostic ships ON (trajectory-inert; tests/test_uh_lifecycle.py).
     "nwp_diagnostics": 1,
+    # ... and the 0-1, 0-2 and 0-3 km maxima beside it (UP_HELI_MAX01/02/03,
+    # gpuwm/core/uh_layers.py; measured 0.40 ms a step on a 200x160x49 3 km
+    # domain, about 0.1% of the step).
+    "uh_layers": 1,
 }
 
 #: Physics switches the ROOT domain carries rather than ``[shared]``.
@@ -1366,17 +1558,17 @@ def hrrr_route_commands(out: "Path", exp: ExperimentConfig, *,
     profile_flag = ((f"--physics-profile {profile}",)
                     if profile is not None else ())
     # The hierarchy stage's corridor flag, on exactly the configs that
-    # need it.  Derived from the corridor module's own follow predicate
-    # -- the same function `gpuwm go`'s plan and run-plan's decision
-    # read -- so a config whose printed chain omits this flag is a
-    # config no door would have added it for.  A pasted chain that
-    # forgot it would prepare a bundle the last line of the same chain
-    # refuses.
+    # need it.  Taken from the corridor module's own selection -- the same
+    # function `gpuwm go`'s plan and run-plan's HRRR chain read -- so a
+    # config whose printed chain omits this flag is a config no door
+    # would have added it for.  A pasted chain that forgot it would
+    # prepare a bundle the last line of the same chain refuses.
     from gpuwm.stage_cli import staged_route_commands
-    from gpuwm.static.corridor import config_declares_follow_source
+    from gpuwm.static.corridor import configured_statics_corridor
 
-    corridor = (("--statics-corridor",)
-                if config_declares_follow_source(exp) else ())
+    selection = configured_statics_corridor(exp)
+    corridor = (() if selection is None else ("--statics-corridor",) if selection == "all"
+                else (f"--statics-corridor {selection}",))
     manifest = f"{source_root}/SHA256SUMS"
     manifest_digest = "<printed by gpuwm fetch>"
     prepare_arguments = (
@@ -1610,6 +1802,50 @@ def finest_spacing_m(root_dx_m: float, ratios) -> float:
     return float(root_dx_m) / math.prod(int(ratio) for ratio in ratios)
 
 
+def refuse_noah_tiles_without_noah(profile: str | None, noah_mosaic_options,
+                                   *, source: str, named: bool) -> None:
+    """Refuse ``--sf-surface-mosaic 1`` over a suite whose land surface is
+    not Noah, naming the suite that carries the tiles.
+
+    THE BREAKAGE THIS PREVENTS: over a suite whose land surface is RUC (the
+    HRRR route's, and the sub-km default) the config loader refuses Noah
+    tiles with "sf_surface_mosaic=1 requires sf_surface_physics=2": a
+    switch the reader never set, with no word of which
+    ``--physics-profile`` carries the tiles.  The suite is not swapped
+    behind the reader's back: the refusal names the source's own Noah
+    default, which the reader can name.
+    """
+
+    if (profile is None or not noah_mosaic_options
+            or noah_mosaic_options[0] != 1):
+        return
+    try:
+        land = int(profile_switches(profile).get("sf_surface_physics", 0))
+    except ValueError:
+        # Not a shipped suite (a template): the loader's own check decides.
+        return
+    if land == 2:
+        return
+    from gpuwm.config import ConfigurationRefused
+    from gpuwm.physics_menu import default_profile_for
+
+    noah = default_profile_for(source)
+    if noah is None or int(profile_switches(noah).get(
+            "sf_surface_physics", 0)) != 2:
+        noah = None
+    why = ("named with --physics-profile" if named
+           else "this grid's default suite")
+    remedy = (f"name --source {source}'s own Noah suite with "
+              f"--physics-profile {noah}" if noah is not None else
+              "name a suite whose land surface is Noah (sf_surface_physics "
+              "2) with --physics-profile")
+    raise ConfigurationRefused(
+        f"--sf-surface-mosaic 1 tiles the Noah land surface "
+        f"(sf_surface_physics 2), and {profile} ({why}) runs "
+        f"sf_surface_physics {land}, which has no tiles; {remedy}, or drop "
+        "--sf-surface-mosaic")
+
+
 def profile_switches(profile: str | None) -> dict:
     """Every physics switch for PROFILE, or for the default suite."""
 
@@ -1744,13 +1980,10 @@ def _parse_point(raw: str) -> tuple[float, float]:
         raise ValueError("--point coordinates must be finite")
     if not -90.0 <= lat <= 90.0:
         raise ValueError(
-            f"--point latitude {lat:g} must lie within [-90, 90]")
-    if abs(lat) == 90.0:
-        raise ValueError(
-            f"--point latitude {lat:g} is the pole itself; a domain "
-            "containing the pole is unsupported (lat-lon source "
-            "interpolation and static-tile windowing are not "
-            "pole-capable) -- move --point off the pole")
+            f"--point latitude {lat:g} must lie within [-90, 90]"
+            + (f"; --point takes lat,lon, and read the other way round "
+               f"this is a valid point: did you mean --point {lon:g},{lat:g}?"
+               if -90.0 <= lon <= 90.0 else ""))
     if not -180.0 <= lon <= 180.0:
         if -360.0 <= lon <= 360.0:
             # float(): _wrap180 is array code (np.where) and returns a 0-d
@@ -1772,6 +2005,65 @@ def _parse_point(raw: str) -> tuple[float, float]:
                 f"--point longitude {lon:g} must lie within [-180, 180] "
                 "(or one wrap within [-360, 360])")
     return lat, lon
+
+
+#: A ``--point`` latitude this close to a pole is the pole: its longitude
+#: names no place there.
+POLE_POINT_LATITUDE = 89.5
+
+
+def swapped_point_refusal(lat: float, lon: float, *, source: str | None,
+                          option: str = "--point") -> str | None:
+    """Why ``lat, lon`` is most likely a lon,lat pair typed the wrong way round, or None.
+
+    Two cases are obvious enough to refuse:
+
+    * a point outside a regional source's grid that, read the other way
+      round, is inside it (``--point -97.5,35.2`` on HRRR);
+    * a point at a pole (latitude within :data:`POLE_POINT_LATITUDE`) given
+      a longitude other than 0: at the pole a longitude says nothing about
+      where the domain is, so the pair is nearly always ``lon,lat``.  A
+      domain truly centred on the pole is written ``lat,0``.
+
+    Anything else is left to the coverage and fit checks, which already
+    refuse a domain the source cannot force.
+
+    THE BREAKAGE THIS PREVENTS (3.0.3 candidate check, 2026-11-15):
+    ``gpuwm domain --point -90,37.5`` (meant: 37.5 N, 90 W) exited 0 having
+    written a polar-stereographic domain centred on the South Pole with a
+    360-degree forcing box, and nothing it printed said the point was the
+    pole or that the two numbers looked swapped.
+    """
+
+    if not -90.0 <= lon <= 90.0:
+        return None
+    swap = f"{option} {lon:g},{lat:g}"
+    if abs(lat) >= POLE_POINT_LATITUDE and lon != 0.0:
+        pole = "South" if lat < 0 else "North"
+        return (f"{option} {lat:g},{lon:g} is at the {pole} Pole (latitude "
+                f"{lat:g}), where a longitude names no place, so latitude and "
+                f"longitude look swapped.  {option} takes lat,lon: did you "
+                f"mean {swap}?  For a domain centred on the pole itself, write "
+                f"{option} {math.copysign(90.0, lat):g},0")
+    if not source:
+        return None
+    from gpuwm.source_adapters import source_coverage_window
+    from gpuwm.source_coverage import points_outside
+
+    try:
+        window = source_coverage_window(source)
+    except (KeyError, ValueError):
+        return None
+    if window is None:
+        return None
+    if bool(points_outside(window, lat, lon)) and not bool(
+            points_outside(window, lon, lat)):
+        return (f"{option} {lat:g},{lon:g} (latitude {lat:g}, longitude "
+                f"{lon:g}) is outside {source}'s grid ({window.describe()}), "
+                f"and read the other way round it is inside it, so latitude "
+                f"and longitude look swapped.  {option} takes lat,lon: did "
+                f"you mean {swap}?")
+    return None
 
 
 @dataclass(frozen=True)
@@ -1824,11 +2116,6 @@ def _geojson_position(value, label: str,
     if not -90.0 <= lat <= 90.0:
         raise ValueError(
             f"--polygon {label} latitude {lat:g} must lie within [-90, 90]")
-    if abs(lat) == 90.0:
-        raise ValueError(
-            f"--polygon {label} reaches the pole itself; a domain containing "
-            "a pole is unsupported (lat-lon source interpolation and "
-            "static-tile windowing are not pole-capable)")
     if not -180.0 <= lon <= 180.0:
         if not -360.0 <= lon <= 360.0:
             raise ValueError(
@@ -2124,6 +2411,32 @@ def _buffers_for_levels(values: tuple[float, ...] | None,
     return values
 
 
+def _warn_future_cycle(cycle: datetime, *, source: str, start_hour: int = 0,
+                       now: datetime | None = None) -> None:
+    """Say, when the config is written, that ``gpuwm go`` will refuse its cycle.
+
+    The run refuses a cycle whose first hours are due more than a day ahead
+    (:func:`gpuwm.source_readiness.future_start_refusal` names the breakage);
+    the wizard writes the config, which may be wanted ahead of time, and says
+    so here with the date, instead of letting the first sign be at launch.
+    """
+
+    from gpuwm import fetch, source_posting, source_readiness
+
+    try:
+        if not (fetch.cycle_is_probeable(source)
+                and source_posting.posting(source).waited):
+            return
+        due = source_posting.expected_at(source, cycle, int(start_hour))
+    except (ValueError, KeyError):
+        return
+    ahead = source_readiness.future_start_refusal(
+        source, cycle, due,
+        now=source_readiness._utc_now() if now is None else now)
+    if ahead is not None:
+        warn("gpuwm go will refuse this config as written: " + ahead)
+
+
 def _resolve_cycle(raw: str, *, source: str, hours: int,
                    start_hour: int = 0, **selection) -> datetime:
     """Parse ``--cycle``, resolving ``latest`` the way ``fetch`` does.
@@ -2140,7 +2453,9 @@ def _resolve_cycle(raw: str, *, source: str, hours: int,
     """
 
     if raw.strip().lower() != "latest":
-        return parse_cycle(raw, source)
+        cycle = parse_cycle(raw, source)
+        _warn_future_cycle(cycle, source=source, start_hour=start_hour)
+        return cycle
     # NO PER-SOURCE BRANCH HERE.  This door used to refuse era5 by name
     # ("a reanalysis with weeks of latency") and everything without a
     # fetch front door by another, so `latest` was a capability three
@@ -2263,16 +2578,15 @@ def radiation_cadence_advisory(profile: str | None,
     wins at load).
 
     Silent for a single domain: nothing inherits, and the physics
-    summary already speaks the root's radt.  There is no radiation-off
-    condition because no shipped suite is radiation-off: every profile
-    in the registry runs at least shortwave (the ``*-no-radiation-*``
-    names mean longwave OFF, Dudhia shortwave still on, radt = 1), so
-    radt paces real work in every nested emission.
+    summary already speaks the root's radt.  Radiation-off compositions are silent because their cadence schedules no work.
     """
 
     if int(domains) < 2:
         return []
     switches = profile_switches(profile)
+    from gpuwm.physics_menu import radiation_scheme_ids
+    if not any(radiation_scheme_ids(switches)):
+        return []
     return [
         f"radt {float(switches['radt']):g} min on all {int(domains)} "
         "domains: nests inherit the root's radiation cadence rather than "
@@ -2360,6 +2674,34 @@ def root_time_step_s(ref_lat: float,
     return seconds_per_km(ref_lat) * Fraction(float(root_dx_m)) / 1000
 
 
+def nest_history_interval_at(nest_history_interval_s, nest_index: int,
+                             nests: int | None = None) -> float:
+    """The history interval of the ``nest_index``-th nest (0 is d02).
+
+    ``nest_history_interval_s`` is what ``--nest-history-interval``
+    parsed to: ``None`` (the default for every nest), one number (every
+    nest), or one number per nest, outer to inner.  A list whose length
+    is not the number of nests is refused by name: a 3-domain ladder
+    given three intervals would otherwise drop or invent one.
+    """
+    value = nest_history_interval_s
+    if value is None:
+        return float(DEFAULT_NEST_HISTORY_INTERVAL_S)
+    if isinstance(value, (list, tuple)):
+        if nests is not None and len(value) != nests:
+            raise ValueError(
+                f"--nest-history-interval names {len(value)} intervals but "
+                f"the ladder has {nests} nest(s); give one per nest, outer "
+                "to inner, or one value for every nest")
+        if nest_index >= len(value):
+            raise ValueError(
+                f"--nest-history-interval names {len(value)} intervals but "
+                f"the ladder has a nest number {nest_index + 1}; give one "
+                "per nest, outer to inner, or one value for every nest")
+        return float(value[nest_index])
+    return float(value)
+
+
 def derived_time_step_s(ref_lat: float, root_dx_m: float, *,
                         run_seconds: float, ratios: tuple[int, ...],
                         history_interval_s: float | None = None,
@@ -2380,15 +2722,15 @@ def derived_time_step_s(ref_lat: float, root_dx_m: float, *,
         raise ValueError("the derived root time step must be positive")
     root_history = (DEFAULT_ROOT_HISTORY_INTERVAL_S if history_interval_s is None
                     else float(history_interval_s))
-    child_history = (DEFAULT_NEST_HISTORY_INTERVAL_S if nest_history_interval_s is None
-                     else float(nest_history_interval_s))
+    child_histories = [nest_history_interval_at(nest_history_interval_s, i,
+                                                len(ratios))
+                       for i in range(len(ratios))]
     # Fraction() raises OverflowError on an infinity and ValueError on a
     # NaN, neither naming the interval; the parser refuses both by option
     # name, and a programmatic caller gets a named sentence here.  The
     # nest interval is read only when there is a nest.
     intervals = [("history interval", root_history)]
-    if ratios:
-        intervals.append(("nest history interval", child_history))
+    intervals.extend(("nest history interval", child) for child in child_histories)
     for name, value in intervals:
         if not (math.isfinite(value) and value > 0):
             raise ValueError(f"the {name} must be a finite number of seconds "
@@ -2396,7 +2738,7 @@ def derived_time_step_s(ref_lat: float, root_dx_m: float, *,
     # Match the loader's exact event representations; no epsilon or rounding.
     periods = [Fraction(str(run_seconds)), Fraction(root_history)]
     ratio_product = 1
-    for ratio in ratios:
+    for ratio, child_history in zip(ratios, child_histories):
         ratio_product *= ratio
         periods.append(Fraction(child_history) * ratio_product)
     if restart_interval_s:
@@ -2423,7 +2765,8 @@ def _root_physics_periods(physics: dict, shared: dict) -> tuple[Fraction, ...]:
         radt = physics.get("radt", 0.0)
         periods.append(radt if radt > 0 else physics.get("radt_minutes",
             shared.get("radt_minutes", RunConfig.radt_minutes)))
-    if int(physics["cu_physics"]) == 1:
+    from gpuwm.config import KF_FAMILY_CU_SCHEMES
+    if int(physics["cu_physics"]) in KF_FAMILY_CU_SCHEMES:
         periods.append(physics["cudt_minutes"])
     if any(int(shared.get(name, 0)) for name in
            ("bl_pbl_physics", "sf_sfclay_physics", "sf_surface_physics")):
@@ -2577,13 +2920,16 @@ def snap_cadences_to_clock(time_step: Fraction | int | float,
     """
 
     dt = Fraction(time_step)
+    from gpuwm.config import KF_FAMILY_CU_SCHEMES
+
     adjusted = dict(physics)
     notes: list[str] = []
     for key in ("radt", "cudt_minutes"):
         minutes = adjusted.get(key)
         if minutes is None or float(minutes) <= 0.0:
             continue  # 0 = every step (WRF convention); nothing to snap
-        if key == "cudt_minutes" and int(adjusted.get("cu_physics", 0)) != 1:
+        if (key == "cudt_minutes"
+                and int(adjusted.get("cu_physics", 0)) not in KF_FAMILY_CU_SCHEMES):
             continue  # the loader paces cudt only under Kain-Fritsch
         seconds = Fraction(str(minutes)) * 60
         steps = seconds / dt
@@ -2727,10 +3073,8 @@ def _domain_tables(dims: list[tuple[int, int]],
                 "parent_grid_ratio": ratio,
                 "parent_time_step_ratio": ratio, "nx": nx, "ny": ny,
                 "specified": False, "nested": True,
-                "history_interval_s": (
-                    DEFAULT_NEST_HISTORY_INTERVAL_S
-                    if nest_history_interval_s is None
-                    else float(nest_history_interval_s)),
+                "history_interval_s": nest_history_interval_at(
+                    nest_history_interval_s, index - 1, len(ratios)),
                 "epssm": epssm,
                 "radt": radt[index], "cu_physics": 0,
                 "diff_6th_factor": diff6[index],
@@ -2789,6 +3133,13 @@ def _builtin_scalar(value):
         if isinstance(item, (bool, int, float)):
             return item
     return None
+
+
+def _prepares_on_gfs_route(source) -> bool:
+    """The question `gpuwm go --lake-ice` asks (gpuwm.runplan)."""
+
+    from gpuwm.runplan import prepares_on_gfs_route
+    return prepares_on_gfs_route(source)
 
 
 def _render_table(name: str, entries: dict, array_of_tables: bool = False,
@@ -2935,7 +3286,8 @@ def parse_custom_ladder(*, root_dx_km, chain, ladder: str):
 GRAY_ZONE_DX_KM = 1.0
 
 
-def gray_zone_advisory(chain_km, shared: dict) -> list[str]:
+def gray_zone_advisory(chain_km, shared: dict, les_below_m: float | None = None,
+                       les_closure: str | None = None) -> list[str]:
     """One accurate sentence when a domain lands in the PBL gray zone.
 
     Advisory, never a refusal: sub-kilometre nests are exactly what this
@@ -2977,13 +3329,39 @@ def gray_zone_advisory(chain_km, shared: dict) -> list[str]:
 
     if not shared.get("bl_pbl_physics"):
         return []
-    below = [dx for dx in chain_km if dx < GRAY_ZONE_DX_KM]
+    # The domains the door writes the LES closure on run PBL off, so they
+    # are not in the gray zone and are not counted as running the 1-D
+    # scheme.  The advisory used to be computed before the closure was
+    # written and told a 3 -> 1 -> 0.333 -> 0.111 km tree that BOTH
+    # sub-kilometre nests ran bl_pbl_physics = 5 while d04 was PBL off
+    # with km_opt 3.
+    les = set(les_domain_indices(chain_km, les_below_m))
+    les_line = []
+    if les:
+        name = DEFAULT_LES_CLOSURE if les_closure is None else str(les_closure)
+        listed = ", ".join(f"d{i + 1:02d} {float(chain_km[i]) * 1000:.0f} m"
+                           for i in sorted(les))
+        les_line = [
+            f"LES: {len(les)} domain(s) at or below {float(les_below_m):g} m "
+            f"({listed}) run PBL off with the {LES_CLOSURE_WORDS[name]} "
+            "closure, mix_isotropic = 1 and surface fluxes from the surface "
+            "layer, so their boundary-layer eddies are resolved, not "
+            "parameterized"
+            + (f"; the coarser domains keep bl_pbl_physics = "
+               f"{shared['bl_pbl_physics']}." if len(les) < len(chain_km)
+               else ".")]
+    below = [dx for i, dx in enumerate(chain_km)
+             if dx < GRAY_ZONE_DX_KM and i not in les]
     if not below:
-        return []
+        return les_line
     finest = min(below)
+    listed = ", ".join(f"d{i + 1:02d} {float(dx) * 1000:.0f} m"
+                       for i, dx in enumerate(chain_km)
+                       if dx < GRAY_ZONE_DX_KM and i not in les)
     return [
         f"GRAY ZONE: {len(below)} domain(s) refine below "
-        f"{GRAY_ZONE_DX_KM:g} km (finest {finest * 1000:.0f} m) with the "
+        f"{GRAY_ZONE_DX_KM:g} km (finest {finest * 1000:.0f} m"
+        + (f"; {listed}" if les else "") + ") with the "
         f"1-D PBL scheme bl_pbl_physics = {shared['bl_pbl_physics']} "
         "active, so boundary-layer eddies are partly resolved by the "
         "dynamics and simultaneously parameterized as if they were not. "
@@ -3011,7 +3389,7 @@ def gray_zone_advisory(chain_km, shared: dict) -> list[str]:
         "changed part-way through a campaign you intend to resume. Until "
         "you do, treat sub-kilometre PBL structure as indicative rather "
         "than quantitative.",
-    ]
+    ] + les_line
 
 
 #: Grid spacing (km) below which operational convection-permitting
@@ -3236,29 +3614,10 @@ def _footprint_contains_pole(projection: dict, nx: int, ny: int,
                              root_dx_m: float = ROOT_DX_M,
                              margin_cells: float = _POLE_CLEARANCE_CELLS
                              ) -> bool:
-    """Does this root contain (or come within ``margin_cells`` of) the
-    projection pole?
+    """Measure the projection pole in the root plane.
 
-    The predicate behind :func:`_pole_clearance_refusal`, split out
-    because two other callers need to ASK it without refusing.
-
-    A pole-containing footprint spans every longitude, so it also trips
-    the 180-degree servable-crop bound, and the crop bound's remedy
-    ("size a narrower domain") is the wrong instruction for a domain
-    whose problem is the singularity inside it.
-
-    The point fit asks it too, with a wider margin
-    (``_FIT_POLE_CLEARANCE_CELLS``), so that the SIZE it chooses stays
-    inside the projection's usable envelope instead of growing past it
-    and being refused afterwards.
-
-    The geometry itself is
-    :func:`gpuwm.static.projection.footprint_contains_pole`, shared with
-    plan review: a hand-authored root that encloses a pole is refused
-    when the experiment loads, and a door measuring the footprint
-    differently from the loader is how a configuration passes review and
-    dies at the door that prepares it.  This wrapper only supplies the
-    door's root-spacing default.
+    The same geometry bounds Lambert fitting and identifies a polar cap
+    whose forcing box must include every meridian and the pole latitude.
     """
 
     return footprint_contains_pole(projection, nx, ny, root_dx_m,
@@ -3287,7 +3646,9 @@ def point_request_bound(projection: dict, nx: int, ny: int,
       minimum layout contains it.
 
     * a maximum extent, ``max_extent_km`` (``--point-extent-km``,
-      default :data:`POINT_FIT_MAX_EXTENT_KM`).  A point carries no
+      default :data:`POINT_FIT_MAX_EXTENT_KM`), checked on the longer
+      root axis: the root keeps the 5:4 shape of :func:`_dims_for_scale`,
+      so the shorter (y) axis comes out at 0.8 of it.  A point carries no
       extent at all, so "as much ground as this card can hold" is an
       answer to a question nobody asked; with streaming on it is not
       even bounded by the card.
@@ -3330,23 +3691,37 @@ def point_request_bound(projection: dict, nx: int, ny: int,
                 f"{float(max_extent_km):.0f} km a point request "
                 "is sized to (raise --point-extent-km, or draw the area "
                 "to ask for more ground)")
-    if _footprint_contains_pole(projection, nx, ny, root_dx_m,
-                                _FIT_POLE_CLEARANCE_CELLS):
+    if projection["map_proj"] != "polar" and _footprint_contains_pole(
+            projection, nx, ny, root_dx_m, _FIT_POLE_CLEARANCE_CELLS):
         pole = "north" if projection["truelat1"] >= 0.0 else "south"
         return (POINT_FIT_PROJECTION_SCOPE,
                 f"a {nx} x {ny} root at {dx_km:g} km reaches the "
-                f"{pole} pole, where lat-lon source interpolation "
-                "and static-tile windowing are not pole-capable")
+                f"{pole} pole, where Lambert longitude is singular; "
+                "use --projection polar for a pole-enclosing domain")
     # Asked after the pole: a footprint around the pole also winds a
     # full turn, and the pole is the accurate name for that one.
     span_deg = footprint_longitude_span(projection, nx, ny, root_dx_m)
-    if span_deg >= 360.0:
+    if projection["map_proj"] != "polar" and span_deg >= 360.0:
         return (POINT_FIT_BAND_SCOPE,
                 f"a {nx} x {ny} root at {dx_km:g} km runs "
                 f"{span_deg:.0f} degrees of longitude, more than once "
                 "around the globe, so its grid would hold the same "
                 "ground twice and integrate the two copies apart")
     return None
+
+
+def _shorter_axis_note(nx: int, ny: int, dx_km: float) -> str:
+    """The extent of the shorter root axis, for a non-square root.
+
+    The extent a point note quotes is the LONGER axis (the one
+    ``--point-extent-km`` bounds); a 5:4 root's other axis is 0.8 of it,
+    and a note quoting one number for a non-square root read as if both
+    axes had it."""
+
+    if nx == ny:
+        return ""
+    return (f" on the longer axis, {min(nx, ny) * dx_km:.0f} km on the "
+            "shorter")
 
 
 def point_fit_cap_note(scope: str, dims, root_dx_m: float = ROOT_DX_M,
@@ -3379,26 +3754,27 @@ def point_fit_cap_note(scope: str, dims, root_dx_m: float = ROOT_DX_M,
     nx, ny = dims[0]
     dx_km = float(root_dx_m) / 1000.0
     extent_km = max(nx, ny) * dx_km
+    axes = _shorter_axis_note(nx, ny, dx_km)
     if scope == POINT_FIT_EXTENT_SCOPE:
         return (f"point request: extent capped at {extent_km:.0f} km "
-                f"({nx}x{ny} at {dx_km:g} km), memory allows more; raise "
+                f"({nx}x{ny} at {dx_km:g} km){axes}, memory allows more; raise "
                 f"--point-extent-km or draw the ground you want with "
                 f"--polygon for a larger domain")
     if scope == POINT_FIT_PROJECTION_SCOPE:
         return (f"point request: extent capped at {extent_km:.0f} km "
-                f"({nx}x{ny} at {dx_km:g} km) to stay clear of the "
+                f"({nx}x{ny} at {dx_km:g} km){axes} to stay clear of the "
                 f"projection pole, memory allows more; move --point "
                 f"equatorward for a larger domain")
     if scope == POINT_FIT_BAND_SCOPE:
         return (f"point request: extent capped at {extent_km:.0f} km "
-                f"({nx}x{ny} at {dx_km:g} km) so the root runs less than "
+                f"({nx}x{ny} at {dx_km:g} km){axes} so the root runs less than "
                 f"once around the globe, memory allows more; this is the "
                 f"widest root a point can take")
     if scope == POINT_FIT_FLOOR_SCOPE:
         asked = ("the requested extent" if point_extent_km is None
                  else f"--point-extent-km {float(point_extent_km):g}")
         return (f"point request: root extent {extent_km:.0f} km "
-                f"({nx}x{ny} at {dx_km:g} km) is the smallest root this "
+                f"({nx}x{ny} at {dx_km:g} km){axes} is the smallest root this "
                 f"ladder hosts, larger than {asked}; a finer root "
                 f"spacing gives a smaller root")
     raise ValueError(f"not a point-request bound: {scope!r}")
@@ -3412,30 +3788,21 @@ def point_extent_note(dims, root_dx_m: float = ROOT_DX_M,
     nx, ny = dims[0]
     dx_km = float(root_dx_m) / 1000.0
     return (f"point request: extent {max(nx, ny) * dx_km:.0f} km "
-            f"({nx}x{ny} at {dx_km:g} km), inside --point-extent-km "
+            f"({nx}x{ny} at {dx_km:g} km)"
+            f"{_shorter_axis_note(nx, ny, dx_km)}, inside --point-extent-km "
             f"{float(point_extent_km):.0f}")
 
 
 def _pole_clearance_refusal(projection: dict, nx: int, ny: int,
                             root_dx_m: float = ROOT_DX_M,
                             target_option: str = "--point") -> None:
-    """Refuse a root footprint that contains (or nearly touches) the
-    projection pole -- a genuine pipeline limit (lat-lon source
-    interpolation and static windowing are not pole-capable), not a
-    projection-math one.  Mercator never reaches a pole.
+    """Keep Lambert roots clear of their singular projection pole.
 
-    The remedy it names changed with 2.7.3, because the old one stopped
-    being one.  It used to offer "choose a smaller layout (--vram-gib /
-    a shallower --ladder)", which was true while an unbounded point fit
-    could grow a mid-latitude request into the pole: a smaller card then
-    did clear it.  The fit now shrinks off the projection's polar
-    envelope by itself (:func:`point_request_bound`), so every request
-    that still reaches here has already been sized to the smallest
-    layout its ladder has, and a smaller card cannot make it smaller --
-    it can only refuse it for a different reason.  A drawn footprint was
-    never shrinkable at all.  So the sentence names the one thing that
-    moves: the centre, or the drawing.
+    A polar stereographic root is regular through its hemisphere's pole
+    and uses periodic source and static donors. Mercator cannot reach it.
     """
+    if projection["map_proj"] == "polar":
+        return
     if _footprint_contains_pole(projection, nx, ny, root_dx_m):
         pole_lat = 90.0 if projection["truelat1"] >= 0.0 else -90.0
         drawn = target_option == "--polygon"
@@ -3448,9 +3815,9 @@ def _pole_clearance_refusal(projection: dict, nx: int, ny: int,
         raise ValueError(
             f"the fitted root domain ({nx} x {ny} mass points at "
             f"{float(root_dx_m) / 1000:g} km) contains or touches the "
-            f"{'north' if pole_lat > 0 else 'south'} pole; lat-lon "
-            "source interpolation and static-tile windowing are not "
-            f"pole-capable -- move {target_option} away from the pole; "
+            f"{'north' if pole_lat > 0 else 'south'} pole on Lambert; "
+            "its longitude is singular there. Use --projection polar "
+            f"or move {target_option} away from the pole; "
             f"{remedy}")
 
 
@@ -3563,16 +3930,20 @@ def _fetch_area(projection: dict, nx: int, ny: int,
     lat_c, lon_c = _root_grid(projection, nx, ny, root_dx_m).latlon_c()
     center = float(projection["ref_lon"])
     lon_u, span = _margined_longitude_span(lon_c, center, margin_deg)
-    full_longitude = span > 180.0 and allow_full_longitude
+    contains_pole = (projection["map_proj"] == "polar"
+                     and _footprint_contains_pole(
+                         projection, nx, ny, root_dx_m, 0.0))
+    full_longitude = (contains_pole or span > 180.0) and allow_full_longitude
     if span > 180.0 and not full_longitude:
         raise ValueError(
             f"the root domain's forcing footprint spans {span:.1f} "
             "degrees of longitude; boxes wider than 180 degrees cannot "
             "be served as a single source crop -- shrink the "
             f"configuration or move {target_option} equatorward")
-    # Pole-clear, not pole-touching: the box a user is handed must not
-    # name the singularity the pipeline refuses (see POLE_CLEARANCE_DEG).
-    pole_clear = max_fetch_abs_lat(root_dx_m)
+    # A polar cap includes the pole row. Lambert keeps its established
+    # clearance from the singular longitude at the cone tip.
+    pole_clear = (90.0 if projection["map_proj"] == "polar"
+                  else max_fetch_abs_lat(root_dx_m))
     lat_s = max(-pole_clear, float(lat_c.min()) - margin_deg)
     lat_n = min(pole_clear, float(lat_c.max()) + margin_deg)
     if notes is not None:
@@ -3583,8 +3954,12 @@ def _fetch_area(projection: dict, nx: int, ny: int,
                 notes.append(
                     f"the suggested forcing box's {edge} edge was clamped "
                     f"from {raw:.2f} to {clamped:.2f} to stay "
-                    f"{pole_clearance_deg(root_dx_m):.2f} deg clear of "
-                    "the pole")
+                    f"the {pole_clear:g}-degree latitude limit")
+    if contains_pole:
+        if projection["truelat1"] >= 0.0:
+            lat_n = 90.0
+        else:
+            lat_s = -90.0
     lon_w = float(_wrap180(float(lon_u.min()) - margin_deg))
     lon_e = float(_wrap180(float(lon_u.max()) + margin_deg))
     if lon_e == -180.0:
@@ -3650,12 +4025,15 @@ def fetch_area_hint(projection: dict, nx: int, ny: int, *, source: str,
 
     from gpuwm.fetch import AREA_HINT_DECIMALS, source_coverage_envelope
 
+    coverage = source_coverage_envelope(source)
     area = _fetch_area(
         projection, nx, ny, margin_deg=_fetch_margin_deg(source),
         notes=notes, root_dx_m=root_dx_m, target_option=target_option,
-        coverage=source_coverage_envelope(source),
+        coverage=coverage,
         coverage_label=source.upper(), coverage_notes=coverage_notes,
-        allow_full_longitude=str(source).strip().lower() == "gfs")
+        allow_full_longitude=(str(source).strip().lower() == "gfs"
+                              or (projection["map_proj"] == "polar"
+                                  and coverage is None)))
     return ",".join(f"{value:.{AREA_HINT_DECIMALS}f}" for value in area)
 
 
@@ -3762,8 +4140,14 @@ def render_config(*, name: str, start_time: datetime, hours: int,
                   acknowledgements: tuple[str, ...] = (),
                   physics_mix: dict | None = None,
                   clock: str = "fixed",
-                  noah_mosaic_options=None) -> str:
+                  noah_mosaic_options=None,
+                  les_below_m: float | None = None,
+                  les_closure: str | None = None) -> str:
     """The emitted TOML text (the exact bytes the wizard validates).
+
+    ``les_below_m``/``les_closure`` only shape the header's turbulence
+    advisory, so it describes the closure :func:`with_les_closure` writes
+    afterwards; the closure itself is written by that function.
 
     ``clock`` is ``gpuwm domain --clock`` (:func:`clock_decision`).  An
     adaptive emission writes ``use_adaptive_time_step = true`` into
@@ -3815,11 +4199,17 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             raise ValueError("--nz must be at least 4 (the vertical stencil width)")
         shared["nz"] = nz
         shared["eta_levels"] = tuple(float(level) for level in levels)
-    from gpuwm.physics_source_defaults import (land_scoped_defaults,
+    from gpuwm.physics_source_defaults import (authored_ruc_defaults,
+                                               land_scoped_defaults,
                                                recipe_physics_defaults)
     shared.update(land_scoped_defaults(
         recipe_physics_defaults((fetch_hints or {}).get("source")),
         shared.get("sf_surface_physics"), shared.get("mp_physics")))
+    # A RUC suite from any source starts the ground vapour from the air
+    # (physics_source_defaults.AUTHORED_RUC_DEFAULTS); a source recipe that
+    # states it keeps its value.
+    for key, value in authored_ruc_defaults(shared.get("sf_surface_physics")).items():
+        shared.setdefault(key, value)
     if tiles is not None and tiles not in {"off", "auto", "on"}:
         raise ValueError("--tiles must be off, auto, or on")
     # The vertical default is bounded by the source's certified column:
@@ -4056,7 +4446,7 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             f"{float(recommended_time_step) * 2:g} s\n"
             "# the 5 s/km convention would give at this dx.  The "
             "stability gate uses the\n"
-            "# maximum co-located vertical |w|/layer-thickness; "
+            "# eta-coordinate vertical Courant number WRF's w_damp reads; "
             "tropical convection\n"
             "# destabilised a measured 12 km Mercator domain at 60 s and "
             "was comfortably\n"
@@ -4066,7 +4456,7 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             "are cheap).\n")
     for line in retired:
         header += f"# {line}\n"
-    for line in gray_zone_advisory(chain_km, shared):
+    for line in gray_zone_advisory(chain_km, shared, les_below_m, les_closure):
         header += f"# {line}\n"
     for line in cumulus_gray_zone_advisory(chain_km, cu_by_domain):
         header += f"# {line}\n"
@@ -4094,6 +4484,34 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             "# ground the terrain clock caps it at launch.  Re-emit with "
             "`--clock fixed`\n"
             "# for one step throughout.\n")
+    # WRF 4.7.1 NWP interval diagnostics take their window from the
+    # history interval in whole minutes (idump = history_interval*60/dt,
+    # module_diag_nwp.F); validate_run_config refuses a domain whose history
+    # cadence is not a whole minute of at least one step.  The shared default
+    # above carries the switch on, so a cadence with no native window turns
+    # it off for this file and says so, instead of emitting a config that its
+    # own loader refuses.
+    if shared.get("nwp_diagnostics"):
+        histories = [DEFAULT_ROOT_HISTORY_INTERVAL_S if history_interval_s is None
+                     else float(history_interval_s)]
+        histories += [nest_history_interval_at(nest_history_interval_s, i, len(ratios))
+                      for i in range(len(ratios))]
+        steps, step = [], Fraction(time_step)
+        for index in range(len(histories)):
+            if index:
+                step = step / ratios[index - 1]
+            steps.append(float(step))
+        if any(h < 60 or h % 60 or d > h for h, d in zip(histories, steps)):
+            shared["nwp_diagnostics"] = 0
+            # The 0-1/0-2/0-3 km maxima fold inside the same NWP step
+            # (validate_run_config refuses uh_layers without it), so they go
+            # off with it.
+            if shared.get("uh_layers"):
+                shared["uh_layers"] = 0
+            header += ("# NWP DIAGNOSTICS OFF: a history interval here is not a whole "
+                       "minute of at least\n# one step, which WRF's NWP interval "
+                       "windows (UP_HELI_MAX, its 0-1/0-2/0-3 km layers and the rest) "
+                       "need.\n")
     parts = [
         header,
         _render_table("experiment", experiment),
@@ -4118,6 +4536,17 @@ def render_config(*, name: str, start_time: datetime, hours: int,
             "fetch", fetch_hints,
             comment="Advisory data-acquisition hints (validated, not "
                     "executed); keys mirror `gpuwm fetch` flags."))
+        if _prepares_on_gfs_route(fetch_hints.get("source")):
+            # The GFS route's lake-ice choice, written where a user reads
+            # it: this file has no [case_data], the only table that carried
+            # the switch before (door item 7).
+            parts.append(_render_table(
+                "ingest", {"gfs_lake_ice": "observed"},
+                comment="Lake ice: \"observed\" freezes the lakes the IMS "
+                        "daily analysis (NSIDC) sees frozen, fetched at "
+                        "preparation only when a domain has lake cells; "
+                        "\"wps\" keeps the forcing's ice and fetches "
+                        "nothing (or gpuwm go --lake-ice wps)."))
     else:
         # NO [fetch] TABLE, DELIBERATELY.  The table is validated at every
         # config load against the sources `gpuwm fetch` can actually
@@ -4260,6 +4689,265 @@ def with_surface_flux_option(text: str, isftcflx: int | None) -> str:
                                  if not line.lstrip().startswith("isftcflx")] + lines[end:]
     note = f"# Surface flux over water: isftcflx = {value}, {ISFTCFLX_WORDS[value]}.\n"
     lines[start + 1:start + 1] = [note, f"isftcflx = {value}\n"]
+    return "".join(lines)
+
+
+#: What each ``--lake-model`` choice writes, and the words the file carries.
+#: ``clm`` is WRF's CLM lake (sf_lake_physics = 1; gpuwm/core/lake.py, the
+#: WRF v4.6.1 module_sf_lake.F on CUDA, bitwise against the WRF oracle in
+#: tests/test_lake_gpu.py).  Without it a lake cell's water temperature is
+#: the start's for the whole run, as in WRF with no lake model and
+#: sst_update = 0.
+LAKE_MODEL_CHOICES = {
+    "off": (0, "lake cells keep their start water temperature and ice for "
+               "the whole run (WRF with no lake model)"),
+    "clm": (1, "WRF's CLM lake (experimental): a 10-layer water, ice and "
+               "snow column under every LAKEMASK cell, started from the "
+               "start's lake skin temperature and ice, with bathymetry "
+               "from the WPS lake_depth dataset; it cools, mixes and "
+               "freezes the lake through the run"),
+}
+
+
+def with_lake_model(text: str, choice: str | None) -> str:
+    """``text`` with ``sf_lake_physics`` set tree-wide in ``[shared]``.
+
+    WRF runs one lake selector on every domain.  ``None`` (the flag not
+    given) leaves the text byte for byte as the suite emitted it, so a
+    plain run is unchanged; ``off`` states 0 over a suite that turns the
+    lake on.  The lake columns are sparse (lake cells only) and small
+    against the fit's margin, so the fit is unchanged.
+    """
+    if choice is None:
+        return text
+    if choice not in LAKE_MODEL_CHOICES:
+        raise ValueError(f"--lake-model must be one of "
+                         f"{', '.join(LAKE_MODEL_CHOICES)}, got {choice!r}")
+    value, words = LAKE_MODEL_CHOICES[choice]
+    lines = text.splitlines(keepends=True)
+    try:
+        start = next(i for i, line in enumerate(lines)
+                     if line.strip() in ("[shared]", '["shared"]'))
+    except StopIteration:
+        raise ValueError("the emitted config has no [shared] table to "
+                         "carry --lake-model") from None
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].lstrip().startswith("[")), len(lines))
+    lines = lines[:start + 1] + [
+        line for line in lines[start + 1:end]
+        if not line.lstrip().startswith("sf_lake_physics")] + lines[end:]
+    note = f"# Lake model: sf_lake_physics = {value}, {words}.\n"
+    lines[start + 1:start + 1] = [note, f"sf_lake_physics = {value}\n"]
+    return "".join(lines)
+
+
+#: The resolved-turbulence closure a domain at or below the LES spacing
+#: takes (docs/public/LES.md; configs/les_nest_250m_km3.toml's child, the
+#: recipe the gray-zone advisory names): 3-D Smagorinsky with the 1-D PBL
+#: off, one isotropic mixing length, and surface fluxes from the surface
+#: layer.  Per domain, so a PBL parent carries a PBL-off child.
+LES_CLOSURE = (("km_opt", 3), ("bl_pbl_physics", 0), ("c_s", 0.25),
+               ("mix_isotropic", 1), ("mix_upper_bound", 0.1), ("isfflx", 1))
+#: The same recipe on WRF's 1.5-order prognostic TKE closure (km_opt 2,
+#: c_k at its Registry 0.15): the second closure docs/public/LES.md
+#: measures, kernel-checked against FP64 and within 0.1-0.3 % of WRF em_les
+#: at 100 m.
+LES_CLOSURE_TKE = (("km_opt", 2), ("bl_pbl_physics", 0),
+                   ("mix_isotropic", 1), ("mix_upper_bound", 0.1),
+                   ("isfflx", 1))
+#: ``--les-closure`` spelling -> the keys an LES domain takes.
+LES_CLOSURES = {"smagorinsky": LES_CLOSURE, "tke": LES_CLOSURE_TKE}
+DEFAULT_LES_CLOSURE = "smagorinsky"
+#: The spacing at and below which ``gpuwm domain`` writes LES_CLOSURE on a
+#: domain unless ``--les-below-m 0`` (the advisory's "coarse LES" bound).
+DEFAULT_LES_BELOW_M = 250.0
+#: Words for the closure, for the file header and stdout.
+LES_CLOSURE_WORDS = {"smagorinsky": "3-D Smagorinsky (km_opt 3)",
+                     "tke": "1.5-order prognostic TKE (km_opt 2)"}
+
+
+def les_closure_keys(closure: str | None) -> tuple:
+    """The (key, value) pairs ``closure`` writes, or a refusal naming the choices."""
+    name = DEFAULT_LES_CLOSURE if closure is None else str(closure)
+    try:
+        return LES_CLOSURES[name]
+    except KeyError:
+        raise ValueError(f"--les-closure must be one of "
+                         f"{', '.join(sorted(LES_CLOSURES))}, got {closure!r}") from None
+
+
+def les_domain_indices(chain_km, below_m: float | None) -> list[int]:
+    """Indices of the domains ``gpuwm domain`` writes the LES closure on.
+
+    Every real-data domain at or below ``below_m``, the root included: a
+    root this fine is the top grid of a run fed by specified boundaries
+    (the hex add-nest's single ArWen grid, an API single grid), which used
+    to keep the suite's 1-D PBL at LES spacing because the rule skipped
+    index 0.
+    """
+    if not below_m:
+        return []
+    return [i for i, dx_km in enumerate(chain_km)
+            if float(dx_km) * 1000.0 <= float(below_m)]
+
+
+def _domain_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """(start, end) line spans of every ``[[domain]]`` block, in order."""
+    starts = [i for i, line in enumerate(lines)
+              if line.strip() in ("[[domain]]", '[["domain"]]')]
+    spans = []
+    for start in starts:
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].lstrip().startswith("[")), len(lines))
+        spans.append((start, end))
+    return spans
+
+
+def _domain_spacings_m(text: str) -> list[float]:
+    """Each [[domain]]'s grid spacing in metres, in file order."""
+    raw = tomllib.loads(text)
+    domains = raw.get("domain", [])
+    by_id = {int(d["grid_id"]): d for d in domains}
+    out = []
+    for d in domains:
+        dx, node = None, d
+        ratio = 1
+        while node is not None:
+            if "dx" in node:
+                dx = float(node["dx"]) / ratio
+                break
+            ratio *= int(node.get("parent_grid_ratio", 1))
+            node = by_id.get(int(node.get("parent_id", 0)))
+        out.append(float("nan") if dx is None else dx)
+    return out
+
+
+def _block_value(lines: list[str], start: int, end: int, key: str):
+    """The raw right-hand side of ``key`` inside one [[domain]] block, or None."""
+    for line in lines[start + 1:end]:
+        if ("=" in line and not line.lstrip().startswith("#")
+                and line.split("=", 1)[0].strip() == key):
+            return line.split("=", 1)[1].split("#", 1)[0].strip()
+    return None
+
+
+def with_les_closure(text: str, below_m: float | None,
+                     closure: str | None = None,
+                     inflow_seeding: bool = True) -> str:
+    """``text`` with the LES closure on every domain at or below ``below_m``.
+
+    The fix for the door only ADVISING the closure: a 100 m nest written
+    by this door ran the parent's 1-D PBL inside an LES grid unless the
+    user edited the file (WOOF run-controls feasibility, defect 6).  A key
+    the block already writes is kept, and ``below_m`` ``None`` or 0 leaves
+    the text as is.
+
+    The root takes it too when it is a real-data grid (``specified =
+    true``): the hex add-nest and the API's single grid are the top domain
+    of their run, and skipping index 0 left them on the suite's 1-D PBL at
+    any spacing.  An idealised root (periodic or open sides) is still
+    never changed.
+
+    ``inflow_seeding`` writes ``inflow_perturbation = true`` on an LES
+    nest whose parent still runs the 1-D PBL: the generator's own
+    applicability (gpuwm.core.inflow_perturbation.parent_pbl_refusal), and
+    the handoff it was built for.  Measured: on the shipped 250 m child
+    the resolved-turbulence profile reached its plateau inside the domain
+    in 4 of 4 afternoon frames with it on and 1 of 4 with it off
+    (docs/superpowers/receipts/les/inflow-generator/PILOT-ON-2026-08-04.md,
+    G4 REDUCED), for wall time inside run-to-run noise (468.0 s against
+    466.9 s, PROOFS-2026-08-04.md).  An LES nest under an LES parent is
+    left off: the parent's resolved eddies are its inflow turbulence.
+    """
+    if not below_m:
+        return text
+    keys = les_closure_keys(closure)
+    name = DEFAULT_LES_CLOSURE if closure is None else str(closure)
+    spacings = _domain_spacings_m(text)
+    lines = text.splitlines(keepends=True)
+    spans = _domain_blocks(lines)
+    raw = tomllib.loads(text)
+    domains = raw.get("domain", [])
+    shared_pbl = int(raw.get("shared", {}).get("bl_pbl_physics", 0) or 0)
+    # Seeding is measured on resident state only (the pilot and its
+    # proofs); a streamed tree ([tiles] on/auto) keeps it off until a
+    # streamed LES nest has run with it.
+    streamed = str(raw.get("tiles", {}).get("mode", "off")) not in ("off", "")
+    inflow_seeding = bool(inflow_seeding) and not streamed
+    les = {i for i, dx in enumerate(spacings) if dx <= float(below_m)}
+    if 0 in les:
+        start, end = spans[0]
+        if str(_block_value(lines, start, end, "specified")).lower() != "true":
+            les.discard(0)
+    index_of = {int(d.get("grid_id", i + 1)): i for i, d in enumerate(domains)}
+    for index in reversed(range(len(spans))):
+        if index not in les:
+            continue
+        start, end = spans[index]
+        present = {line.split("=", 1)[0].strip() for line in lines[start + 1:end]
+                   if "=" in line and not line.lstrip().startswith("#")}
+        keep = [f"{key} = {_toml_value(value)}\n" for key, value in keys
+                if key not in present]
+        parent = (index_of.get(int(domains[index].get("parent_id", 0) or 0))
+                  if index < len(domains) else None)
+        parent_pbl = None
+        if parent is not None and parent not in les:
+            pstart, pend = spans[parent]
+            own = _block_value(lines, pstart, pend, "bl_pbl_physics")
+            parent_pbl = shared_pbl if own is None else int(float(own))
+        seed = (inflow_seeding and index != 0 and parent_pbl
+                and "inflow_perturbation" not in present)
+        if seed:
+            keep.append("inflow_perturbation = true\n")
+        if not keep:
+            continue
+        what = "nest" if index else "grid"
+        note = (f"# LES closure: {spacings[index]:g} m is at or below "
+                f"{float(below_m):g} m, so this {what} resolves its boundary "
+                f"layer (PBL off, {LES_CLOSURE_WORDS[name]}).\n")
+        if seed:
+            note += ("# Inflow seeding on: the parent runs a 1-D PBL, so "
+                     "cell perturbations on the inflow faces start the "
+                     "turbulence the smooth parent inflow lacks.\n")
+        insert = end
+        while insert > start + 1 and not lines[insert - 1].strip():
+            insert -= 1
+        lines[insert:insert] = [note, *keep]
+    return "".join(lines)
+
+
+def with_quicklook(text: str, every_s: float | None,
+                   history_vars: tuple[str, ...] | None = None) -> str:
+    """``text`` with the quick-look stream on its FINEST domain.
+
+    ``quicklook = { every_s, history_vars }`` (gpuwm.experiment
+    DomainConfig.full_history_interval_s): the finest domain keeps its
+    full frames at its history interval and writes the subset every
+    ``every_s`` between them.  ``None`` leaves the text as is.
+    """
+    if every_s is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    spans = _domain_blocks(lines)
+    if not spans:
+        raise ValueError("the emitted config has no [[domain]] to carry "
+                         "--quicklook-interval")
+    spacings = _domain_spacings_m(text)
+    finest = min(range(len(spans)), key=lambda i: spacings[i])
+    start, end = spans[finest]
+    if any(line.split("=", 1)[0].strip() == "quicklook"
+           for line in lines[start + 1:end]):
+        return text
+    table = {"every_s": float(every_s)}
+    if history_vars:
+        table["history_vars"] = list(history_vars)
+    value = "{ " + ", ".join(f"{k} = {_toml_value(v)}" for k, v in table.items()) + " }"
+    note = (f"# Quick-look stream: the subset every {float(every_s):g} s "
+            "between this domain's full frames (quicklook/wrfout_dNN_*).\n")
+    insert = end
+    while insert > start + 1 and not lines[insert - 1].strip():
+        insert -= 1
+    lines[insert:insert] = [note, f"quicklook = {value}\n"]
     return "".join(lines)
 
 
@@ -4552,6 +5240,19 @@ def _sizing_phases(exp, *, free_bytes: int, machine=None, **kwargs):
 
 
 def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None, **kwargs):
+    # THE FORCING SLOTS THE CARD HOLDS, as the `gpuwm check` this fit hands
+    # its file to and the `gpuwm go` gate price them
+    # (chained_resident_forcing_slots: one device slot for a one-domain,
+    # one-card run on its chained preparation's head).  Fitted on the whole
+    # schedule, the record a fit carries read a different figure from the
+    # check line printed under it (6.42 against 6.41 GiB on a GFS draft).
+    # An ERA5 fit is written as [case_data] (the config-driven route `gpuwm
+    # run` executes with no chain), which holds every interval it supplies.
+    if "resident_forcing_intervals" not in kwargs:
+        from gpuwm.ingest.boundary_stream import chained_resident_forcing_slots
+        kwargs["resident_forcing_intervals"] = (
+            None if kwargs.get("source") == "era5"
+            else chained_resident_forcing_slots(exp))
     if kwargs.get("forcing_interval_seconds") is not None:
         kwargs["ingest_forcing_interval_seconds"] = kwargs["forcing_interval_seconds"]
     from gpuwm.core import streaming
@@ -4570,7 +5271,13 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None, **kwargs):
     governing = [streaming.options_for_domain(dc, tree_options)
                  for dc in exp.domains]
     if not any(entry.enabled for entry in governing):
-        return estimate_phases(exp, machine=machine, **kwargs)
+        # The resident road prices the legacy RRTMG width the run takes on
+        # the card it is sized for: the fit's own free figure, as the check
+        # it runs on its output does (estimate_phases card_free_bytes).
+        return estimate_phases(
+            exp, machine=machine,
+            card_free_bytes=(int(free_bytes) if machine is None
+                             and free_bytes else None), **kwargs)
     options = (tree_options if tree_options.enabled
                else next(entry for entry in governing if entry.enabled))
     profile = kwargs.get("profile")
@@ -4770,9 +5477,10 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     so a shallower ladder offered as a way out of a memory refusal is
     priced with the suite it would run rather than this ladder's.
 
-    ``point_extent_km`` is the largest root extent per axis the point
-    request is sized to (``--point-extent-km``); see
-    :func:`point_request_bound`.
+    ``point_extent_km`` is the largest root extent the point request is
+    sized to (``--point-extent-km``), on the longer root axis (x); the
+    root keeps the 5:4 shape of :func:`_dims_for_scale`, so y is 0.8 of
+    it.  See :func:`point_request_bound`.
 
     ``device_profile`` is the CARD the non-pool terms are priced against
     -- the one this machine MEASURED when no ``--card``/``--vram-gib``
@@ -4813,6 +5521,11 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     high-latitude cyclone request into the projection pole on a large card
     while the bisecting search shrank away from it -- the same door
     answering the same question two ways.
+
+    ``candidate_builder(dims)`` optionally supplies a complete, already
+    validated experiment from an editable template. It replaces canned
+    rendering BEFORE every price call; no profile substitution is attempted.
+    Template-owned boundary/stencil requirements travel with the geometry.
 
     Takes FREE VRAM, not a budget: the reserve is a property of the
     candidate experiment (see :func:`sizing_budget_bytes`), so it cannot
@@ -4880,7 +5593,15 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
                 history_interval_s=history_interval_s,
                 nest_history_interval_s=nest_history_interval_s,
                 physics_mix=physics_mix, clock=clock)
-            exp = experiment_from_text(text, source=f"<candidate {label}>")
+            # Muted: a candidate is a size the fit loop is trying, not the
+            # file the reader gets.  The emitted file goes through the same
+            # loader before it is written, and its warnings print there.
+            # THE BREAKAGE THIS PREVENTS (3.0.0 artefact, 2026-11-10):
+            # `gpuwm domain --card 32gb --ladder 12-3` on a Noah-MP suite
+            # printed the "beyond the 360000-column measured width" warning
+            # once per size tried, 27 to 42 lines for one written file.
+            with muted_warnings():
+                exp = experiment_from_text(text, source=f"<candidate {label}>")
         check_fit_cancelled(cancelled)
         # Every PHASE, not just the forecast.  Sizing a domain against the
         # forecast alone is what let this wizard hand a user a config that
@@ -5422,16 +6143,16 @@ def _buffer_cells(grid, footprint: PolygonFootprint,
     latitude_reach = math.degrees(buffer_m / EARTH_RADIUS_M)
     south = footprint.south - latitude_reach
     north = footprint.north + latitude_reach
-    if south <= -90.0 or north >= 90.0:
+    if grid.map_proj != "polar" and (south <= -90.0 or north >= 90.0):
         edge = "south" if south <= -90.0 else "north"
         raise ValueError(
             f"--buffer-km {buffer_km:g} on this footprint reaches the "
-            f"{edge} pole; lat-lon source interpolation and static-tile "
-            "windowing are not pole-capable")
+            f"{edge} pole on Lambert; use --projection polar "
+            "for a buffered domain enclosing a pole")
     # These projections are conformal and their scale depends on latitude.
     # Taking the maximum over the whole buffered latitude range makes a
     # ground-distance buffer no smaller in projected grid cells.
-    scale = _maximum_map_factor(grid, south, north)
+    scale = _maximum_map_factor(grid, max(-90.0, south), min(90.0, north))
     return buffer_m * scale / float(grid.dx)
 
 
@@ -5578,7 +6299,7 @@ def _fit_source_projection(projection: dict, source: str,
     if bool(points_outside(source_coverage_window(source),
                            projection["ref_lat"], projection["ref_lon"])):
         return projection
-    # 6a69b356f, lane/hrrr-statics, aligns exact-spacing emission to the
+    # 6a69b356f, development branch, aligns exact-spacing emission to the
     # source projection and lattice. Root dimensions have an even quantum,
     # so a 2x2 planning window establishes their half-cell center before
     # sizing every level. Final actual-dimension crop admission still runs.
@@ -5608,8 +6329,13 @@ def fit_polygon_ladder(*, footprint: PolygonFootprint,
                        physics_mix: dict | None = None,
                        clock: str = "fixed",
                        noah_mosaic_options=None,
+                       default_suite: bool = False,
                        ) -> tuple[list[tuple[int, int]], ExperimentConfig]:
     """Fit one polygon-bound ladder, refusing rather than clipping it.
+
+    ``default_suite`` says ``profile`` is the door's default by grid
+    spacing rather than one the reader named; a memory refusal then names
+    the source's own default first when it fits this layout.
 
     Takes FREE VRAM for the same reason :func:`fit_ladder` does: the
     reserve carries the local-memory backing store of the SELECTED kernel
@@ -5687,6 +6413,42 @@ def fit_polygon_ladder(*, footprint: PolygonFootprint,
                 f"outside {source} coverage: {refusal}")
     interval = (source_forcing_interval_seconds(source)
                 if forcing_interval_seconds is None else forcing_interval_seconds)
+
+    def _polygon_candidate_price(candidate_profile: str) -> int | None:
+        # Another suite at THIS layout, priced by the estimator that
+        # refuses, as the point fit prices its candidates (_price_loud):
+        # named, so verbatim, with the request's scheme picks over it.
+        candidate_mix = (None if not physics_mix
+                         else {**physics_mix, "suite": candidate_profile})
+        try:
+            with muted_warnings():
+                candidate_exp = experiment_from_text(render_config(
+                    noah_mosaic_options=noah_mosaic_options,
+                    name=name, start_time=start_time, hours=hours,
+                    projection=projection, dims=dims, ratios=ratios,
+                    fetch_hints=_candidate_fetch_hints(source),
+                    case_data=None, root_dx_m=root_dx_m,
+                    profile=candidate_profile, cumulus_requested=True,
+                    acknowledgements=acknowledgements, nz=nz, tiles=tiles,
+                    history_interval_s=history_interval_s,
+                    nest_history_interval_s=nest_history_interval_s,
+                    physics_mix=candidate_mix, clock=clock),
+                    source=f"<polygon candidate {candidate_profile}>")
+                return _sizing_phases(
+                    candidate_exp, machine=target_machine,
+                    forcing_intervals=forcing_intervals,
+                    free_bytes=free_bytes, source=source,
+                    forcing_interval_seconds=interval,
+                    vram_gib=vram_gib,
+                    profile=device_profile).peak_envelope_bytes
+        except Exception:
+            return None
+
+    def _source_default_profile(source_id: str) -> str | None:
+        from gpuwm.physics_menu import default_profile_for
+
+        return default_profile_for(source_id)
+
     phases = _sizing_phases(
         exp, machine=target_machine, forcing_intervals=forcing_intervals,
         free_bytes=free_bytes, source=source,
@@ -5716,10 +6478,35 @@ def fit_polygon_ladder(*, footprint: PolygonFootprint,
                 f"processes is already "
                 f"{(free_bytes - budget_bytes) / GIB:.2f} GiB against "
                 f"about {free_bytes / GIB:.2f} GiB free")
+        # THE SUITE IS A LEVER HERE TOO, as it is in the point fit's
+        # refusal (_minimum_layout_memory_remedy).  The footprint is fixed,
+        # so a suite is often the one thing left to change: the HRRR
+        # route's suite on a 3 km footprint that fits a 32 GiB card at
+        # 12 GiB free under Morrison was refused by 0.10 GiB with no word
+        # that Morrison fits.  Only suites priced at this layout inside
+        # this budget are named, never applied; the source's own default
+        # comes first when the refused suite is the door's default.
+        lighter = (_lighter_profiles_than(
+            profile, source, _polygon_candidate_price,
+            budget_bytes=budget_bytes, domains=len(ratios) + 1,
+            preferred=(_source_default_profile(source) if default_suite
+                       else None))
+            if candidate_builder is None and budget_bytes > 0
+            else LighterProfiles())
+        levers = ["reduce the buffer", "choose fewer levels",
+                  "increase grid spacing"]
+        if lighter.preferred is not None:
+            levers.append(f"name --source {source}'s own default suite "
+                          f"(--physics-profile {lighter.preferred}, which "
+                          "fits)")
+        others = tuple(name for name in lighter.fitting
+                       if name != lighter.preferred)
+        if others:
+            levers.append(f"name a lighter --physics-profile "
+                          f"({', '.join(others)})")
         raise DomainFitError(
             "polygon plus the requested per-level buffers requires "
-            f"{layout}, but {detail}; reduce the "
-            "buffer, choose fewer levels, increase grid spacing, or use a "
+            f"{layout}, but {detail}; {', '.join(levers)}, or use a "
             "larger card", phases=phases, budget_bytes=budget_bytes)
     verify_polygon_containment(exp, footprint, buffers_km)
     return dims, exp
@@ -5979,7 +6766,8 @@ def _missing_case_inputs(out: Path, case_data: dict) -> list[str]:
     return missing
 
 
-def gray_zone_headline(chain_km, shared: dict) -> list[str]:
+def gray_zone_headline(chain_km, shared: dict, les_below_m: float | None = None,
+                       les_closure: str | None = None) -> list[str]:
     """The gray-zone advisory's first clause: the finding, no mechanism.
 
     The full :func:`gray_zone_advisory` sentence is four printed lines
@@ -5994,10 +6782,8 @@ def gray_zone_headline(chain_km, shared: dict) -> list[str]:
     worse than no headline.
     """
 
-    full = gray_zone_advisory(chain_km, shared)
-    if not full:
-        return []
-    return [full[0].split(", so ", 1)[0] + "."]
+    full = gray_zone_advisory(chain_km, shared, les_below_m, les_closure)
+    return [line.split(", so ", 1)[0] + "." for line in full]
 
 
 def cumulus_gray_zone_headline(chain_km, cu_physics_by_domain
@@ -6014,9 +6800,11 @@ def cumulus_gray_zone_headline(chain_km, cu_physics_by_domain
 
 
 def _print_geog_help() -> None:
-    print("  static geography: gpuwm reads a locally staged NCAR WPS_GEOG "
-          "tree; `gpuwm fetch-geog` downloads and stages it (~1.3 GB "
-          "compressed, ~16 GB unpacked, resumable).  The geog_root "
+    from gpuwm.geog_assets import datasets_staged_for, size_phrase
+    print("  static geography: gpuwm reads a locally staged WPS_GEOG "
+          "tree; `gpuwm fetch-geog` downloads and stages it ("
+          + size_phrase(datasets_staged_for("wrf"))
+          + " for the WRF door, resumable).  The geog_root "
           "directory must contain these dataset directories:")
     print("    " + ", ".join(GEOG_DATASETS))
 
@@ -6079,6 +6867,87 @@ def _profile_help_route_note() -> str:
 #: state two sources' defaults as literal text and a route gate moving
 #: would have left it lying.
 DEFAULT_WIZARD_SOURCE = "era5"
+#: What a bare `gpuwm domain` runs on when the default source's keyless
+#: store does not hold the requested window yet (ERA5 trails real time by
+#: about a week): the public forecast source every box can fetch.
+DEFAULT_WIZARD_FALLBACK_SOURCE = "gfs"
+
+
+def _keyless_default_source(args) -> None:
+    """On a computer with no CDS key, the default reads a keyless source.
+
+    The CDS is a keyed job API: a bare `gpuwm domain` wrote a CDS-only
+    [fetch] table and the first `gpuwm go` stopped at acquisition on
+    any computer without ~/.cdsapirc, while `gpuwm doctor` reported the
+    keyless ARCO store available.  With no key:
+
+    * ERA5 is read from Google's keyless ARCO store (the same reanalysis
+      from 1940), unless a provider or the CDS-only ensemble members
+      were named.
+    * A window the store does not hold yet (ERA5 is published about a
+      week behind real time, so yesterday's date failed outright at the
+      fetch, after the plan had been accepted) runs on the fallback
+      source when the source itself was not named, and is refused here,
+      naming the store's newest cycle, when `--source era5` was.
+
+    With a key the table is exactly what it always was.  Each choice is
+    said in one sentence, so the reader knows which source runs and why.
+    """
+
+    from gpuwm.fetch import (cds_credentials_path, cds_credentials_present,
+                             resolve_latest_cycle)
+
+    if (args.source != DEFAULT_WIZARD_SOURCE
+            or getattr(args, "era5_provider", None) is not None
+            or getattr(args, "era5_product", None) == "ensemble_members"
+            or cds_credentials_present()):
+        return
+    keyless = (f"source: ERA5 from Google's keyless ARCO store, because no "
+               f"Copernicus CDS key was found at {cds_credentials_path()} "
+               "(add one, or pass --era5-provider cds, to use the CDS)")
+    args.era5_provider = "arco"
+    raw = str(args.cycle).strip()
+    cycle = None if raw.lower() == "latest" else parse_cycle(raw, args.source)
+    start_hour = getattr(args, "forecast_start_hour", None) or 0
+    hours = int(getattr(args, "hours", 0) or 0)
+    newest = None
+    if cycle is not None:
+        try:
+            newest = resolve_latest_cycle(
+                args.source, start_hour + hours, provider="arco",
+                **({"start_hour": start_hour} if start_hour else {}))
+        except (RuntimeError, OSError, ValueError):
+            # The store's bounds could not be read; the fetch itself
+            # checks the same attribute and says so.
+            newest = None
+    if cycle is None or newest is None or cycle <= newest:
+        print(keyless)
+        return
+    window = (f"{cycle:%Y-%m-%dT%H}Z through "
+              f"{cycle + timedelta(hours=start_hour + hours):%Y-%m-%dT%H}Z")
+    reason = (f"ERA5 for {window} is not in Google's keyless ARCO store yet "
+              f"(its newest cycle covering a {start_hour + hours} h window is "
+              f"{newest:%Y-%m-%dT%H}Z; ERA5 is published about a week behind "
+              f"real time) and no Copernicus CDS key was found at "
+              f"{cds_credentials_path()}")
+    if getattr(args, "source_explicit", False):
+        raise ValueError(
+            f"--source {args.source}: {reason}. The fetch would stop at that "
+            f"store's coverage. Choose a cycle up to {newest:%Y-%m-%dT%H}Z, "
+            f"pass --source {DEFAULT_WIZARD_FALLBACK_SOURCE}, or fetch again "
+            "once the store publishes the window.")
+    args.source = DEFAULT_WIZARD_FALLBACK_SOURCE
+    args.era5_provider = None
+    print(f"source: {args.source.upper()}, because {reason} "
+          f"(--source {DEFAULT_WIZARD_SOURCE} keeps ERA5 and waits for it)")
+
+
+class _DeclaredSourceAction(argparse.Action):
+    """Keep the ordinary default and distinguish an explicit forcing choice."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.source_explicit = True
 
 
 def _profile_help_default_note() -> str:
@@ -6093,16 +6962,17 @@ def _profile_help_default_note() -> str:
     for the rest rather than pretending to enumerate them.
     """
 
-    from gpuwm.physics_menu import SPACING_DEFAULTS
+    from gpuwm.physics_menu import spacing_default_rows
 
     default = resolved_physics_profile(DEFAULT_WIZARD_SOURCE, None)
-    # The default by grid spacing, from its own table, so a row added
-    # there is a clause here with no edit.
+    # The default by grid spacing, from its own rows (the sub-km row, then
+    # the convection-permitting line), so a row added there is a clause
+    # here with no edit.
     by_spacing = "".join(
         f"; a run whose finest grid is under "
         f"{float(row['finest_dx_below_m']) / 1000.0:g} km binds "
         f"{row['profile_id']} instead, on every source whose route admits it"
-        for row in SPACING_DEFAULTS)
+        for row in spacing_default_rows(DEFAULT_WIZARD_SOURCE))
     return (f"(--source {DEFAULT_WIZARD_SOURCE}, the default source, "
             f"binds {default}{by_spacing}; every source has its own "
             "computed default and its own admissible set -- `gpuwm run-plan "
@@ -6249,8 +7119,14 @@ def resolve_sizing_budget(card: str | None, vram_gib: float | None, *,
         if not math.isfinite(capacity) or capacity <= 0:
             raise ValueError(f"--vram-gib {capacity:g} is not a size: "
                              "pass a finite positive card capacity in GiB")
-        return SizingBudget(capacity, int(card_assumed_free_gib(capacity) * GIB),
-                            None, None)
+        from gpuwm.core.device_probe import pool_lease_budget_bytes
+        free = int(card_assumed_free_gib(capacity) * GIB)
+        lease = pool_lease_budget_bytes()
+        note = None
+        if lease is not None:
+            free = min(free, lease)
+            note = f"domain: sizing against the pool lease budget {lease / 2**20:g} MiB"
+        return SizingBudget(capacity, free, None, note)
     words = _capacity_words(tuple(declare))
     probe = device_memory_probe_subprocess()
     total = probe.get("total_bytes") if isinstance(probe, dict) else None
@@ -6264,6 +7140,8 @@ def resolve_sizing_budget(card: str | None, vram_gib: float | None, *,
                 + (f" or declare {words['slash']} to size for another machine."
                    if declare else "."))
         measured = total / GIB
+        from gpuwm.core.device_probe import sizing_free_memory
+        free, lease_note = sizing_free_memory(free)
         # The SAME probe answer, used WHOLE.  Reading the capacity out of
         # it and dropping the shader census beside it is exactly how a
         # measured 68-SM card came to be priced on a 170-SM profile.
@@ -6280,7 +7158,7 @@ def resolve_sizing_budget(card: str | None, vram_gib: float | None, *,
             f"domain: {lead} the "
             f"measured local card ({card_words}{measured:g} GiB total, "
             f"{free / GIB:.2f} GiB available)"
-            f"{tail}{basis}"), measured=True)
+            f"{tail}{basis}" + (f"; {lease_note}" if lease_note else "")), measured=True)
     reason = (device_memory_probe_reason()
               or "the local card could not be measured")
     # The whole reason, not a word in it: a probe that failed on a CuPy
@@ -6375,26 +7253,37 @@ def _supplied_forcing_schedule(args, start_time):
 def _check_emitted_config(out: Path, sizing: SizingBudget, *,
                           target_machine=None, remote_hardware=False) -> int:
     """Check with the same sizing sample, retaining its measured device profile."""
+    from gpuwm.cli import EXIT_GEOGRAPHY_MISSING
     from gpuwm.core.mynn_pbl_scratch import (
         mynn_pricing_memory, mynn_pricing_total_bytes)
 
     with mynn_pricing_memory(total_bytes=mynn_pricing_total_bytes(
             sizing.vram_gib, measured=sizing.measured or remote_hardware),
                              free_bytes=sizing.free_bytes):
-        return _check_emitted_config_for_card(
+        rc, geography_missing_only = _check_emitted_config_for_card(
             out, sizing, target_machine=target_machine,
             remote_hardware=remote_hardware)
+    # Creation must succeed before fetch-geog can read this configuration.
+    # The geography-only verdict means memory passed. A refused tiled plan
+    # also uses 6, so retain the check's origin rather than just its number.
+    # Its dataset list and exact remedy have already been printed once.
+    if rc == EXIT_GEOGRAPHY_MISSING and geography_missing_only:
+        print("gpuwm check: geography staging is the next step; "
+              "the configuration was created. Follow the remedy above "
+              "before running.")
+        return 0
+    if rc == 0:
+        print("gpuwm check: PASS (rc 0)")
+    return rc
 
 
 def _check_emitted_config_for_card(out: Path, sizing: SizingBudget, *,
                                   target_machine=None,
-                                  remote_hardware=False) -> int:
-    from gpuwm.cli import build_parser, main as cli_main
+                                  remote_hardware=False) -> tuple[int, bool]:
+    from gpuwm.cli import build_parser
 
     argv = ["check", str(out), "--free-gib", f"{sizing.free_bytes / GIB:.17g}",
             "--vram-gib", f"{sizing.vram_gib:.17g}"]
-    if not sizing.measured and not remote_hardware:
-        return cli_main(argv)
     # This is an in-process handoff, not a new CLI option. The composed
     # handler still runs input preflight before the memory check.
     args = build_parser().parse_args(argv)
@@ -6403,7 +7292,8 @@ def _check_emitted_config_for_card(out: Path, sizing: SizingBudget, *,
     if remote_hardware:
         args._shared_target_machine = target_machine
         args._target_hardware_supplied = True
-    return args.func(args)
+    rc = args.func(args)
+    return rc, getattr(args, "_geography_missing_only", False)
 
 
 def _domain_target_hardware(args, sizing_budget=None):
@@ -6450,6 +7340,120 @@ def _domain_target_hardware(args, sizing_budget=None):
 
 def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                 memory: dict | None = None) -> int:
+    """``gpuwm domain``: :func:`_domain_main`, each warning sentence printed once.
+
+    The emitted file is loaded to be written and again by the handed-off
+    ``gpuwm check``; both loads raise the same loader warnings.
+    """
+
+    with each_warning_once():
+        return _domain_main(args, sizing_budget=sizing_budget, memory=memory)
+
+
+def _paired_start(args) -> None:
+    """--initial-source / --boundary-cycle: a separate start under the boundary source's run.
+
+    The wizard then fits, prices and checks the window as the boundary run
+    sees it (``--cycle`` the boundary run, ``--forecast-start-hour`` its lead
+    at the start), and :func:`_paired_fetch_hints` writes the ``[fetch]``
+    table back in the pairing's own words: ``cycle`` the start hour, the
+    offset pair, ``boundary_cycle_fixed`` and ``initial_source``
+    (:func:`gpuwm.initial_source.boundary_fetch_request` resolves it back to
+    the same run).  Breakage it closes: the pairing the staged chain reads
+    (2.9.12 HiresW, the packaged HRRR recipe) was reachable only by editing a
+    TOML, so no site job could start a GFS-edged run from HRRR's analysis.
+    """
+    from datetime import datetime
+    initial = getattr(args, "initial_source", None)
+    named = getattr(args, "boundary_cycle", None)
+    args._paired = None
+    if initial is None and named is None:
+        return
+    if initial is None:
+        raise ValueError("--boundary-cycle names the boundary run of a separate start; "
+                         "give the start with --initial-source")
+    from gpuwm.initial_source import initial_source_inside
+    from gpuwm.initial_blend import blend_row
+    try:
+        packaged = get_source_adapter(initial_source_inside(initial)).packaged_profile
+    except (KeyError, ValueError):
+        packaged = None
+    if packaged is None:
+        raise ValueError(f"--initial-source {initial}: not a packaged mapped source or a "
+                         "blended start row (gpuwm/data/initial-blends.v1.json)")
+    from gpuwm.source_drivability import candidate_route_chain
+    chain = candidate_route_chain(args.source)
+    if chain != "prepared:staged":
+        raise ValueError(
+            f"--initial-source is read only by the staged (mapped-source) chain; source "
+            f"{args.source!r} runs the {chain} chain, which would start from {args.source}'s "
+            "own lead and never read the separate analysis. Next: take the boundaries from a "
+            "mapped source (gfs-pressure for GFS 0.25).")
+    start_hour = getattr(args, "forecast_start_hour", None) or 0
+    lag = 0
+    nominal = str(args.cycle)
+    if named is not None:
+        if nominal.strip().lower() == "latest":
+            raise ValueError("--boundary-cycle needs the start hour named with --cycle "
+                             "YYYY-MM-DDTHH, not latest: the two runs are chosen together")
+        try:
+            start = datetime.strptime(nominal, "%Y-%m-%dT%H")
+        except ValueError:
+            raise ValueError(f"--cycle {nominal!r} must be YYYY-MM-DDTHH") from None
+        boundary = parse_cycle(str(named), args.source)
+        lag_s = (start - boundary).total_seconds() + 3600 * start_hour
+        if lag_s < 0 or lag_s % 3600:
+            raise ValueError(f"--boundary-cycle {named} must be a whole number of hours at or "
+                             f"before the start {nominal}")
+        lag = int(lag_s // 3600) - start_hour
+        args.cycle = boundary.strftime("%Y-%m-%dT%H")
+        args.forecast_start_hour = start_hour + lag
+    args._paired = {"initial_source": initial, "cycle": nominal, "start_hour": start_hour,
+                    "lag": lag, "fixed": named is not None, "blend": blend_row(initial)}
+
+
+def _paired_fetch_hints(args, hints):
+    """The [fetch] table of a paired start (see :func:`_paired_start`)."""
+    paired = getattr(args, "_paired", None)
+    if not paired or hints is None:
+        return hints
+    out = dict(hints)
+    out["cycle"] = paired["cycle"] if paired["fixed"] else out["cycle"]
+    out.pop("forecast_start_hour", None)
+    if paired["start_hour"]:
+        out["forecast_start_hour"] = paired["start_hour"]
+    if paired["lag"]:
+        out["boundary_cycle_offset_hours"] = -paired["lag"]
+        out["boundary_lead_offset_hours"] = paired["lag"]
+    if paired["fixed"]:
+        out["boundary_cycle_fixed"] = True
+    out["initial_source"] = paired["initial_source"]
+    return out
+
+
+def _paired_blend_check(args, exp, projection, dims, root_dx_m):
+    """A separate start checked on the fitted root before anything is written: a blend's weights, refused by name
+    when they add nothing; a plain source's grid, which must hold the domain."""
+    paired = getattr(args, "_paired", None)
+    if not paired:
+        return None
+    from gpuwm.initial_blend import check_initial_source_domain
+    run = getattr(exp.root, "run", None)
+    width = int(getattr(run, "spec_bdy_width", None) or _SPEC_BDY_WIDTH)
+    grid = _root_grid(projection, dims[0][0], dims[0][1], root_dx_m)
+    weights = check_initial_source_domain(paired["initial_source"], grid, spec_bdy_width=width)
+    if weights is None:
+        return None
+    receipt = weights.receipt()
+    print(f"blended start {receipt['blend']}: mean weight {receipt['mean_weight']:.3f} over "
+          f"{receipt['cells']} cells ({receipt['cells_full_weight']} at full weight, "
+          f"{receipt['cells_in_taper']} in the taper, {receipt['cells_outside_alone']} "
+          "from the boundary source alone)")
+    return receipt
+
+
+def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
+                memory: dict | None = None) -> int:
     """``gpuwm domain``: fit, write and check one configuration.
 
     ``memory``, when given, receives :func:`fit_memory`'s record for the
@@ -6457,11 +7461,44 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     figure rather than the printed sizing line.
     """
 
+    from gpuwm.earth2_licensing import check_namespace
+    check_namespace(args)
+    les_below_m = getattr(args, "les_below_m", None)
+    les_closure = getattr(args, "les_closure", None)
+    les_closure_keys(les_closure)
     # FIRST, before any geometry: the source name becomes a registry row,
     # or the run stops with the registry's own words.  Everything below
     # reads the row -- coverage, cadence, forecast horizon -- so a name
     # that never resolved would have been re-guessed at four later points.
-    args.source = resolve_source(args.source)
+    if getattr(args, "recipe", None):
+        from gpuwm.region_recipe import domain_recipe_main
+        return domain_recipe_main(args)
+    if getattr(args, "smoke", False):
+        # Breakage it prevents: the plain wizard composes no HRRR-Smoke set,
+        # so the flag would be read by nothing.
+        raise ValueError("--smoke requires --recipe; it turns HRRR-Smoke on in the emitted recipe")
+    if getattr(args, "region", None) or getattr(args, "spacing_km", None):
+        raise ValueError("--region and --spacing-km require --recipe; otherwise the requested recipe settings would be lost")
+    if getattr(args, "point", None) is None and getattr(args, "polygon", None) is None:
+        raise ValueError("one of --point LAT,LON or --polygon GEOJSON is required "
+                         "(or --recipe ID, optionally with --region/--polygon and "
+                         "--spacing-km); without a target there is no domain to fit")
+    from gpuwm.source_adapters import source_for_cycle
+    args.source = source_for_cycle(args.source, getattr(args, "cycle", None))
+    cadence_seconds = _cadence_minutes_interval(args)
+    args.source = resolve_source(
+        args.source, cadence_h=(getattr(args, "cadence", None)
+                                if cadence_seconds is None
+                                else cadence_seconds / 3600))
+    if cadence_seconds is not None and (
+            get_source_adapter(args.source).forcing_interval_seconds is not None
+            or source_has_fetch_front_door(args.source)):
+        raise ValueError(
+            f"--cadence-minutes {args.cadence_minutes}: {args.source} publishes on its own "
+            "cadence and its fetch reads whole hours; --cadence-minutes is for a source "
+            "whose spacing is the files it is handed (hex-global)")
+    _keyless_default_source(args)
+    _paired_start(args)
     nz = getattr(args, "nz", None)
     tiles = getattr(args, "tiles", None)
     if nz is not None and nz < 4:
@@ -6471,6 +7508,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     polygon_path = getattr(args, "polygon", None)
     if polygon_path is None:
         lat, lon = _parse_point(args.point)
+        swapped = swapped_point_refusal(lat, lon, source=args.source)
+        if swapped is not None:
+            raise ValueError(swapped)
         if getattr(args, "buffer_km", None) is not None:
             raise ValueError("--buffer-km requires --polygon")
     else:
@@ -6480,6 +7520,11 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
             getattr(args, "buffer_km", None))
     point_extent_km = getattr(args, "point_extent_km", None)
     refuse_point_extent_on_polygon(point_extent_km, polygon)
+    root_grid = getattr(args, "grid", None)
+    if root_grid is not None and polygon is not None:
+        raise ValueError(
+            "--grid sets the root around a --point; a --polygon root is "
+            "sized to the drawing.  Give --point LAT,LON with --grid")
     if point_extent_km is None:
         point_extent_km = POINT_FIT_MAX_EXTENT_KM
     if args.card is not None and args.vram_gib is not None:
@@ -6522,35 +7567,25 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # complete through lead + length and a bad lead should not spend a
     # network round trip to be refused.
     start_hour = getattr(args, "forecast_start_hour", None) or 0
-    if start_hour < 0:
-        raise ValueError(
-            "--forecast-start-hour must be a nonnegative forecast lead")
-    if start_hour and not source_reaches_forecast_leads(args.source):
-        raise ValueError(
-            f"--forecast-start-hour: {args.source} publishes no forecast "
-            "leads (its registry row declares max_forecast_hour = 0), so "
-            "every time in it is an analysis at its own valid time and "
-            "there is no lead to begin at; name the analysis time you want "
-            "with --cycle")
-    horizon = get_source_adapter(args.source).max_forecast_hour
-    if horizon and start_hour + args.hours > horizon:
-        # Named here, from the source's own declared horizon, rather than
-        # after the acquisition.  gdas stops at f009 and rap at f051; a
-        # window that walks past either is a window the product never
-        # published, and it used to be discovered by whichever stage first
-        # went looking for the missing lead.
-        raise ValueError(
-            f"--hours {args.hours} beginning at f{start_hour:03d} reaches "
-            f"f{start_hour + args.hours:03d}, past {args.source}'s declared "
-            f"f{horizon:03d} horizon; shorten the window, start earlier, or "
-            "choose a source with a longer forecast")
+    lead_refusal = forecast_start_hour_refusal(args.source, start_hour, args.hours,
+                                               cycle=args.cycle)
+    if lead_refusal:
+        raise ValueError(lead_refusal)
     from gpuwm.fetch import era5_combined_name, validate_fetch_hints
     acquisition = {"source": args.source, "cycle": args.cycle,
                    "hours": args.hours, "forecast_start_hour": start_hour}
-    for key in ("member", "cadence", "era5_product", "era5_provider"):
+    for key in ("member", "cadence", "era5_product", "era5_provider", "source_parameters",
+                *(hint[0] for hint in get_source_adapter(args.source).acquisition_hints)):
         value = getattr(args, key, None)
         if value is not None:
             acquisition[key] = value
+    from gpuwm import fetch_routes as _routes
+    if args.source in _routes.route_ids():
+        # Resolved here so a route that needs a parameter only the user can
+        # supply (HAFS's storm id) is refused by name BEFORE a [fetch] table
+        # its own fetch would refuse is written (jacobbieker/woof#344).
+        _routes.resolve_parameters(_routes.route_for(args.source),
+                                   acquisition.get("source_parameters"))
     # The spacing this window's own ladder publishes, when it is coarser
     # than the source's usual one (a 240 h IFS window runs past f144, where
     # the files come every 6 h).  Taken as if it had been asked for, so the
@@ -6620,6 +7655,8 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         if forcing_interval_seconds is not None and forcing_interval_seconds != requested_interval:
             raise ValueError("--cadence differs from the supplied input spacing. Use that spacing or omit --cadence.")
         forcing_interval_seconds = requested_interval
+    if cadence_seconds is not None:
+        forcing_interval_seconds = cadence_seconds
     if forcing_interval_seconds is not None:
         print(f"forcing: native inputs supply {forcing_interval_seconds:g} s cadence "
               f"and {forcing_intervals} retained boundary interval(s)")
@@ -6692,7 +7729,7 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # exact failure v1.7.1 shipped a guard for -- and the audit reproduced
     # a real user's journey ending in a config that could never be
     # refused by anything.  Speaking the declaration aloud (the advisory
-    # below, from lane/advisory) was necessary and is not sufficient: the
+    # below, from the advisory change) was necessary and is not sufficient: the
     # FILE still carried a statement nobody made.
     #
     # Refuse instead, here, before any fitting or fetching, and name the
@@ -6777,10 +7814,15 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         # over this same suite: the physics check reads the default at
         # the file's finest grid (gpuwm.physics_catalog.experiment_grid),
         # so the base a mix changes is the suite written here.
-        return resolved_physics_profile(
-            args.source, getattr(args, "physics_profile", None),
+        named = getattr(args, "physics_profile", None)
+        bound = resolved_physics_profile(
+            args.source, named,
             finest_dx_m=finest_spacing_m(root_dx_here, ratios_here),
             domains=len(ratios_here) + 1)
+        refuse_noah_tiles_without_noah(
+            bound, noah_mosaic_options, source=args.source,
+            named=named is not None)
+        return bound
 
     def derived_profile_at(root_dx_here):
         # For the fit's ladder lever: the suite a shallower ladder binds,
@@ -6831,7 +7873,8 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                 forcing_intervals=forcing_intervals,
                 history_interval_s=args.history_interval,
                 nest_history_interval_s=args.nest_history_interval,
-                physics_mix=physics_mix, clock=clock)
+                physics_mix=physics_mix, clock=clock,
+                default_suite=getattr(args, "physics_profile", None) is None)
         ladder = "-".join(f"{v:g}" for v in _ladder_dx_km(ratios, root_dx_m))
     else:
         root_dx_m = ROOT_DX_M
@@ -6896,7 +7939,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                         forcing_intervals=forcing_intervals,
                         history_interval_s=args.history_interval,
                         nest_history_interval_s=args.nest_history_interval,
-                        physics_mix=physics_mix, clock=clock)
+                        physics_mix=physics_mix, clock=clock,
+                        default_suite=(getattr(args, "physics_profile", None)
+                                       is None))
             except DomainFitError as error:
                 if args.ladder != "auto" or fixed_buffer_depth:
                     raise
@@ -6924,6 +7969,13 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                                      None)) from shallowest_refusal
         ladder, dims, level_buffers, profile = chosen
         ratios = LADDER_RATIOS[ladder]
+    if root_grid is not None:
+        # The fit above chose the ladder, suite and clock; the grid is the
+        # one asked for, and no request bound stopped it.
+        dims = forced_root_grid(projection, ratios, root_grid,
+                                source=args.source, root_dx_m=root_dx_m,
+                                profile=profile)
+        fit_stop.clear()
     # A named suite asked again now the domain count is known, before a
     # byte is written: a route whose nests are built by a stage a single
     # domain never meets refuses there (the nested HRRR route's certified
@@ -6986,7 +8038,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         interval = get_source_adapter(args.source).forcing_interval_seconds
         if interval is not None and interval % 3600 == 0:
             cadence = int(interval / 3600)
-    if forcing_interval_seconds is not None:
+    if forcing_interval_seconds is not None and forcing_interval_seconds % 3600 == 0:
+        # A sub-hourly interval (--cadence-minutes) belongs to a source
+        # with no download, so it names no whole-hour fetch spacing.
         cadence = int(forcing_interval_seconds / 3600)
     data_dir = (Path(args.data_dir) if args.data_dir
                 else out.parent / "data" / name)
@@ -7003,7 +8057,8 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         "out": _relative_or_absolute(data_dir, Path.cwd()),
     }
     from gpuwm import fetch_routes
-    for key in ("era5_product", "era5_provider", "retrieve", "member"):
+    for key in ("era5_product", "era5_provider", "retrieve", "member", "source_parameters",
+                *(hint[0] for hint in get_source_adapter(args.source).acquisition_hints)):
         if key in acquisition:
             fetch_hints[key] = acquisition[key]
     if args.source in fetch_routes.route_ids():
@@ -7064,6 +8119,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # `validate_fetch_hints` when `experiment_from_text` re-loads the
     # rendered bytes below, still before the file lands on disk.
     parse_cycle(fetch_hints["cycle"], args.source)
+    # A paired start's table in its own words (--initial-source,
+    # --boundary-cycle): validated below exactly as written.
+    emitted_fetch_hints = _paired_fetch_hints(args, emitted_fetch_hints)
     if emitted_fetch_hints is not None:
         validate_fetch_hints(emitted_fetch_hints, source=str(out))
 
@@ -7117,10 +8175,26 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         history_interval_s=args.history_interval,
         nest_history_interval_s=args.nest_history_interval,
         acknowledgements=acknowledgements, nz=nz, tiles=tiles,
-        physics_mix=physics_mix, clock=clock)
+        physics_mix=physics_mix, clock=clock,
+        les_below_m=les_below_m, les_closure=les_closure)
     text = with_surface_flux_option(text, getattr(args, "isftcflx", None))
+    text = with_lake_model(text, getattr(args, "lake_model", None))
+    text = with_les_closure(text, les_below_m, les_closure,
+                            inflow_seeding=getattr(args, "les_inflow_seeding",
+                                                   "on") != "off")
+    text = with_quicklook(text, getattr(args, "quicklook_interval", None),
+                          getattr(args, "quicklook_vars", None))
     from gpuwm.static.source_defaults import with_source_static_defaults_text
     text = with_source_static_defaults_text(text, args.source)
+    if args.geog_root and case_data is None:
+        # D2: the prepared routes have no [case_data], but must retain
+        # the explicit tree for check and the printed go command alike.
+        root_line = ("geog_root = "
+                     + _toml_value(_posix(Path(args.geog_root).resolve())) + "\n")
+        if "\n[static]\n" in text:
+            text = text.replace("\n[static]\n", "\n[static]\n" + root_line, 1)
+        else:
+            text += "\n[static]\n" + root_line
     smoothing_spec = getattr(args, "terrain_smoothing", None)
     smoothing_precision = getattr(args, "terrain_smoothing_precision", None)
     if smoothing_spec or smoothing_precision:
@@ -7138,6 +8212,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
             for setting in settings))
     # Round-trip the exact bytes through the real loader before writing.
     exp = experiment_from_text(text, source=str(out))
+    # A blended start that adds nothing is refused here, before any file is
+    # written or anything is downloaded.
+    _paired_blend_check(args, exp, projection, dims, root_dx_m)
     terrain_autosmooth = []
     if (getattr(args, "geog_root", None)
             and (Path(args.geog_root) / "topo_gmted2010_30s" / "index").is_file()):
@@ -7215,7 +8292,10 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
               f"({'-'.join(f'{v:g}' for v in _ladder_dx_km(ratios, root_dx_m))} km), "
               f"card {vram_gib:g} GiB, root extent "
               f"{max(dims[0]) * root_dx_m / 1000.0:.0f} km "
-              f"(--point-extent-km {point_extent_km:g}){clock_words}")
+              + (f"({dims[0][0]} x {dims[0][1]} cells, --grid)"
+                 if root_grid is not None
+                 else f"(--point-extent-km {point_extent_km:g})")
+              + clock_words)
         # A point carries no extent, so the fit chose one and bounded
         # its own choice.  Stated as fact, once, beside the sizing line
         # that prints the envelope it is under -- never as a warning:
@@ -7328,8 +8408,13 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                             if start_hour else "")
                          + (f"--member {fetch_hints['member']} "
                              if "member" in fetch_hints else "")
+                         + (f"--source-parameters {shlex.quote(str(fetch_hints['source_parameters']))} "
+                            if "source_parameters" in fetch_hints else "")
+                         + "".join(f"--{key.replace('_', '-')} {shlex.quote(str(fetch_hints[key]))} "
+                                   for key, *_ in get_source_adapter(args.source).acquisition_hints
+                                   if key in fetch_hints)
                          + top_flag
-                          + f"--out {_printed_path(printed_out)}")
+                         + f"--out {_printed_path(printed_out)}")
     else:
         # NOT a `gpuwm fetch` line.  This source has a runnable profile
         # and no download route, and printing a command that refuses is
@@ -7338,8 +8423,7 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         # geometry, levels, physics and boundary cadence below are
         # complete, so a hand-staged directory of this cycle's files runs
         # the same chain every other mapped source runs.
-        spacing_h = int(
-            source_forcing_interval_seconds(args.source)) // 3600
+        spacing_h = int(interval) // 3600
         fetch_command = "\n".join((
             f"# stage {args.source}'s bytes for cycle "
             f"{fetch_hints['cycle']} yourself into",
@@ -7419,9 +8503,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                  "validity'.")
     for note in area_notes:
         warn(note,
-             why="lat-lon source interpolation and static-tile windowing "
-                 "are not pole-capable, so a box touching the pole is "
-                 "not a box the pipeline can honour.")
+             why="forcing must cover the complete projected footprint and "
+                 "its interpolation donors, including every longitude "
+                 "when a polar stereographic grid encloses a pole.")
     for note in coverage_notes:
         # Advisory, never a refusal: the DOMAIN was already bounded by
         # source coverage during fitting, so only the margined bbox --
@@ -7480,7 +8564,8 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
             print(line)
         for note in radiation_cadence_advisory(profile, len(dims)):
             print(f"advisory: {note}")
-        for note in gray_zone_advisory(chain_km, shared):
+        for note in gray_zone_advisory(chain_km, shared, les_below_m,
+                                       les_closure):
             print(f"advisory: {note}")
         for note in cumulus_gray_zone_advisory(chain_km, cu_by_domain):
             print(f"advisory: {note}")
@@ -7489,7 +8574,8 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
         # the whole advisory in its header comment either way, so the
         # reasoning is never only one flag away -- it is also in the
         # file, next to the settings it is about.
-        for note in gray_zone_headline(chain_km, shared):
+        for note in gray_zone_headline(chain_km, shared, les_below_m,
+                                       les_closure):
             print(f"advisory: {note}")
         for note in cumulus_gray_zone_headline(chain_km, cu_by_domain):
             print(f"advisory: {note}")
@@ -7531,7 +8617,6 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                   "lost: fix the gap that check names, then re-run "
                   "`gpuwm check` on the same file.", flush=True)
             return rc
-        print("gpuwm check: PASS (rc 0)")
     else:
         deferred = _missing_case_inputs(out, case_data)
         if deferred:
@@ -7556,8 +8641,19 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                       "then re-run `gpuwm check` on the same file.",
                       flush=True)
                 return rc
-            print("gpuwm check: PASS (rc 0)")
 
+    # Preserve the caller's explicit terms in executable follow-up commands.
+    # Otherwise a successful restricted-source plan prints a fetch/go that
+    # immediately refuses the same source for missing acceptance.
+    licence_flags = "".join(
+        f" --accept-licence {shlex.quote(licence)}"
+        for licence in (getattr(args, "accept_licence", ()) or ()))
+    if licence_flags:
+        if fetch_command.startswith("gpuwm fetch "):
+            first, *remaining = fetch_command.splitlines()
+            fetch_command = "\n".join((first + licence_flags, *remaining))
+        if run_command.startswith("gpuwm go "):
+            run_command += licence_flags
     _print_next_steps(fetch_command, check_command, run_command,
                       source=args.source, deferred=bool(deferred),
                       explain=explain,
@@ -7577,11 +8673,15 @@ def _print_next_steps(fetch_command: str, check_command: str,
     the source registry and appear before the next command when needed.
     """
 
+    # The CDS key is the CDS transport's; a fetch from the keyless ARCO
+    # store needs none, and telling that user to go and get one sends them
+    # to register for an account the command never reads.
+    keyless = "--era5-provider arco" in fetch_command
     if (not explain and run_command.startswith("gpuwm go ")
             and fetch_command.startswith("gpuwm fetch ")):
         print("\nConfiguration created. Review it before launching; "
               "Run checks current GPU memory before downloading.")
-        for note in source_credential_notes(source):
+        for note in ([] if keyless else source_credential_notes(source)):
             print(note)
         print("Preview the plan without downloading or running:")
         print(f"  {run_command} --dry-run")
@@ -7605,10 +8705,6 @@ def _print_next_steps(fetch_command: str, check_command: str,
     print(f"  1. {acquire[0]}")
     for line in acquire[1:]:
         print(f"     {line}")
-    # The CDS key is the CDS transport's; a fetch from the keyless ARCO
-    # store needs none, and telling that user to go and get one sends them
-    # to register for an account the command never reads.
-    keyless = "--era5-provider arco" in fetch_command
     for note in ([] if keyless else source_credential_notes(source)):
         print(f"     {note}")
     print(f"  2. {check_command}"
@@ -7637,16 +8733,51 @@ def register_cli(subparsers) -> None:
         "domain",
         help="wizard: emit an experiment TOML for a point or polygon + GPU budget, "
              "sized by the in-process VRAM estimator")
-    target = parser.add_mutually_exclusive_group(required=True)
+    # Acquisition extensions belong to registry rows, including a route's
+    # model key and generated-member roster. The emitted fetch table and
+    # the source's ordinary CLI consume these same declarations.
+    for adapter in source_adapters():
+        for name, kind, default, description in adapter.acquisition_hints:
+            flag = "--" + name.replace("_", "-")
+            if flag not in parser._option_string_actions:
+                parser.add_argument(flag, type={"string": str, "integer": int,
+                    "number": float}[kind], default=None, help=description)
+    # Not required at parse time: --recipe takes --region or --polygon
+    # (or neither, for its row's own declared region), never --point, and
+    # region_recipe.domain_recipe_main names exactly what is missing.  An
+    # argparse-required group refused a bare --recipe with "one of the
+    # arguments --region --point --polygon is required" before that check
+    # could speak.  domain_main checks the target for the plain wizard.
+    target = parser.add_mutually_exclusive_group(required=False)
+    target.add_argument("--region", metavar="ID|GEOJSON",
+                        help="with --recipe: region row id (e.g. US) or local "
+                             "polygon GeoJSON the recipe is laid out on; "
+                             "requires --spacing-km")
+    parser.add_argument("--recipe", metavar="ID|TOML",
+                        help="complete recipe from the packaged table or a local "
+                             "TOML, laid out on --region (or --polygon) at "
+                             "--spacing-km; a packaged row given neither uses "
+                             "its declared default region and spacing "
+                             "(hrrr_v4_gsd41: US at 3 km), stated in the "
+                             "output and the receipt")
+    from gpuwm.smoke_execution import SMOKE_FLAG_HELP
+    parser.add_argument("--smoke", action="store_true", default=False,
+                        help="with --recipe: " + SMOKE_FLAG_HELP)
+    parser.add_argument("--region-table", type=Path, default=None,
+                        help="region JSON table override; adding a region requires data only")
+    parser.add_argument("--recipe-table", type=Path, default=None,
+                        help="recipe registry override; new recipes and aerosol policies are data")
+    parser.add_argument("--spacing-km", type=positive_float, default=None,
+                        help="with --recipe: grid spacing in kilometres; "
+                             "required whenever --region or --polygon is given "
+                             "with --recipe")
     target.add_argument("--point", metavar="LAT,LON",
                         help="domain center in decimal degrees. |lat| 90 "
                              "is refused. A point carries no extent, so "
                              "the fit chooses one: the largest layout "
                              "the budget affords, capped at "
                              "--point-extent-km per axis, "
-                             "kept clear of the projection pole, "
-                             "where lat-lon source interpolation and "
-                             "static-tile windowing do not work, and "
+                             "kept within the projection envelope, and "
                              "kept to less than one trip around the "
                              "globe in longitude. These "
                              "caps SHRINK the domain rather than refuse "
@@ -7665,12 +8796,22 @@ def register_cli(subparsers) -> None:
     parser.add_argument(
         "--point-extent-km", type=point_extent_argument,
         default=POINT_FIT_MAX_EXTENT_KM, metavar="KM",
-        help="largest root extent per axis a --point request is sized to "
+        help="largest root extent a --point request is sized to, on the "
+             "longer root axis (x); the root keeps the ladder's 5:4 shape, "
+             "so y is 0.8 of it "
              f"(default {POINT_FIT_MAX_EXTENT_KM:.0f}).  The projection "
              "pole, one trip around the globe, the source's coverage and "
              "the card still bound the fit; an extent below the smallest "
              "root the ladder hosts gets that root.  The plan summary "
              "states the extent used")
+    parser.add_argument(
+        "--grid", type=root_grid_argument, default=None, metavar="NXxNY",
+        help="root grid in cells, west-east x south-north (e.g. 500x500), "
+             "written exactly instead of the size the fit chooses around "
+             "--point; the forcing area and the memory check of the "
+             "written file follow this grid, and the projection, suite and "
+             "time step are the wizard's own.  One domain only: give "
+             "--root-dx KM and no --chain")
     target.add_argument(
         "--polygon", type=Path, metavar="GEOJSON",
         help="local GeoJSON Polygon, MultiPolygon, Feature, or "
@@ -7802,15 +8943,46 @@ def register_cli(subparsers) -> None:
              "exact rational dt and refuses the emitted file otherwise, "
              "before it is written")
     parser.add_argument(
-        "--nest-history-interval", type=positive_float, default=None,
-        metavar="SECONDS",
-        help="the same, for every NESTED domain (default "
-             f"{DEFAULT_NEST_HISTORY_INTERVAL_S:g}).  Nests write more "
+        "--nest-history-interval", type=positive_float_list, default=None,
+        metavar="SECONDS[,SECONDS...]",
+        help="the same, for the NESTED domains (default "
+             f"{DEFAULT_NEST_HISTORY_INTERVAL_S:g}): one value for every "
+             "nest, or one per nest, outer to inner (1800,600 is d02 "
+             "every 30 min and d03 every 10 min).  Nests write more "
              "often than the root by default because resolving what the "
              "root cannot, over a shorter window, is the point of "
              "running one.  Ignored for a single-domain ladder")
+    parser.add_argument(
+        "--quicklook-interval", type=positive_float, default=None,
+        metavar="SECONDS",
+        help="a quick-look stream on the FINEST domain: a small subset "
+             "(--quicklook-vars) every SECONDS between its full frames, "
+             "written to quicklook/wrfout_dNN_<time>.  Must divide that "
+             "domain's history interval.  Measured 13 B a cell against "
+             "172 for a full frame")
+    parser.add_argument(
+        "--quicklook-vars", default=None, metavar="VAR[,VAR...]",
+        type=lambda text: tuple(v.strip() for v in text.split(",") if v.strip()),
+        help="the quick-look subset's wrfout variables (default: "
+             "REFL_10CM, UP_HELI_MAX, U10, V10, T2, Q2, PSFC, RAINNC, RAINC)")
+    parser.add_argument(
+        "--les-below-m", type=float, default=DEFAULT_LES_BELOW_M,
+        metavar="METRES",
+        help="write the resolved-turbulence closure (PBL off, a 3-D "
+             "closure, isotropic mixing) on every real-data domain at or "
+             f"below this spacing (default {DEFAULT_LES_BELOW_M:g} m; 0 never)")
+    parser.add_argument(
+        "--les-closure", choices=tuple(sorted(LES_CLOSURES)),
+        default=DEFAULT_LES_CLOSURE,
+        help="the 3-D closure an LES domain runs: smagorinsky (km_opt 3, "
+             "the default) or tke (km_opt 2, 1.5-order prognostic TKE)")
+    parser.add_argument(
+        "--les-inflow-seeding", choices=("on", "off"), default="on",
+        help="cell perturbations on the inflow faces of an LES nest whose "
+             "parent runs a 1-D PBL (default on)")
     parser.add_argument("--sf-surface-mosaic", type=int, choices=(0, 1), default=None,
-                        help="Noah land-use tiles on every grid (WRF sf_surface_mosaic)")
+                        help="Noah land-use tiles on every grid (WRF sf_surface_mosaic); "
+                             "1 needs a suite whose land surface is Noah")
     parser.add_argument("--mosaic-cat", type=int, default=None,
                         help="Noah mosaic tile count on every grid (WRF mosaic_cat)")
     from gpuwm.config import MOSAIC_URBAN_CANOPY_RULES
@@ -7829,6 +9001,15 @@ def register_cli(subparsers) -> None:
              "Donelan drag with Garratt heat and moisture roughness.  "
              "Default: the suite's own (0)")
     parser.add_argument(
+        "--lake-model", choices=tuple(LAKE_MODEL_CHOICES), default=None,
+        help="inland lakes on every grid (WRF sf_lake_physics).  off: a "
+             "lake keeps its start water temperature and ice all run.  "
+             "clm: WRF's CLM lake column (experimental) cools, mixes and "
+             "freezes every lake cell through the run, started from the "
+             "start's lake skin and ice, with the WPS lake_depth "
+             "bathymetry (gpuwm fetch-geog --datasets lake_depth).  "
+             "Default: the suite's own")
+    parser.add_argument(
         "--clock", choices=CLOCK_CHOICES, default=DEFAULT_CLOCK,
         help="how the run steps.  adaptive: each grid starts at the "
              "emitted time_step and then follows its own Courant number "
@@ -7845,6 +9026,7 @@ def register_cli(subparsers) -> None:
                         help="forecast length (run_seconds = N*3600)")
     parser.add_argument(
         "--source", default=DEFAULT_WIZARD_SOURCE, metavar="SOURCE",
+        action=_DeclaredSourceAction,
         # NO `choices=`, deliberately.  This used to be
         # choices=("gfs", "hrrr", "era5") while the product shipped
         # sixteen runnable sources, so argparse answered `--source rap`
@@ -7854,8 +9036,11 @@ def register_cli(subparsers) -> None:
         # and a new row reach this door with no edit here.
         help="forcing source: any registered source id or alias -- "
              + ", ".join(wizard_planable_source_ids())
-             + " today (`gpuwm prep --list-sources` lists the whole "
-               "registry).  It "
+             + " today, plus "
+             + ", ".join(wizard_cadence_named_source_ids())
+             + " with --cadence naming the spacing of the history files "
+               "it will be handed (`gpuwm prep --list-sources` lists the "
+               "whole registry).  It "
                "sets the boundary cadence written into the companion "
                "namelist.wps, bounds the domain by the source's own grid "
                "where that grid is regional, and (era5) declares "
@@ -7876,11 +9061,23 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--era5-product", choices=("reanalysis", "ensemble_members"), default=None,
                         help="explicit ERA5 product; default reanalysis has no member axis")
     parser.add_argument("--era5-provider", choices=("cds", "arco"), default=None,
-                        help="ERA5 provider; ensemble_members requires CDS")
+                        help="ERA5 provider (default: cds when a Copernicus CDS key is present, otherwise the keyless arco store); ensemble_members requires CDS")
+    parser.add_argument("--cadence-minutes", type=positive_int, default=None, metavar="MINUTES",
+                        help="boundary spacing in minutes, for a source that declares no cadence of its "
+                             "own (hex-global: a hex parent's history frames, e.g. 15); a whole number "
+                             "of hours is the same as --cadence")
     parser.add_argument("--cadence", type=positive_int, default=None, metavar="HOURS",
-                        help="boundary spacing in whole hours, validated against the selected product")
+                        help="boundary spacing in whole hours, validated against the selected product; "
+                             "required for a source that declares no cadence of its own "
+                             f"({', '.join(wizard_cadence_named_source_ids())}), where it is "
+                             "the spacing of the history files handed to gpuwm prep")
     parser.add_argument("--member", default=None,
                         help="ensemble trajectory member; defaults to the route's control")
+    parser.add_argument("--source-parameters", default=None, metavar="KEY=VALUE,...",
+                        help="values for the parameters the source's published object names carry, "
+                             "as `gpuwm fetch --source-parameters` takes them (HAFS: STORM=<ATCF "
+                             "basin-coded storm id, e.g. 09l>); written into the [fetch] table and "
+                             "the printed fetch command")
     parser.add_argument("--forecast-start-hour", type=int, default=None,
                         metavar="K",
                         help="initialize the run from the cycle's f{K} "
@@ -7893,6 +9090,23 @@ def register_cli(subparsers) -> None:
                              "takes it; a row that declares none refuses it "
                              "by name.  The initial condition is then itself "
                              "a K-hour forecast, and every receipt says so")
+    parser.add_argument("--initial-source", default=None, metavar="SOURCE",
+                        help="start the run from a separate analysis while --source "
+                             "gives the boundaries: a packaged mapped source "
+                             "(hrrr-native: HRRR's own analysis) or a blended start "
+                             "row (hrrr-gfs: HRRR's analysis where its grid reaches, "
+                             "the boundary source's start elsewhere, tapered over "
+                             "300 km).  Written as [fetch].initial_source; --source "
+                             "must run the staged (mapped) chain (gfs-pressure for "
+                             "GFS 0.25).  A blend over a domain outside the inside "
+                             "source's grid is refused here, before any download")
+    parser.add_argument("--boundary-cycle", default=None, metavar="YYYY-MM-DDTHH",
+                        help="with --initial-source: the --source run that gives the "
+                             "boundaries, at or before --cycle (the start hour, any "
+                             "hour of the analysis).  The run named is the run used: "
+                             "its lead at the start is --cycle minus this run, and a "
+                             "run that does not reach the end of the forecast is "
+                             "refused by name")
     parser.add_argument("--out", type=Path, required=True, metavar="TOML",
                         help="emitted experiment TOML path")
     parser.add_argument("--data-dir", default=None, metavar="DIR",
@@ -7925,7 +9139,7 @@ def register_cli(subparsers) -> None:
                              "WPS's float32")
     parser.add_argument("--geog-root", type=Path, default=None,
                         metavar="DIR",
-                        help="staged WPS_GEOG tree (default "
+                        help="staged WPS_GEOG tree, saved for every source (default "
                              "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG)")
     parser.set_defaults(func=domain_main)
     return parser
@@ -7954,7 +9168,7 @@ __all__ = [
     "POINT_FIT_BAND_SCOPE", "POINT_FIT_FLOOR_SCOPE",
     "point_extent_argument", "point_extent_note", "point_fit_cap_note",
     "point_request_bound",
-    "refuse_point_extent_on_polygon",
+    "refuse_point_extent_on_polygon", "root_grid_argument", "forced_root_grid",
     "polygon_ladder_dims", "radiation_cadence_advisory",
     "radt_ladder_minutes", "register_cli", "render_config",
     "render_wps_namelist", "root_time_step_s", "seconds_per_km",

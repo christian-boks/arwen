@@ -740,20 +740,32 @@ def test_the_release_ships_six_libraries_with_different_abi_symbols() -> None:
     the fifth is the observation remap, which joined when
     `gpuwm.verify.obs.regrid` flipped off scipy by default. The sixth is
     the shared isobaric reader used by pressure-level products and exports.
+    The coupled hydro output library (rw_nextgen_output) joined at 2.9.4,
+    when its NetCDF moved onto the project's Rust writer.
     """
 
     artifacts = _library_artifacts()
     assert {a.name for a in artifacts} == {
         "gpuwm_preprocess_cpu", "region_global_dealias", "netcdf_writer",
         "static_fields", "obs_regrid", "obs_score", "rw_isobaric",
-        "rw_superob"}
+        "rw_superob", "rw_tempo", "rw_projected_intermediate",
+        "nextgen_hydrofabric", "arwen_nextgen_forcing", "rw_nextgen_output", "rw_p3", "rw_cam_tables", "rw_cu99_launch", "arwen_dfi", "gpuwm_tslist",
+        # 3.0: the TC frames library (canonical TC initialization and storm products).
+        "tc_frames_io"}
     symbols = {bridge_assets.library_abi_for(a.name)[0] for a in artifacts}
     assert symbols == {"gpuwm_preprocess_cpu_abi_version", "bw_abi_version",
                        "gpuwm_ncwrite_abi_version",
                        "gpuwm_static_abi_version",
                        "gpuwm_obsregrid_abi_version", "gpuwm_obsscore_abi_version",
                        "gpuwm_isobaric_abi_version",
-                       "gpuwm_superob_abi_version"}
+                       "gpuwm_superob_abi_version",
+                       "gpuwm_tempo_abi_version",
+                       "gpuwm_projected_intermediate_abi_version",
+                       "arwen_hydrofabric_abi_version", "arwen_forcing_abi_version",
+                       "rw_nextgen_output_abi_version", "gpuwm_p3_abi_version",
+                       "gpuwm_cam_tables_abi_version", "gpuwm_cu99_launch_abi_version",
+                       "aw_dfi_runtime_abi", "gpuwm_tslist_abi_version",
+                       "tc_frames_abi_version"}
 
 
 @pytest.mark.parametrize("platform", bridge_assets.SUPPORTED_PLATFORMS)
@@ -968,8 +980,44 @@ def test_a_platform_wheel_beside_the_pair_is_measured_not_ignored(
     assert measured["published"] is False
     assert measured["cap_verdict"] == "OVER"
     assert measured["bytes"] == platform_wheel.stat().st_size
-    assert measured["headroom_bytes_vs_100e6"] < 0
+    assert measured["headroom_bytes"] < 0
     assert receipt["pypi_file_cap_bytes"] == 100_000
+
+
+def test_the_cap_is_pypis_own_100_mib() -> None:
+    """warehouse's MAX_FILESIZE = 100 * ONE_MIB, refused only above it."""
+
+    assert verify_release_artifacts.PYPI_FILE_CAP_BYTES == 100 * 1024 * 1024
+    assert verify_release_artifacts.PYPI_FILE_DECIMAL_LINE_BYTES == 100_000_000
+
+
+def test_a_wheel_past_the_decimal_line_but_under_the_cap_warns_and_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """3.0.11's Linux wheel shape, in miniature: 100,343,524 B is past
+    100,000,000 B and under PyPI's 104,857,600 B, so the dry run passes and
+    says what the next release must move."""
+
+    bundles, pins, manifest = _pack_and_pin(tmp_path, monkeypatch)
+    wheel, sdist = _build_dists(tmp_path, pins)
+    size = wheel.stat().st_size
+    monkeypatch.setattr(verify_release_artifacts,
+                        "PYPI_FILE_DECIMAL_LINE_BYTES", size - 1)
+    monkeypatch.setattr(verify_release_artifacts, "PYPI_FILE_CAP_BYTES",
+                        max(size, sdist.stat().st_size) + 1)
+
+    receipt = json.loads(
+        _dry_run(tmp_path, bundles, pins, manifest, wheel, sdist).read_text(
+            encoding="utf-8"))
+
+    by_name = {row["filename"]: row for row in receipt["distributions"]}
+    assert by_name[wheel.name]["cap_verdict"] == "PASS"
+    assert by_name[wheel.name]["headroom_bytes_vs_100e6"] == -1
+    assert by_name[wheel.name]["headroom_bytes"] > 0
+    warning = capsys.readouterr().err
+    assert f"WARNING: {wheel.name}" in warning, warning
+    assert "companion" in warning, warning
 
 
 # ---------------------------------------------------------------------
@@ -977,11 +1025,19 @@ def test_a_platform_wheel_beside_the_pair_is_measured_not_ignored(
 # ---------------------------------------------------------------------
 # 2.8.1's fetch route table named the lab host that watched the posting
 # times in 20 measured rows, and nothing read a wheel's data files for
-# one.  The names are assembled so this file carries none.
-_HOST = "weather-" + "node-" + "2"
+# one.  The lab hosts' names are private: they come from the never-shipped
+# work/release_private_markers.py, and so does the rule that refuses them, so
+# a published snapshot (no work/ folder) skips the tests that plant them.
+from tools.release_exclusions import private_test_controls as _private_test_controls
+
+_CONTROLS = _private_test_controls()
+_HOST = _CONTROLS.get("site_host", "")
+_needs_private_hosts = pytest.mark.skipif(
+    not _HOST, reason="the private host rule is not in this tree (published snapshot)")
 _LAN = "192." + "168.68.1"
 
 
+@_needs_private_hosts
 def test_a_wheel_data_member_naming_a_private_machine_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -990,7 +1046,7 @@ def test_a_wheel_data_member_naming_a_private_machine_is_refused(
     receipt = json.loads(
         _dry_run(tmp_path, bundles, pins, manifest, wheel, sdist).read_text(
             encoding="utf-8"))
-    assert receipt["wheel"]["private_machine_names_in_data_members"] == 0
+    assert receipt["wheel"]["private_machine_names_in_members"] == 0
 
     with zipfile.ZipFile(wheel, "a") as archive:
         archive.writestr("gpuwm/authorities/routes.json",
@@ -1003,9 +1059,17 @@ def test_a_wheel_data_member_naming_a_private_machine_is_refused(
     assert "gpuwm/authorities/routes.json" in message, message
 
 
-def test_the_wheel_scan_reads_data_members_and_netcdf_not_code(
+# Replaces test_the_wheel_scan_reads_data_members_and_netcdf_not_code
+# (122ce03da): the wheel scan now reads code members too (see the docstring).
+@_needs_private_hosts
+def test_the_wheel_scan_reads_code_data_and_netcdf_not_metadata(
     tmp_path: Path,
 ) -> None:
+    """Every installed member is read, code included.
+
+    2.9.0's wheel shipped lab host names and internal folder names in 61
+    members, nearly all code, because the scan read data members only.
+    """
     wheel = tmp_path / f"gpuwm-{VERSION}-py3-none-any.whl"
     hdf5_like = (b"\x89HDF\r\n\x1a\n" + b"\x00" * 32 + b"history\x00"
                  + ("met_em on " + _HOST + " (" + _LAN + ")").encode("ascii")
@@ -1016,6 +1080,10 @@ def test_the_wheel_scan_reads_data_members_and_netcdf_not_code(
         archive.writestr("gpuwm/data/governor.json",
                          '{"note": "the node-wide governor"}\n')
         archive.writestr("gpuwm/core/timing.py", "# measured on " + _HOST + "\n")
+        archive.writestr("gpuwm/core/report.py",
+                         "# see " + "Down" + "loads/RUN-REPORT/REPORT.md\n")
+        archive.writestr("gpuwm/go_cli.py",
+                         "# the engine's own downloads/<key>/<object>.part\n")
         archive.writestr("gpuwm/libexec/bridges/rw_tool",
                          b"\x7fELF\x00\x00" + _HOST.encode("ascii"))
         archive.writestr(f"gpuwm-{VERSION}.dist-info/METADATA",
@@ -1024,9 +1092,46 @@ def test_the_wheel_scan_reads_data_members_and_netcdf_not_code(
     rows = verify_release_artifacts.private_host_members(wheel)
     assert sorted((row["member"], row["kind"]) for row in rows) == [
         ("configs/demo.toml", "private machine name"),
-        ("configs/real/terrain.nc", "private machine name")]
+        ("configs/real/terrain.nc", "private machine name"),
+        ("gpuwm/core/report.py", "internal folder name"),
+        ("gpuwm/core/timing.py", "private machine name")]
 
 
+@_needs_private_hosts
+def test_a_frozen_kernel_source_is_allowed_by_its_exact_bytes_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rule's second allowance: a byte-pinned kernel source as it is.
+
+    An edited copy of the same kernel names its host and is refused.  The
+    shipped allowance is empty (every entry was spent), so the frozen
+    source here is synthetic and names a host built from fragments.
+    """
+
+    import hashlib
+
+    from tools import release_exclusions
+
+    repo = Path(verify_release_artifacts.__file__).resolve().parents[1]
+    rel = "gpuwm/core/kernels/frozen_example.cu"
+    payload = ("// measured on " + _CONTROLS.get("host", "") + "\n"
+               "__global__ void frozen_example() {}\n").encode()
+    monkeypatch.setattr(release_exclusions, "PINNED_KERNEL_SOURCES",
+                        {rel: hashlib.sha256(payload).hexdigest()})
+
+    exact = tmp_path / "exact.whl"
+    with zipfile.ZipFile(exact, "w") as archive:
+        archive.writestr(rel, payload)
+    assert verify_release_artifacts._refuse_private_hosts(exact, repo) == [rel]
+
+    edited = tmp_path / "edited.whl"
+    with zipfile.ZipFile(edited, "w") as archive:
+        archive.writestr(rel, payload + b"// edited\n")
+    with pytest.raises(SystemExit):
+        verify_release_artifacts._refuse_private_hosts(edited, repo)
+
+
+@_needs_private_hosts
 def test_a_pinned_reference_config_is_allowed_by_its_exact_bytes_only(
     tmp_path: Path,
 ) -> None:

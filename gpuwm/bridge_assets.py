@@ -3,15 +3,10 @@
 A PLATFORM wheel now ships the compiled Rust itself: the artifacts below
 are staged into ``gpuwm/libexec/bridges`` by
 ``tools/stage_wheel_bridges.py`` before the wheel is built, so on a
-platform a bundle exists for, ``pip install gpuwm`` already runs every
-default path.  Three artifacts are left to this command on such an
-install -- the on-demand ones (:func:`on_demand_artifacts`: the
-simulated radar, the ML dataset exporter and the global globe packer),
-which the wheel stopped carrying at 2.8.9 because with them both
-platform wheels were over the 100,000,000-byte per-file limit.  Their
-doors refuse by name with this command until it has run.
-
-It also remains the route for everyone else: the ``py3-none-any`` fallback
+platform a bundle exists for, ``pip install gpuwm`` carries every declared
+artifact but the on-demand observation-stream doors (:func:`on_demand_artifacts`),
+which the first door that needs them stages from the bundle by itself.  This
+command remains the route for everyone else: the ``py3-none-any`` fallback
 wheel, which pip resolves wherever no platform bundle is published,
 carries no binaries at all.  Before either existed, the only way to get
 the GRIB decoders, the CPU preprocessing library, the fetch backbone,
@@ -21,10 +16,13 @@ the mapped decode engine, the Zarr reader, the observation remap, the
 isobaric-height reader, the radar superob, the native GRIB2 and ML dataset
 exporters, the nowcast frames converter, the global globe packer, the
 observation scorecard, the forecast verification scorer, the simulated
-radar and the terminal workspace onto a
+radar, the regular-grid intermediate producer, the MPAS point renderer, the
+TEMPO initialization library, the projected MET intermediate library, the
+seven observation-stream doors, the radar feed listings and the terminal
+workspace onto a
 wheel install was to clone the repository and run ``cargo build`` -- a
 Rust toolchain, a 2.5 GB checkout and a few minutes of compiling, for
-forty-five files.
+the declared native files.
 ``gpuwm fetch-bridges`` is the same trade :mod:`gpuwm.table_assets`
 already makes for the externalized physics tables: the artifacts are
 published as versioned GitHub release assets, their exact size and
@@ -33,7 +31,7 @@ byte is verified against those pins *before* anything is installed.
 
 What is staged, and where
 -------------------------
-One bundle per platform, holding the forty-five artifacts of
+One bundle per platform, holding the declared native artifacts of
 :data:`BUNDLED_ARTIFACTS`, staged into :func:`gpuwm.bridges
 .default_bridge_dir` (``~/.gpuwm/bridges/<release>-<bundle digest>``)
 -- the staged rung of the resolution ladder every consumer already
@@ -233,18 +231,22 @@ class BundledArtifact:
     bytes and names the ABI this release speaks, on top of the size and
     SHA-256 every artifact is pinned by.
 
-    ``on_demand`` says the platform wheel does not carry the artifact.
-    It stays in this roster, in the per-platform bundle and in the pins,
-    so ``gpuwm fetch-bridges`` installs it and every proof of the bundle
-    still covers it; only the copy inside the wheel is left out, and the
-    door that needs it refuses by name with that command until it has
-    run.  Breakage this prevents (2.8.9 cut r1): both platform wheels
-    were over the 100,000,000-byte per-file limit, Linux at 107,777,663
-    bytes and Windows at 102,503,274, so neither could be published.
-    Only an artifact that no default path reaches may be marked: a
-    decoder, a writer or the renderer marked here would make a bare
-    install refuse its own forecast.  :func:`wheel_artifacts` is the one
-    place the two sets are told apart.
+    ``on_demand`` says the platform wheel does not carry the artifact.  It
+    stays in this roster, in each platform bundle and in its pins, so every
+    proof of the bundle still covers it; the first door that needs it stages
+    it by itself (:func:`gpuwm.bridges.fetch_on_demand`, the pinned ZIP
+    member alone, verified against the packaged size and SHA-256), and
+    ``gpuwm fetch-bridges --partial --artifact NAME`` or a plain
+    ``gpuwm fetch-bridges`` stages it ahead of time.  Breakage this
+    prevents: the 2.9.0 Linux wheel was 96,049,884 bytes against PyPI's
+    100,000,000-byte per-file limit, and the six observation-stream doors
+    marked below compress to about 9.7 MB together, so carried in the wheel
+    they would make it unpublishable; left out of every package, as they
+    were in 2.9.0, buoys, radiosondes, motion vectors, occultations, WIS2
+    and prepbufr could not be fetched from an install at all.  Only an
+    artifact no forecast reaches may be marked: a decoder, a writer or the
+    renderer marked here would make a bare install refuse its own forecast.
+    :func:`wheel_artifacts` is the one place the two sets are told apart.
     """
 
     name: str
@@ -311,6 +313,101 @@ class BundledArtifact:
 #: the four binaries were produced by the cut, probed by nothing, and
 #: thrown away at the end of the job.
 BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
+    BundledArtifact('arwen_dfi', 'library', 'tools/dfi-runtime',
+                    'GPUWM_DFI_BRIDGE', 'resident digital-filter initialization'),
+
+    BundledArtifact(
+        "rw_fddaobs", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_FDDAOBS", "WRF OBS_DOMAIN observation FDDA ingestion",
+        on_demand=True),
+    BundledArtifact("aerosol-grid", "executable", "tools/aerosol_grid",
+                    "GPUWM_AEROSOL_GRID", "monthly public aerosol horizontal interpolation",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
+    BundledArtifact("public-aerosol-build", "executable", "tools/aerosol_grid",
+                    "GPUWM_PUBLIC_AEROSOL_BUILD", "NASA monthly aerosol climatology preparation",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
+    BundledArtifact("rw-wind-table", "executable", "tools/wind-table",
+                    "GPUWM_RW_WIND_TABLE", "wind turbine inventories and WRF Fitch tables",
+                    # 2.9.11 (PyPI per-file limit): see rw_simradar. Opt-in
+                    # (--wind-farms); gpuwm.wind_inputs stages it on first use.
+                    on_demand=True),
+    # 2.9.3: the Linux wheel measured 110,716,883 bytes against PyPI's 100,000,000-byte per-file limit
+    # (rw_soundings and the NextGen tools are new), so the five observation front doors served by
+    # gpuwm.obs.frontdoor (rw_mrms, rw_stage4, rw_asos, rw_goes, rw_opera), the sounding window renderer
+    # and the NextGen gauge verifier are on demand: pinned in the bundle, staged on first use.
+    # 2.9.4: the Linux wheel measured 100,878,471 bytes (the cut's wheel-size pre-gate; rw_hail and
+    # rw_fire_indices are new, rw_wrfbatch grew), so five verification and post-run doors no forecast
+    # reaches are on demand too: rw_hail and rw_airnow (gpuwm.obs.frontdoor), rw_scoreboard
+    # (gpuwm scoreboard), rw_tc_fields (gpuwm tc-tracks) and rw_fire_indices (gpuwm.fire_danger_state).
+    BundledArtifact(
+        "nextgen_hydrofabric", "library", "tools/nextgen_hydrofabric",
+        "GPUWM_HYDROFABRIC_LIBRARY",
+        "NextGen prepared numeric payload transport into caller-owned memory",
+        # 2.9.11 (PyPI per-file limit): see rw_simradar. Hydro is opt-in
+        # (--hydro on) and its other tools are already on demand;
+        # gpuwm.hydrofabric stages this library on its first load. The
+        # terminal workspace stays in the wheel: the publish workflow's
+        # platform smoke draws `gpuwm tui --snapshot` from the installed
+        # wheel before the release's bundle is public.
+        on_demand=True),
+    BundledArtifact(
+        "rw_nextgen_output", "library", "tools/nextgen_output",
+        "GPUWM_NEXTGEN_OUTPUT_LIBRARY", "coupled hydro history and restart publication",
+        on_demand=True),
+    BundledArtifact(
+        "rw_cam_tables", "library", "tools/cam_tables",
+        "GPUWM_CAM_TABLES_LIB", "WRF CAM radiation table and gas initialization"),
+    BundledArtifact(
+        "arwen_nextgen_forcing", "library", "tools/nextgen_forcing",
+        "GPUWM_NEXTGEN_FORCING_BRIDGE",
+        "NextGen external forcing preparation and catchment area regridding"),
+    BundledArtifact(
+        "rw_nextgen_verify", "executable", "tools/nextgen_verify",
+        "GPUWM_NEXTGEN_VERIFY", "NextGen streamflow observation verification",
+        on_demand=True),
+    # 2.9.3 (improve-1, default-on hydro never attached): the default hydro door builds
+    # the covering fabric, its parameters, its reservoirs and its initial water with
+    # these five provider tools, which no install could find (gpuwm.hydro.door probe:
+    # "builder executable rw_hydro_world not found"). On demand, staged by the door's
+    # first preparation, so the wheel stays under PyPI's per-file limit.
+    BundledArtifact(
+        "rw_hydro_world", "executable", "tools/hydro_world",
+        "GPUWM_RW_HYDRO_WORLD", "hydro fabric builder (default-on hydro door)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_hydro_params", "executable", "tools/hydro_world_params",
+        "GPUWM_RW_HYDRO_PARAMS", "hydro catchment parameters (default-on hydro door)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_hydrofabric", "executable", "tools/nextgen_hydrofabric",
+        "GPUWM_RW_HYDROFABRIC", "hydro routing and reservoir preparation (default-on hydro door)",
+        on_demand=True),
+    BundledArtifact(
+        "nextgen-reservoir-prepare", "executable", "tools/nextgen_reservoir_prepare",
+        "GPUWM_NEXTGEN_RESERVOIR_PREPARE", "hydro reservoir preparation (default-on hydro door)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_hydro_init", "executable", "tools/hydro_world_init",
+        "GPUWM_RW_HYDRO_INIT", "hydro initial water state (default-on hydro door)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ocean", "executable", "tools/ocean_prepare",
+        "GPUWM_RW_OCEAN", "Ocean bathymetry and atmospheric forcing preparation",
+        on_demand=True),
+    BundledArtifact(
+        "rw_waves_data", "executable", "tools/waves_data",
+        "GPUWM_RW_WAVES_DATA", "Spectral wave preparation, verification and products",
+        on_demand=True),
+    BundledArtifact(
+        "rw_waves_coupled_prepare", "executable", "tools/waves_data",
+        "GPUWM_RW_WAVES_COUPLED_PREPARE", "Automatic wave preparation on the atmosphere grid",
+        on_demand=True),
+    BundledArtifact(
+        "rw_bathy", "executable", "tools/rw-bathy",
+        "GPUWM_RW_BATHY", "storm-surge bathymetry ingest and products (gpuwm.ocean.surge)",
+        on_demand=True),
     BundledArtifact(
         "grib1_bridge", "executable", bridges.CRATE_RELATIVE,
         bridges.BRIDGE_ENV["grib1_bridge"],
@@ -320,6 +417,12 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         bridges.BRIDGE_ENV["gdt101_remap"],
         "unstructured GDT-101 source normalization "
         "(gpuwm go --source icon-global or icon-d2)"),
+    # 2.9.0 (box/rrfs-shape) defect: public initial-condition preparation needs this producer,
+    # but fetch-bridges previously omitted the already-built executable.
+    BundledArtifact(
+        "met_intermediate", "executable", bridges.CRATE_RELATIVE,
+        bridges.BRIDGE_ENV["met_intermediate"],
+        "regular-grid meteorological intermediates for native initialization"),
     BundledArtifact(
         "gfs_grib2_bridge", "executable", bridges.CRATE_RELATIVE,
         bridges.BRIDGE_ENV["gfs_grib2_bridge"],
@@ -346,8 +449,7 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         "GPUWM_RW_FETCH", "gpuwm fetch --engine rust"),
     BundledArtifact(
         "rw_globe_pack", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_GLOBE_PACK", "global globe frames and verified statics publication",
-        on_demand=True),
+        "GPUWM_RW_GLOBE_PACK", "global globe frames and verified statics publication"),
     BundledArtifact(
         "rw_wrfbatch", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_WRFBATCH", "gpuwm render --engine rust"),
@@ -355,6 +457,21 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         "rw_ensbatch", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_ENSEMBLE_RENDERER",
         "ensemble diagnostic reduction and aggregate product rendering"),
+    # 3.0.14.  The NBM snow-to-liquid ratio step: every ratio plane a run
+    # needs on its grid, with snowlr_index.json, for the NBM-ratio
+    # snowfall of single runs, ensembles and point columns.  As a cargo
+    # bin only it reached no install, so callers that look for it beside
+    # the renderer found nothing and the map was absent from every run.
+    BundledArtifact(
+        "rw_nbm_slr", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_NBM_SLR",
+        "NBM snow-to-liquid ratio planes for the NBM-ratio snowfall (CONUS and Alaska)"),
+    BundledArtifact(
+        "rw_probgrid", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_PROBGRID", "post-processed probability maps on a fixed ladder (WOOF severe ML)",
+        # 2.9.9 (PyPI per-file limit): no forecast reaches it, and carried in the
+        # wheel it took the Linux platform wheel past 100,000,000 bytes.
+        on_demand=True),
     BundledArtifact(
         "rw_compare", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_COMPARE", "native reference panels and observation overlays"),
@@ -373,6 +490,15 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_simradar", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_SIMRADAR", "WOOF simulated radar volumes and PPI images",
+        # 2.9.11 (PyPI per-file limit): the C- and X-band scattering tables
+        # compiled into it (14.5 MB of float tables) took it from 6.2 to
+        # 16.6 MB compressed, and with the CUDA 12/13 kernel packs (8.3 MB)
+        # the Linux platform wheel measured 118,951,005 bytes against
+        # 100,000,000.  Simulated radar is opt-in ([simulated_radar], gpuwm
+        # simulated-radar, gpuwm.simulated_radar.simulate); every door
+        # reaches it through rustwx.require_simulated_radar_binary, which
+        # stages it from this release's bundle on its first use. With it,
+        # rw_mlexport, rw-wind-table and nextgen_hydrofabric on demand, about 96.1 MB.
         on_demand=True),
     BundledArtifact(
         "rw_nexrad", "executable", bridges.RUSTWX_CRATE_RELATIVE,
@@ -380,30 +506,61 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_odim", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_ODIM",
-        "European polar volumes (gpuwm obs radar)"),
+        "European polar volumes (gpuwm obs radar)",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     BundledArtifact(
         "rw_mrms", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_MRMS", "MRMS composite reflectivity (gpuwm obs mrms)"),
+        "GPUWM_RW_MRMS", "MRMS composite reflectivity (gpuwm obs mrms)",
+        on_demand=True),
     BundledArtifact(
         "rw_stage4", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_STAGE4",
-        "Stage-IV precipitation (gpuwm obs stage4)"),
+        "Stage-IV precipitation (gpuwm obs stage4)",
+        on_demand=True),
     BundledArtifact(
         "rw_asos", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_ASOS",
-        "ASOS/METAR surface observations (gpuwm obs asos)"),
+        "ASOS/METAR surface observations (gpuwm obs asos)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ice_verify", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_ICE_VERIFY", "freezing-rain and ice observation binding",
+        on_demand=True),
+    # The NCEP suite doors (experimental, opt-in; 3.0.10): gpuwm.ncep_suite.hiresw drives the first two,
+    # rw_href writes the HREF v3-style and SREF grid 212 products. Not in the platform wheel; staged on first use.
+    BundledArtifact(
+        "rw_rrfs_upp", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_RRFS_UPP",
+        "NOAA field-set GRIB2 (RRFS v2 prslev/natlev, NAM awphys and hiresf, HiresW extras)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ncep_products", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_NCEP_PRODUCTS", "NOAA-shaped HiresW ARW product files (python -m gpuwm.ncep_suite.hiresw)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_href", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_HREF", "HREF v3-style and SREF grid 212 ensemble products",
+        on_demand=True),
+    BundledArtifact(
+        "rw_hail", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_HAIL", "MRMS MESH and SPC hail size verification",
+        on_demand=True),
     BundledArtifact(
         "rw_airnow", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_AIRNOW",
-        "AirNow hourly air-quality observations"),
+        "AirNow hourly air-quality observations",
+        on_demand=True),
     BundledArtifact(
         "rw_goes", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_GOES",
-        "GOES ABI cloud-water-path packs (gpuwm obs goes)"),
+        "GOES ABI cloud-water-path packs (gpuwm obs goes)",
+        on_demand=True),
     BundledArtifact(
         "rw_opera", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_OPERA",
-        "European composite reflectivity (gpuwm obs opera)"),
+        "European composite reflectivity (gpuwm obs opera)",
+        on_demand=True),
     # The NetCDF decoder.  It joined this list the moment NetCDF decode
     # moved off `netCDF4.Dataset` and onto `netcrust`: from that commit
     # `rw-wps --source netcdf` and every mapped NetCDF route REFUSE
@@ -464,6 +621,9 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         "static_fields", "library", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_STATIC_BRIDGE",
         "static-field builds (the default geogrid-equivalent builder)"),
+    BundledArtifact(
+        "gpuwm_tslist", "library", "tools/tslist_bridge",
+        "GPUWM_TSLIST_LIBRARY", "WRF tslist station series"),
     # The MAPPED DECODE ENGINE, and the plainest case on this list.
     # `gpuwm.mapped_engine_bridge.DEFAULT_ENGINE` is `rust`, so every
     # mapped source -- the route almost every registered source reaches
@@ -566,7 +726,9 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_mesh", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_MESH",
-        "MPAS mesh generation (gpuwm mesh)"),
+        "MPAS mesh generation (gpuwm mesh)",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     # The other half of what `gpuwm mesh` delivers, and it is not
     # optional: a grid file reaches no dycore on its own, because the
     # mesh registry pins BOTH the grid and a matching static by byte
@@ -575,7 +737,9 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_static", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_STATIC",
-        "the matching MPAS static (gpuwm mesh)"),
+        "the matching MPAS static (gpuwm mesh)",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     BundledArtifact(
         "rw_mpas_init", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_INIT",
@@ -583,7 +747,9 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_geometry", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_GEOMETRY",
-        "MPAS reconstruction geometry"),
+        "MPAS reconstruction geometry",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     BundledArtifact(
         "rw_mpas_hostprep", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_HOSTPREP",
@@ -591,7 +757,9 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_convert", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_CONVERT",
-        "MPAS history onto the renderer's tape"),
+        "MPAS history onto the renderer's tape",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     # The lateral-boundary producer, and the plainest repeat of the
     # failure every paragraph above describes.  Its SOURCE has been in
     # this tree since the limited-area lane landed
@@ -613,12 +781,80 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_lbc", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_LBC",
-        "MPAS lateral boundaries for a limited-area mesh"),
+        "MPAS lateral boundaries for a limited-area mesh",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
+    # The RRFS-MPAS init door's two engines (gpuwm-hex init --physics-suite
+    # hrrrv5): the fork's init_atmosphere in Rust, and the GSL drag
+    # statistics generator.  Source-only bins reach no pip install, so
+    # without these rows the door's producer is unreachable.
+    BundledArtifact(
+        "rw_mpas_init_v831", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_MPAS_INIT_V831",
+        "RRFS-MPAS initial conditions and boundaries (the fork's init_atmosphere)",
+        # 2.9.10 (PyPI per-file limit): carried in the wheel, it and
+        # rw_mpas_gsl_oro (~3.0 MB compressed together) took the Linux platform
+        # wheel (2.9.9: 98,751,849 bytes) past 100,000,000 bytes. Only the
+        # gpuwm-hex RRFS init door reaches them, and it stages them on first use.
+        on_demand=True),
+    BundledArtifact(
+        "rw_mpas_gsl_oro", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_MPAS_GSL_ORO",
+        "GSL orographic drag statistics (ugwp_oro_data.nc) for the RRFS suites",
+        # 2.9.10 (PyPI per-file limit): see rw_mpas_init_v831 above.
+        on_demand=True),
+    # 2.9.0.  The gpuwm-hex product door draws soundings and meteograms
+    # with this binary and nothing else.  As a source-only cargo bin it
+    # reached no pip install: `gpuwm-hex doctor` exited 1 naming it and
+    # `gpuwm fetch-bridges` could not supply it.
+    BundledArtifact(
+        "rw_hex_points", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_HEX_POINTS",
+        "soundings and meteograms at named points from MPAS native history "
+        "(the gpuwm-hex product door)"),
+    # 2.9.1.  The projected MET intermediate library (crate
+    # projected-intermediate in the engine workspace), loaded through
+    # ctypes by `gpuwm-hex intermediate` for every projected source (HRRR
+    # and any other Lambert regional model).  It regrids the decoder's
+    # window onto the hex point target with the engine's own exact donors,
+    # rotates the winds to earth and writes and verifies the MET file.  It
+    # was built by nothing that shipped, so on 2.9.0 a pip install could
+    # start hex only from lat-lon sources: `gpuwm-hex intermediate --source
+    # hrrr` exited 2 with "librw_projected_intermediate.so was not found".
+    # Environment variable spelled to match the one gpuwm-hex resolves.
+    BundledArtifact(
+        "rw_projected_intermediate", "library", "tools/rw_wps",
+        "GPUWM_PROJECTED_INTERMEDIATE_BRIDGE",
+        "projected-source MET intermediates for hex point runs "
+        "(gpuwm-hex intermediate --source hrrr)"),
+    # 2.9.0.  TEMPO's tempo_init port (crate rw-tempo), loaded through
+    # ctypes by gpuwm.core.tempo_rust whenever a run selects TEMPO.  It was
+    # built by every cut and carried by no bundle, so TEMPO -- and the
+    # rrfs-v2-hex-tempo preset with it -- could not initialize from a pip
+    # install: the loader's last word was "build it from a checkout".
+    # Environment variable spelled to match
+    # gpuwm.core.tempo_rust.TEMPO_BRIDGE_ENV.
+    BundledArtifact(
+        "rw_tempo", "library", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_TEMPO_BRIDGE",
+        "TEMPO microphysics initialization tables (mp TEMPO, the "
+        "rrfs-v2-hex-tempo preset)"),
+    BundledArtifact(
+        "rw_p3", "library", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_P3_BRIDGE", "P3 two- and three-moment initialization tables (mp50/51/52/53)"),
+    BundledArtifact(
+        "rw_cu99_launch", "library", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_CU99_LAUNCH_BRIDGE", "CU99 bounded column launch submissions"),
     # The native GRIB2 exporter (2.8.7, crate rw-grib2export): reads
     # history, computes every product with the clean-room post-processor
     # rw-post (GPU by default, CPU reference path) and packs GRIB2 in Rust.
     # An install without it cannot run `export-grib2`, `go --grib2` or
     # `render --grib2-out`.
+    BundledArtifact(
+        "rw_history_grib2", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_HISTORY_GRIB2", "lossless table-driven GRIB2 history export",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
     BundledArtifact(
         "rw_grib2export", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_GRIB2EXPORT", "native GRIB2 history export (gpuwm export-grib2)"),
@@ -642,19 +878,119 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     # install whose `ml-export` can only refuse.  Environment variable
     # spelled to match gpuwm.ml_export.BINARY_ENV; a test binds the two.
     BundledArtifact(
+        "rw_icechunk", "executable", "tools/rw_icechunk",
+        "GPUWM_RW_ICECHUNK", "atomic native history output (Icechunk)",
+        # 2.9.10 (PyPI per-file limit): ~10.8 MB compressed per platform wheel,
+        # for an opt-in output (--output-format icechunk); its first use stages it.
+        on_demand=True),
+    BundledArtifact(
         "rw_mlexport", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MLEXPORT",
         "machine-learning dataset export (gpuwm ml-export)",
+        # 2.9.11 (PyPI per-file limit): see rw_simradar. A post-run door no
+        # forecast reaches; gpuwm ml-export stages it on its first use.
+        on_demand=True),
+    BundledArtifact(
+        "rw_tc_fields", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_TC_FIELDS", "completed-output cyclone field mapping (gpuwm tc-tracks)",
+        on_demand=True),
+    BundledArtifact(
+        "tc_frames_io", "library", "tools/tc_frames_io",
+        "GPUWM_TC_FRAMES_LIB", "canonical TC initialization and field-derived storm products"),
+    BundledArtifact(
+        "rw_storm_merge", "executable", "tools/storm_merge",
+        "GPUWM_STORM_MERGE_BIN", "balanced donor storm-core initialization",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
+    BundledArtifact(
+        "rw_tc_vitals", "executable", "tools/tc_vitals",
+        "GPUWM_RW_TC_VITALS", "tropical cyclone vitals decoding",
+        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
+        on_demand=True),
+    BundledArtifact(
+        "rw_tc_rmw_score", "executable", "tools/tc_vitals",
+        "GPUWM_RW_TC_RMW_SCORE", "tropical cyclone radius-of-maximum-wind verification",
+        on_demand=True),
+    BundledArtifact(
+        "tc-verify", "executable", "tools/tc-verify",
+        "GPUWM_TC_VERIFY", "MET-TC matched tropical cyclone verification", on_demand=True),
+    # The sounding window renderer (the website sounding window drawn from
+    # plain run output).  Environment variable spelled to match
+    # gpuwm.soundings.ENV; the doctor line resolves through that module.
+    BundledArtifact(
+        "rw_soundings", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_SOUNDINGS", "website-style sounding windows (gpuwm soundings)",
         on_demand=True),
     BundledArtifact(
         "rw_scoreboard", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_SCOREBOARD", "incremental forecast verification (gpuwm scoreboard)"),
+        "GPUWM_RW_SCOREBOARD", "incremental forecast verification (gpuwm scoreboard)",
+        on_demand=True),
     BundledArtifact(
         "arwen-tui", "executable", "tools/arwen-tui",
         "GPUWM_TUI_BIN", "the Rust terminal workspace (gpuwm tui)"),
     BundledArtifact(
         "rw_zarr", "executable", "tools/zarr_bridge",
         "GPUWM_RW_ZARR", "regular-grid Zarr acquisition and forcing record decode"),
+    # 2.9.1.  The observation-stream doors of `gpuwm obs streams` and the
+    # local data assimilation (gpuwm.obs.streams, gpuwm.da.obs_conventional).
+    # Until 2.9.1 they were in no wheel and no bundle, so `gpuwm obs streams
+    # fetch --stream ndbc` (and every stream but METAR) refused on any install
+    # with a cargo build from a clone.  On demand: see BundledArtifact.
+    # Environment variables spelled to match gpuwm.obs.frontdoor; a test
+    # binds the two.
+    BundledArtifact(
+        "rw_igra2", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_IGRA2", "IGRA2 radiosondes (gpuwm obs streams fetch --stream igra2)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_amv", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_AMV", "GOES derived motion winds (gpuwm obs streams fetch --stream goes-dmw)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ndbc", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_NDBC", "NDBC buoys and ships (gpuwm obs streams fetch --stream ndbc)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_ocean_verify", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_OCEAN_VERIFY", "ocean SST verification (gpuwm.ocean.mixed_layer.verify)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_gnssro", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_GNSSRO",
+        "GNSS radio occultation (gpuwm obs streams fetch --stream gnss-ro / cdaac-ro)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_wis2", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_WIS2", "the WIS2 global feed (gpuwm obs streams fetch --stream wis2)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_prepbufr", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_PREPBUFR", "NCEP prepbufr conventional observations (local DA)",
+        on_demand=True),
+    # 2.9.2.  MADIS aircraft, radiosondes and mesonets from the public
+    # real-time and archive files (gpuwm obs streams fetch --stream
+    # madis-acars / madis-raob / madis-mesonet).  The door was built in the
+    # tree and reached by nothing: the stream table called MADIS
+    # account-gated, which the public files never were.
+    BundledArtifact(
+        "rw_madis", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_MADIS",
+        "MADIS aircraft, radiosondes and mesonets (gpuwm obs streams fetch --stream madis-*)",
+        on_demand=True),
+    # 2.9.2.  The listings that feed rw_odim: without them a European volume
+    # was reachable only by a URL the user already knew, so the polar-volume
+    # door had no live or archive route.  BowEcho's catalog adapters plus
+    # FMI/DMI archive lookup; its build.rs stamps the source revision.  On
+    # demand: no forecast reaches it, and it carries an HTTP client.
+    BundledArtifact(
+        "rw_radar_feeds", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_RW_RADAR_FEEDS",
+        "national radar-volume feed listings (gpuwm obs radar-feeds)",
+        on_demand=True),
+    BundledArtifact(
+        "rw_fire_indices", "executable", bridges.RUSTWX_CRATE_RELATIVE,
+        "GPUWM_FIRE_INDICES", "stateful Canadian FWI and KBDI (gpuwm.fire_danger_state)",
+        on_demand=True),
 )
 
 
@@ -673,20 +1009,34 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
 #: read, so a third library cannot be added to `BUNDLED_ARTIFACTS` and
 #: quietly inherit some other library's handshake.
 LIBRARY_ABI: dict[str, tuple[str, int]] = {
+    "tc_frames_io": ("tc_frames_abi_version", 4),
+    "rw_cam_tables": ("gpuwm_cam_tables_abi_version", 1),
+
+    'arwen_dfi': ('aw_dfi_runtime_abi', 1),
+    "rw_nextgen_output": ("rw_nextgen_output_abi_version", 1),
+    "nextgen_hydrofabric": ("arwen_hydrofabric_abi_version", 1),
+    "arwen_nextgen_forcing": ("arwen_forcing_abi_version", 1),
     "gpuwm_preprocess_cpu": ("gpuwm_preprocess_cpu_abi_version", 1),
     "region_global_dealias": ("bw_abi_version", 1),
     # Matches gpuwm.io.nc_writer_bridge.NCWRITE_ABI; a test binds them.
     "netcdf_writer": ("gpuwm_ncwrite_abi_version", 1),
     # Matches gpuwm.static.rust_bridge.STATIC_ABI; a test binds them.
     "static_fields": ("gpuwm_static_abi_version", 1),
+    "gpuwm_tslist": ("gpuwm_tslist_abi_version", 1),
     # Matches gpuwm.obs_regrid_bridge.OBSREGRID_ABI; a test
     # binds them.
     "obs_regrid": ("gpuwm_obsregrid_abi_version", 1),
     "obs_score": ("gpuwm_obsscore_abi_version", 1),
     # Matches gpuwm.isobaric_bridge.ISOBARIC_ABI; a test binds them.
     "rw_isobaric": ("gpuwm_isobaric_abi_version", 1),
+    # Matches gpuwm.core.tempo_rust.ABI_VERSION.
+    "rw_tempo": ("gpuwm_tempo_abi_version", 1),
+    "rw_p3": ("gpuwm_p3_abi_version", 1),
+    "rw_cu99_launch": ("gpuwm_cu99_launch_abi_version", 2),
     # Matches gpuwm.obs.superob_bridge.SUPEROB_ABI; a test binds them.
     "rw_superob": ("gpuwm_superob_abi_version", 1),
+    # Exported by crates/projected-intermediate/src/lib.rs.
+    "rw_projected_intermediate": ("gpuwm_projected_intermediate_abi_version", 1),
 }
 
 
@@ -699,16 +1049,12 @@ def wheel_artifacts() -> tuple[BundledArtifact, ...]:
     once.  The bundle and the pins are not narrowed by it: they carry
     :data:`BUNDLED_ARTIFACTS` whole.
     """
-
-    return tuple(artifact for artifact in BUNDLED_ARTIFACTS
-                 if not artifact.on_demand)
+    return tuple(artifact for artifact in BUNDLED_ARTIFACTS if not artifact.on_demand)
 
 
 def on_demand_artifacts() -> tuple[BundledArtifact, ...]:
-    """The artifacts ``gpuwm fetch-bridges`` installs and the wheel omits."""
-
-    return tuple(artifact for artifact in BUNDLED_ARTIFACTS
-                 if artifact.on_demand)
+    """The artifacts the bundle carries and the platform wheel does not."""
+    return tuple(artifact for artifact in BUNDLED_ARTIFACTS if artifact.on_demand)
 
 
 def library_abi_for(name: str) -> tuple[str, int]:
@@ -1011,6 +1357,60 @@ def bundle_url(pins: BridgePins, bundle: BundlePin) -> str:
     return f"{asset_url_base(pins)}/{bundle.filename}"
 
 
+def local_bundle_archive(bundle: BundlePin) -> Path | None:
+    """The bundle on this machine that :data:`ASSET_URL_BASE_ENV` names, or None.
+
+    ``GPUWM_BRIDGE_ASSET_URL_BASE`` may name a local folder (a path, or a
+    ``file://`` URL) holding this release's bundle archive, or the archive
+    itself.  Breakage it closes: the tools a platform wheel fetches on
+    demand (``rw_soundings`` and the other renderer launchers) are read by
+    HTTP byte range from the release, so an offline site, and every site
+    before the release's assets are published, wrote no column store
+    ("HTTP Error 404", 3.0.8 usability round, rows 10 and 11), and the
+    override could not help: a range read needs an HTTP server.  The local
+    archive is read in place, under the same pins.  ``None`` when the
+    variable is unset or names a remote URL.
+    """
+
+    value = os.environ.get(ASSET_URL_BASE_ENV, "").strip()
+    if not value:
+        return None
+    if value.lower().startswith("file://"):
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
+        path = Path(url2pathname(urlparse(value).path))
+    elif "://" in value:
+        return None
+    else:
+        path = Path(value).expanduser()
+    return path if path.is_file() else path / bundle.filename
+
+
+def verified_local_archive(bundle: BundlePin) -> Path | None:
+    """:func:`local_bundle_archive`, refused unless it is this release's bundle."""
+
+    archive = local_bundle_archive(bundle)
+    if archive is None:
+        return None
+    if not archive.is_file():
+        raise BridgeAssetError(
+            f"{ASSET_URL_BASE_ENV} names {os.environ[ASSET_URL_BASE_ENV].strip()}, "
+            f"where there is no {archive}; copy this release's "
+            f"{bundle.filename} there, or unset the variable to download it")
+    verify_pinned_file(archive, expected_bytes=bundle.bytes,
+                       expected_sha256=bundle.sha256, label=str(archive))
+    return archive
+
+
+def offline_bundle_remedy(bundle: BundlePin | None) -> str:
+    """The way an offline or pre-publication site points gpuwm at a local bundle."""
+
+    name = bundle.filename if bundle is not None else "this release's bridges bundle"
+    return (f"an offline site, or one ahead of this release's published "
+            f"assets, sets {ASSET_URL_BASE_ENV} to a folder holding {name} "
+            f"(or runs gpuwm fetch-bridges --from that folder)")
+
+
 # ---------------------------------------------------------------------------
 # Verification
 # ---------------------------------------------------------------------------
@@ -1141,8 +1541,47 @@ def verify_source_revision(payload: bytes, *, expected: str,
 #: from the Cargo manifests and the Rust sources and refuses any it does
 #: not find covered here.
 NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
-    "tools/grib1_bridge": ("tools/grib1_bridge", "tools/preparation_resources.rs"),
+    'tools/dfi-runtime': ('tools/dfi-runtime',),
+    "tools/aerosol_grid": ("tools/aerosol_grid",),
+    # 3.0.0 helpers (CAM tables, TC line, waves data, tslist).  Without a row
+    # the cut's native build cannot key them and stops before compiling
+    # anything (KeyError at tools/release/cut/native.py keys()), on both
+    # platforms.  The TC crates and waves_data build against the rustwx vendor
+    # tree (their .cargo/config.toml, since the stage1 fix batch), so a change
+    # there invalidates them; cam_tables also embeds the CAM3 layout JSON.
+    "tools/cam_tables": ("tools/cam_tables", "tools/rustwx/vendor/crates-io",
+                         "gpuwm/data/cam3"),
+    "tools/storm_merge": ("tools/storm_merge", "tools/rustwx/vendor/crates-io"),
+    "tools/tc-verify": ("tools/tc-verify", "tools/rustwx/vendor/crates-io"),
+    "tools/tc_frames_io": ("tools/tc_frames_io", "tools/rustwx/vendor/crates-io"),
+    "tools/tc_vitals": ("tools/tc_vitals", "tools/rustwx/vendor/crates-io"),
+    "tools/tslist_bridge": ("tools/tslist_bridge",),
+    "tools/waves_data": ("tools/waves_data", "tools/grib1_bridge/vendor/grib-core",
+                         "tools/rustwx/vendor/netcrust",
+                         "tools/rustwx/crates/netcdf-writer",
+                         "gpuwm/ocean/waves/data/public_sources.v1.json"),
+    # Its crates.io closure resolves to the rustwx vendor tree (tools/wind-table/.cargo/config.toml).
+    "tools/wind-table": ("tools/wind-table", "tools/rustwx/vendor/crates-io"),
+    "tools/rw_icechunk": ("tools/rw_icechunk",),  # completed below, after tools/rustwx
+    "tools/nextgen_hydrofabric": ("tools/nextgen_hydrofabric",),
+    "tools/nextgen_verify": ("tools/nextgen_verify",),
+    "tools/grib1_bridge": ("tools/grib1_bridge", "tools/preparation_resources.rs",
+                           "tools/rustwx/vendor/crates-io"),
     "tools/rustwx": ("tools/rustwx", "tools/grib1_bridge/vendor/grib-core",
+                     # rw-netcdf links rw_wps wrf-surface by path and embeds the
+                     # surface-analysis table (3.0.0 surface fields).
+                     "tools/rw_wps/crates/wrf-surface", "gpuwm/data/surface_analyses.json",
+                     # ...and wrf-surface reaches rw_wps's HRRR mappings and the WPS
+                     # intermediate writer.
+                     "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
+                     # ...and the REFS/RRFS mappings mapped-engine embeds
+                     # (grib.rs include_str!, e292c7466f).
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
+                     "tools/grib1_bridge/src/wps_intermediate.rs",
                      "tools/preparation_resources.rs",
                      # static-fields' SFIRE debug controls include the
                      # native oracle fixtures (sfire_debug.rs).
@@ -1152,15 +1591,40 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      # workspace, so they list it too (the inputs test
                      # walks the closure).
                      "tools/region_global_dealias",
-                     # rw-wrfbatch's build.rs embeds the engine version it
-                     # reads from the root pyproject.toml (0c1fc01f9), so a
-                     # version bump must rebuild every crate that reaches it.
-                     "pyproject.toml"),
+                     # rw-mpas init reads its RUC soil and aerosol oracle columns by
+                     # include_str! (golden/hex-rrfs, 2.9.0).
+                     "gpuwm/data/ruc/oracle/soil_ingest.csv",
+                     "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
+                     # rw-wrfbatch resolves GPUWM_ENGINE_VERSION from the
+                     # runtime environment (set by gpuwm.rustwx.renderer_env),
+                     # never by reading pyproject.toml at compile time, so a
+                     # version-only bump (e.g. 3.0.13 -> 3.0.14) reuses all
+                     # 72 binaries in the rustwx closure cleanly.
+                     # 2.9.4 capabilities campaign include_str! tables:
+                     # development branch's hub-height products, observations,
+                     # TKE sources and turbine power curves (rw-wrfbatch,
+                     # rustwx-calc), the WPS archive layouts (rustwx-models
+                     # archives.rs) and the SFIRE input-field and Albers CRS
+                     # authorities (static-fields landfire.rs, raster).
+                     "gpuwm/data/hubwind_observations.json",
+                     "gpuwm/data/hubwind_products.json",
+                     "gpuwm/data/hubwind_tke_sources.json",
+                     "gpuwm/data/turbine_power_curves.json",
+                     "gpuwm/authorities/rw-wps-archive-layouts.v1.json",
+                     "gpuwm/authorities/sfire-albers-crs.v1.json",
+                     "gpuwm/authorities/sfire-input-fields.v1.json"),
     # The shared NetCDF reader (netcrust and its HDF5 reader) lives under
     # tools/rustwx/vendor since the array-ceiling work; rw_wps and the Zarr
     # bridge build against it by path.
-    "tools/rw_wps": ("tools/rw_wps", "tools/grib1_bridge/vendor/grib-core",
+    "tools/rw_wps": ("tools/rw_wps", "tools/rustwx/vendor/crates-io",
+                     # wrf-surface writes through netcdf-writer by path.
+                     "tools/rustwx/crates/netcdf-writer",
+                     "gpuwm/data/surface_analyses.json",
+                     "tools/grib1_bridge/vendor/grib-core",
                      "tools/preparation_resources.rs",
+                     # projected-intermediate compiles grib1_bridge's WPS
+                     # intermediate writer in by #[path] (2.9.1).
+                     "tools/grib1_bridge/src/wps_intermediate.rs",
                      "tools/rustwx/vendor/netcrust",
                      "tools/sfire_wrf471_oracle/fixtures/debug",
                      "tools/region_global_dealias",
@@ -1168,23 +1632,100 @@ NATIVE_BUILD_INPUTS: dict[str, tuple[str, ...]] = {
                      # HRRR mappings (2ed5afdc7's HRRRv1 corner test).
                      "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
                      "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
-                     "pyproject.toml"),
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+                     "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
+                     "gpuwm/data/ruc/oracle/soil_ingest.csv",
+                     "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
+                     "gpuwm/data/hubwind_observations.json",
+                     "gpuwm/data/hubwind_products.json",
+                     "gpuwm/data/hubwind_tke_sources.json",
+                     "gpuwm/data/turbine_power_curves.json",
+                     "gpuwm/authorities/rw-wps-archive-layouts.v1.json",
+                     "gpuwm/authorities/sfire-albers-crs.v1.json",
+                     "gpuwm/authorities/sfire-input-fields.v1.json"),
     "tools/region_global_dealias": ("tools/region_global_dealias",),
     "tools/arwen-tui": (
-        "tools/arwen-tui", "tools/arwen-ui-vendor", "gpuwm/tui_worker.py",
+        "tools/arwen-tui", "tools/arwen-ui-vendor",
+        "tools/rustwx/vendor/crates-io", "gpuwm/tui_worker.py",
         "gpuwm/data/tui", "configs/gfs_12km_quickstart.toml",
         "configs/nest_lifecycle_20240521_4km.toml"),
     "tools/zarr_bridge": (
-        "tools/zarr_bridge", "tools/rustwx/crates/netcdf-writer",
+        "tools/zarr_bridge", "tools/rustwx/vendor/crates-io",
+        "gpuwm/data/surface_analyses.json",
+        "tools/rustwx/crates/netcdf-writer",
         "tools/rw_wps", "tools/grib1_bridge/vendor/grib-core",
+        "tools/grib1_bridge/src/wps_intermediate.rs",
         "tools/preparation_resources.rs",
         "tools/rustwx/vendor/netcrust",
         "tools/sfire_wrf471_oracle/fixtures/debug",
         "tools/region_global_dealias",
         "gpuwm/authorities/rw-wps-hrrr-prs-grib2.mapping.json",
         "gpuwm/authorities/rw-wps-hrrr-native-grib2.mapping.json",
-        "pyproject.toml"),
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-ak-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-hi-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-ens-member-companion-pr-grib2.mapping.json",
+        "gpuwm/authorities/rw-wps-rrfs-prslev-2dfld-pr-grib2.mapping.json",
+        "gpuwm/data/ruc/oracle/soil_ingest.csv",
+        "gpuwm/data/thompson/oracle-aero/aero-init-profile-column.csv",
+        "gpuwm/data/hubwind_observations.json",
+        "gpuwm/data/hubwind_products.json",
+        "gpuwm/data/hubwind_tke_sources.json",
+        "gpuwm/data/turbine_power_curves.json",
+        "gpuwm/authorities/rw-wps-archive-layouts.v1.json",
+        "gpuwm/authorities/sfire-albers-crs.v1.json",
+        "gpuwm/authorities/sfire-input-fields.v1.json"),
 }
+
+# The forcing and gauge tools reach the shared reader, and optional forcing
+# subset tools also reach the writer. Keep their workspace's full conservative
+# dependency closure, including optional features, rather than pricing reuse
+# only for a default build. The closure test treats a workspace as one unit.
+for _hydro_crate in ("tools/nextgen_forcing", "tools/nextgen_verify"):
+    NATIVE_BUILD_INPUTS[_hydro_crate] = (
+        _hydro_crate, *NATIVE_BUILD_INPUTS["tools/rustwx"])
+
+# Gauge discovery and matching also compile the worldwide fabric reader.
+NATIVE_BUILD_INPUTS["tools/nextgen_verify"] += ("tools/hydro_world",)
+
+# The default-on hydro door's provider tools (2.9.3 improve-1).
+NATIVE_BUILD_INPUTS["tools/hydro_world"] = ("tools/hydro_world",)
+NATIVE_BUILD_INPUTS["tools/nextgen_output"] = (
+    "tools/nextgen_output", *NATIVE_BUILD_INPUTS["tools/rustwx"])
+NATIVE_BUILD_INPUTS["tools/hydro_world_params"] = ("tools/hydro_world_params", "tools/hydro_world")
+NATIVE_BUILD_INPUTS["tools/nextgen_reservoir_prepare"] = ("tools/nextgen_reservoir_prepare",
+                                                         "tools/rustwx/vendor/crates-io")
+# The initial-state tool reads NetCDF through the shared reader, so it keeps the
+# renderer workspace's closure, as the forcing and gauge tools do.
+NATIVE_BUILD_INPUTS["tools/hydro_world_init"] = (
+    "tools/hydro_world_init", "tools/hydro_world", *NATIVE_BUILD_INPUTS["tools/rustwx"])
+
+# These bridges compile the pinned static projection library, including its
+# embedded database. A change there must invalidate every dependent artifact.
+for _hydro_crate in ("tools/hydro_world", "tools/hydro_world_params",
+                     "tools/hydro_world_init", "tools/nextgen_hydrofabric",
+                     "tools/nextgen_verify"):
+    NATIVE_BUILD_INPUTS[_hydro_crate] += ("tools/hydro_proj",)
+    if "tools/rustwx/vendor/crates-io" not in NATIVE_BUILD_INPUTS[_hydro_crate]:
+        NATIVE_BUILD_INPUTS[_hydro_crate] += ("tools/rustwx/vendor/crates-io",)
+
+# The 2.9.4 ocean preparation (development branch, rw_ocean) and bathymetry
+# (rw_bathy) tools build against the renderer workspace's shared NetCDF
+# reader, static-fields and the NetCDF writer by path, so they keep that
+# workspace's closure, as the hydro tools do.
+NATIVE_BUILD_INPUTS["tools/ocean_prepare"] = (
+    "tools/ocean_prepare", *NATIVE_BUILD_INPUTS["tools/rustwx"])
+NATIVE_BUILD_INPUTS["tools/rw-bathy"] = (
+    "tools/rw-bathy", *NATIVE_BUILD_INPUTS["tools/rustwx"])
+# rw_icechunk builds against the shared NetCDF reader (tools/rustwx/vendor/netcrust) and resolves its registry
+# crates from tools/rustwx/vendor/crates-io (its .cargo/config.toml); reaching into tools/rustwx reaches its
+# inputs too (tests/test_native_build_inputs.py closure rule, red for rw_icechunk at the EB4 tip 00c11b5330).
+NATIVE_BUILD_INPUTS["tools/rw_icechunk"] = (
+    "tools/rw_icechunk", *NATIVE_BUILD_INPUTS["tools/rustwx"])
+# waves_data links netcdf-writer, a rustwx crate, so it reaches that workspace's inputs too.
+NATIVE_BUILD_INPUTS["tools/waves_data"] = tuple(dict.fromkeys(
+    NATIVE_BUILD_INPUTS["tools/waves_data"] + NATIVE_BUILD_INPUTS["tools/rustwx"]))
 
 
 #: Paths inside a crate root that its build never reads: packed into the
@@ -1593,15 +2134,19 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
         progress(f"gpuwm fetch-bridges: resuming at {offset:,} B of "
                  f"{expected_bytes:,} B")
     request = Request(url, headers=headers)
+    received = [0]
+    declared = None
     try:
         with urlopen_fn(request) as response:
             status = getattr(response, "status", None)
+            declared = _declared_length(response)
             mode = "ab" if (offset and status == 206) else "wb"
             if offset and status != 206:
                 progress("gpuwm fetch-bridges: the server ignored the "
                          "resume range; restarting the download")
             fetch_guard.receive(response, dest, mode,
-                                block_bytes=_BLOCK_BYTES)
+                                block_bytes=_BLOCK_BYTES,
+                                on_bytes=lambda count: received.__setitem__(0, count))
     except fetch_guard.LocalWriteFailed as failure:
         # Before the network handlers: a file this computer would not
         # write used to read "download failed ...; a re-run resumes".
@@ -1617,10 +2162,30 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
     size = dest.stat().st_size
     if size != expected_bytes:
         dest.unlink(missing_ok=True)
+        if declared is not None and received[0] == declared:
+            # The server sent the whole object it holds: a complete file of
+            # another size (another release's asset under this name, or a
+            # mirror ahead of or behind this release), which a re-run fetches
+            # again.  Calling it incomplete sent users to re-run for nothing.
+            raise BridgeAssetError(
+                f"{url} holds a complete file of {size:,} B, not the "
+                f"pinned {expected_bytes:,} B: another build of this file, "
+                "not an incomplete download; it was removed, and a re-run "
+                "fetches the same file again")
         raise BridgeAssetError(
             f"downloaded {size:,} B from {url}, expected "
             f"{expected_bytes:,} B; the incomplete file was removed -- "
             "re-run to fetch it again")
+
+
+def _declared_length(response) -> int | None:
+    """The response's ``Content-Length``, or ``None`` when it declares none."""
+    headers = getattr(response, "headers", None)
+    value = None if headers is None else headers.get("Content-Length")
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1880,9 +2445,14 @@ def stage_from_loose_files(source_dir: Path, bundle: BundlePin, dest: Path,
 
 def stage_from_dir(source_dir: Path, bundle: BundlePin, dest: Path,
                    *, progress) -> list[Path]:
-    """``--from DIR``: the bundle archive if it is there, else the files."""
+    """``--from DIR``: the bundle archive if it is there, else the files.
 
-    archive = source_dir / bundle.filename
+    ``DIR`` may also be the bundle archive's own path: the path a user has
+    after downloading the zip used to be refused with every pinned name
+    listed as missing, because it was read as a folder.
+    """
+
+    archive = source_dir if source_dir.is_file() else source_dir / bundle.filename
     if archive.is_file():
         verify_pinned_file(archive, expected_bytes=bundle.bytes,
                            expected_sha256=bundle.sha256,
@@ -1999,6 +2569,11 @@ def fetch_bundle(pins: BridgePins, bundle: BundlePin, dest: Path, *,
 
 def _fetch_bundle_owned(pins: BridgePins, bundle: BundlePin, dest: Path, *,
                         keep_bundle: bool, progress, urlopen_fn) -> list[Path]:
+    local = verified_local_archive(bundle)
+    if local is not None:
+        progress(f"gpuwm fetch-bridges: staging from {local} "
+                 f"({ASSET_URL_BASE_ENV}); nothing is downloaded")
+        return stage_from_bundle(local, bundle, dest, progress=progress)
     archive_dir = dest / ARCHIVE_SUBDIR
     archive_dir.mkdir(parents=True, exist_ok=True)
     archive = archive_dir / bundle.filename
@@ -2222,6 +2797,21 @@ def _fetch_bridges_main(args) -> int:
     # would act on a picture that is about to change.
     try:
         with bridge_owner(dest, progress=print):
+            if getattr(args, "partial", False):
+                if getattr(args, "keep_bundle", False):
+                    raise BridgeAssetError("--partial cannot be combined with --keep-bundle; partial fetch keeps no archive")
+                from .bridge_partial import fetch_partial
+                source = getattr(args, "from_dir", None)
+                if source is not None:
+                    source = Path(source)
+                    source = source if source.is_file() else source / bundle.filename
+                    if not source.is_file():
+                        raise BridgeAssetError(f"--from names no {bundle.filename}: {source}")
+                fetch_partial(pins, bundle, dest, getattr(args, "artifact", None),
+                              source_archive=source)
+                return 0
+            if getattr(args, "artifact", None):
+                raise BridgeAssetError("--artifact requires --partial")
             return _stage_estate(args, pins, bundle, dest)
     except BridgeFolderUnwritable as error:
         return _unwritable_estate(bundle, dest, error)
@@ -2397,13 +2987,24 @@ def register_cli(subparsers) -> None:
         "--from", dest="from_dir", metavar="DIR", default=None,
         help="stage from a local directory instead of downloading "
              "(offline installs): either the bundle archive or the "
-             "artifacts loose in it; verification is identical")
+             "artifacts loose in it, or the bundle archive's own path; "
+             "verification is identical")
     parser.add_argument(
         "--dest", metavar="DIR", default=None,
         help="stage into DIR instead of this release's own "
              "~/.gpuwm/bridges/<release>-<digest> (gpuwm finds "
              "the default on its own; anywhere else needs the "
              "per-artifact environment variables)")
+    parser.add_argument(
+        "--partial", action="store_true",
+        help="fetch only missing or stale pinned binaries with HTTP byte ranges, "
+             "or read them from the local bundle --from or "
+             f"{ASSET_URL_BASE_ENV} names; map assets require a full fetch and "
+             "servers must support ranges")
+    parser.add_argument(
+        "--artifact", action="append", metavar="NAME",
+        help="with --partial, select this artifact (repeatable); renderer "
+             "launchers also fetch their shared rw_wrfbatch executable")
     parser.add_argument(
         "--keep-bundle", action="store_true",
         help=f"keep the verified archive under <dest>/{ARCHIVE_SUBDIR} "

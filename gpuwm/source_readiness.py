@@ -104,6 +104,7 @@ class Window:
 
 def resolve_window(source: str, cycle: datetime, hours: int, *,
                    cadence: int | None = None, start_hour: int | None = None,
+                   source_parameters: str | None = None,
                    member: str | None = None, transport: str | None = None,
                    provider: str | None = None,
                    now: datetime | None = None) -> Window:
@@ -129,7 +130,7 @@ def resolve_window(source: str, cycle: datetime, hours: int, *,
         if source in fetch_routes.route_ids():
             plan = fetch_routes.resolve_request(
                 source, cycle=cycle, hours=hours, cadence=cadence,
-                start_hour=start, host=transport, member=member, now=now)
+                start_hour=start, host=transport, member=member, source_parameters=source_parameters, now=now)
             return Window(source=source, cycle=cycle, leads=tuple(plan.leads),
                           cadence=cadence, member=plan.member,
                           transport=transport, provider=provider, plan=plan,
@@ -166,12 +167,6 @@ def _route_groups(plan) -> dict[int, list]:
         lead = obj.lead if obj.lead in groups else first
         groups[lead].append(obj)
     return groups
-
-
-def group_lead(plan, obj) -> int:
-    """The lead ``obj`` is fetched and published with (see :func:`_route_groups`)."""
-
-    return obj.lead if obj.lead in plan.leads else plan.leads[0]
 
 
 def _idx_suffix(plan, role: str) -> str | None:
@@ -216,7 +211,7 @@ def lead_urls(window: Window, lead: int, endpoint: str, *,
         return tuple(urls)
     urls = list(fetch.cycle_probe_urls(window.source, window.cycle, lead,
                                        transport=endpoint))
-    if with_index:
+    if with_index and fetch_endpoints.endpoint_named(window.source, endpoint).idx_available:
         urls += [url + ".idx" for url in list(urls)]
     return tuple(urls)
 
@@ -331,7 +326,12 @@ def lead_answer(window: Window, lead: int, *, probe=None,
     first_probe = _first_probe_for(probe)
     answers = []
     for rung in _ladder(window, now=now):
-        urls = lead_urls(window, lead, rung.name, objects=objects)
+        try:
+            urls = lead_urls(window, lead, rung.name, objects=objects)
+        except ValueError:
+            # A declared date/lead hole is absent, never a positive probe.
+            answers.append((False, None, rung.name))
+            continue
         found, url = _ask(urls, probe, first_probe)
         answers.append((found, url, rung.name))
         if found is True:
@@ -518,6 +518,153 @@ def retention_refusal(window: Window, *, now: datetime | None) -> str | None:
             "not appear by waiting")
 
 
+def layout_refusal(window: Window, *, now: datetime | None) -> str | None:
+    """Why no declared object layout serves ``window``'s cycle, or None.
+
+    :func:`gpuwm.fetch_endpoints.layout_refusal` for the window's source,
+    cycle and pinned host, so readiness and the fetch refuse one cycle in
+    the same words.
+    """
+
+    return fetch_endpoints.layout_refusal(
+        window.source, window.cycle, now=now, pinned=window.transport)
+
+
+#: The longest a run waits for its cycle's first hours before it is asked
+#: to.  A day covers the next cycle of every source with a posting row (a
+#: 12-hourly cycle plus its publication lag), which is the furthest ahead
+#: anyone sets a run up on purpose.
+#:
+#: THE BREAKAGE THIS PREVENTS (3.0.3 candidate check, 2026-11-15): a date
+#: typed five days ahead (``--cycle 2026-11-20T00`` on the 15th) was taken,
+#: and ``gpuwm go`` sat waiting four and a half days, its line naming only
+#: a clock time ("scheduled from about 03:30Z") and never the date.
+MAX_START_WAIT = timedelta(hours=24)
+
+#: The flag and the ``[fetch]`` key that ask a run to wait past
+#: :data:`MAX_START_WAIT` (``gpuwm go`` and ``gpuwm fetch`` both take it).
+WAIT_FOR_CYCLE_FLAG = "--wait-for-cycle"
+WAIT_FOR_CYCLE_KEY = "wait_for_cycle"
+
+
+def span_words(span: timedelta) -> str:
+    """A wait in words: ``4 d 12 h``, ``5 h 20 min``, ``40 min``."""
+
+    minutes = max(0, int(round(span.total_seconds() / 60.0)))
+    if minutes >= 24 * 60:
+        # Days are said to the nearest hour: 4 d 7 h 59 min is "4 d 8 h".
+        days, hours = divmod(int(round(minutes / 60.0)), 24)
+        return f"{days} d {hours} h"
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    return f"{minutes} min"
+
+
+def when_words(moment: datetime, *, now: datetime) -> str:
+    """When a lead is due, said so a reader cannot take it for today.
+
+    ``03:30Z`` for a time today, ``2026-11-20 03:30Z`` for any other day,
+    and, for a time still ahead, how long that is from now
+    (``2026-11-20 03:30Z, in 4 d 12 h``).
+    """
+
+    moment, now = _naive(moment), _naive(now)
+    words = (f"{moment:%H:%M}Z" if moment.date() == now.date()
+             else f"{moment:%Y-%m-%d %H:%M}Z")
+    if moment > now:
+        words += f", in {span_words(moment - now)}"
+    return words
+
+
+def start_due(needs: Sequence[Need]) -> datetime | None:
+    """When the last of a window's start needs is due, or None."""
+
+    stamps = [need.expected_at for need in needs if need.expected_at is not None]
+    return max(stamps) if stamps else None
+
+
+def future_start_refusal(source: str, cycle: datetime, due: datetime | None, *,
+                         now: datetime) -> str | None:
+    """Why a run should not wait for a cycle whose start is far ahead, or None.
+
+    ``due`` is when the window's start needs are due (:func:`start_due`).
+    A wait of at most :data:`MAX_START_WAIT` is the ordinary as-posted
+    wait and is not refused; a longer one is, by naming the cycle's date,
+    when it starts and how long that is, because the likely cause is a
+    mistyped date.  The flag :data:`WAIT_FOR_CYCLE_FLAG` (or the
+    ``[fetch]`` key) waits anyway.
+    """
+
+    if due is None:
+        return None
+    cycle, due, now = _naive(cycle), _naive(due), _naive(now)
+    wait = due - now
+    if wait <= MAX_START_WAIT:
+        return None
+    limit = int(MAX_START_WAIT.total_seconds() // 3600)
+    ahead = (f" is {span_words(cycle - now)} in the future" if cycle > now
+             else " starts far ahead")
+    return (f"{source.upper()} cycle {cycle:%Y-%m-%dT%H}Z{ahead}: its first hours are due "
+            f"about {due:%Y-%m-%d %H:%M}Z, {span_words(wait)} from now "
+            f"({now:%Y-%m-%d %H:%M}Z), and a run waits at most {limit} h for "
+            "its cycle to start unless asked to.\n"
+            "  what to do: if the date is a typo, fix it (--cycle latest takes "
+            "the newest cycle that can start); to wait for this one, pass "
+            f"{WAIT_FOR_CYCLE_FLAG} (or write {WAIT_FOR_CYCLE_KEY} = true in "
+            "the config's [fetch] table).")
+
+
+def archive_hole_refusal(window: Window, answered, *,
+                         now: datetime) -> str | None:
+    """Why an archive's missing object will not appear by waiting, or None.
+
+    ``answered`` is each probed ``(Need, answer)``.  A need answered
+    ``not_posted`` (every host asked answered, and one said the object is
+    not there) is refused when its late time has passed and no host on
+    its source's ladder that keeps a bounded live window still keeps a
+    cycle this old: only archives serve it, and an archive does not fill
+    a hole by waiting.  A host that could not be heard (``not_heard``)
+    never refuses.
+
+    THE BREAKAGE THIS PREVENTS (door item 11, 2026-11-12): an archive
+    cycle with a missing object answered ``waiting`` (exit 75, retry in
+    30 s) years after its late time, so a launcher waited on an object
+    no host will ever post.
+    """
+
+    age = fetch_endpoints.cycle_age_hours(window.cycle, now)
+    for need, answer in answered:
+        if answer.get("answer") != NOT_POSTED:
+            continue
+        if need.late_at is None or now < need.late_at:
+            continue
+        rungs = fetch_endpoints.ladder(need.source)
+        if not rungs:
+            continue
+        live = [rung for rung in rungs if not rung.archive]
+        if live:
+            # A bounded live host still keeps this cycle: it may yet post.
+            if any(rung.covers(age) for rung in live):
+                continue
+        elif rows.posting(need.source).shape != "archive":
+            # Every host keeps cycles forever, but the route posts live
+            # (gfs-pressure, the mapped GFS route): a fresh cycle past its
+            # late time is late, not a hole (item 11 review: it was refused).
+            continue
+        lead = window.start_lead if need.lead is None else need.lead
+        decided = answer.get("url")
+        return (f"{need.source.upper()} cycle {window.cycle:%Y-%m-%dT%H}Z "
+                f"lead {lead} ({need.role}) is not on any host that keeps a "
+                f"cycle this old"
+                + (f" ({decided} answered that it is not there)" if decided else "")
+                + f", and its late time {rows.instant(need.late_at)} has "
+                "passed; only archives keep a cycle this old and an archive "
+                "does not fill a hole by waiting, so this window will not "
+                "start from them")
+    return None
+
+
 def archive_end_refusal(window: Window, *, now: datetime) -> str | None:
     """Why an archive window runs past the archive's declared end, or None."""
 
@@ -538,6 +685,7 @@ def archive_end_refusal(window: Window, *, now: datetime) -> str | None:
 
 
 def readiness(source: str, cycle: datetime | str, hours: int, *,
+              source_parameters: str | None = None,
               cadence: int | None = None, start_hour: int | None = None,
               member: str | None = None, transport: str | None = None,
               provider: str | None = None, as_posted: bool = True,
@@ -555,6 +703,24 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
 
     from gpuwm import fetch
 
+    # Generated sources own acquisition, including the inputs they need.
+    # They have no posted forecast-file route to ask about.
+    from importlib import import_module
+    from gpuwm.source_adapters import get_source_adapter
+
+    try:
+        adapter = get_source_adapter(source)
+    except ValueError:
+        adapter = None
+    if adapter is not None and adapter.acquisition_owner:
+        owner = import_module(adapter.acquisition_owner)
+        return owner.readiness(
+            source, cycle, hours, cadence=cadence, start_hour=start_hour,
+            member=member, transport=transport, provider=provider,
+            as_posted=as_posted, late_after_minutes=late_after_minutes,
+            nest_start_leads=nest_start_leads, no_probe=no_probe,
+            probe=probe, now=now)
+
     checked = _naive(now) if now is not None else _utc_now()
     transport = fetch_endpoints.policy_transport(source, transport)
     basis = "named"
@@ -565,12 +731,12 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
                 if no_probe:
                     resolved = startable_by_schedule(
                         source, start_hour=start, hours=hours,
-                        cadence=cadence, now=checked)
+                        cadence=cadence, source_parameters=source_parameters, now=checked)
                     basis = "latest (the posting schedule; no host asked)"
                 elif as_posted:
                     resolved = resolve_startable_cycle(
                         source, start_hour=start, hours=hours, cadence=cadence,
-                        member=member, transport=transport, now=checked,
+                        member=member, source_parameters=source_parameters, transport=transport, now=checked,
                         probe=probe)
                     basis = "latest (newest cycle whose start needs are posted)"
                 else:
@@ -578,13 +744,13 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
                         source, start + hours, now=checked,
                         **({} if probe is None else {"probe": probe}),
                         transport=transport, cadence=cadence,
-                        start_hour=start, member=member, provider=provider)
+                        start_hour=start, member=member, source_parameters=source_parameters, provider=provider)
                     basis = "latest (newest cycle whose final lead is posted)"
                 cycle = resolved
             else:
                 cycle = fetch.parse_cycle(cycle, source)
         window = resolve_window(source, cycle, hours, cadence=cadence,
-                                start_hour=start_hour, member=member,
+                                start_hour=start_hour, member=member, source_parameters=source_parameters,
                                 transport=transport, provider=provider,
                                 now=checked)
     except (ReadinessRefusal, ValueError, RuntimeError) as error:
@@ -592,8 +758,9 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
         return (_refusal_document(source, named, basis, hours, as_posted,
                                   str(error), checked), REFUSED_EXIT)
     posting = rows.posting(source, provider)
-    refusal = retention_refusal(window, now=checked) or archive_end_refusal(
-        window, now=checked)
+    refusal = (retention_refusal(window, now=checked)
+               or layout_refusal(window, now=checked)
+               or archive_end_refusal(window, now=checked))
     lead_rows = []
     try:
         lead_rows = rows.lead_rows(
@@ -648,12 +815,14 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
     probeable = fetch.cycle_is_probeable(source) and posting.waited
     needs = start_needs(window, late_after_minutes=late_after_minutes,
                         nest_start_leads=nest_start_leads)
-    if not as_posted and window.final_lead not in (need.lead for need in needs):
-        expected, late = _due(source, window.cycle, window.final_lead,
-                              late_after_minutes, provider)
-        needs += (Need(role="whole_cycle", source=source,
-                       lead=window.final_lead, expected_at=expected,
-                       late_at=late),)
+    if not as_posted:
+        # Every requested boundary matters, including interior archive holes.
+        for lead in window.leads:
+            if lead not in (need.lead for need in needs):
+                expected, late = _due(source, window.cycle, lead,
+                                     late_after_minutes, provider)
+                needs += (Need(role="whole_cycle", source=source,
+                               lead=lead, expected_at=expected, late_at=late),)
     stamps = [need.expected_at for need in needs if need.expected_at is not None]
     ready_at = max(stamps) if stamps else None
     document["expected_ready_at"] = rows.instant(ready_at)
@@ -665,12 +834,14 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
                         start_needs=need_rows)
         return document, READY_EXIT
     answers: dict[int | None, str] = {}
+    answered = []
     waiting = False
     for need in needs:
         if no_probe:
             answer = {"answer": None, "endpoint": None}
         else:
             answer = need_answer(window, need, probe=probe, now=checked)
+            answered.append((need, answer))
         need_rows.append({**need.row(), "answer": answer["answer"],
                           "endpoint": answer["endpoint"]})
         if need.source == source:
@@ -689,6 +860,10 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
     if ready:
         document.update(state="ready", ready=True)
         return document, READY_EXIT
+    hole = archive_hole_refusal(window, answered, now=checked)
+    if hole is not None:
+        document.update(state="refused", refusal=hole)
+        return document, REFUSED_EXIT
     retry = poll
     if (ready_at is not None and ready_at - ASK_AHEAD > checked
             and (no_probe or not any(fetch_endpoints.policy_uses_aws(need.source)
@@ -726,6 +901,7 @@ def _candidates(source: str, *, start_hour: int, hours: int,
 
 
 def startable_by_schedule(source: str, *, start_hour: int, hours: int,
+                          source_parameters: str | None = None,
                           cadence: int | None = None,
                           now: datetime | None = None) -> datetime:
     """``latest`` from the table alone: the newest cycle whose start needs are due."""
@@ -736,7 +912,7 @@ def startable_by_schedule(source: str, *, start_hour: int, hours: int,
     for cycle in candidates:
         try:
             window = resolve_window(source, cycle, hours, cadence=cadence,
-                                    start_hour=start_hour, now=now)
+                                    start_hour=start_hour, source_parameters=source_parameters, now=now)
         except ReadinessRefusal:
             continue
         needs = start_needs(window)
@@ -749,6 +925,7 @@ def startable_by_schedule(source: str, *, start_hour: int, hours: int,
 
 def resolve_startable_cycle(source: str, *, start_hour: int = 0, hours: int,
                             cadence: int | None = None,
+                            source_parameters: str | None = None,
                             member: str | None = None,
                             transport: str | None = None,
                             now: datetime | None = None, probe=None,
@@ -770,7 +947,7 @@ def resolve_startable_cycle(source: str, *, start_hour: int = 0, hours: int,
             rows.posting(source).waited:
         return fetch.resolve_latest_cycle(
             source, start_hour + hours, now=now, transport=transport,
-            cadence=cadence, start_hour=start_hour, member=member)
+            cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
     probe = fetch._head_ok if probe is None else probe
     grid, _route, cadence, candidates = _candidates(
         source, start_hour=start_hour, hours=hours, cadence=cadence, now=now)
@@ -791,7 +968,7 @@ def resolve_startable_cycle(source: str, *, start_hour: int = 0, hours: int,
         try:
             windows.append(resolve_window(
                 source, cycle, hours, cadence=cadence, start_hour=start_hour,
-                member=member, transport=transport, now=now))
+                member=member, source_parameters=source_parameters, transport=transport, now=now))
         except ReadinessRefusal as error:
             errors.append(str(error))
     if not windows:
@@ -842,7 +1019,7 @@ def print_document(document: Mapping[str, object], stream=None) -> None:
 __all__ = [
     "ASK_AHEAD", "NOT_HEARD", "NOT_POSTED", "NOT_YET_EXIT", "Need", "POSTED",
     "READINESS_SCHEMA", "READY_EXIT", "REFUSED_EXIT", "ReadinessRefusal",
-    "Window", "donor_answer", "group_lead", "lead_answer", "lead_urls",
+    "Window", "donor_answer", "lead_answer", "lead_urls",
     "need_answer", "parse_instant", "print_document", "readiness",
     "resolve_startable_cycle", "resolve_window", "retention_refusal",
     "start_needs", "startable_by_schedule",

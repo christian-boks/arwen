@@ -26,7 +26,7 @@ sys.path.insert(0, str(TOOLS))
 import compare_fork_oracle as cmp  # noqa: E402
 
 #: Maximum FP32 ULP distance of the CPU reference from the fork oracle, per
-#: output, over all 1704 (step, column) words, measured on node-1 (Ubuntu,
+#: output, over all 1704 (step, column) words, measured on test host 1 (Ubuntu,
 #: glibc 2.39) 2026-10-03.  The column solver's own np.log/np.exp/** sites
 #: (shared with the wrf_461 reference) are the residue; the search, the
 #: psi tables and the fork's new log terms are glibc-routed.
@@ -149,7 +149,9 @@ def test_spp_source_keeps_its_default_and_carries_the_define():
 def test_default_kernel_source_compiles_the_wrf_461_lines():
     """Without the define the preprocessor keeps exactly the v4.6.1 lines."""
     text = (ROOT / "gpuwm" / "core" / "kernels" / "mynn_surface.cu").read_text()
-    assert text.count("#ifdef MYNN_SFCLAY_GSL_WRF39") == 9
+    # Nine in MYNN's own lines, and one inside the MYNN_SFCLAY_ANISO block
+    # (pbl3d_opt = 1), which takes the variant's stability functions.
+    assert text.count("#ifdef MYNN_SFCLAY_GSL_WRF39") == 10
     assert "mynn_zolrib(br, za, z0, zt, gz1oz0, gz1ozt, zol)" in text
 
 
@@ -277,3 +279,200 @@ extern "C" __global__ void probe_zolri(const real *x, real *y, int n) {
     np.testing.assert_array_equal(got[giveup, 0], want[giveup, 0])
     np.testing.assert_array_equal(got[:, 1:], want[:, 1:])
     assert fp32_ulp_distance(got[:, 0], want[:, 0]).max() <= 16
+
+
+# ---------------------------------------------------------------------------
+# Word-for-word column oracle (development branch).
+#
+# tools/mynn_gsl_wrf39_column_oracle: the unmodified fork module compiled by
+# gfortran 13.3 (-O0 and -O2, byte-identical outputs) on an FMA host with
+# glibc 2.39, over 261 columns in five decks (ISFTCFLX 0-3, DX 3 km and
+# 13.5 km), eight carried steps, every output as its binary32 bit pattern.
+# The breakage these tests prevent: the kernel called CUDA's logf/expf/powf/
+# atanf, fused the psi-table interpolation, took a square root where the
+# Fortran calls powf(x, 0.5) and grouped six products differently from the
+# Fortran, which put it up to 218 ULP from the fork on 7,519 of 55,776 words
+# of the main deck under the strict build.
+# ---------------------------------------------------------------------------
+
+COLUMN_FIXTURE = ORACLE_DIR / "gsl-wrf39-columns"
+COLUMN_TOOLS = ROOT / "tools" / "mynn_gsl_wrf39_column_oracle"
+COLUMN_DECKS = ("main", "isftcflx1", "isftcflx2", "isftcflx3", "dx13km")
+
+
+def _column_module(name):
+    import importlib.util
+    if str(COLUMN_TOOLS) not in sys.path:
+        sys.path.insert(0, str(COLUMN_TOOLS))
+    key = f"_gsl_wrf39_column_{name}"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            key, COLUMN_TOOLS / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+@pytest.mark.parametrize("deck", COLUMN_DECKS)
+def test_column_decks_are_the_generator_output(deck, tmp_path):
+    decks = _column_module("gsl_wrf39_columns")
+    out = tmp_path / f"{deck}.txt"
+    decks.write_deck(out, deck)
+    assert out.read_bytes() == (COLUMN_FIXTURE / f"{deck}.txt").read_bytes()
+
+
+def test_column_oracle_spans_the_regimes():
+    """Every regime and branch the deck claims is live in the oracle."""
+    decks = _column_module("gsl_wrf39_columns")
+    compare = _column_module("compare")
+    f32 = lambda a: a.view(np.float32)  # noqa: E731
+    seen = {"regime": set(), "snow": 0, "water": 0, "xland15": 0,
+            "za_le7": 0, "za_ge13": 0, "br_clamp50": 0, "zol_cap50": 0,
+            "giveup": 0, "ice_e1": 0, "vsgd": 0}
+    for deck in COLUMN_DECKS:
+        nstep, isftcflx, dx, cols = decks.load_deck(
+            COLUMN_FIXTURE / f"{deck}.txt")
+        oracle = compare.load_oracle(COLUMN_FIXTURE / f"{deck}.csv.gz")
+        assert sorted(oracle) == list(range(1, nstep + 1)) and nstep == 8
+        for out in oracle.values():
+            regime, zol, br = f32(out["regime"]), f32(out["zol"]), f32(out["br"])
+            seen["regime"].update(regime.tolist())
+            seen["br_clamp50"] += int((np.abs(br) == 50).sum())
+            seen["zol_cap50"] += int((np.abs(zol) == 50).sum())
+            stable = regime <= 2
+            seen["giveup"] += int((stable & (zol == np.float32(8) * br)
+                                   & (zol < 50)).sum())
+        seen["snow"] += int((cols["snowh"] >= 0.1).sum())
+        seen["water"] += int((cols["xland"] > 1.5).sum())
+        seen["xland15"] += int((cols["xland"] == 1.5).sum())
+        seen["za_le7"] += int((cols["dz1"] * np.float32(0.5) <= 7).sum())
+        seen["za_ge13"] += int((cols["dz1"] * np.float32(0.5) >= 13).sum())
+        seen["ice_e1"] += int((cols["tsk"] < 273.15).sum())
+        seen["vsgd"] += int(dx > 5000) * cols["u1"].size
+    assert seen["regime"] == {1.0, 2.0, 3.0, 4.0}, seen["regime"]
+    for key in ("snow", "water", "xland15", "za_le7", "za_ge13",
+                "br_clamp50", "zol_cap50", "giveup", "ice_e1", "vsgd"):
+        assert seen[key] > 0, (key, seen)
+    assert sum(decks.load_deck(COLUMN_FIXTURE / f"{d}.txt")[3]["u1"].size
+               for d in COLUMN_DECKS) >= 64
+
+
+def test_surface_unit_calls_no_cuda_libm_and_compiles_unfused():
+    """A CUDA logf/expf/powf/atanf back in the unit is the 218-ULP defect."""
+    import re
+    from gpuwm.core import kernels
+    text = (ROOT / "gpuwm" / "core" / "kernels" / "mynn_surface.cu").read_text()
+    code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    assert not re.findall(r"(?<![\w])(?:logf|expf|powf|atanf|__logf|__expf|"
+                          r"__powf)\s*\(", code)
+    assert "__fmaf_rn" not in code
+    assert kernels.EXTRA_HEADERS["mynn_surface"] == ("mynn_libm.cuh", "surface_subnormal.cuh")
+    assert "--fmad=false" in kernels.module_options("mynn_surface")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("deck", COLUMN_DECKS)
+def test_kernel_matches_the_fork_column_oracle_word_for_word(deck):
+    _cuda()
+    compare = _column_module("compare")
+    oracle = compare.load_oracle(COLUMN_FIXTURE / f"{deck}.csv.gz")
+    got = compare.run_kernel(COLUMN_FIXTURE / f"{deck}.txt", max(oracle))
+    report = compare.grade(got, oracle)
+    assert report["mismatched_words"] == 0, (
+        report["first_mismatch"],
+        {k: v for k, v in report["fields"].items() if v["max_ulp"]})
+
+
+# ---------------------------------------------------------------------------
+# The give-up branch in a fast run.  The fork returns 8*Ri (5*Ri) when five
+# secant passes have not converged; the breakage is a heat flux that steps by
+# 81 W/m2 for 0.005 K of skin temperature.
+# ---------------------------------------------------------------------------
+
+def _marched_heat_flux(cp, *, steps=160):
+    """HFX of 2,500 columns 0.005 K apart through a 12 K inversion (4 m/s,
+    z0 0.5 m), marched to rest: the mean of the last 12 steps."""
+    from gpuwm.core.mynn_sfclay import mynn_surface_layer
+    offsets = np.arange(-12.0, 0.5, 0.005)
+    full = lambda value: cp.full((1, offsets.size), value, dtype=cp.float32)
+    dz1, t1, psfc = 16.0, 275.0, 97000.0
+    p1 = psfc - dz1 * 0.5 * 12.1
+    values = dict(
+        u1=full(4.0), v1=full(0), t1=full(t1), qv1=full(0.003), p1=full(p1),
+        rho1=full(p1 / (287.0 * t1 * (1 + 0.608 * 0.003))), dz1=full(dz1),
+        u2=full(4.4), v2=full(0), dz2=full(24.0), psfc=full(psfc),
+        tsk=cp.asarray((t1 + 9.81 / 1004.5 * dz1 / 2 + offsets)[None],
+                       dtype=cp.float32),
+        pblh=full(500.0), mavail=full(0), hfx=full(0), qfx=full(0),
+        znt=full(0.5), qsfc=full(0.003 / 1.003), ust=full(0.16),
+        xland=full(1.0), snowh=full(0))
+    mol, ustm, tail = full(0), values["ust"].copy(), []
+    for step in range(1, steps + 1):
+        out = mynn_surface_layer(values, itimestep=step, mol=mol, ustm=ustm,
+                                 variant="gsl_wrf39")
+        values.update(ust=out.ust, hfx=out.hfx, qfx=out.qfx)
+        mol, ustm = out.mol, out.ustm
+        if step > steps - 12:
+            tail.append(cp.asnumpy(out.hfx)[0])
+    return np.array(tail).mean(0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_heat_flux_is_continuous_where_the_fork_gives_up(switch):
+    """Run in a child process: the kernel is compiled once per process."""
+    _cuda()
+    import os
+    import subprocess
+    import sys
+    code = ("import sys; sys.path.insert(0, 'tests')\n"
+            "import json, cupy as cp, numpy as np\n"
+            "from test_mynn_sfclay_gsl_wrf39 import _marched_heat_flux\n"
+            "mean = _marched_heat_flux(cp)\n"
+            "print('OUT', json.dumps([float(abs(np.diff(mean)).max()), "
+            "bool(np.isfinite(mean).all())]))\n")
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    path = os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))
+    run = subprocess.run([sys.executable, "-c", code], cwd=root, text=True,
+                         capture_output=True,
+                         env={**os.environ, "PYTHONPATH": path,
+                              "GPUWM_NUMERICS": "fast", "GPUWM_WRF_EXACT": "0",
+                              "GPUWM_MYNN_ZOLRI_SOLVE": switch})
+    assert run.returncode == 0, run.stderr[-2000:]
+    import json
+    step, finite = json.loads(run.stdout.split("OUT", 1)[1])
+    assert finite
+    if switch == "0":
+        assert step > 40.0, f"the fork's own step is gone: {step}"
+    else:
+        assert step < 1.0, step
+
+
+def test_the_solved_search_is_a_fast_door_default_only(monkeypatch):
+    """On in a fast process that entered an ArWen door; strict, WRF-exact, the
+    adjoint's tape and a process outside the doors keep the fork's source."""
+    from gpuwm.core import mynn_surface, regional_speed
+    from gpuwm.core.kernels import module_source
+
+    monkeypatch.delenv(mynn_surface.ZOLRI_SOLVE_ENV, raising=False)
+    monkeypatch.delenv(regional_speed.FAST_DEFAULTS_ENV, raising=False)
+    monkeypatch.setattr(regional_speed, "wrf_exact_requested", lambda: False)
+    monkeypatch.setattr(regional_speed, "_mode_now", lambda: "fast")
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda: False)
+    assert not mynn_surface.zolri_solve_enabled()
+    assert "#define MYNN_ZOLRI_SOLVE 1" not in module_source("mynn_surface")
+    monkeypatch.setenv(regional_speed.FAST_DEFAULTS_ENV, "1")
+    assert mynn_surface.zolri_solve_enabled()
+    monkeypatch.setenv(mynn_surface.ZOLRI_SOLVE_ENV, "0")
+    assert not mynn_surface.zolri_solve_enabled()
+    monkeypatch.delenv(mynn_surface.ZOLRI_SOLVE_ENV)
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda: True)
+    assert not mynn_surface.zolri_solve_enabled()
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda: False)
+    monkeypatch.setattr(regional_speed, "_mode_now", lambda: "strict")
+    assert not mynn_surface.zolri_solve_enabled()
+    monkeypatch.setenv(mynn_surface.ZOLRI_SOLVE_ENV, "1")
+    with pytest.raises(ValueError, match="refused under strict"):
+        mynn_surface.zolri_solve_enabled()

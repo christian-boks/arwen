@@ -39,9 +39,11 @@ from gpuwm.mapped_source import (
     _grib_selectors_overlap,
     _load_json_bytes,
     _mapped_engine_choice,
+    _object,
     _require_authority_snapshot,
     _sha256,
     _snapshot_authority,
+    _string,
     load_mapping,
 )
 from gpuwm.native_wrf_distribution import bridge_identity
@@ -95,30 +97,6 @@ _GRIB2_SELECTOR_OVERRIDES = {
     "member",
 }
 _MAX_STABLE_SNAPSHOT_BYTES = 128 * 1024 * 1024
-
-
-def _object(
-    value: object,
-    label: str,
-    *,
-    allowed: set[str],
-    required: set[str] = frozenset(),
-) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise TypeError(f"{label} must be an object")
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise ValueError(f"{label} has unknown key(s): {unknown}")
-    missing = sorted(required - set(value))
-    if missing:
-        raise ValueError(f"{label} is missing required key(s): {missing}")
-    return value
-
-
-def _string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label} must be a non-empty string")
-    return value
 
 
 def _u8(value: object, label: str) -> int:
@@ -1656,8 +1634,14 @@ def _author_manifest_payload(output_path: Path, *, mapping_path, composition_pat
             for role, snapshot in decoder_snapshots.items()
         },
     }
-    for path in set(authorities) - set(authority_snapshots):
-        authority_snapshots[path] = _snapshot_authority(path)
+    # Every input file at once across the cores; inside a preparation's digest
+    # scope a file the fetch recorded is not read here at all
+    # (gpuwm.authority_digests): this loop read ~22 GB on one core.
+    from gpuwm.authority_digests import map_parallel
+    missing = [path for path in dict.fromkeys(authorities)
+               if path not in authority_snapshots]
+    for path, snapshot in zip(missing, map_parallel(_snapshot_authority, missing)):
+        authority_snapshots[path] = snapshot
     fingerprints = {
         path: (snapshot.sha256, snapshot.size, snapshot.mtime_ns)
         for path, snapshot in authority_snapshots.items()
@@ -1736,11 +1720,11 @@ def _author_manifest_payload(output_path: Path, *, mapping_path, composition_pat
             _snapshots=authority_snapshots,
             _recheck_snapshots=False,
         )
-        for snapshot in authority_snapshots.values():
-            if isinstance(snapshot, _FileSnapshot):
-                _require_snapshot(snapshot)
-            else:
-                _require_authority_snapshot(snapshot)
+        map_parallel(
+            lambda snapshot: (_require_snapshot(snapshot)
+                              if isinstance(snapshot, _FileSnapshot)
+                              else _require_authority_snapshot(snapshot)),
+            authority_snapshots.values())
         for snapshot in normalization_snapshots:
             _require_snapshot(snapshot)
         if replacing:

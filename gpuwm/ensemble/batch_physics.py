@@ -9,6 +9,7 @@ physics primitives, not yet a full PhysicsDriver replacement.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import prod
 from operator import index
@@ -50,14 +51,17 @@ def remap_shared_column_loads(source, pointers, *, member_columns):
     return source
 
 
-def _native_column_kernel(module, entry, *, shared_pointers=(), member_columns):
+def _native_column_kernel(module, entry, *, shared_pointers=(), member_columns, defines=()):
     from gpuwm.core import kernels
     if not shared_pointers:
-        return kernels.get_kernel(module, entry), {"source_policy": "unchanged native kernel"}
+        kernel = (kernels.get_kernel_int_defines(module, entry, defines) if defines
+                  else kernels.get_kernel(module, entry))
+        return kernel, {"source_policy": "unchanged native kernel", "defines": list(defines)}
     import cupy as cp
     from gpuwm import wrf_exact
     from gpuwm.certify.kernel_manifest import record_module
-    original = kernels.module_source(module)
+    original = (kernels.module_source_int_defines(module, defines) if defines
+                else kernels.module_source(module))
     source = remap_shared_column_loads(original, shared_pointers, member_columns=member_columns)
     options = wrf_exact.effective_options(kernels.module_options(module)) if wrf_exact.ENABLED else kernels.module_options(module)
     key = f"gpuwm.ensemble.batch_physics:{module}:{entry}:shared-column-loads[columns={member_columns}]"
@@ -241,8 +245,8 @@ def ysu_output_plan(*, nz, ny, nx, members, reserved_bytes=0):
     """All-member one-launch YSU outputs plus its full launch workspace."""
     from gpuwm.core.physics_inventory import ysu_workspace_floats
     nz, ny, nx, members = [_positive(v, n) for v, n in ((nz, "nz"), (ny, "ny"), (nx, "nx"), (members, "members"))]
-    if not 4 <= nz <= 128:
-        raise ValueError("YSU's vertical solve requires 4..128 levels")
+    if nz < 4:
+        raise ValueError("YSU's vertical solve requires at least 4 levels")
     specs = [BatchArraySpec(f"ysu:{name}", (nz, ny, nx), "member") for name in YSU_VOLUME_OUTPUTS]
     specs.extend(BatchArraySpec(f"ysu:{name}", (ny, nx), "member",
                                "int32" if name in ("kpbl", "cloudflg") else "float32")
@@ -256,7 +260,7 @@ def ysu_output_plan(*, nz, ny, nx, members, reserved_bytes=0):
 
 def prepare_ysu_column_batch(inputs, *, members, ny, nx, dt, available_bytes,
                              topdown=1, array_module=None, reserved_bytes=0,
-                             shared_fields=()):
+                             shared_fields=(), ysu_version="wrf_480"):
     """Bind the unchanged native YSU kernel over already packed columns.
 
     Inputs must already have member rings, static ownership and A-grid winds
@@ -266,7 +270,12 @@ def prepare_ysu_column_batch(inputs, *, members, ny, nx, dt, available_bytes,
     if array_module is None:
         import cupy as array_module
     from gpuwm.core.physics_inventory import YSU_BLOCK
+    from gpuwm.ysu_generations import ysu_kernel_selection
+    from gpuwm.wrf_exact import ENABLED
+    module, defines = ysu_kernel_selection(ysu_version, strict=ENABLED)
     members, ny, nx = _positive(members, "members"), _positive(ny, "ny"), _positive(nx, "nx")
+    from gpuwm.core.ysu import ysu_level_defines
+    defines = tuple(defines) + ysu_level_defines(inputs["theta"].shape[0])
     if set(inputs) != set(YSU_COLUMNS + YSU_SURFACES):
         raise ValueError("YSU needs the complete named packed column/surface input inventory")
     theta = inputs["theta"]
@@ -293,7 +302,7 @@ def prepare_ysu_column_batch(inputs, *, members, ny, nx, dt, available_bytes,
         array = storage.arrays[f"ysu:{name}"]
         shape = (nz, members * ny, nx) if name in YSU_VOLUME_OUTPUTS else (members * ny, nx)
         outputs[name] = array.reshape(shape)
-    kernel, source_receipt = _native_column_kernel("ysu", "ysu_column",
+    kernel, source_receipt = _native_column_kernel(module, "ysu_column", defines=defines,
         shared_pointers=shared_fields if members > 1 else (), member_columns=ny * nx)
     args = tuple(inputs[name] for name in YSU_COLUMNS + YSU_SURFACES)
     args += tuple(outputs[name] for name in ("du", "dv", "dtheta", "dqv", "dqc", "dqi", "hpbl", "kpbl", "exch_h", "exch_m", "wstar", "delta"))
@@ -312,7 +321,7 @@ def prepare_ysu_column_batch(inputs, *, members, ny, nx, dt, available_bytes,
     launch.outputs = outputs
     launch.inputs = dict(inputs)
     launch.members = members
-    launch.receipt = {"layout": "level-member-y-x", "members": members,
+    launch.receipt = {"layout": "level-member-y-x", "ysu_version": ysu_version, "members": members,
                       "launches_per_call": 1, "entry": "ysu_column",
                       **source_receipt,
                       "shared_fields": list(shared_fields),
@@ -375,7 +384,7 @@ NOAH_SHARED_FIELDS = frozenset({"ivgtyp", "isltyp", "shdmin", "shdmax", "tmn", "
 
 
 def prepare_noah_column_batch(fields, params, *, members, ny, nx, dt, dzs,
-                              shared_fields=(), isurban=13, isice=15,
+                              shared_fields=(), isurban=None, isice=None,
                               xice_threshold=0.5, frpcpn=False, usemonalb=False,
                               rdlai2d=False, opt_thcnd=1, array_module=None):
     """One nonurban Noah launch, shared lookup tables and explicit static loads.
@@ -386,7 +395,13 @@ def prepare_noah_column_batch(fields, params, *, members, ny, nx, dt, dzs,
     """
     if array_module is None:
         import cupy as array_module
-    from gpuwm.core.noah import _F2D, _F3D, _TPB, _device_tables, NUM_SOIL_LAYERS
+    from gpuwm.core.noah import (_F2D, _F3D, _TPB, _device_tables, NUM_SOIL_LAYERS,
+                                 noah_category_ids)
+    if isurban is None or isice is None:
+        # the dataset's own ISURBAN/ISICE, as launch_noah resolves them
+        dataset_isurban, dataset_isice = noah_category_ids(params)
+        isurban = dataset_isurban if isurban is None else isurban
+        isice = dataset_isice if isice is None else isice
     members, ny, nx = _positive(members, "members"), _positive(ny, "ny"), _positive(nx, "nx")
     shared_fields = tuple(shared_fields)
     if set(shared_fields) - NOAH_SHARED_FIELDS:
@@ -536,6 +551,13 @@ class PackedThompsonState:
         self.__dict__.update(arrays)
         self._scratch = dict(scratch)
         self.physics = physics
+        if getattr(self, "use_theta_m", 0):
+            base = self._scratch["mp_theta_m_base"]
+            if self.thb.ndim == 1:
+                base[...] = self.thb[:, None, None]
+            else:
+                nz, ny, nx = self.thb.shape
+                base.reshape(nz, -1, ny, nx)[...] = self.thb[:, None]
 
     def scratch(self, shape, slot, dtype=None):
         try:
@@ -548,6 +570,53 @@ class PackedThompsonState:
 
     def existing_scratch(self, slot):
         return self._scratch.get(slot)
+
+    def thermal_base(self):
+        """Prepared base words in the same column layout as each member."""
+        if getattr(self, "use_theta_m", 0):
+            return self._scratch["mp_theta_m_base"]
+        return self.thb if self.thb.ndim == 3 else self.thb[:, None, None]
+
+    def prognostic_theta(self):
+        return self.thermal_base() + self.thp
+
+    def total_theta(self):
+        from gpuwm.core import constants as c
+        theta = self.prognostic_theta()
+        if getattr(self, "use_theta_m", 0):
+            theta = theta / (np.float32(1.0) + np.float32(c.RVOVRD) * self.qv)
+        return theta
+
+    @contextmanager
+    def analysis_diagnostic_view(self):
+        """Shape this packed state for one whole-state diagnostic call.
+
+        The analysis frame diagnoses reflectivity once, before the first
+        step, through the shared scheme diagnostic
+        (gpuwm.core.state_reflectivity.diagnose).  That diagnostic forms
+        its temperature in the ``refl_t`` slot and reads ``thb`` against
+        the member fields.  ``refl_t`` is dead when the diagnostic returns,
+        so it is admitted for that call only instead of entering the packed
+        arena layout for every step; a shared single-member ``thb`` slab is
+        tiled over the packed members for the same call (same words per
+        member, so the result is the per-member ordinary diagnosis).
+        """
+        import cupy as cp
+        shape = tuple(self.thp.shape)
+        added = "refl_t" not in self._scratch
+        if added:
+            self._scratch["refl_t"] = cp.empty(shape, dtype=np.float32)
+        thb = self.thb
+        if thb.ndim == 3 and tuple(thb.shape) != shape:
+            if thb.shape[1] == 0 or shape[1] % thb.shape[1] or thb.shape[::2] != shape[::2]:
+                raise ValueError(f"shared thb {thb.shape} does not tile the packed members {shape}")
+            self.thb = cp.tile(thb, (1, shape[1] // thb.shape[1], 1))
+        try:
+            yield self
+        finally:
+            self.thb = thb
+            if added:
+                del self._scratch["refl_t"]
 
 
 THOMPSON_VOLUME_SLOTS = (
@@ -563,19 +632,34 @@ THOMPSON_SURFACE_SLOTS = (
 )
 
 
-def thompson_column_scratch_fields(*, nz, ny, nx, reflectivity=False):
+#: Correct mode, finding WB1 (RunConfig.thompson_cloud_surface_booking,
+#: gpuwm/core/thompson_cloud_booking.py): the settled-cloud total and its
+#: per-call amount.  Admitted only when the key is on, so an exact-mode
+#: packed state keeps the inventory it had before the correction.
+THOMPSON_CLOUD_BOOKING_SLOTS = ("mp_cloudnc", "mp_cloudncv")
+
+
+def thompson_column_scratch_fields(*, nz, ny, nx, reflectivity=False,
+                                   cloud_booking=False, use_theta_m=0):
     """The stock classic adapter's named column scratch inventory.
 
     Its interface buffer mp_z8w remains present although the stock adapter
     no longer reads it. Reflectivity is reserved ahead of the output-due
     call so its zero-initialized specified ring exists before capture.
+    ``cloud_booking`` admits the correct-mode WB1 surface slots.
     """
     nz, ny, nx = _positive(nz, "nz"), _positive(ny, "ny"), _positive(nx, "nx")
     fields = [ColumnField(name, (nz, ny, nx)) for name in THOMPSON_VOLUME_SLOTS]
+    if use_theta_m:
+        fields += [ColumnField(name, (nz, ny, nx)) for name in
+                   ("mp_theta_m_qv_before", "mp_theta_m_base")]
     fields += [ColumnField(name, (ny, nx)) for name in THOMPSON_SURFACE_SLOTS]
     fields.append(ColumnField("mp_z8w", (nz + 1, ny, nx)))
     if reflectivity:
         fields.append(ColumnField("refl_10cm", (nz, ny, nx)))
+    if cloud_booking:
+        fields += [ColumnField(name, (ny, nx))
+                   for name in THOMPSON_CLOUD_BOOKING_SLOTS]
     return tuple(fields)
 
 
@@ -592,6 +676,99 @@ def _thompson_base_source(source, *, member_columns):
     return f"#define __ensemble_member_columns {int(member_columns)}\n" + source
 
 
+def registered_column_scratch_fields(cfg, *, nz, ny, nx, reflectivity=False):
+    """The registry column adapter's complete preallocated workspace."""
+    from gpuwm.physics_registry import consumer_row_for_selector
+    row = consumer_row_for_selector("microphysics", "native_column", cfg.mp_physics)
+    if not row:
+        raise ValueError("registered column workspace needs a native_column contract")
+    volumes = ("mp_th", "mp_dz8w", *row["diagnostics"].values(), *row["scratch"].values())
+    fields = [ColumnField(name, (nz, ny, nx)) for name in volumes]
+    fields += [ColumnField(name, (ny, nx)) for name in row["surfaces"].values()]
+    fields.append(ColumnField("mp_z8w", (nz + 1, ny, nx)))
+    if reflectivity:
+        fields.append(ColumnField("refl_10cm", (nz, ny, nx)))
+    return tuple(fields)
+
+
+def prepare_registered_column_batch(state, cfg, *, members, ny, nx, dt,
+                                    available_bytes, array_module=None):
+    """Run all native columns together, sharing only immutable base words."""
+    if array_module is None:
+        import cupy as array_module
+    from gpuwm.physics_registry import consumer_row_for_selector
+    from gpuwm.core.physics_inventory import ring_guard_row
+    from types import SimpleNamespace
+    from gpuwm.core import microphysics, constants as c
+    from gpuwm.core.fed_numbers import number_unnumbered_mass
+    members, ny, nx = _positive(members, "members"), _positive(ny, "ny"), _positive(nx, "nx")
+    if cfg.mp_physics != 55 or not cfg.moist or not np.isfinite(dt) or dt <= 0:
+        raise ValueError("this native column binding requires moist mp_physics=55 and positive finite dt")
+    row = consumer_row_for_selector("microphysics", "native_column", cfg.mp_physics)
+    nz = state.p.shape[0]
+    device = int(array_module.cuda.runtime.getDevice())
+    shape = (nz, members * ny, nx)
+    for name in ("p", "thp", "h_diabatic", "effc", "effi", *row["transport"]):
+        a = getattr(state, name)
+        if (a.shape != shape or a.dtype != np.dtype("float32") or not a.flags.c_contiguous
+                or int(a.device.id) != device):
+            raise ValueError(f"registered column {name} differs from the admitted member layout")
+    for field in registered_column_scratch_fields(cfg, nz=nz, ny=ny, nx=nx, reflectivity=True):
+        state.scratch((field.shape[0], members * ny, nx) if len(field.shape) == 3 else
+                      (members * ny, nx), field.name)
+    base = {}
+    for name, levels in (("thb", nz), ("phb", nz + 1)):
+        a = getattr(state, name)
+        if a.shape == (levels,):
+            base[name] = a[:, None, None, None]
+        elif a.shape == (levels, ny, nx):
+            base[name] = a[:, None]
+        else:
+            raise ValueError(f"registered column {name} needs a shared profile or terrain slab")
+    def volume(a):
+        return a.reshape(a.shape[0], members, ny, nx)
+    def prepare(th, z, dz):
+        array_module.add(base["thb"], volume(state.thp), out=volume(th))
+        if getattr(state, "use_theta_m", 0):
+            array_module.divide(th, np.float32(1.0) + np.float32(c.RVOVRD) * state.qv, out=th)
+        array_module.add(base["phb"], volume(state.php), out=volume(z))
+        array_module.divide(z, np.float32(c.G), out=z)
+        array_module.subtract(z[1:], z[:-1], out=dz)
+    ring = None
+    if (cfg.specified or cfg.nested) and cfg.spec_zone:
+        guard = ring_guard_row(cfg.mp_physics)
+        fields = {name: getattr(state, name) for name in guard["state_fields"]}
+        fields.update({slot: state.existing_scratch(slot) for slot in guard["surface_slots"]})
+        fields.update(h_diabatic=state.h_diabatic, refl_10cm=state.existing_scratch("refl_10cm"))
+        ring = PreparedPhysicsRing(fields, members=members, ny=ny, nx=nx,
+                                   width=cfg.spec_zone, available_bytes=available_bytes,
+                                   zero_fields=("h_diabatic",), array_module=array_module)
+    members_view = SimpleNamespace(
+        thb=base["thb"], use_theta_m=getattr(state, "use_theta_m", 0),
+        physics=getattr(state, "physics", None),
+        **{name: volume(getattr(state, name)) for name in ("thp", "p", "qv", "qi", "ni", "qr", "nr")})
+    def launch(*, refl_10cm_due=False):
+        if int(array_module.cuda.runtime.getDevice()) != device:
+            raise RuntimeError("registered column launch uses a different current device")
+        if ring is not None:
+            ring.capture()
+        try:
+            # apply() numbers a mass that has no number before the scheme
+            # sizes it, inside its ring guard; a packed member that skipped it
+            # kept ISHMAEL's 460 mg particles its ordinary run no longer has.
+            number_unnumbered_mass(members_view, cfg, dt)
+            return microphysics._apply_registered_column(state, cfg, dt, row,
+                refl_10cm_due=refl_10cm_due, prepare=prepare)
+        finally:
+            if ring is not None:
+                ring.restore()
+    launch.state, launch.ring = state, ring
+    launch.receipt = {"members": members, "layout": "level-member-y-x", "suite": "ishmael-55",
+                      "source_policy": "unchanged native column kernel; broadcast shared base words",
+                      "ring_required_bytes": 0 if ring is None else ring.storage.plan.required_bytes(members)}
+    return launch
+
+
 def _clone_thompson_column_adapter(prepare):
     """Retain the stock process order; replace only the shared-base seam.
 
@@ -602,7 +779,14 @@ def _clone_thompson_column_adapter(prepare):
     from gpuwm.core import microphysics
     from gpuwm.core import constants as c
     import cupy as cp
-    source = textwrap.dedent(inspect.getsource(microphysics._apply_thompson))
+    from gpuwm.wrf_exact import ENABLED
+    if ENABLED:
+        # Strict Thompson is the scalar port (_apply_thompson_strict), which
+        # has no packed-column call sites; packing members would run the
+        # default adapter under a strict process.
+        raise ValueError("the packed Thompson column adapter runs the default adapter only; "
+                         "GPUWM_WRF_EXACT=1 runs members through the ordinary runner")
+    source = textwrap.dedent(inspect.getsource(microphysics._apply_thompson_default))
     tree = ast.parse(source)
     original_assignment = ast.dump(ast.parse("pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))").body[0], include_attributes=False)
     counts = {"prepare": 0, "pii": 0}
@@ -632,7 +816,42 @@ def _clone_thompson_column_adapter(prepare):
     namespace = dict(microphysics.__dict__)
     namespace.update(__ensemble_prepare_thompson=prepare, __ensemble_pii_into=pii_into)
     exec(compile(tree, "<admitted-thompson-column-adapter>", "exec"), namespace)
-    return namespace["_apply_thompson"], sha256(source.encode()).hexdigest()
+    return namespace["_apply_thompson_default"], sha256(source.encode()).hexdigest()
+
+
+def _cu99_rain_number_seed(*, members, ny, nx):
+    """Bind the stock seed to shared THB without copying static member slabs."""
+    from gpuwm.core import microphysics
+    source = textwrap.dedent(inspect.getsource(microphysics.seed_cumulus_rain_number))
+    tree = ast.parse(source)
+    original = ast.dump(ast.parse("thermal = state.thp[k] + thb").body[0], include_attributes=False)
+    count = 0
+
+    class Temperature(ast.NodeTransformer):
+        def visit_Assign(self, node):
+            nonlocal count
+            if ast.dump(node, include_attributes=False) == original:
+                count += 1
+                return ast.parse("thermal = __ensemble_seed_thermal(state.thp[k], thb)").body[0]
+            return self.generic_visit(node)
+
+    tree = Temperature().visit(tree)
+    if count != 1:
+        raise ValueError("cumulus rain-number temperature changed; shared-base binding needs a new audit")
+    ast.fix_missing_locations(tree)
+
+    def thermal(theta, thb):
+        if thb.shape[-2:] == (ny, nx):
+            shape = (theta.shape[0], members, ny, nx)
+            # Preserve the stock addition and subsequent dry/moist thermal
+            # conversion. Only the immutable base's member axis broadcasts.
+            return (theta.reshape(shape) + thb[:, None]).reshape(theta.shape)
+        return theta + thb
+
+    namespace = dict(microphysics.seed_cumulus_rain_number.__globals__)
+    namespace["__ensemble_seed_thermal"] = thermal
+    exec(compile(tree, "<admitted-cu99-rain-number-seed>", "exec"), namespace)
+    return namespace["seed_cumulus_rain_number"], sha256(source.encode()).hexdigest()
 
 
 def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
@@ -673,9 +892,19 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
         if array.shape not in ((levels,), (levels, ny, nx)) or array.dtype != np.dtype("float32") or not array.flags.c_contiguous:
             raise ValueError(f"Thompson {name} must be one shared base-state slab or vertical profile")
     # Check the complete scratch contract before a prognostic word moves.
-    for field in thompson_column_scratch_fields(nz=nz, ny=ny, nx=nx):
+    for field in thompson_column_scratch_fields(
+            nz=nz, ny=ny, nx=nx,
+            cloud_booking=getattr(cfg, "thompson_cloud_surface_booking", False) is True,
+            use_theta_m=getattr(cfg, "use_theta_m", 0)):
         packed_shape = ((field.shape[0], members * ny, nx) if len(field.shape) == 3 else (members * ny, nx))
         state.scratch(packed_shape, field.name)
+    state.use_theta_m = int(getattr(cfg, "use_theta_m", 0))
+    if state.use_theta_m:
+        # Admitted and shape/dtype-checked by the loop above (the packed
+        # bank plan owns it; DomainState never allocates this slot).
+        base = state.existing_scratch("mp_theta_m_base")
+        source =state.thb[:, None, None, None] if state.thb.ndim == 1 else state.thb[:, None]
+        array_module.copyto(base.reshape(nz, members, ny, nx), source)
     if members == 1:
         prepare = None
         adapter = microphysics._apply_thompson
@@ -684,6 +913,8 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
     else:
         original = kernels.module_source("thompson")
         source = _thompson_base_source(original, member_columns=ny * nx)
+        if state.use_theta_m:
+            source = "#define GPUWM_USE_THETA_M 1\n" + source
         options = wrf_exact.effective_options(("-std=c++17",)) if wrf_exact.ENABLED else ("-std=c++17",)
         module = array_module.RawModule(code=source, options=options)
         key = f"gpuwm.ensemble.batch_physics:thompson:shared-base-loads[columns={ny * nx}]"
@@ -691,12 +922,13 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
         record_module(key, source=source, options=options, module=module)
         kernel = module.get_function("thompson_adapter_prepare")
 
-        def prepare(*args):
+        def prepare(*args, qv=None):
             # Exact stock argument order; only full shared base-state indexing
             # differs. Field strides remain native (level,all columns).
             size = nz * members * ny * nx
             kernel(((size + 255) // 256,), (256,), args + (np.float32(c.G), np.int32(size),
-                   np.int32(members * ny * nx), np.int32(state.thb.ndim == 3), np.int32(state.phb.ndim == 3)))
+                   np.int32(members * ny * nx), np.int32(state.thb.ndim == 3), np.int32(state.phb.ndim == 3))
+                   + ((qv,) if state.use_theta_m else ()))
 
         adapter, scalar_hash = _clone_thompson_column_adapter(prepare)
         source_receipt = {"source_policy": "integer-only shared base-state indexing",
@@ -710,10 +942,20 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
                             if state.existing_scratch(slot) is not None})
         if state.existing_scratch("refl_10cm") is not None:
             ring_fields["refl_10cm"] = state.existing_scratch("refl_10cm")
+        # WB1's booking zeroes the specified-zone ring through the whole-domain
+        # ring guard, which on a packed state covers only the outer stripes;
+        # each member's own ring words are restored here as the stock guard
+        # leaves them, so a packed member books what its ordinary run books.
+        for slot in THOMPSON_CLOUD_BOOKING_SLOTS:
+            if state.existing_scratch(slot) is not None:
+                ring_fields[slot] = state.existing_scratch(slot)
         ring_fields["h_diabatic"] = state.h_diabatic
         ring = PreparedPhysicsRing(ring_fields, members=members, ny=ny, nx=nx,
                                    width=cfg.spec_zone, available_bytes=available_bytes,
                                    zero_fields=("h_diabatic",), array_module=array_module)
+    seed, seed_hash = (None, None)
+    if cfg.cu_physics == 99:
+        seed, seed_hash = _cu99_rain_number_seed(members=members, ny=ny, nx=nx)
 
     def launch(*, refl_10cm_due=False):
         if int(array_module.cuda.runtime.getDevice()) != device:
@@ -721,6 +963,10 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
         if ring is not None:
             ring.capture()
         try:
+            if seed is not None:
+                # apply() runs this before dispatch inside its ring guard.
+                # Retain that correction on the packed CU99 path as well.
+                seed(state, cfg, dt)
             return adapter(state, cfg, dt, refl_10cm_due=refl_10cm_due)
         finally:
             if ring is not None:
@@ -731,6 +977,8 @@ def prepare_thompson_column_batch(state, cfg, *, members, ny, nx, dt,
                       "adapter_source_sha256": scalar_hash,
                       "ring_required_bytes": 0 if ring is None else ring.storage.plan.required_bytes(members),
                       **source_receipt}
+    if seed is not None:
+        launch.receipt["cu99_rain_number_seed_source_sha256"] = seed_hash
     return launch
 
 
@@ -904,13 +1152,75 @@ class PreparedPhysicsCoupling:
                                          "rqc": rates["dqc"], "rqi": rates.get("dqi")},
                            du=rates["du"], dv=rates["dv"])
 
-    def couple_column_tendencies(self, state, cfg, **rates):
+    def couple_column_tendencies(self, state, cfg, *, shared_zero_components=(), **rates):
+        # shared_zero_components is the single-domain coupler's storage hint
+        # (c563a6f8860: radiation and held KF share one zero backing for the
+        # components they never produce). It is not a rate. This coupler
+        # already owns one persistent output per component per instance and
+        # zeros absent backings in the launch, so the hint needs no storage
+        # here; only the stock contract is kept: never share an active or
+        # optional component.
+        if any(name not in {"ru", "rv", "rqv", "rqc"} or rates.get(name) is not None
+               for name in shared_zero_components):
+            raise ValueError("cannot share an active or optional tendency component")
         du, dv = rates.pop("ru", None), rates.pop("rv", None)
         return self.couple(cfg=cfg, rates=rates, du=du, dv=dv)
 
 
-def bind_column_driver_coupling(driver, *, pbl_coupling, radiation_coupling):
-    """Bind an owned PhysicsDriver's two coupling seams privately.
+def _stock_method(original):
+    """The stock function behind an engine seam marker, and the marker's name.
+
+    ``gpuwm.core.ad_seams.seam`` wraps a stock method in a pass-through that
+    calls it through a closure. Rebinding the wrapper's globals leaves the
+    stock body's own globals in place, so a member binding made on the
+    wrapper would silently keep the ordinary launch. The binding is made on
+    the stock body and the result carries the same seam name again. Any
+    other wrapper is one no audit has read, and is refused.
+    """
+    name = getattr(original, "__ad_seam__", None)
+    if name is None:
+        return original, None
+    from gpuwm.core import ad_seams
+    stock, code = getattr(original, "__wrapped__", None), original.__code__
+    if (stock is None or code.co_name != "marked"
+            or code.co_filename != ad_seams.seam.__code__.co_filename
+            or ad_seams.names().get(name) != stock.__qualname__):
+        raise ValueError(f"stock physics method {original.__name__} has a wrapper no binding audit has read")
+    return stock, name
+
+
+def _marked_again(function, stock, seam_name):
+    """Give a rebound stock body its stock name and, if it had one, its seam."""
+    function.__qualname__ = stock.__qualname__
+    function.__doc__ = stock.__doc__
+    if seam_name is None:
+        return function
+    from gpuwm.core import ad_seams
+    return ad_seams.seam(seam_name)(function)
+
+
+def rebind_stock_globals(original, replacements, *, audit=None):
+    """``original``'s stock code with private global ``replacements``.
+
+    With ``audit`` set, every replaced name must be a global the stock body
+    reads; otherwise the stated sentence is raised.
+    """
+    from types import FunctionType
+    stock, seam_name = _stock_method(original)
+    if audit is not None and any(name not in stock.__code__.co_names for name in replacements):
+        raise ValueError(audit)
+    namespace = dict(stock.__globals__)
+    namespace.update(replacements)
+    function = FunctionType(stock.__code__, namespace, stock.__name__,
+                            stock.__defaults__, stock.__closure__)
+    function.__kwdefaults__ = stock.__kwdefaults__
+    function.__annotations__ = stock.__annotations__
+    return _marked_again(function, stock, seam_name)
+
+
+def bind_column_driver_coupling(driver, *, pbl_coupling, radiation_coupling,
+                                cumulus_coupling=None):
+    """Bind an owned PhysicsDriver's persistent coupling seams privately.
 
     The stock method bytecode, due-call order and carrier bookkeeping remain
     intact. Each method gets its own global lookup dictionary pointing at
@@ -919,7 +1229,7 @@ def bind_column_driver_coupling(driver, *, pbl_coupling, radiation_coupling):
     remain the caller's responsibilities; this is not a complete forecast
     driver constructor.
     """
-    from types import FunctionType, MethodType
+    from types import MethodType
     from gpuwm.core.physics import PhysicsDriver
     if not isinstance(driver, PhysicsDriver):
         raise TypeError("column coupling requires an owned PhysicsDriver")
@@ -933,140 +1243,28 @@ def bind_column_driver_coupling(driver, *, pbl_coupling, radiation_coupling):
     if (pbl_coupling.members, pbl_coupling.nz, pbl_coupling.ny, pbl_coupling.nx) != (
             radiation_coupling.members, radiation_coupling.nz, radiation_coupling.ny, radiation_coupling.nx):
         raise ValueError("persistent physics coupling providers have different rosters/grids")
-    for name, replacement, provider in (
+    bindings = [
         ("_couple_pbl_slot", "couple_ysu_tendencies", pbl_coupling.couple_ysu_tendencies),
         ("_run_radiation", "couple_column_tendencies", radiation_coupling.couple_column_tendencies),
-    ):
-        original = getattr(PhysicsDriver, name)
-        if replacement not in original.__code__.co_names:
-            raise ValueError(f"stock physics method {name} changed its coupling seam; a new binding audit is required")
-        namespace = dict(original.__globals__)
-        namespace[replacement] = provider
-        function = FunctionType(original.__code__, namespace, original.__name__,
-                                original.__defaults__, original.__closure__)
-        function.__kwdefaults__ = original.__kwdefaults__
-        function.__annotations__ = original.__annotations__
+    ]
+    if cumulus_coupling is not None:
+        if (not isinstance(cumulus_coupling, PreparedPhysicsCoupling)
+                or cumulus_coupling in (pbl_coupling, radiation_coupling)
+                or (cumulus_coupling.members, cumulus_coupling.nz,
+                    cumulus_coupling.ny, cumulus_coupling.nx) !=
+                   (pbl_coupling.members, pbl_coupling.nz,
+                    pbl_coupling.ny, pbl_coupling.nx)):
+            raise ValueError("cumulus needs its own matching persistent coupling owner")
+        bindings += [(name, "couple_column_tendencies", cumulus_coupling.couple_column_tendencies)
+                     for name in ("_run_cumulus", "recouple_cumulus_tendencies")]
+    for name, replacement, provider in bindings:
+        function = rebind_stock_globals(
+            getattr(PhysicsDriver, name), {replacement: provider},
+            audit=f"stock physics method {name} changed its coupling seam; a new binding audit is required")
         setattr(driver, name, MethodType(function, driver))
-    driver._ensemble_persistent_couplers = (pbl_coupling, radiation_coupling)
+    driver._ensemble_persistent_couplers = (pbl_coupling, radiation_coupling) + (
+        (cumulus_coupling,) if cumulus_coupling is not None else ())
     return driver
-
-
-ATMOSPHERE_VOLUMES = ("theta", "temperature", "pressure", "exner", "u", "v", "dz", "qv", "qc", "qi", "qs", "rho", "eos_pressure")
-ATMOSPHERE_INTERFACES = ("p_interface", "z_interface")
-
-
-def atmosphere_memory_plan(*, nz, ny, nx, reserved_bytes=0):
-    """Outer-member arithmetic carriers for the exact stock phy_prep DAG."""
-    nz, ny, nx = _positive(nz, "nz"), _positive(ny, "ny"), _positive(nx, "nx")
-    specs = [BatchArraySpec(f"atmosphere:{name}", (nz, ny, nx), "member")
-             for name in ATMOSPHERE_VOLUMES + ("qtot", "mass_coefficient", "layer")]
-    specs += [BatchArraySpec(f"atmosphere:{name}", (nz + 1, ny, nx), "member") for name in ATMOSPHERE_INTERFACES]
-    specs.append(BatchArraySpec("atmosphere:mut", (ny, nx), "member"))
-    return BatchMemoryPlan(tuple(specs), reserved_bytes=reserved_bytes)
-
-
-class PreparedPhysicsAtmosphere:
-    """Member-aware C-grid prep followed by explicit column packing.
-
-    The elementwise operations and downward hydrostatic fold follow
-    core.physics._prepare_atmosphere, in the same order and precision.
-    Every intermediate has a named allocation. The per-level loop remains
-    sequential across height, while each launch contains every member.
-    Actual GPU word qualification against the stock helper is required.
-    """
-
-    def __init__(self, batch, *, available_bytes, array_module=None):
-        if array_module is None:
-            import cupy as array_module
-        from gpuwm.ensemble.batch_state import BatchedDomainState
-        if not isinstance(batch, BatchedDomainState):
-            raise TypeError("physics atmosphere needs the admitted member dycore state")
-        self.batch, self._xp = batch, array_module
-        self.members = batch.members
-        cfg = batch.cfg
-        self.nz, self.ny, self.nx = cfg.nz, cfg.ny, cfg.nx
-        outer_plan = atmosphere_memory_plan(nz=cfg.nz, ny=cfg.ny, nx=cfg.nx)
-        packed_fields = tuple(ColumnField(name, (cfg.nz, cfg.ny, cfg.nx)) for name in ATMOSPHERE_VOLUMES)
-        packed_fields += tuple(ColumnField(name, (cfg.nz + 1, cfg.ny, cfg.nx)) for name in ATMOSPHERE_INTERFACES)
-        packed_fields += (ColumnField("mut", (cfg.ny, cfg.nx)),)
-        packed_plan = column_memory_plan(packed_fields)
-        combined = outer_plan.required_bytes(self.members) + packed_plan.required_bytes(self.members)
-        if combined > available_bytes:
-            raise MemoryError(f"member-aware physics atmosphere needs {combined} bytes before native scheme workspaces")
-        self.storage = BatchStorage(outer_plan, self.members, array_module=array_module, available_bytes=available_bytes)
-        self.columns = ColumnBuffers(packed_fields, members=self.members,
-                                     available_bytes=available_bytes - outer_plan.required_bytes(self.members),
-                                     array_module=array_module)
-        self.device = int(array_module.cuda.runtime.getDevice())
-        self.required_bytes = combined
-
-    def _array(self, name):
-        return self.storage.arrays[f"atmosphere:{name}"]
-
-    def _volume_input(self, name):
-        array = self.batch.storage.arrays[name]
-        spec = self.batch.storage.specs[name]
-        if spec.ownership == "member":
-            return array.reshape((self.members,) + ((spec.shape[0], 1, 1) if len(spec.shape) == 1 else spec.shape))
-        if array.ndim == 1:
-            return array[None, :, None, None]
-        return array[None]
-
-    def __call__(self):
-        if int(self._xp.cuda.runtime.getDevice()) != self.device:
-            raise RuntimeError("physics atmosphere uses a different current device")
-        from gpuwm.core import constants as c
-        xp, state = self._xp, self.batch
-        get = self._array
-        xp.add(self._volume_input("thb"), state.thp, out=get("theta"))
-        xp.divide(state.p, np.float32(c.P0), out=get("exner"))
-        xp.power(get("exner"), np.float32(c.RCP), out=get("exner"))
-        xp.multiply(get("theta"), get("exner"), out=get("temperature"))
-        # Staggered neighbors are selected inside each explicit member.
-        xp.add(state.u[:, :, :, :-1], state.u[:, :, :, 1:], out=get("u"))
-        xp.multiply(get("u"), np.float32(0.5), out=get("u"))
-        xp.add(state.v[:, :, :-1, :], state.v[:, :, 1:, :], out=get("v"))
-        xp.multiply(get("v"), np.float32(0.5), out=get("v"))
-        xp.add(self._volume_input("phb"), state.php, out=get("z_interface"))
-        xp.divide(get("z_interface"), np.float32(c.G), out=get("z_interface"))
-        xp.subtract(get("z_interface")[:, 1:], get("z_interface")[:, :-1], out=get("dz"))
-        get("qtot").fill(0)
-        for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh"):
-            array = state.storage.arrays.get(name)
-            if array is not None:
-                xp.add(get("qtot"), array, out=get("qtot"))
-        mub = state.storage.arrays["mub2d"]
-        xp.add(state.mup, mub if state.storage.specs["mub2d"].ownership == "member" else mub[None], out=get("mut"))
-        xp.multiply(self._volume_input("c1h"), get("mut")[:, None], out=get("mass_coefficient"))
-        xp.add(get("mass_coefficient"), self._volume_input("c2h"), out=get("mass_coefficient"))
-        xp.add(np.float32(1), get("qtot"), out=get("layer"))
-        xp.multiply(get("layer"), get("mass_coefficient"), out=get("layer"))
-        xp.multiply(get("layer"), self._volume_input("dnw"), out=get("layer"))
-        get("p_interface")[:, self.nz].fill(np.float32(state.p_top))
-        for level in range(self.nz - 1, -1, -1):
-            xp.subtract(get("p_interface")[:, level + 1], get("layer")[:, level], out=get("p_interface")[:, level])
-        xp.add(get("p_interface")[:, :-1], get("p_interface")[:, 1:], out=get("pressure"))
-        xp.multiply(get("pressure"), np.float32(0.5), out=get("pressure"))
-        for name in ("qv", "qc", "qi", "qs"):
-            array = state.storage.arrays.get(name)
-            if array is None:
-                get(name).fill(0)
-            else:
-                xp.copyto(get(name), array)
-        xp.add(np.float32(1), get("qv"), out=get("rho"))
-        xp.divide(get("rho"), state.alt, out=get("rho"))
-        xp.copyto(get("eos_pressure"), state.p)
-        result = {name: self.columns.pack(name, get(name)) for name in ATMOSPHERE_VOLUMES + ATMOSPHERE_INTERFACES}
-        self.columns.pack("mut", get("mut"))
-        return {name: array for name, array in result.items() if name != "eos_pressure"}
-
-    @property
-    def packed_eos_pressure(self):
-        return self.columns.packed("eos_pressure")
-
-    @property
-    def packed_mut(self):
-        return self.columns.packed("mut")
 
 
 def packed_physics_atmosphere_fields(*, nz, ny, nx):
@@ -1111,7 +1309,7 @@ class PreparedPackedPhysicsAtmosphere:
                     "u": (self.nz, members * ny, nx + 1),
                     "v": (self.nz, members * (ny + 1), nx),
                     "php": (self.nz + 1, members * ny, nx)}
-        for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh"):
+        for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qi2", "qi3"):
             if getattr(state, name, None) is not None:
                 required[name] = shape
         for name, wanted in required.items():
@@ -1160,8 +1358,10 @@ class PreparedPackedPhysicsAtmosphere:
         from gpuwm.core import constants as c
         xp, state, out = self._xp, self.state, self._out
         xp.add(self._thb, self._volume(state.thp), out=out("theta"))
-        xp.divide(self._volume(state.p), np.float32(c.P0), out=out("exner"))
-        xp.power(out("exner"), np.float32(c.RCP), out=out("exner"))
+        if int(getattr(state, "use_theta_m", getattr(getattr(state, "cfg", None), "use_theta_m", 0))):
+            xp.divide(out("theta"), np.float32(1.0) + np.float32(c.RVOVRD) * self._volume(state.qv), out=out("theta"))
+        from gpuwm.core.physics import _physics_exner
+        _physics_exner(self._volume(state.p), out=out("exner"))
         xp.multiply(out("theta"), out("exner"), out=out("temperature"))
         u = state.u.reshape(self.nz, self.members, self.ny, self.nx + 1)
         v = state.v.reshape(self.nz, self.members, self.ny + 1, self.nx)
@@ -1173,7 +1373,7 @@ class PreparedPackedPhysicsAtmosphere:
         xp.divide(out("z_interface"), np.float32(c.G), out=out("z_interface"))
         xp.subtract(out("z_interface")[1:], out("z_interface")[:-1], out=out("dz"))
         out("qtot").fill(0)
-        for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh"):
+        for name in ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qi2", "qi3"):
             value = getattr(state, name, None)
             if value is not None:
                 xp.add(out("qtot"), self._volume(value), out=out("qtot"))
@@ -1192,6 +1392,9 @@ class PreparedPackedPhysicsAtmosphere:
         for name in ("qv", "qc", "qi", "qs"):
             value = getattr(state, name, None)
             moist[name] = value if value is not None else self.columns.packed(f"dry_{name}")
+        # PBL receives WRF's QI (the first habit). Radiation's own driver
+        # combines QI/QI2/QI3; changing this shared PBL input mixes their
+        # tendencies into the wrong prognostic carrier.
         xp.add(np.float32(1), self._volume(moist["qv"]), out=out("rho"))
         xp.divide(out("rho"), self._volume(state.alt), out=out("rho"))
         result = {name: self.columns.packed(name) for name in ("theta", "temperature", "pressure", "p_interface",
@@ -1202,7 +1405,8 @@ class PreparedPackedPhysicsAtmosphere:
 
 def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx,
                                      pbl_coupling, radiation_coupling,
-                                     available_bytes, array_module=None):
+                                     available_bytes, array_module=None,
+                                     cumulus_coupling=None):
     """Route an initialized default-suite driver through all-member leaves.
 
     Initialization remains the prepared-input factory's responsibility. Its
@@ -1224,16 +1428,23 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
     from gpuwm.ingest.soil import NOAH_LAYER_THICKNESS_M
     if not isinstance(driver, PhysicsDriver) or not isinstance(atmosphere, PreparedPackedPhysicsAtmosphere):
         raise TypeError("default column binding requires an owned PhysicsDriver and admitted packed atmosphere")
-    if (cfg.mp_physics, cfg.sf_surface_physics, cfg.bl_pbl_physics) != (8, 2, 1) or cfg.sf_sfclay_physics not in (1, 91):
-        raise ValueError("this native binding implements Thompson/Noah/YSU/MM5; the configured suite needs its own qualified binding")
-    if cfg.cu_physics or cfg.sf_urban_physics or getattr(cfg, "sf_surface_mosaic", 0) or driver.terrain_drag is not None:
-        raise ValueError("this default column binding has no cumulus, urban, mosaic or terrain-drag producer binding")
+    if (cfg.mp_physics not in (8, 55) or (cfg.sf_surface_physics, cfg.bl_pbl_physics) != (2, 1)
+            or cfg.sf_sfclay_physics not in (1, 91)):
+        raise ValueError("this native binding implements Thompson or ISHMAEL with Noah/YSU/MM5; the configured suite needs its own qualified binding")
+    if (cfg.cu_physics not in (0, 99) or cfg.sf_urban_physics or getattr(cfg, "sf_surface_mosaic", 0)
+            or driver.terrain_drag is not None or getattr(driver, "sfclay_varf", None) is not None):
+        raise ValueError("this default column binding supports CU0/99 and has no urban, mosaic, terrain-drag "
+                         "or kim_tofd form-drag producer binding")
+    if cfg.cu_physics == 99 and cfg.mp_physics != 8:
+        raise ValueError("the qualified packed CU99 binding requires mp_physics=8")
+    if bool(cfg.cu_physics) != (cumulus_coupling is not None):
+        raise ValueError("CU99 requires a separate retained cumulus coupling owner")
     if getattr(driver, "swint", None) is not None:
         raise ValueError("this default column binding has no swint_opt = 1 binding: the surface shortwave carrier "
                          "holds one member's fields, and banked members would be interpolated with a shape it refuses")
     if driver.state is not atmosphere.state:
         raise ValueError("the initialized physics driver and atmosphere preparer own different states")
-    if driver.tendencies is not driver.pbl_tendencies:
+    if not cfg.cu_physics and driver.tendencies is not driver.pbl_tendencies:
         raise ValueError("positive PBL cadence needs a separate admitted composition target before native column binding")
     if getattr(cfg, "use_adaptive_time_step", False):
         raise ValueError("member adaptive clocks can diverge; this identity-qualified column binding requires the same fixed step")
@@ -1262,7 +1473,8 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
               "qfx": f["qfx"], "wspd": f["wspd"], "br": f["br"], "psim": f["fm"], "psih": f["fh"],
               "xland": f["xland"], "u10": f["u10"], "v10": f["v10"]}
     ysu = prepare_ysu_column_batch(inputs, members=members, ny=ny, nx=nx, dt=driver.bldt_seconds,
-        topdown=cfg.ysu_topdown_pblmix, available_bytes=available_bytes - extras_plan.required_bytes(members),
+        topdown=cfg.ysu_topdown_pblmix, ysu_version=cfg.ysu_version,
+        available_bytes=available_bytes - extras_plan.required_bytes(members),
         array_module=array_module, shared_fields=tuple(sorted(shared_surfaces & {"xland"})))
     sf_inputs = {"u": active["u"][0], "v": active["v"][0], "t": active["temperature"][0], "qv": active["qv"][0],
                  "p": active["pressure"][0], "dz8w": active["dz"][0], "psfc": active["p_interface"][0],
@@ -1318,6 +1530,8 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
     def native_ysu(*args, **kwargs):
         actual = list(args[:10]) + [kwargs["rthraten"]] + [kwargs[name] for name in YSU_SURFACES]
         verify_pointers(actual, [inputs[name] for name in YSU_COLUMNS + YSU_SURFACES])
+        if kwargs.get("ysu_version", "wrf_480") != cfg.ysu_version:
+            raise ValueError("YSU generation changed after admission; entrainment tendencies would use a different cap")
         if kwargs.get("bep") is not None or kwargs.get("topo") is not None or np.float32(kwargs["dt"]) != np.float32(driver.bldt_seconds):
             raise ValueError("YSU options changed after the native column launch was admitted")
         return ysu()
@@ -1338,18 +1552,33 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
         array_module.add(owned.rthratenlw, owned.rthratensw, out=heating)
         return heating
 
-    bind_column_driver_coupling(driver, pbl_coupling=pbl_coupling, radiation_coupling=radiation_coupling)
+    bind_column_driver_coupling(driver, pbl_coupling=pbl_coupling,
+                               radiation_coupling=radiation_coupling,
+                               cumulus_coupling=cumulus_coupling)
     for method, global_name, entry in (("_run_sfclay", "launch_sfclay", native_sfclay),
                                       ("_run_noah", "launch_noah", native_noah)):
-        original = getattr(PhysicsDriver, method)
-        namespace = dict(original.__globals__)
-        namespace[global_name] = entry
-        function = FunctionType(original.__code__, namespace, original.__name__, original.__defaults__, original.__closure__)
-        function.__kwdefaults__ = original.__kwdefaults__
+        function = rebind_stock_globals(
+            getattr(PhysicsDriver, method), {global_name: entry},
+            audit=f"stock physics method {method} changed its launch seam; a new binding audit is required")
         setattr(driver, method, MethodType(function, driver))
     original = PhysicsDriver._run_ysu
-    tree = ast.parse(textwrap.dedent(inspect.getsource(original)))
-    target = ast.dump(ast.parse("cp.ascontiguousarray(self.rthratenlw + self.rthratensw)", mode="eval").body, include_attributes=False)
+    # The 2.9.1 exact chain routes YSU's RTHRATEN through
+    # radiation_theta_forcing(), which is the LW + SW sum whenever the strict
+    # coupled total (_wrf_rthraten) is absent; the packed producer below is
+    # that sum, so a driver carrying the strict total has no packed producer.
+    if getattr(driver, "_wrf_rthraten", None) is not None:
+        raise ValueError("the packed YSU producer sums the LW and SW heating rows; "
+                         "a strict process's coupled RTHRATEN has no packed producer")
+    stock, seam_name = _stock_method(original)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(stock)))
+    # The stock source carries its seam marker; the marker is put back on the
+    # rebuilt method below under the stock name, never executed from the text.
+    marker = ([] if seam_name is None else
+              [ast.dump(ast.parse(f"_ad_seam({seam_name!r})", mode="eval").body, include_attributes=False)])
+    if [ast.dump(node, include_attributes=False) for node in tree.body[0].decorator_list] != marker:
+        raise ValueError("YSU's decorators changed; its preallocated producer needs a new source audit")
+    tree.body[0].decorator_list = []
+    target = ast.dump(ast.parse("cp.ascontiguousarray(self.radiation_theta_forcing())", mode="eval").body, include_attributes=False)
     replacements = [0]
 
     class HeatingSum(ast.NodeTransformer):
@@ -1363,10 +1592,10 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
     if replacements != [1]:
         raise ValueError("YSU's held radiation sum changed; its preallocated producer needs a new source audit")
     ast.fix_missing_locations(tree)
-    namespace = dict(original.__globals__)
+    namespace = dict(stock.__globals__)
     namespace.update(launch_ysu=native_ysu, __ensemble_sum_radiation=sum_radiation)
     exec(compile(tree, "<admitted-default-ysu-column-driver>", "exec"), namespace)
-    setattr(driver, "_run_ysu", MethodType(namespace["_run_ysu"], driver))
+    setattr(driver, "_run_ysu", MethodType(_marked_again(namespace["_run_ysu"], stock, seam_name), driver))
 
     def held_zero(original, coupling):
         return PhysicsTendencies(coupling.outputs["ru"], coupling.outputs["rv"],
@@ -1380,15 +1609,21 @@ def bind_owned_default_column_driver(driver, cfg, atmosphere, *, members, ny, nx
     driver.pbl_tendencies = held_zero(old_pbl, pbl_coupling)
     driver.radiation_tendencies = held_zero(driver.radiation_tendencies, radiation_coupling)
     arrays = extras.arrays
-    driver.cumulus_tendencies = PhysicsTendencies(
-        arrays["physics:driver:zero_ru"].reshape(nz, members * ny, nx + 1),
-        arrays["physics:driver:zero_rv"].reshape(nz, members * (ny + 1), nx),
-        *(arrays[f"physics:driver:zero_{name}"].reshape(nz, members * ny, nx) for name in ("rtheta", "rqv", "rqc")))
-    assert shared_target
-    driver.tendencies = driver.pbl_tendencies
+    if cfg.cu_physics:
+        # Keep the separately banked composition target. Rebuild from each
+        # column's raw held rates, preserving native restart/expiry semantics.
+        driver.recouple_cumulus_tendencies(driver.state, cfg)
+    else:
+        driver.cumulus_tendencies = PhysicsTendencies(
+            arrays["physics:driver:zero_ru"].reshape(nz, members * ny, nx + 1),
+            arrays["physics:driver:zero_rv"].reshape(nz, members * (ny + 1), nx),
+            *(arrays[f"physics:driver:zero_{name}"].reshape(nz, members * ny, nx) for name in ("rtheta", "rqv", "rqc")))
+        assert shared_target
+        driver.tendencies = driver.pbl_tendencies
     driver.state.prepared_physics_atmosphere = atmosphere
     driver._ensemble_native_column_owners = (ysu, sfclay, noah, extras, atmosphere)
-    driver._ensemble_native_column_receipt = {"members": members, "suite": "thompson-noah-ysu-mm5",
+    driver._ensemble_native_column_receipt = {"members": members, "suite": "ishmael-noah-ysu-mm5" if cfg.mp_physics == 55 else "thompson-noah-ysu-mm5",
+        "cu_physics": cfg.cu_physics,
         "shared_surface_fields": sorted(shared_surfaces),
         "required_binding_bytes": required, "ysu": ysu.receipt, "sfclay": sfclay.receipt, "noah": noah.receipt,
         "extra_allocations": list(extras_plan.inventory(members))}

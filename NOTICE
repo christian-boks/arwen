@@ -1,10 +1,71 @@
 ArWen (Python package "gpuwm", preprocessor "rw-wps")
 Copyright 2026 ArWen contributors
 
+gpuwm/core/gsfcgce_constants.py and kernels/gsfcgce.cu and
+kernels/gsfcgce_refl.cu transcribe the Goddard GCE microphysics and radar
+operators in WRF phys/module_mp_gsfcgce.F and module_mp_radar.F, pinned in
+tools/gsfcgce_wrf461_oracle/SOURCE.md. The embedded coefficient tables
+share that source's public-domain terms. The WRF notice below and
+licenses/LICENSE-WRF-public-domain.txt apply to these transcriptions.
+gpuwm/core/kernels/slab.cu, the slab soil preparation in
+tools/grib1_bridge/src/slab_init.rs, and tools/slab_wrf461_oracle implement
+WRF's five-layer thermal diffusion scheme and its native replay. The
+v4.7.1 module_sf_slab.F and LANDUSE.TBL are byte-identical to v4.6.1.
+The WRF public-domain notice below and
+licenses/LICENSE-WRF-public-domain.txt apply to those portions.
+
+gpuwm/core/kernels/gsfcgce4ice.cu, gsfcgce4ice_aux.cu and
+radar_backscatter_common.cuh transcribe WRF v4.6.1
+phys/module_mp_gsfcgce_4ice_nuwrf.F and phys/module_mp_radar.F.
+The WRF public-domain notice below and licenses/LICENSE-WRF-public-domain.txt
+apply. Source pins, the per-file licence review and table provenance are in
+tools/gsfcgce4ice_wrf461_oracle/SOURCE.md.
+The cu_physics=93 CUDA column kernel transcribes WRF phys/module_cu_gd.F.
+The source is identical in WRF v4.6.1 and v4.7.1. The WRF public-domain
+notice below and licenses/LICENSE-WRF-public-domain.txt apply. It uses no
+external coefficient tables. The existing shared float32 math headers keep
+their own notices and licences.
+
+
+gpuwm/ad (tangent-linear and adjoint building blocks) contains no third-party
+code. Its checkpoint schedule (gpuwm/ad/revolve.py) is written from the
+published results of A. Griewank, Achieving logarithmic growth of temporal and
+spatial complexity in reverse automatic differentiation, Optimization Methods
+and Software 1 (1992) 35-54, and A. Griewank and A. Walther, Algorithm 799:
+revolve, ACM Transactions on Mathematical Software 26(1) (2000) 19-45; no
+published program was used. The derivative kernels in
+gpuwm/ad/kernels/generated/ are generated from gpuwm's own kernels named in
+their first lines and carry those kernels' terms: coriolis_map transcribes WRF
+(the WRF public-domain notice below and licenses/LICENSE-WRF-public-domain.txt
+apply); diffusion is gpuwm's own code under this package's licence.
+
+gpuwm/ad/regional (the regional adjoint) contains no third-party code. Its
+derivative kernels and handlers are written from, or generated from, gpuwm's
+own kernels named in each file's first lines, and carry those kernels' terms:
+the dycore, acoustic, advection, diffusion, boundary, Thompson, YSU, surface-
+layer and Noah kernels transcribe WRF (the WRF public-domain notice below and
+licenses/LICENSE-WRF-public-domain.txt apply); the radiation derivatives
+follow gpuwm's port of RTE+RRTMGP (licenses/LICENSE-RTE-RRTMGP-BSD-3-Clause.txt
+applies); the elementwise and seam derivatives follow gpuwm's own code.
+
+gpuwm/core/boulac.py and gpuwm/core/kernels/boulac.cu transcribe the
+BouLac PBL from WRF v4.7.1 phys/module_bl_boulac.F. Its source is identical
+to the pinned v4.6.1 module used by tools/boulac_wrf461_oracle. The WRF
+public-domain notice below and licenses/LICENSE-WRF-public-domain.txt
+apply. tools/boulac_wrf471_oracle/PIN.json records the source and licence.
+
 gpuwm/core/kernels/tiedtke.cu and tiedtke_routines.cuh implement the original
 cumulus scheme from WRF v4.6.1 phys/module_cu_tiedtke.F. The WRF public-domain
 notice below and licenses/LICENSE-WRF-public-domain.txt apply to those
 equations and tools/tiedtke_wrf461_oracle/oracle.F90.
+
+gpuwm/core/kernels/bmj.cu transcribes BMJDRV, BMJ, TTBLEX, BMJINIT and
+SPLINE from WRF v4.6.1 phys/module_cu_bmj.F. Its sole model dependency is
+share/module_model_constants.F. Both files are covered by the WRF public
+domain statement below and licenses/LICENSE-WRF-public-domain.txt.
+BMJINIT generates its lookup tables on the GPU; no separate table asset
+is redistributed. The pinned source and licence hashes are recorded by
+tools/bmj_wrf461_oracle/build.sh and instrument_native.py.
 
 gpuwm/ensemble/stochastic.py and
 gpuwm/core/kernels/ensemble_stochastic.cu implement Philox4x32-10 using
@@ -56,6 +117,11 @@ and TLS libraries, are inventoried with their licence texts in
 licenses/THIRD-PARTY-LICENSES-zarr-binary.txt. That notice also accompanies
 the bridge bundle's map-asset tree.
 
+The Icechunk native-history writer (rw_icechunk, in the bridge bundle and
+fetched on demand) is built from tools/rw_icechunk/Cargo.lock. Its locked
+dependencies are inventoried with their licence texts in
+licenses/RW-ICECHUNK-THIRD-PARTY.txt.
+
 Licensed under the Apache License, Version 2.0. Third-party datasets,
 tables, vendored components, and dependencies retain their own licenses
 and notices. Per-asset provenance (sources, generation recipes, SHA-256
@@ -96,6 +162,21 @@ See "Source Sans 3" below.
 
 --------------------------------------------------------------------------
 
+The Pleim-Xiu land-surface column in gpuwm/core/kernels/pxlsm.cu and the
+land-use tables in gpuwm/data/pxlsm/pxlsm_tables.json derive from WRF
+phys/module_sf_pxlsm.F and phys/module_sf_pxlsm_data.F. The standalone
+oracle also compiles share/module_model_constants.F and
+frame/module_wrf_error.F. These four source files are byte-identical in
+WRF v4.6.1 and v4.7.1. Their source and license hashes are retained in
+tools/pxlsm_wrf461_oracle/source-pin.json. The WRF public-domain notice
+below and licenses/LICENSE-WRF-public-domain.txt apply to these copies
+and derived tables. No competitor implementation was used.
+The PX coupled driver, initialization and lifecycle bindings also follow
+WRF's public-domain module_surface_driver.F, module_physics_init.F,
+module_soil_pre.F, module_check_a_mundo.F and Registry.EM_COMMON; hashes
+and source licence review are retained in
+tools/pxlsm_wrf461_oracle/coupling-source-pin.json.
+
 WRF / NCAR / UCAR
 
 The MYNN mixing-length option 2 and post-PBL scalar diffusion in
@@ -135,6 +216,16 @@ reproduction rather than paraphrase. WRF v4.6.1 LICENSE.txt, in full:
 
     WRF(R) is a registered trademark of the University Corporation for
     Atmospheric Research (UCAR).
+
+The CUDA cloud-fraction, FARMS, cumulus-radiation merge, stock aerosol
+optics and eclipse routines in gpuwm/core/kernels/{cldfra3,farms,
+cu_radiation,wrf_stock_aer3,solar_eclipse}.cu transcribe public WRF source.
+The distributed eclipse_besselian_elements.dat table is also from WRF.
+Source and table pins and individual licence checks are retained in
+tools/cloud_aerosol_wrf471_oracle/sources.json. The WRF notice applies.
+The isolated strict log10 helper retains the CORE-MATH MIT notice in
+licenses/LICENSE-CORE-MATH-MIT.txt. The external CESM aerosol dataset is
+not distributed by this port.
 
 The unwrapped text, byte-identical to WRF v4.6.1's own LICENSE.txt
 (md5 ea0d72123846bafa972b29ca41f89b1a) and carrying the registered
@@ -353,6 +444,108 @@ option's WRF-Chem transcriptions (the Freitas plume solver and the
 large-scale wet removal, from WRF v4.7.1's chem/ directory) are WRF code
 under the WRF notice above.
 
+The scale-aware TKE moist EDMF boundary layer (bl_pbl_physics = 901;
+gpuwm/core/satmedmf.py and the satmedmf.cu kernel with its GFS constant
+headers) transcribes satmedmfvdifq from the same project, ccpp-physics at
+commit 1d9b076503c27cd4cfa8b22a977a71e889cbb149 (tag GFSv17.HR4),
+"Copyright 2017, NOAA, UCAR/NCAR CU/CIRES" under the Apache License,
+Version 2.0. Its pinned source and licence text are reproduced at
+licenses/NOTICE-CCPP-SATMEDMF.txt.
+
+Its GFS v17 build (RunConfig satmedmf_options = "gfs_v17";
+gpuwm/core/kernels/satmedmf_column_gfsv17.cuh) transcribes tridi.f, mfpbltq.f
+and mfscuq.f from the same project at commit
+afc1d79697ad0124cb019cde3b92921a7b4c776f (branch production/GFS.v17) with the
+GFSv17.HR4 satmedmfvdifq.F above, and the GFS v17 interstitials on the card
+(gpuwm/core/gfs_mp_post.py and kernels/gfs_mp_post.cu: GFS_MP_generic_post,
+maximum_hourly_diagnostics) port the same project's files at commit
+8b1a00854f8355ce8860c5081c7e1e3bd5370834; both under the same Apache License,
+Version 2.0 notice (pins: tools/satmedmf_ccpp_oracle/gfsv17_source.json,
+gfsv17dev_source.json, tools/gfs_mp_post_oracle/source.json).
+
+The convective cloud water and cover the SAS (cu_physics = 94) kernel
+diagnoses for the radiation (gpuwm/core/kernels/gfs_sas.cu
+sas_convective_cloud, gpuwm/core/sas.py convective_cloud) follow the same
+project's physics/CONV/SAMF/samfdeepcnv.f (ufs-community/ccpp-physics main,
+read 27 Nov 2026): cnvw = cnvwt * xmb * dt2 with cnvwt = etah * qlk * g / dp,
+and cnvc = 0.04 * ln(1 + 675 * eta * xmb) bounded to [0, 0.6]; the NSCV
+(shcu_physics = 4) kernel's shallow counterpart (gpuwm/core/kernels/
+shcu_nscv.cu, gpuwm/core/shcu_nscv.py convective_cloud) follows the same
+project's physics/CONV/SAMF/samfshalcnv.f (cover bounded to [0, 0.2]). "Copyright
+2017, NOAA, UCAR/NCAR CU/CIRES", Apache License, Version 2.0, as above.
+
+The GFS v17 ozone and stratospheric water-vapour photochemistry (RunConfig
+oz_phys_2015 / h2o_phys; gpuwm/core/gfs_photochem.py and the gfs_photochem.cu
+kernel) ports physics/photochem/module_ozphys.F90 (setup_o3prog,
+update_o3prog, run_o3prog_2015), physics/photochem/module_h2ophys.F90 and
+physics/Interstitials/UFS_SCM_NEPTUNE/GFS_photochemistry.F90 from the same
+project, ccpp-physics at commit 8b1a00854f8355ce8860c5081c7e1e3bd5370834,
+"Copyright 2017, NOAA, UCAR/NCAR CU/CIRES" under the Apache License,
+Version 2.0. Its forcing tables (gpuwm/data/gfs_photochem/) are NOAA's public
+GFS fix files ozprdlos_2015_new_sbuvO3_tclm15_nuchem.f77 and
+global_h2o_pltc.f77 (noaa-nws-global-pds fix/am/20220805), US government data.
+
+GFS v17 physics group (ccpp-physics)
+
+The GFS v17 physics group gpuwm-hex's gfs_v17 suite calls (gpuwm/core/gfs_group.py,
+gfs_v17_bind.py, gfs_v17_host.py and the kernels they launch) ports, from
+ufs-community/ccpp-physics at commit 8b1a00854f8355ce8860c5081c7e1e3bd5370834:
+the GFS radiation group (GFS_rrtmgp_setup, GFS_rad_time_vary, GFS_rrtmgp_pre,
+GFS_radiation_surface, GFS_rrtmgp_cloud_mp, GFS_rrtmgp_cloud_overlap,
+rrtmgp_aerosol_optics with aerinterp, rrtmgp_lw_main,
+rrtmgp_sw_main, GFS_radiation_post) and dcyc2t3 (gpuwm/core/gfs_radiation.py,
+gfs_radiation_inputs.py, kernels/gfs_rrtmgp.cu, kernels/gfs_radiation_inputs.cu);
+the GFS surface layer and its interstitials (sfc_diff, GFS_surface_generic_pre and
+_post, GFS_surface_composites_pre, _inter and _post, GFS_surface_loop_control,
+sfc_diag, sfc_diag_post; gpuwm/core/gfs_surface.py, kernels/gfs_surface.cu);
+noahmpdrv and sfc_land with the in-tree Noah-MP of ccpp-physics
+(gpuwm/core/noahmp_gfs.py, kernels/noahmp_gfs/; not the UCAR-licensed
+NCAR/noahmp v5); ugwpv1_gsldrag and ugwpv1_gsldrag_post with drag_suite_psl and
+the UGWP v1 non-stationary solver (gpuwm/core/ugwpv1_gsldrag.py and its kernel);
+the GFS physics interstitials (get_prs_fv3, get_phi_fv3, GFS_suite_interstitial_1
+to _4, GFS_PBL_generic_pre and _post, GFS_GWD_generic_pre and _post,
+GFS_photochemistry_post) and the CCPP metadata the group is bound by
+(gpuwm/data/gfs_v17_ccpp_meta.json, gfs_v17_pool_template.json,
+gfs_v17_surface_map.json, generated from the schemes' .meta files). The
+repository's root LICENSE reads "Copyright 2017, NOAA, UCAR/NCAR CU/CIRES" under
+the Apache License, Version 2.0; per-scheme notices are
+licenses/NOTICE-CCPP-GFS-V17-START.txt, licenses/NOTICE-CCPP-NSST.txt,
+licenses/NOTICE-CCPP-SAMF.txt, licenses/NOTICE-CCPP-SICE-OCEAN.txt,
+licenses/NOTICE-CCPP-SATMEDMF.txt and
+gpuwm/core/kernels/noahmp_gfs/NOTICE-ccpp-physics.txt. The RRTMGP solvers
+follow RTE+RRTMGP v1.9.3 (licenses/LICENSE-RTE-RRTMGP-BSD-3-Clause.txt). The
+suite's call order and namelist values are configuration facts; no file of
+ufsatm or of the global workflow is copied.
+
+NOAA's GFS fix files the suite reads (RRTMGP k-distributions and cloud optics,
+solar constant, CO2 history, GOCART aerosol optics, the MERRA-2 aerosol
+climatology, the ozone and water-vapour photochemistry forcing) are not in
+this package: they are fetched from NOAA's public bucket noaa-nws-global-pds
+(https://noaa-nws-global-pds.s3.amazonaws.com/fix/) at first use and checked
+by size and sha256 (gpuwm/data/gfs_v17/radiation_fix_manifest.v1.json). The
+C768 soil colour tiles are separate. The engine reads the local files supplied
+with --soil-color-tile. The gpuwm-hex GFS v17 forecast start fetches the six
+NOAA tiles and checks them against its own SOIL_COLOR_PINS. NOAA asks that its
+data be credited; its use here implies no endorsement by or affiliation with NOAA.
+The MERRA-2 aerosol climatology is derived from NASA GMAO's MERRA-2
+reanalysis; acknowledge NASA GMAO when using it.
+
+--------------------------------------------------------------------------
+
+TEMPO microphysics (NCAR/TEMPO)
+
+The TEMPO microphysics kernels (gpuwm/core/kernels/tempo/) and the rw-tempo
+crate's tempo_init and table readers (tools/rustwx/crates/rw-tempo)
+transcribe TEMPO, the Thompson-Eidhammer Microphysics Parameterization for
+Operations, https://github.com/NCAR/TEMPO at commit
+9adf9ef2827104640125f0c322e1218fce74e94c (tag tempo_v3.0.3). That project is
+"Copyright 2026, NOAA, UCAR/NCAR CU/CIRES" and licensed under the Apache
+License, Version 2.0, the licence ArWen itself carries. The notice and the
+list of modifications ship beside the kernels at
+gpuwm/core/kernels/tempo/NOTICE-TEMPO.txt. TEMPO's lookup tables are not
+packaged; gpuwm.tempo_assets fetches TEMPO's published tempo_v3.1.0 release
+assets and checks them against pinned SHA-256 digests.
+
 --------------------------------------------------------------------------
 
 NOAA EMC Unified Post Processor (UPP)
@@ -408,16 +601,16 @@ by their own author. ArWen transcribed them from glibc's copy at
 sysdeps/ieee754/flt-32/, which reproduces Arm's text unchanged apart
 from symbol renaming, branch-hint and cast macro spellings, and
 symbol-versioning declarations -- none of which ArWen reproduces. Those
-transcriptions appear in fifteen files under gpuwm/core/kernels/ --
-glibc_flt32.cuh,
-mynn_dmp_sibling.cu, mynn_pbl.cu, noahmp_bareflux.cu,
-noahmp_fluxprep.cu, noahmp_leaves.cu, noahmp_radiation.cu,
-noahmp_snow.cu, noahmp_soilwater.cu, noahmp_vegeflux.cu,
-noahmp_vegprecip.cu, noahmp_water.cu, rrtmg_lw.cu, rrtmg_sw.cu and
-vert_interp.cu (the logf core of the GPU vertical interpolation) -- and
-once more, in Python, in gpuwm/core/noahmp_libm.py. Sixteen files, and the
-count is machine-derived: those are exactly the files that reproduce Arm's
-coefficient tables.
+transcriptions appear under gpuwm/core/kernels/ in 24 files: glibc_flt32.cuh,
+glibc_flt32_fma.cuh, glibc_trig_flt32.cuh, mynn_libm.cuh, mynn_pbl.cu,
+mynn_surface_libm.cuh, noahmp_bareflux.cu, noahmp_bareflux_options.cuh,
+noahmp_fluxprep.cu, noahmp_leaves.cu, noahmp_radiation.cu, noahmp_snow.cu,
+noahmp_soilwater.cu, noahmp_vegeflux.cu, noahmp_vegprecip.cu, noahmp_water.cu,
+noahmp_water_options.cuh, p3_gnu239.cuh, rrtmg_lw.cu, rrtmg_sw.cu,
+rrtmgp_libm.cuh, thompson_aerosol_libm.cuh, tiedtke_support.cuh,
+vert_interp.cu. The scope is generated by
+tools/update_kernel_license_scopes.py from the coefficient tables. The Python
+log/exp/pow copy in gpuwm/core/noahmp_libm.py is separate.
 
 vert_interp.cu's wrf_vi_pressure_log uses the Arm logf tables from
 glibc_flt32.cuh and reproduces its range reduction and polynomial with
@@ -445,8 +638,7 @@ renamings, qualifiers, macro spellings and splitting polynomial helpers
 into sincosf_poly.h. Integration aliases and IFUNC wrappers are not copied.
 The MIT branch is elected for these parts too; the full Arm permission
 notice below and licenses/LICENSE-Arm-optimized-routines-MIT.txt apply.
-This adds one trig header to the fifteen log/exp/pow kernel files above;
-the Python log/exp/pow copy remains separate.
+The generated scope above includes this trig header.
 
 The grant ArWen elects is Arm's MIT, and the sequence matters enough to
 state exactly rather than compress. At the vintage glibc imported -- Arm
@@ -568,16 +760,42 @@ portions of this work:
 
 FP32 libm transcriptions -- FDLIBM (Sun Microsystems, Inc.)
 
+gpuwm/data/mynn471/erff.cuh carries the Sun single-precision erf routine
+with its original permission notice. The same routine is embedded in the
+generated model.cu and its source-bound images. The MYNN numerical source
+comes from WRF 4.7.1's public-domain modules, under the unchanged statement
+in licenses/LICENSE-WRF-public-domain.txt. gpuwm/data/mynn480 (model.cu and
+its images) embeds the same erf routine; its MYNN numerical source is the
+NCAR/MYNN-EDMF 8f8e8b59 module WRF v4.8.0 ships as a submodule, which has no
+licence file of its own and is kept as WRF distributes it, under the same
+WRF statement.
+
 The expm1f, tanhf, atanf, log10f and log1pf reductions descend from FDLIBM,
 developed at SunPro, a Sun Microsystems, Inc. business, and converted to
 single precision at Cygnus Support by Ian Lance Taylor; glibc carries them
 substantially unmodified and presents them, in its own LICENSES file, as
-Sun's code. They appear in twelve shipped files: nine under
-gpuwm/core/kernels/ -- mynn_dmp_sibling.cu, mynn_pbl.cu,
-noahmp_bareflux.cu, noahmp_energy.cu, noahmp_fluxprep.cu,
-noahmp_glacier.cu, noahmp_leaves.cu, noahmp_vegeflux.cu and ruc.cu -- and
-three in Python: gpuwm/core/noahmp_libm.py, gpuwm/core/mynn_pbl.py and
-gpuwm/core/ruc.py.
+Sun's code. They appear under gpuwm/core/kernels/ in 32 audited files:
+atan_scalar_flt32.cuh, dudhia_sw.cu, flt32_log10_tanh.cuh,
+gf_wrf_normalization.cuh, km5_math.cuh, log10_flt32.cuh, mynn_libm.cuh,
+mynn_pbl.cu, mynn_surface_libm.cuh, noahmp_bareflux.cu, noahmp_energy.cu,
+noahmp_fluxprep.cu, noahmp_gfs/noahmp_gfs_gen.cuh, noahmp_glacier.cu,
+noahmp_leaves.cu, noahmp_vegeflux.cu, nssl2_diagnostics.cu,
+nssl2_shape_diagnostics.cu, p3_gnu239.cuh, portable_libm64.cuh, ruc.cu,
+scalar_atan.cuh, sfclay.cu, sfclay_classic.cuh, shinhong.cu,
+tempo/tempo_common.cuh, tempo325/tempo_common.cuh, terrain_drag.cu,
+thompson_aerosol_libm.cuh, thompson_classic.cu, thompson_fork.cu,
+ysu_480_topo.cuh. The scope is generated by
+tools/update_kernel_license_scopes.py. The Python copies are
+gpuwm/core/noahmp_libm.py, gpuwm/core/mynn_pbl.py and
+gpuwm/core/ruc.py. thompson_aerosol_libm.cuh also carries FDLIBM's binary64
+log10, log1p, atan and atan2 (e_log10.c, s_log1p.c, s_atan.c and
+e_atan2.c), for the mp28 units' LOG10 and the complex arithmetic of their
+melting-snow reflectivity, and gpuwm/core/kernels/tempo/tempo_common.cuh
+and gpuwm/core/kernels/tempo325/tempo_common.cuh carry FDLIBM's binary64
+log10 (e_log10.c) as TEMPO's device log10; the
+same notice covers them. gpuwm/core/kernels/portable_libm64.cuh, which
+carries FDLIBM's log1p through Rust libm and glibc's log1pf, has its own
+paragraph above.
 
 Two entries left that list during ArWen 2.6.6 development, included in
 2.7.0, and the reason is recorded here rather than left as a silent
@@ -586,9 +804,21 @@ shrinkage. gpuwm/core/kernels/glibc_flt32.cuh carried FDLIBM's expm1f
 ArWen's earlier Grell-Freitas gamma. When that gamma was replaced at 2.6.6
 nothing called them any more, and they were removed. That removal took out
 the only transcription of e_lgammaf_r.c anywhere in this repository, which
-is why lgammaf no longer appears in the list of routines above. The notice
-below is unchanged and still required by, and reproduced for, the twelve
-files that remain.
+is why lgammaf no longer appears in the list of routines above. Two
+strict-numerics replays carry ArWen's own earlier float32 gamma sequence
+again, so that they reproduce the native builds they are proved against
+bit for bit: gf_wrf_normalization.cuh (Grell-Freitas under GPUWM_WRF_EXACT)
+and p3_gnu239.cuh (the strict MP52/MP53 replay). Both compile only under
+strict numerics; every default path uses the current gamma. The notice
+below is unchanged and still required by the carriers listed above.
+
+(log10_flt32.cuh joined in 2.8.7 as the
+Milbrandt-Yau scheme's log10, the same reduction as mynn_pbl.cu's, and as
+dudhia_sw.cu's). thompson_aerosol_libm.cuh, mynn_libm.cuh, sfclay.cu and
+sfclay_classic.cuh shipped these reductions in 2.8.8 and 2.8.9, and
+tempo/tempo_common.cuh its binary64 log10 in 2.8.9, without being named on
+this list; they joined it in 2.9.0, with ysu_480_topo.cuh and
+dudhia_sw.cu.
 
 FDLIBM's notice, preserved here as its sole condition requires, and
 also at licenses/LICENSE-FDLIBM-SunPro.txt and beside the code at
@@ -661,6 +891,18 @@ harness at tools/uwpbl_wrf471_oracle/libm64/upstream/. The two grants are
 scoped by routine: they cover exp, log, pow, cos and acos in
 glibc_flt64.cuh and nothing else in the UW kernel, whose remaining code is
 a transcription of WRF.
+
+--------------------------------------------------------------------------
+
+WRF v4.8.0 gravity-wave drag statics (ELVMAX) -- WPS util/compute_gwdo.py
+
+The static_fields library's gwdo_wps281 module
+(tools/rustwx/crates/static-fields/src/gwdo_wps281.rs) computes ELVMAX and
+the VAR/CON/OA/OL orographic statistics as the WRF Preprocessing System's
+util/compute_gwdo.py does (WPS develop, pull request #281), for WRF
+v4.8.0's revised KIM drag in phys/physics_mmm/bl_gwdo.F90, which it cites.
+Both are NCAR's WRF/WPS distribution and carry WRF's public domain
+statement (licenses/LICENSE-WRF-public-domain.txt).
 
 --------------------------------------------------------------------------
 
@@ -878,12 +1120,14 @@ below; a renderer shipped without it would satisfy clause 2 nowhere.
 
 Compiled artifacts (release bridge bundles and platform wheels)
 
-Forty-five Rust executables and libraries (gpuwm.bridge_assets
+99 Rust executables and libraries (gpuwm.bridge_assets
 .BUNDLED_ARTIFACTS) are distributed in compiled form: as GitHub release
 bridge bundles, and staged into platform wheels at gpuwm/libexec/bridges/.
-A platform wheel carries all of them but the three that gpuwm fetch-bridges
-installs from the bundle on first use (gpuwm.bridge_assets
-.on_demand_artifacts).
+A platform wheel carries all of them except the on-demand set
+(gpuwm.bridge_assets.on_demand_artifacts: the observation-stream and
+observation readers, the sounding renderer and the gauge verifier), which
+are fetched from the bundle on first use. Renderer tools share the rw_wrfbatch
+executable through native launchers under their original names.
 They are built from the three bridge dependency trees and the terminal
 dependency tree below, and from
 first-party crates that carry ported third-party expression of their own:
@@ -918,27 +1162,63 @@ gpuwm-<version>.dist-info/licenses/licenses/, under the same file name.
 The two copies are generated together and are byte-identical; the file
 carries its own regeneration recipe.
 
+The sounding window renderer, rw_soundings (tools/rustwx/crates/rw-soundings
+and rustwx-sounding, Apache-2.0), carries its own locked dependency closure:
+the egui/wgpu window, sharprs/sharppyrs and their platform back ends. The
+PUBLIC SOUNDING WINDOW section of the same binary-form notice, generated by
+tools/update_soundings_license_notice.py, inventories that closure for every
+platform variant and reproduces each grant. Crates in it that ship no licence
+file of their own are covered by the declared grant text kept under
+licenses/soundings/: licenses/soundings/LICENSE-CC0-1.0.txt (hexf-parse,
+CC0-1.0), licenses/soundings/LICENSE-clipboard-win-BSL-1.0.txt (clipboard-win,
+Boost Software License 1.0) and licenses/soundings/LICENSE-objc2-MIT.txt (the
+objc2 and block2 crates, MIT).
+
 --------------------------------------------------------------------------
 
 Vendored Rust crates
 
-Three Rust workspaces vendor their dependency sources for offline,
-locked builds: tools/rustwx/vendor, tools/grib1_bridge/vendor and
-tools/rw_wps/vendor. Together they hold 348 crate directories, 264
-distinct name-and-version pairs. Each vendored crate retains its own
-licence and, where upstream shipped a licence file, that file. Those
-files are also reproduced, deduplicated and indexed by crate, in the
-binary-form notice described under "Compiled artifacts" above, because a
-compiled consumer never sees the vendor tree.
+Rust workspaces share the offline source registry at
+tools/rustwx/vendor/crates-io. The current source index is
+licenses/RUST-REGISTRY.txt. It lists each directory, package, version,
+manifest declaration and separately named licence and notice files at
+the package root. Some packages declare a grant in the manifest without
+a separate text at the package root. The project crate wrf-core is
+identified separately below. For self_cell the Apache-2.0 option applies.
+For r-efi the MIT option applies. Product-specific inventories and
+binary notices cover the dependencies resolved for each build.
 
-The terminal workspace has its own vendored sources at
-tools/arwen-ui-vendor/crates-io. Its separate target-resolved inventory is
-in section 5 of the binary-form notice; it is additional to the original
-bridge-tree census above, with shared packages listed in each applicable
-inventory.
+Local packages under tools/rustwx/vendor
+Directory | package or workspace declaration | root texts or manifest
+  bowecho | MIT OR Apache-2.0 | LICENSE-APACHE, LICENSE-MIT, NOTICE
+  ecape-rs | MIT | LICENSE
+  metrust | MIT | manifest
+  netcrust | MIT OR Apache-2.0 | LICENSE-APACHE, LICENSE-MIT
+  recast-radar-tools | MIT OR Apache-2.0 | LICENSE-APACHE, LICENSE-MIT, NOTICE
+  sharppyrs | BSD-3-Clause | LICENSE
+  sharprs | MIT AND BSD-3-Clause | LICENSE
+  wx-core | MIT | manifest
+  wx-field | MIT | manifest
+  wx-math | MIT | manifest
+  wx-radar | MIT | manifest
 
-The census contains no GPL, LGPL, AGPL, SSPL, CDDL, EPL or MPL grant.
-The single copyleft token anywhere in it is r-efi's disjunctive
+The compatibility package under tools/rw_wps/vendor/netcrust declares
+MIT OR Apache-2.0. Its root contains LICENSE-MIT and LICENSE-APACHE.
+The decoder under tools/grib1_bridge/vendor/grib-core is project source
+as described in the historical inventory below.
+
+The terminal dependencies' target-resolved inventory remains in section 5
+of the binary-form notice, with its lock/checksum inventory retained at
+tools/arwen-ui-vendor/manifest.json. The Zarr inventory remains at
+tools/zarr_bridge/vendor-manifest.json. Shared packages are listed in each
+applicable product inventory.
+
+The following grant census and missing-text record describe the original
+348-directory, 264-name-and-version bridge inventory; the shared-registry
+fold does not replace those historical grant declarations. Product
+inventories and their reproduced texts remain the current per-build record.
+
+The only copyleft option recorded in that historical census was r-efi's
 "MIT OR Apache-2.0 OR LGPL-2.1-or-later"; ArWen elects MIT and the
 copyleft branch is not taken.
 
@@ -1101,19 +1381,36 @@ their terms are between the user and the provider.
 
 `gpuwm fetch-geog` downloads WPS_GEOG by default from a byte-for-byte
 mirror of the NCAR tarballs (tools/publish_geog_mirror.py writes its
-provenance page). Two of its sources carry terms of their own:
+provenance page). The default set carries only permissively licensed
+sources; these carry terms of their own:
 
-  * soilgrids.tar.bz2 (the Noah-MP soil archive, `gpuwm mesh` only) is
-    derived from SoilGrids250m by ISRIC -- World Soil Information (Hengl
-    T. et al. 2017, "SoilGrids250m: Global gridded soil information based
-    on machine learning", PLOS ONE 12(2): e0169748), licensed CC BY 4.0
+  * soilgrids.tar.bz2 (the default soil categories, texture_top and
+    texture_bot, and the Noah-MP soil archive) is derived from
+    SoilGrids250m by ISRIC -- World Soil Information (Hengl T. et al.
+    2017, "SoilGrids250m: Global gridded soil information based on
+    machine learning", PLOS ONE 12(2): e0169748), licensed CC BY 4.0
     (https://creativecommons.org/licenses/by/4.0/); NCAR generated the
     WPS tiles and the mirror does not modify them.
-  * soiltype_top_30s and soiltype_bot_30s use the FAO-UNESCO Soil Map of
-    the World outside the United States (STATSGO, USDA public domain,
-    inside it). FAO applies CC BY 4.0 to its datasets unless their own
-    metadata says otherwise; the Digital Soil Map of the World catalogue
-    record states no licence. Credit: FAO/UNESCO Soil Map of the World.
+  * soiltemp_era5_1deg (the default deep-soil temperature) is built on
+    the user's machine from the ERA5 1990-2019 hourly climatology
+    published by WeatherBench 2 (Rasp et al. 2024, doi:10.1029/
+    2023MS004019) under the Licence to Use Copernicus Products. Credit:
+    Contains modified Copernicus Climate Change Service information
+    (ERA5, Hersbach et al. 2020, doi:10.1002/qj.3803). Neither the
+    European Commission nor ECMWF is responsible for any use of this
+    information.
+
+Held out of the default set and fetched from NCAR only when named:
+
+  * soiltype_top_30s and soiltype_bot_30s use the FAO-UNESCO Digital Soil
+    Map of the World outside the United States (STATSGO, USDA public
+    domain, inside it). Its notes (Version 3.6, Jan 2003,
+    https://swat.tamu.edu/media/116411/notes.txt) say "(C) FAO/UNESCO,
+    1995 All rights reserved worldwide" and "The user shall not reproduce
+    for the benefit of third parties the data"; not permissive.
+  * soiltemp_1deg is ISLSCP-I's 1987-88 ECMWF annual-mean temperature;
+    the ISLSCP-I Vol. 4 record at CEDA states Permitted Use "Unstated" and
+    NCAR states none; licence unclear.
 
 With `[static.highres]` enabled, ArWen downloads high-resolution static
 sources into the user's own cache_root; none is redistributed here and
@@ -1130,6 +1427,13 @@ cover carries terms of its own:
     Sci. Data 14, 3835). ArWen fetches the published GeoTIFF whole from
     Zenodo, unmodified, and maps its classes into WRF's MODIS categories
     at preparation time.
+
+  * gpuwm/data/geog_repairs/gmted2010_e180_glo30.npz (the terrain of land
+    east of 180 degrees that the WPS GMTED2010 tiles store as 0 m) carries
+    heights averaged from the Copernicus DEM GLO-30: produced using
+    Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and (c) Airbus Defence
+    and Space GmbH 2014-2018 provided under COPERNICUS by the European
+    Union and ESA; all rights reserved.
 
 
 --------------------------------------------------------------------------
@@ -1158,10 +1462,11 @@ The radar dependency extension adds 83 source packages, including build
 and platform-specific dependencies. Their inventory and grant hashes are
 recorded in tools/rustwx/crates/rw-simradar/data/dependency-licenses.json.
 The binary-form notice reproduces their 69 distinct grant and attribution
-texts, including nested native-library notices. The separate wrf-core
-revision 9874474d9566a7536a90f457a48be30caa5f973a retains its original
-metadata; that source's pyproject.toml declares MIT and the source has no
-standalone grant file, as with the wrf-core declaration described above.
+texts, including nested native-library notices. The radar crates resolve
+the same wrf-core revision as the renderer,
+93bd2ca670c13fec35bcfc27a58108e6fd71c627; its pyproject.toml declares MIT
+and the source has no standalone grant file, as with the wrf-core
+declaration described above.
 
 The scoped vendor notices are retained in the source trees and reproduced at:
 
@@ -1203,3 +1508,292 @@ https://github.com/NCAR/TEMPO, commit 9adf9ef2827104640125f0c322e1218fce74e94c
 (tag tempo_v3.0.3): Copyright 2026, NOAA, UCAR/NCAR CU/CIRES, licensed under
 the Apache License, Version 2.0.  The port's own notice, with the
 modification statement, is gpuwm/core/kernels/tempo/NOTICE-TEMPO.txt.
+tempo/tempo_common.cuh's device log10 is not TEMPO's code: it transcribes
+FDLIBM's e_log10.c and is covered by the FDLIBM notice above.
+gpuwm/core/kernels/tempo325/ ports the same repository at commit
+c62699fb660ebbb14e4388f7b59a8b38decac1ab (tag tempo_v3.2.5), under the same
+copyright and the Apache License, Version 2.0; its notice, with the
+modification statement, is gpuwm/core/kernels/tempo325/NOTICE-TEMPO.txt.
+tempo325/tempo_common.cuh's device log10 is likewise FDLIBM's e_log10.c and is
+covered by the FDLIBM notice above.
+
+The NextGen example manifest gpuwm/data/hydro/demos.v1.json identifies inputs
+from NOAA-OWP/t-route at 12a8eae0cdfed437143c590659fa7077605a5e70.
+The repository software Apache-2.0 licence and NOAA disclaimer are retained in
+licenses/LICENSE-t-route-Apache-2.0.txt and
+licenses/NOTICE-t-route-NOAA-terms.md. Dataset-specific licence verification
+is recorded separately in the example receipt; no NOAA endorsement is implied.
+No native t-route source or executable is included with this example manifest.
+The v201 example dataset has no verified source-specific licence here and its
+acquisition is held. Lynker hydrofabric v2.2 data is CC BY-NC-SA 4.0 and is
+restricted to noncommercial development/referee work, excluded from shipped
+data, demo kits and default downloads. The public demo awaits a separately
+verified public-domain hydrofabric recipe or NOAA dataset.
+
+NextGen reservoir kernels
+------------------------
+gpuwm/core/kernels/nextgen_reservoirs.cu and nextgen_reservoirs.cuh adapt
+NOAA-OWP/t-route at 12a8eae0cdfed437143c590659fa7077605a5e70 under
+Apache-2.0. The complete licence is licenses/LICENSE-t-route.txt; the
+source-file attribution, modification statement and NOAA non-endorsement
+notice are licenses/NOTICE-t-route-reservoirs.txt.
+These texts and the NOAA disclaimer are also reproduced in the binary-form
+bridge notice for compiled consumers.
+
+NextGen realization configuration metadata in gpuwm/data/hydro/configurations.v1.json
+is reorganized from NOAA-OWP/ngen be11a180565a78ff069d855b0b5dbfc23845e7d8
+and NOAA-OWP/t-route 12a8eae0cdfed437143c590659fa7077605a5e70.
+Changes: table rows, provenance hashes and GPU setup settings added; native
+reference metadata retained. Apache-2.0 LICENSE and NOAA TERMS are preserved
+in gpuwm/data/hydro/nextgen-config/. No NOAA endorsement is implied.
+These software notices do not establish a licence for hydrofabric datasets.
+The ngen-shipped-pet-cfe-48h reference records the referee's adaptation of
+the same pinned ngen example: Noah and catchment overrides omitted, native
+paths parameterized, interval shortened to 48 hours. This configuration
+metadata does not install or execute native model libraries.
+
+NextGen catchment PET
+--------------------
+gpuwm/hydro/pet_numeric.cuh derives from NOAA-OWP/evapotranspiration,
+commit 6c410f2a8bc843043ad25e13239928031b8c5e64 (Apache-2.0).
+F. L. Ogden, NOAA National Weather Service, 2020. ArWen changes: numerical
+functions run on CUDA; device status replaces host diagnostics and process
+exits; resident catchment state replaces native BMI orchestration. The complete
+licence and NOAA disclaimer are gpuwm/hydro/PET-LICENSE and PET-TERMS.md.
+The forcing field table follows NOAA-OWP/ngen commit
+be11a180565a78ff069d855b0b5dbfc23845e7d8 (Apache-2.0),
+include/forcing/AorcForcing.hpp. No native NextGen module runtime is shipped.
+
+Excluded NextGen dependency: NOAA-OWP/topmodel
+------------------------------------------------------------------------
+TOPMODEL is excluded; no TOPMODEL source or translated numerical code is
+included in the NextGen port. At revision
+89e4dc529dfdf7f23b7365530973e9f238fb740d, src/topmodel.c states:
+"In any use for commercial or paid consultancy purposes a suitable royalty
+agreement must be negotiated with Lancaster University".
+The repository-level Apache-2.0 notice does not resolve that source restriction.
+Source: https://github.com/NOAA-OWP/topmodel/blob/89e4dc529dfdf7f23b7365530973e9f238fb740d/src/topmodel.c
+
+The t-route diffusive locate/rtsafe helpers remain excluded pending their
+Numerical Recipes provenance review. Software licences do not clear the
+hydrofabric v2.2 data: the source bucket's CC BY-NC-SA 4.0 notice conflicts
+with the repository README's ODbL description. No v2.2 dataset is included
+or selected as a public default by these configuration rows.
+The coordinator permits this non-commercial data only for internal referee
+and development work; it is never bundled in a wheel/demo kit or presented
+in public docs as the way to run. Product datasets need independent clearance.
+
+The native WBGT implementation in rustwx-calc includes software produced by
+UChicago Argonne, LLC under Contract No. DE-AC02-06CH11357 with the
+Department of Energy. Its BSD-style redistribution terms and the WRF
+public-domain notice for the native PR92 implementation are retained in
+licenses/derived-diagnostics.txt.
+
+WRF HAILCAST
+------------
+gpuwm/core/kernels/hailcast_wrf.cuh is generated from WRF v4.6.1
+phys/module_diag_hailcast.F, and gpuwm/core/kernels/hail.cu and
+hailcast_support.cuh carry the surrounding WRF public-domain hail
+diagnostics. The pinned source, generator and comparison tools are
+tools/hail_wrf461. gpuwm/core/kernels/hailcast_wrf39.cuh is generated
+the same way from the operational HRRR branch's copy of that module,
+NOAA-EMC/HRRR tag v4.1.21 (commit
+40ee6058c2fc6624cbfbbe8cf1c20c59e6a45827),
+sorc/hrrr_wrfarw.fd/WRFV3.9/phys/module_diag_hailcast.F (sha256
+4c43129a05b9a4686be08682ddf2d6b664e7c22bcf588e70acc58208baa491b1,
+kept byte for byte in tools/hail_wrf461/upstream_hrrr_v4121). That
+branch's WRFV3.9/README opens with the same WRF public-domain notice and
+the file carries no other terms. WRF's public-domain notice for this code
+ships in licenses/WRF-HAILCAST.txt.
+
+Solar products
+--------------
+tools/rustwx/crates/rustwx-calc/src/solar.rs implements public solar
+equations (NOAA solar position, Erbs decomposition, isotropic transposition,
+single-axis backtracking, Faiman module temperature, Haurwitz clear sky,
+PVWatts v5). It calls no pvlib code; pvlib-python's equation implementations
+were consulted, and its BSD 3-Clause notice is reproduced in
+licenses/solar-pvlib-BSD-3-Clause.txt. Each reference and its terms are
+listed in licenses/solar-sources.md.
+
+Hub-height wind turbine power curves
+------------------------------------
+The three IEC class rows in gpuwm/data/turbine_power_curves.json are
+normalized industry composites from NREL/turbine-models, revision
+e9e4ccc6a87f50c0c65d236154a2897e752c47c9, Copyright (c) 2020, Alliance for
+Sustainable Energy, LLC, under the BSD 3-Clause licence reproduced in
+licenses/turbine-models-BSD-3-Clause.txt.
+
+Hydro projection libraries
+-------------------------
+The hydro bridges include PROJ 9.7.1 and its embedded resource database under
+the MIT-style terms reproduced in licenses/HYDRO-PROJ-COPYING.txt. They also
+include the public-domain SQLite 3.46.1 amalgamation. Pinned source archives,
+checksums and build options are documented in tools/hydro_proj/README.md.
+
+Prebuilt forecast startup kernels
+--------------------------------
+The startup kernel packs include generated CuPy and CUDA C++ Core Libraries
+(CCCL) code. Their upstream notices and terms are reproduced verbatim in
+licenses/LICENSE-CuPy-MIT.txt and licenses/LICENSE-CCCL.txt.
+
+The EEPS CUDA transcription in gpuwm/core/kernels/eeps.cu derives from
+WRF v4.7.1 phys/module_bl_eepsilon.F and share/module_model_constants.F.
+Both files are byte-identical to their WRF v4.6.1 pins. The public-domain
+statement in licenses/LICENSE-WRF-public-domain.txt applies. No external
+EEPS table is required. See tools/eeps_wrf461_oracle/SOURCE.json.
+
+MP7 strict logarithm
+--------------------
+gpuwm/core/kernels/gsfcgce4ice_log10.cuh adapts CORE-MATH's binary32 log10f
+at revision 284b3b0e198042c38f5c30316f696786b10816b0, under the MIT licence.
+Its full copyright and permission notice are preserved in that header.
+Source and licence review are recorded in
+tools/gsfcgce4ice_wrf461_oracle/SOURCE.md. This math helper is selected only
+by the MP7 strict replay path for glibc 2.41 or newer referees.
+
+KSAS cumulus (cu_physics=14), gpuwm/core/kernels/ksas.cu, transcribes
+WRF phys/module_cu_ksas.F. Source and licence pins are retained in
+licenses/NOTICE-KSAS-WRF.txt. The WRF public-domain statement and
+licenses/LICENSE-WRF-public-domain.txt apply to that transcription.
+WRF GFS PBL and surface layer
+------------------------------------------------------------------------
+gpuwm/core/kernels/gfs_pbl.cu and sf_gfs.cu, their launchers and CPU
+references, the packaged gfs_pbl constants and sfgfs FPVS table, and the
+two tools/*gfs*_wrf461_oracle directories transcribe WRF v4.6.1's
+phys/module_bl_gfs.F, module_sf_gfs.F, module_gfs_machine.F,
+module_gfs_physcons.F, module_gfs_funcphys.F and the reachable
+module_surface_driver.F wrapper statements. The WRF public-domain
+notice above and licenses/LICENSE-WRF-public-domain.txt apply. The
+source and table construction pins are recorded by the oracle build
+scripts. The shared exp/log/pow CUDA adaptations retain their upstream
+MIT grants in glibc_flt64.cuh and glibc_flt32.cuh. The package's own
+transcription and integration code is Apache-2.0.
+
+WRF native port source notices
+------------------------------
+The Held-Suarez radiation port retains its source grant in
+licenses/NOTICE-WRF-HS31.txt. The WRF transcriptions of solve_em.F and
+wrf_fddaobs_in.F use the same pinned WRF public-domain source declaration
+in licenses/LICENSE-WRF-public-domain.txt.
+
+The noahmp_log10_profile.cuh and wrf471_log10f.cuh headers transcribe
+CORE-MATH log10f and retain its full MIT notice in each header. The copy
+of those terms is licenses/LICENSE-CORE-MATH-MIT.txt. cldfra3.cu and
+farms.cu call that separately noticed helper. nssl2_shape_diagnostics.cu
+retains the same Sun FDLIBM e_log10f reduction as nssl2_diagnostics.cu;
+the generated FDLIBM scope below the existing libm notice includes both.
+Independently written snow optics and layered snow/ice transfer
+---------------------------------------------------------------
+Written from papers, not bitwise to WRF. New code uses Apache-2.0.
+Ice refractive indices: Warren and Brandt (2008), doi:10.1029/2007JD009744,
+via refractiveindex.info database commit c5c2f188e848453def5970e347399d653df2ffc2,
+CC0-1.0 (licenses/LICENSE-refractiveindex-CC0.txt).
+Mineral indices: Zhang, Z.; Saito, M.; Yang, P.; Schuster, G.; Trepte, C.
+(2024), Mineral spectral refractive index and bulk optical property dataset
+for aerosol studies, version 1.3, doi:10.5281/zenodo.14171144, CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/; the legal code is at
+licenses/LICENSE-mineral-ri-CC-BY-4.0.html).
+CoarseModeRefInd.dat is included; first three columns are interpolated and
+new Mie coefficients are generated for an explicitly specified size
+distribution. The source's bulk optics are not used. The derived dust
+portion of optics.bin retains CC-BY-4.0.
+ASTM G173 spectra: credit U.S. Department of Energy (DOE)/NLR/ALLIANCE.
+The entire data-use notice is in licenses/LICENSE-NLR-solar.txt and
+accompanies the raw and generated spectra. Bin integration and diffuse
+separation are modifications, not an endorsement by these organisations.
+Source URLs, input hashes, parameter choices and modifications are in
+tools/snicar_optics/data/source-pin.json and docs/SNOW-PAPERS.md.
+Snow optics ice and dust sets (snicar_ice_ri_opt, snicar_dust_optics_opt).
+Re-implemented from published descriptions, not bitwise to upstream.
+Warren (1984), doi:10.1364/AO.23.001206, ice indices via the same CC0
+refractiveindex.info commit (ice-warren1984.yml).
+Picard, G., Libois, Q. and Arnaud, L. (2016), The Cryosphere 10, 2655-2672,
+doi:10.5194/tc-10-2655-2016, Supplement section 2 ice absorption table,
+CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/). Transcribed to
+ice-picard2016-alpha.csv; converted to k = alpha*lambda/(4*pi) and merged
+with Warren and Brandt (2008); optics-ice-picard2016.bin retains CC BY 3.0.
+Skiles, S. M., Painter, T. H. and Okin, G. S. (2017), J. Glaciol. 63(237),
+133-147, doi:10.1017/jog.2016.126, Table 1 dust indices, CC BY 4.0.
+Transcribed to dust-skiles2017.csv; the Colorado row of dust-rows.bin
+retains CC BY 4.0.
+Mineral group indices (illite, kaolinite, montmorillonite, quartz,
+carbonate, hematite) from the Zhang et al. (2024) dataset above, CC-BY-4.0,
+trimmed to 0.18-5.3 um and three columns (mineral-*.csv); Saharan and
+Greenland rows of dust-rows.bin are Bruggeman mixtures of them and retain
+CC-BY-4.0. Volume fractions are the published numbers of Balkanski et al.
+(2007), doi:10.5194/acp-7-81-2007, Table 2 (S1), and of Polashenski et al.
+(2015), doi:10.1002/2015GL065912, as reported in Flanner et al. (2021),
+doi:10.5194/gmd-14-7673-2021, section 3.3.3.
+Public cumulus aerosol climatology
+---------------------------------
+The public replacement input is derived from NASA GMAO and the MERRA-2 GMI
+project's 2001–2010 monthly replay aerosol fields. These are US government
+data. Acknowledge NASA GMAO and the MERRA-2 GMI project when using the derived
+climatology. Source: https://acd-ext.gsfc.nasa.gov/Projects/GEOSCCM/MERRA2GMI/
+The new conversion follows published methods and the public WRF interface:
+written from papers, not bitwise to WRF. It contains no uncleared CESM table.
+The species mapping, source collection, units, limitations and output digest
+are recorded in gpuwm/data/cumulus_aerosol/public-source.json and
+docs/public-cumulus-aerosol.md.
+
+Portions from jacobbieker/woof
+------------------------------
+Some fixes, speed changes, tests and oracle data in this tree are ported from
+the public fork https://github.com/jacobbieker/woof, written by GitHub user
+jacobbieker and licensed under the Apache License, Version 2.0, the licence of
+this distribution, and adapted here. Each commit that brings one names its
+pull request, and CHANGELOG.md says which change came from which. By pull
+request:
+- 72: gpuwm/go_cli.py proof_digests reads a mapped single-domain proof.
+- 85: tilestream/driver.py, every owned stream waits on the caller's stream.
+- 106: gpuwm/core/rrtmgp.py and gpuwm/ingest/nest_init.py, a model top that
+  float32 cannot represent.
+- 109: gpuwm/core/relocation_runner.py, the containment slide.
+- 115 (its recovery part): gpuwm/core/health.py, gpuwm/core/model.py,
+  gpuwm/core/streaming.py and gpuwm/stability_recovery.py.
+- 123: tests/data/oracles/windfarm_placement_wrf471, the placement words of
+  the fork's WRF v4.7.1 wind-farm layout oracle, made by compiling WRF's own
+  placement code; WRF itself is public domain.
+- 150: gpuwm/simulated_radar.py (radar snapshots under the resolved run
+  directory) and gpuwm/core/thompson_entry.py (the ice-table row for a NaN or
+  out-of-range temperature).
+- 190 (its pricing part): gpuwm/download_budget.py and
+  gpuwm/data/download-bytes.v1.json.
+- 219: gpuwm/core/kernels/f64cr.cuh, rounded error-free transformations.
+- 226: gpuwm/core/rrtmg_legacy.py, device guards read once per call.
+- 239: gpuwm/kernel_plan.py, the compile pool capped by available memory.
+- 269: gpuwm/core/mynn471_gpu.py arena_layout, the MYNN 4.7.1 private-array
+  layout for the run's level count.
+- 278: the cumulus rain and NCA clock on every adaptive step
+  (gpuwm/core/physics.py, tools/rustwx/crates/rw-cu99-launch), BMJ refused
+  with an adaptive step and cudt > 0 (gpuwm/config.py,
+  gpuwm/namelist_import.py), and the WRF v4.7.1 Kain-Fritsch adaptive-step
+  oracle (tools/kf_adaptive_wrf471_oracle, tests/data/oracles/kf_adaptive).
+  The WRF sources that oracle builds are public domain; the WRF notice above
+  applies to them.
+- 299: gpuwm/kernel_compile_notice.py, the kernel cache counted again only
+  after its directory changed.
+- 344: gpuwm/domain_wizard.py and tests/source_parameter_examples.py, the
+  HAFS storm id.
+- 369: gpuwm/core/kernels/nwp_hail.cu, the zero-shape power skip.
+- 372 and 403 (their core half): gpuwm/core/level_output.py.
+- 375: gpuwm/core/kernels/mskf.cu, the rain flux floored at 0 (the same floor
+  in gpuwm/core/kernels/kfcup.cu is ours).
+- 377: gpuwm/core/kernels/__init__.py, Lin's LIN_KMAX define before its
+  header, and tests/test_lin_deep_column_tier.py.
+- 381: gpuwm/io/restart.py, the column seam's cumulus rebuild allowance.
+- 450: gpuwm/ingest/wrfinput.py oml_cold_start_fields, OMLINIT's slab-ocean
+  state kept at a cold start.
+- 479: gpuwm/core/storm_track_writer.py, the warning when the TC bridge is
+  missing.
+- 519 (its per-level helpers) and 522: gpuwm/core/kernels/acoustic.cu,
+  gpuwm/core/acoustic.py and gpuwm/core/kernel_shape.py (diagnose_p_level,
+  frame_phi_level and the ring frame update).
+- 529: gpuwm/core/mskf.py, 256 columns per SM.
+- 604: gpuwm/core/physics.py initialize_physics, sst_skin keeps the bound
+  lake water temperature.
+- 634 (its code lines): gpuwm/go_cli.py, --native-shared-gpu refused on a
+  configuration launch.
+tests/_numerics_child.py and the tests that came with these changes are from
+the same pull requests.

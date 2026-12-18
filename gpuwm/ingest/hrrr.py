@@ -167,16 +167,19 @@ def _read_gate(root: Path) -> dict[str, str]:
             raise ValueError(f"duplicate gate.txt key {key!r}")
         values[key] = value
     from .native_extras import gate_extra_fields
-    from .native_supplements import gate_optional_hybrid_fields
+    from .native_supplements import (gate_optional_hybrid_fields,
+                                     gate_optional_surface_fields)
 
     # 561 records, plus 50 for each optional hybrid field the decoder
-    # declared (the analyzed aerosol number pair) and 50 for each native
-    # extra record a caller requested (--extras).
+    # declared (the analyzed aerosol number pair), 50 for each native
+    # extra record a caller requested (--extras) and one for each optional
+    # surface field (the cycle's PBL height).
     optional_hybrid = gate_optional_hybrid_fields(values)
     required = {
         "status": "PASS",
         "atmosphere_selected_per_time": str(
-            561 + 50 * (len(optional_hybrid) + len(gate_extra_fields(values)))),
+            561 + 50 * (len(optional_hybrid) + len(gate_extra_fields(values)))
+            + len(gate_optional_surface_fields(values))),
         "hybrid_levels": "50",
         "soil_selected_per_time": "18",
         "window_shape": None,
@@ -357,6 +360,12 @@ def _load_verified_hrrr_native_window(
     for name in _ATMOSPHERE_2D:
         fields[name] = _map_f32(
             atmosphere_dir / f"{name}.f32le", (ny, nx))
+    from .native_supplements import gate_optional_surface_fields
+    for name in gate_optional_surface_fields(gate):
+        payload = atmosphere_dir / f"{name}.f32le"
+        if manifest_entries is not None and payload.relative_to(root) not in manifest_entries:
+            raise ValueError(f"optional surface payload is not bound by the bridge manifest: {payload}")
+        fields[name] = _map_f32(payload, (ny, nx))
     from .native_supplements import (gate_optional_hybrid_fields,
                                      gate_supplement_fields,
                                      gate_withheld_optional_hybrid_fields)
@@ -1889,7 +1898,11 @@ def interpolate_hrrr_to_lambert(
     # library under both backends: the CPU backend's own library and
     # worker count, or the ladder's library on every CPU under CUDA.  A
     # library without the stencil is refused here, before any field.
-    from gpuwm.ingest.horiz import _masked_chain_for_backend
+    from gpuwm.ingest.horiz import (
+        _coastal_surface_match, _masked_chain_for_backend,
+        _WPS_FULL_CHAIN, _WPS_SNOW_CHAIN,
+        INLAND_WATER_SOURCE_REACH_M, inland_water_targets,
+    )
 
     stencil_native, stencil_workers = _stencil_engine(
         *_masked_chain_for_backend(engine))
@@ -1913,11 +1926,36 @@ def interpolate_hrrr_to_lambert(
                 error, snapshot, target_name, target_land.shape)
         ) from error
     out: dict[str, object] = {}
+    coastal_repairs: dict[str, dict[str, int]] = {}
+    operators: dict[str, str] = {}
+    # The 2 m air of inland water HRRR does not resolve is the air HRRR has
+    # over that place, not the nearest HRRR water's, which is another
+    # basin's (gpuwm.ingest.horiz.inland_air_reach).  None: no inland water.
+    inland = inland_water_targets(target_land)
+    air_reach = ((inland, INLAND_WATER_SOURCE_REACH_M / HRRR_GRID_SPACING_M)
+                 if np.any(inland) else None)
     for name in (
             "PRES", "HGT", "TT",
             "SPFH", "PSFC", "SOILHGT", "SKINTEMP", "SNOW", "SNOWH",
             "T2", "Q2"):
         out[name] = mass_plan.apply(source[name], method="parabolic")
+        operators[name] = "parabolic"
+        if name in {"T2", "Q2", "SKINTEMP", "SNOW", "SNOWH"}:
+            # Surface anchors and skin keep coastal land/water support;
+            # snow takes METGRID.TBL's land-only support and water fill.
+            # The exact projected donor split remains the original plan's.
+            snow = name in {"SNOW", "SNOWH"}
+            chain = _WPS_SNOW_CHAIN if snow else _WPS_FULL_CHAIN
+            donor_y, donor_x = mass_plan.iy, mass_plan.ix
+            fraction_y, fraction_x = mass_plan.fy, mass_plan.fx
+            out[name], coastal_repairs[name] = _coastal_surface_match(
+                source[name], out[name], source_land, target_land,
+                donor_y, donor_x, fraction_y, fraction_x, engine=engine,
+                native=stencil_native, workers=stencil_workers,
+                method="parabolic", chain=chain, land_only=snow,
+                closed_edges=sum(_EDGE_BITS[edge] for edge in _native_edges_of(snapshot)),
+                reach=air_reach if name in {"T2", "Q2"} else None)
+            operators[name] = "parabolic;coastal-matching:" + "+".join(chain)
     _zero_snow_undershoot(out, source, xp, target_name=target_name,
                           valid_time=snapshot.valid_time)
     # WPS METGRID.TBL routes hydrometeor mass through
@@ -1927,6 +1965,17 @@ def interpolate_hrrr_to_lambert(
         out["PMSL"] = mass_plan.apply(source["PMSL"], method="parabolic")
     if "VEGFRA" in source:
         out["VEGFRA"] = mass_plan.apply(source["VEGFRA"], method="bilinear")
+    # The PBL height the HRRR cycle carried into its analysis: the initial
+    # physics state seeds PBLH from it, as HRRR's own cycled wrfinput does
+    # (gpuwm.ingest.hrrr_physics._seeded_initial_pblh).  Bilinear keeps it
+    # non-negative and inside the source's range.
+    if "PBLH" in source:
+        out["PBLH"] = mass_plan.apply(source["PBLH"], method="bilinear")
+    # The cycle's low/middle/high cloud cover (%): the initial CLDFRA's
+    # cover (gpuwm.ingest.hrrr_physics._seed_initial_cldfra).
+    for name in ("LCDC", "MCDC", "HCDC"):
+        if name in source:
+            out[name] = mass_plan.apply(source[name], method="bilinear")
     for name in ("QC", "QI", "QR", "QS", "QG"):
         out[name] = mass_plan.apply(source[name], method="bilinear")
     aerosol_mapping_counts = {}
@@ -1961,9 +2010,27 @@ def interpolate_hrrr_to_lambert(
             out[name + "_SFC"] = surface
     for name in snapshot.extra_fields:
         out[name] = mass_plan.apply(source[name], method="bilinear")
+        if name in ("QNC", "QNI", "QNR"):
+            # HRRR's own numbers (the HRRR start's extras) publish no surface
+            # record; initialize_real reads a surface pseudo-level for every
+            # number it carries, and it is the deepest native level, as for
+            # the aerosol pair above.
+            from gpuwm.ingest.host_arrays import deepest_level
+
+            surface = deepest_level(
+                out["PRES"], out[name],
+                workers=getattr(engine, "host_step_workers", None))
+            if surface is None:
+                deepest = xp.argmax(out["PRES"], axis=0)[None, ...]
+                surface = xp.take_along_axis(out[name], deepest, axis=0)[0]
+            out[name + "_SFC"] = surface
     from .native_extras import map_boundary_rows
+    # The files' cycle picks the source's units epoch (HRRR wrfnat MASSDEN
+    # was ug m-3 before 2021-12-21 14Z under the same kg m-3 label).
     boundary_tracers = map_boundary_rows(
-        source, chem_rows, chem_source, mass_plan, cpu_bridge=cpu_bridge)
+        source, chem_rows, chem_source, mass_plan,
+        cycle=snapshot.valid_time - timedelta(hours=snapshot.forecast_hour),
+        cpu_bridge=cpu_bridge)
     # Do not derive/map RH here.  With FLAG_SH, real.exe diagnoses rh_gc from
     # the already horizontally mapped SPECHUMD, TT, and PRES.  initialize_real
     # mirrors that order; retaining a separately mapped 50-level RH field is
@@ -1980,6 +2047,17 @@ def interpolate_hrrr_to_lambert(
         source["LANDSEA"], method="nearest")
     out["LANDSEA"] = engine.float32(target_landmask)
     out["XICE"] = mass_plan.apply(source["XICE"], method="nearest")
+    # Sea ice takes matching water support and fill on coastal land. Exact
+    # nearest donors decide whether the original result needs correction;
+    # the masked four-point chain retains the actual fractional target.
+    out["XICE"], coastal_repairs["XICE"] = _coastal_surface_match(
+        source["XICE"], out["XICE"], ~source_land, ~target_land,
+        mass_plan.iy, mass_plan.ix, mass_plan.fy, mass_plan.fx,
+        engine=engine, native=stencil_native, workers=stencil_workers,
+        method="nearest", chain=_WPS_SNOW_CHAIN, land_only=True,
+        closed_edges=sum(_EDGE_BITS[edge] for edge in _native_edges_of(snapshot)),
+        nearest_y=mass_plan.nearest_iy, nearest_x=mass_plan.nearest_ix)
+    operators["XICE"] = "nearest;coastal-matching:" + "+".join(_WPS_SNOW_CHAIN)
     source_sina, source_cosa = _source_window_rotation(snapshot)
 
     def map_grid_relative_wind(u_name, v_name):
@@ -2040,6 +2118,7 @@ def interpolate_hrrr_to_lambert(
         # could not tell a slow run from a fast one after the fact.
         "projected_horizontal_operator": mass_plan.operator,
         "aerosol_missing": aerosol_mapping_counts,
+        "coastal_surface_repairs": coastal_repairs,
         "wind_rotation": {
             "policy": (
                 "source_grid_to_earth_then_earth_to_target_grid; "
@@ -2080,6 +2159,8 @@ def interpolate_hrrr_to_lambert(
         fields=out,
         boundary_tracers=boundary_tracers,
         withheld_fields=getattr(snapshot, "withheld_fields", None) or None,
+        horizontal_operators=operators,
+        masked_field_repairs=coastal_repairs,
     )
 
 

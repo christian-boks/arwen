@@ -389,6 +389,9 @@ class Footprint:
     # (nz, pressure top, selected common column cap), resolved by the owning
     # experiment. The base measured rung still supplies all other prices.
     classic_lw_context: tuple[int, float, int] | None = None
+    #: False when neither radiation stream is RTE+RRTMGP: the measured
+    #: transient below is the RRTMGP call's, so it is not reserved then.
+    rrtmgp: bool = True
     prepared_memory: object | None = None
 
     def classic_call_bytes(self, window_cells: int) -> int:
@@ -511,6 +514,15 @@ class Footprint:
         if self.prepared_memory is not None:
             # Its independently retained unfused LW/SW storage is already
             # inside vram_bytes, including the actual radiation peak.
+            return 0
+        if not self.rrtmgp:
+            # The 2.74 GiB is the RRTMGP call's working set.  A run on RRTM
+            # longwave and Dudhia shortwave (NCEP HiresW's ra_lw/ra_sw 1/1)
+            # makes no RRTMGP call; its classic LW call is priced from its
+            # own window (classic_call_bytes).  Breakage this prevents: the
+            # HiresW HI row (399 x 319 x 50, 2.17 GiB prepared) was priced
+            # at 8.95 GiB resident on a 16 GiB card and sent to the host
+            # tile store and CPU preparation (2.9.12, 2026-11-06).
             return 0
         return int(RADIATION_TRANSIENT_BYTES.get(self.rung, 0))
 
@@ -635,6 +647,22 @@ def rung_of(cfg) -> str:
     return "dry"
 
 
+def output_carrier_bytes_per_cell(cfg) -> float:
+    """Bytes per domain cell of the persistent output carriers ``cfg`` enables.
+
+    Exactly the slots the store and the tile buffers carry
+    (gpuwm.core.output_diagnostics.PERSISTENT) at the shapes their
+    initializer allocates, float32, spread over the nx * ny * nz cells the
+    footprint is priced in.  Zero when the output controls are off.
+    """
+    import math
+    from gpuwm.core.output_diagnostics import PERSISTENT, scratch_shapes
+    shapes = scratch_shapes(cfg)
+    carried = sum(4 * math.prod(shapes[slot]) for slot in PERSISTENT if slot in shapes)
+    cells = int(cfg.nx) * int(cfg.ny) * int(cfg.nz)
+    return carried / cells if carried and cells else 0.0
+
+
 def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
                   follower_slots=()) -> Footprint:
     """The :class:`Footprint` to plan ``cfg`` with."""
@@ -653,6 +681,18 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
         fp = replace(fp, bytes_per_cell=fp.bytes_per_cell + per_cell,
                      store_bytes_per_cell=fp.store_bytes_per_cell + per_cell,
                      source=fp.source + "; declared follower window carriers")
+    output_cell = output_carrier_bytes_per_cell(cfg)
+    if output_cell:
+        # The operational output controls' carriers (interval precipitation
+        # buckets, the gsd_diagnostics maxima and rel_vort) ride the store and
+        # every tile buffer (gpuwm.core.streaming's persistent output slots),
+        # and no measured rung carries them.  Breakage this prevents: a
+        # streamed HRRR-recipe root (1562 x 926 x 50) was refused restoring its
+        # store, "store needs 21.12 GiB but budget_bytes is 20.74 GiB"
+        # (box D, 2026-10-21 21:xxZ).
+        fp = replace(fp, bytes_per_cell=fp.bytes_per_cell + output_cell,
+                     store_bytes_per_cell=fp.store_bytes_per_cell + output_cell,
+                     source=fp.source + "; operational output carriers")
     if wrf_cfl_recording_requested(cfg):
         fp = replace(fp, domain_fixed_bytes=fp.domain_fixed_bytes + WRF_CFL_BYTES)
     if radiation_context is not None and radiation_context.cam_ozone:
@@ -662,6 +702,8 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
                      store_bytes_per_cell=fp.store_bytes_per_cell + carried,
                      source=fp.source + "; derived CAM ozone allocation bound")
     from gpuwm.config import DEFAULT_COLUMN_CHUNK, radiation_scheme_ids
+    if 4 not in radiation_scheme_ids(cfg):
+        fp = replace(fp, rrtmgp=False)
     if radiation_scheme_ids(cfg)[0] == 1:
         # Bare RunConfig callers retain the preflight API's shared defaults;
         # experiment routes supply their validated explicit vertical/cap pair.
@@ -815,12 +857,17 @@ def _cgroup_memory_limits() -> list[tuple[int, int]]:
     Every directory from the process's own cgroup (``/proc/self/cgroup``)
     up to its mount is read (:func:`_cgroup_memory_walk`), because a limit
     on an ancestor (a systemd slice, a pod) binds as hard as one on the
-    leaf.  The room is the limit minus the working set.  The inactive file
-    pages in ``memory.stat`` (``inactive_file``, v1
-    ``total_inactive_file``) are not counted as used: the kernel reclaims
-    them inside the cgroup before it kills anything, so a container that
-    had read its inputs through the page cache still has that room.  A
-    limit whose usage cannot be read is the room.  The same answer as
+    leaf.  The room is the limit minus the working set.  The file pages in
+    ``memory.stat`` (``inactive_file`` and ``active_file``, v1
+    ``total_inactive_file`` and ``total_active_file``) are not counted as
+    used: the kernel reclaims them inside the cgroup before it kills
+    anything, so a container that had read its inputs through the page
+    cache still has that room.  Measured (2.9.2, the hosted-runner
+    emulation, a 16 GiB cgroup after a release build of every crate): the
+    cache sat on the ACTIVE list, 15 GiB of it, and counting only the
+    inactive list read 0.6 GiB of room, so a CPU preparation was refused
+    beside 14 GiB the kernel would have handed over.  A limit whose usage
+    cannot be read is the room.  The same answer as
     ``rw_host_memory::cgroup_memory_limits``.
     """
     return [(level.limit, level.room) for level in _cgroup_memory_walk()
@@ -832,7 +879,8 @@ class _CgroupMemoryLevel(NamedTuple):
 
     ``limit`` is None when the directory publishes no limit (absent,
     ``max``, unreadable, or the v1 "unlimited" sentinel); ``usage`` is None
-    when its usage cannot be read, and ``inactive`` is then 0.
+    when its usage cannot be read, and ``inactive`` (the reclaimable file
+    cache: inactive and active file pages) is then 0.
     """
 
     limit_file: str
@@ -886,15 +934,15 @@ def _cgroup_memory_walk() -> list[_CgroupMemoryLevel]:
     for controllers, relative in memberships:
         if controllers == "":
             mounts = [_CGROUP_ROOT]
-            names = ("memory.max", "memory.current", "inactive_file")
+            names = ("memory.max", "memory.current", ("inactive_file", "active_file"))
         elif "memory" in controllers.split(","):
             mounts = list(dict.fromkeys([os.path.join(_CGROUP_ROOT, controllers),
                                          os.path.join(_CGROUP_ROOT, "memory")]))
             names = ("memory.limit_in_bytes", "memory.usage_in_bytes",
-                     "total_inactive_file")
+                     ("total_inactive_file", "total_active_file"))
         else:
             continue
-        limit_name, usage_name, inactive_key = names
+        limit_name, usage_name, reclaimable_keys = names
         parts = [part for part in relative.split("/") if part and part != ".."]
         for mount in mounts:
             for depth in range(len(parts), -1, -1):
@@ -909,8 +957,9 @@ def _cgroup_memory_walk() -> list[_CgroupMemoryLevel]:
                     continue
                 inactive = 0
                 if usage is not None:
-                    inactive = _cgroup_stat_field(
-                        os.path.join(directory, "memory.stat"), inactive_key) or 0
+                    stat_path = os.path.join(directory, "memory.stat")
+                    inactive = sum(_cgroup_stat_field(stat_path, key) or 0
+                                   for key in reclaimable_keys)
                 levels.append(_CgroupMemoryLevel(limit_file, limit, usage,
                                                  inactive))
     return levels
@@ -1367,7 +1416,27 @@ class Plan:
 
 def _prepared_memory_basis(fp: Footprint) -> str:
     """Describe the actual itemized costs in a prepared-buffer refusal."""
-    fixed = fp.prepared_memory.fixed_terms()
+    memory = fp.prepared_memory
+    fixed = memory.fixed_terms()
+    if getattr(memory, "snapshot_road", False):
+        # The offline child of `gpuwm downscale`: its whole state and physics
+        # driver are built on the card first (gpuwm.core.prepared_tile_memory).
+        whole = fixed["resident_snapshot_bytes"] / GIB
+        where = (
+            f"built on the card before its store is filled and given back "
+            f"before the tile buffers are built (that build costs "
+            f"{memory.build_bytes() / GIB:.2f} GiB with the fill slab, the CUDA "
+            f"context and the residual allowance, whatever the tiles)"
+            if getattr(memory, "snapshot_released", False) else
+            "kept on the card beside the tile buffers")
+        return (
+            f"The itemized envelope of this child includes {whole:.2f} GiB for "
+            f"its whole-domain state and physics driver, {where}; "
+            f"{fixed['cuda_context_bytes'] / GIB:.2f} GiB for the CUDA context, "
+            f"{(fixed['k_tables_bytes'] + fixed['physics_tables_bytes']) / GIB:.2f} "
+            f"GiB of shared lookup tables, each buffer's state, step workspace "
+            f"and column workspace, and {fixed['unmodelled_bytes'] / GIB:.2f} GiB "
+            f"of residual allowance.")
     return (
         f"The itemized envelope includes {fixed['template_resident_bytes'] / GIB:.2f} "
         f"GiB for the retained loader template, "
@@ -1563,9 +1632,9 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         window_cells = _max_window_cells(fp, nbuffers, vram_budget)
         if window_cells <= 0:
             continue
-        cand = _best_tile(nx, ny, nz, halo, window_cells, periodic_x,
-                          periodic_y, allow_ragged, prefer_exact,
-                          band=band)
+        cand = _fitting_tile(fp, nx, ny, nz, halo, window_cells, nbuffers,
+                             vram_budget, periodic_x, periodic_y,
+                             allow_ragged, prefer_exact, band=band)
         if cand is None:
             continue
         if cand.get("ragged_only"):
@@ -1628,11 +1697,17 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                 f"from a forced edge or no more than the halo's {halo} "
                 f"cells from it, for the {band}-cell relaxation zone)"
                 if band > 0 else "")
+        memory = fp.prepared_memory
+        build = (memory.build_bytes()
+                 if getattr(memory, "snapshot_released", False) else None)
+        costs = (f"one buffer of it already costs {floor / GIB:.2f} GiB"
+                 if build is None or build < floor else
+                 f"building the child whole on the card, before any tile, "
+                 f"already costs {build / GIB:.2f} GiB")
         raise CannotPlan(
             f"no tile fits in {vram_budget / GIB:.2f} GiB of VRAM: the "
             f"smallest legal compute window at halo {halo}{zone} is "
-            f"{window} and one buffer of it already costs "
-            f"{floor / GIB:.2f} GiB"
+            f"{window} and {costs}"
             f"{cost_basis}",
             "vram", dict(vram_budget=vram_budget, floor_bytes=floor))
 
@@ -1909,6 +1984,44 @@ def _too_small_to_tile_message(nx: int, ny: int, halo: int, periodic_x: bool,
             f"{zone}  "
             f"No card size changes this; {remedy}.  A larger domain tiles "
             f"fine, which is why a size sweep sees its SMALLEST arm refused.")
+
+
+#: How many times :func:`_fitting_tile` narrows the window before giving up
+#: on a buffer count; each pass drops at least one column, and in practice
+#: one pass clears a step in the price.
+_FIT_PASSES = 64
+
+
+def _fitting_tile(fp: Footprint, nx: int, ny: int, nz: int, halo: int,
+                  window_cells: int, nbuffers: int, vram_budget: int,
+                  periodic_x: bool, periodic_y: bool, allow_ragged: bool,
+                  prefer_exact: bool = True, *, band: int = 0) -> dict | None:
+    """:func:`_best_tile`, held to the budget at the window it chose.
+
+    ``window_cells`` comes from a shape-free bound priced at an area at least
+    the window's, which admits only what fits while no smaller window costs
+    more.  A term that steps DOWN as the window grows breaks that: Morrison
+    takes one call (the whole WORK stack, up to 128 MiB) below its floor and
+    one-volume chunks above it, so a 224 x 145 window cost 119 MB more than
+    the 32,945-column bound that admitted it and the plan exceeded its own
+    budget (2.9.7 R5, tests/test_prepared_tile_memory.py, 563 x 326 Morrison
+    at 6.41 GiB).  The chosen window is priced exactly; when it does not fit,
+    the search runs again strictly below it.  Only the itemized prepared
+    model carries such a term; the rung footprint's bound is its price.
+    """
+    for _ in range(_FIT_PASSES):
+        cand = _best_tile(nx, ny, nz, halo, window_cells, periodic_x,
+                          periodic_y, allow_ragged, prefer_exact, band=band)
+        if cand is None or cand.get("ragged_only") or fp.prepared_memory is None:
+            return cand
+        cells = cand["window_nx"] * cand["window_ny"] * nz
+        if fp.vram_bytes(cells, nbuffers,
+                         (cand["window_nx"], cand["window_ny"])) <= vram_budget:
+            return cand
+        window_cells = cells - nz
+        if window_cells <= 0:
+            return None
+    return None
 
 
 def _best_tile(nx: int, ny: int, nz: int, halo: int, window_cells: int,

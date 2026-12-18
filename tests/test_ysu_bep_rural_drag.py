@@ -29,9 +29,8 @@ parity.py`` grades the port against (``build_ysu_bep_fix.sh``).  Reverting
 is one line in each place.
 
 WHAT THIS FILE PINS.  The fixture's rural columns (frc = 0: cases 6, 18 and
-24; case 12 has ust = hfx = qfx = 0, where the plain kernel takes its
-zero-flux short circuit and the BEP arm cannot, so it drags nothing either
-way and is left out) run through the port twice: under BEP with the forcing
+24; case 12 has ust = hfx = qfx = 0, so with ust = 0 it drags nothing
+either way and is left out) run through the port twice: under BEP with the forcing
 the couple hands YSU, and with urban off.  The measure is the column's
 momentum budget, ``sum_k du_k * delp_k / g``: the vertical mixing conserves
 column momentum, so this is minus the surface stress the solve applied,
@@ -68,7 +67,7 @@ RURAL_CASES = (6, 18, 24)
 
 #: Measured, see the module docstring.  Column surface stress relative to the
 #: same column with urban off, cases 6, 18, 24, u then v, 2026-09-30 on
-#: node-2 (RTX 5090, sm_120, NVRTC 13.4.92):
+#: test host 2 (RTX 5090, sm_120, NVRTC 13.4.92):
 #:   gpuwm's arm / urban off / spelling ratio:
 #:       0.99856 0.99931 0.99954 0.99854 0.99925 0.99950
 #:   stock WRF flag_bep / urban off (the defect):
@@ -111,12 +110,13 @@ def _rural_index(fx):
     return idx
 
 
-def test_the_kernel_removes_the_whole_of_its_own_drag_under_bep():
+@pytest.mark.parametrize("module", ("ysu", "ysu_480"))
+def test_the_kernel_removes_the_whole_of_its_own_drag_under_bep(module):
     """The one expression, spelled where it lives, with WRF's stock line
     recorded beside it so the revert is one line."""
-    text = (REPO / "gpuwm" / "core" / "kernels" / "ysu.cu").read_text(
-        encoding="utf-8")
-    # Since lane/parity-286 the BEP entry point takes WRF's ctopo drag arm
+    from gpuwm.core.kernels import _unit_text
+    text = _unit_text(module)
+    # Since development branch the BEP entry point takes WRF's ctopo drag arm
     # (ctopo = 1, as WRF's driver passes it), so the removal is spelled on
     # WRF's own bracket, fric*vconvlim + ctopo*fric*(1-vconvlim).
     arm = text[text.index("real ctopo = topo.ctopo ? topo.ctopo[col] : 1.0f;"):]

@@ -51,6 +51,63 @@ def _manifest_dir(directory: str) -> str:
     return directory
 
 
+_TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def _without_test_modules(text: str) -> str:
+    """The Rust source with every ``#[cfg(test)] mod name { ... }`` body removed.
+
+    A file a test module embeds is compiled only into ``cargo test`` binaries, never into a shipped artifact, and the
+    cut builds no test binary it reuses, so it cannot leave a stale copy in a reused binary. Breakage this prevents:
+    the four REFS/RRFS mapping files that mapped-engine's section-3 test embeds (3.0.14) were counted as inputs of
+    every rustwx-reaching artifact, and declaring them would have changed 90 of the 95 native keys for no shipped
+    byte. Braces inside string and char literals and comments are skipped while the body is matched.
+    """
+    out, pos = [], 0
+    for match in _TEST_MODULE.finditer(text):
+        if match.start() < pos:
+            continue
+        out.append(text[pos:match.start()])
+        depth, i, n = 1, match.end(), len(text)
+        while i < n and depth:
+            c = text[i]
+            if text.startswith("//", i):
+                i = text.find("\n", i)
+                i = n if i < 0 else i
+                continue
+            if text.startswith("/*", i):
+                i = text.find("*/", i + 2)
+                i = n if i < 0 else i + 2
+                continue
+            raw = re.match(r'r(#*)"', text[i:i + 12]) if c == "r" and (i == 0 or not text[i - 1].isalnum()) else None
+            if raw:
+                end = text.find('"' + raw.group(1), i + raw.end())
+                i = n if end < 0 else end + 1 + len(raw.group(1))
+                continue
+            if c == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    i += 2 if text[i] == "\\" else 1
+                i += 1
+                continue
+            if c == "'" and re.match(r"'(\\.|[^\\'])'", text[i:i + 4]):
+                i += len(re.match(r"'(\\.|[^\\'])'", text[i:i + 4]).group(0))
+                continue
+            depth += {"{": 1, "}": -1}.get(c, 0)
+            i += 1
+        pos = i
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def test_a_test_module_is_not_a_shipped_input():
+    source = ('const A: &str = include_str!("../a.json");\n#[cfg(test)]\nmod tests {\n    #[test]\n'
+              '    fn t() { let s = "}{"; let c = \'}\'; /* } */ // }\n'
+              '        let b = include_str!("../b.json"); }\n}\nconst C: &str = include_str!("../c.json");\n')
+    kept = _without_test_modules(source)
+    assert "../a.json" in kept and "../c.json" in kept and "../b.json" not in kept
+
+
 def _outside_references() -> dict[str, set[str]]:
     listed = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "ls-files", "-z", *ROOTS],
@@ -67,6 +124,7 @@ def _outside_references() -> dict[str, set[str]]:
             candidates += [posixpath.join(directory, match) for match in
                            re.findall(r'path\s*=\s*"([^"]+)"', text)]
         if name.endswith(".rs"):
+            text = _without_test_modules(text)
             candidates += [posixpath.join(directory, item) for item in
                            re.findall(r'#\[path\s*=\s*"([^"]+)"\]', text)]
             for body in re.findall(r"include_(?:str|bytes)!\s*\((.*?)\)\s*[;,)]",
@@ -84,7 +142,10 @@ def _outside_references() -> dict[str, set[str]]:
                                re.findall(r'"(\.\./[^"]+)"', text)]
         for candidate in candidates:
             path = posixpath.normpath(candidate)
-            if path.startswith("..") or _root_of(path) == root:
+            # An absolute literal is never a tracked path, but REPO_ROOT / "/" is the filesystem root, which
+            # exists: serde_with 3.24.0 (vendored for rw_icechunk) builds include_str!(concat!($prefix, "/", ...))
+            # in a macro, and its bare "/" made every crate that reaches the registry "read /".
+            if path.startswith(("..", "/")) or _root_of(path) == root:
                 continue
             if (REPO_ROOT / path).exists():
                 found[root].add(path)
@@ -101,6 +162,14 @@ def test_every_bundled_crate_declares_its_build_inputs():
 def test_shared_preparation_resources_follow_native_dependency_closures():
     for crate in ("tools/grib1_bridge", "tools/rw_wps", "tools/rustwx", "tools/zarr_bridge"):
         assert "tools/preparation_resources.rs" in bridge_assets.NATIVE_BUILD_INPUTS[crate]
+
+
+@pytest.mark.parametrize("crate", (
+    "tools/grib1_bridge", "tools/rw_wps", "tools/zarr_bridge", "tools/arwen-tui",
+))
+def test_shared_registry_changes_invalidate_every_new_consumer(crate):
+    """A shared dependency edit must not reuse an old private-registry binary."""
+    assert "tools/rustwx/vendor/crates-io" in bridge_assets.NATIVE_BUILD_INPUTS[crate]
 
 
 def _cargo_path_dependency(manifest: Path, name: str) -> Path:
@@ -135,7 +204,12 @@ def test_the_table_covers_every_outside_input_the_sources_reach():
         closure = set(paths)
         for path in paths:
             other = _root_of(path)
-            if other is not None:
+            # The registry is an independent directory source, not a path
+            # dependency on rustwx's first-party workspace and its inputs; so is
+            # one of its crates named by path (2.9.12: hydro_world takes
+            # cudarc from tools/rustwx/vendor/crates-io/cudarc-0.19.8).
+            registry = "tools/rustwx/vendor/crates-io"
+            if other is not None and path != registry and not path.startswith(registry + "/"):
                 closure |= references[other]
         gaps = sorted(path for path in closure
                       if not _covered(path, bridge_assets.NATIVE_BUILD_INPUTS[root]))
@@ -171,9 +245,9 @@ def test_no_rust_source_embeds_from_an_excluded_path():
     assert not embedding, embedding
 
 
-@pytest.fixture()
-def history(tmp_path):
-    repo = tmp_path / "repo"
+@pytest.fixture(scope="module")
+def history(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("native-history") / "repo"
     repo.mkdir()
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
@@ -341,3 +415,27 @@ def test_the_publication_workflow_is_read_as_the_preflight_reads_it():
             "        with:\n          persist-credentials: false\n"
             "      - run: python tools/promote_prepared_release.py smoke --repo x\n")
     assert verifier_jobs(text) == {"smoke": 1}
+
+
+def test_a_crate_that_vendors_through_cargo_config_declares_the_registry():
+    """A crate whose .cargo/config.toml replaces crates-io with the rustwx vendor tree
+    reads that tree at build time, so a change there must invalidate its reuse.
+
+    The outside-reference walk above follows Cargo.toml path dependencies and
+    include_*! literals, not .cargo/config.toml `directory =` sources, which is
+    how the 3.0.0 TC crates were vendored with rows that did not name the tree.
+    """
+    import tomllib
+
+    for artifact in bridge_assets.BUNDLED_ARTIFACTS:
+        config = REPO_ROOT / artifact.crate / ".cargo" / "config.toml"
+        if not config.is_file():
+            continue
+        sources = tomllib.loads(config.read_text(encoding="utf-8")).get("source", {})
+        for source in sources.values():
+            directory = source.get("directory")
+            if not directory:
+                continue
+            path = posixpath.normpath(posixpath.join(artifact.crate, directory))
+            assert _covered(path, bridge_assets.NATIVE_BUILD_INPUTS[artifact.crate]), (
+                artifact.crate, path)

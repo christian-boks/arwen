@@ -313,6 +313,11 @@ class GoChainEvents:
 
     # -- the chain's own hooks ----------------------------------------
 
+    def fetch_folder(self, *, folder) -> None:
+        """The fetch chose its folder: its posting files are read there."""
+
+        self._data_dir = Path(folder)
+
     def stage_begin(self, *, label: str, command) -> None:
         opened = {
             "stage": label,
@@ -1011,6 +1016,8 @@ class GoChainEvents:
             "files": throughput["files"],
             "stage_seconds": throughput["seconds"],
             "downloaded_files": throughput["downloaded_files"],
+            "adopted_files": throughput.get("adopted_files", 0),
+            "reused_files": throughput.get("reused_files", 0),
             "downloaded_bytes": throughput["downloaded_bytes"],
             "downloaded_seconds": throughput["downloaded_seconds"],
             "bytes_per_second": throughput["bytes_per_second"],
@@ -1112,6 +1119,11 @@ class HostedPostingRelay:
         """Watch from ``since_unix_ms`` (the fetch's launch) on."""
 
         self._relay._start_posting_relay(int(since_unix_ms))
+
+    def follow(self, folder) -> None:
+        """The fetch chose its folder: its posting files are read there."""
+
+        self._relay.fetch_folder(folder=folder)
 
     def head_ready(self) -> None:
         """The preparation published its head: no later wait is the start wait."""

@@ -71,20 +71,20 @@ def test_no_production_unit_divides_by_a_compile_time_constant():
     Catches divisors that arrive through locals, integer literals and
     inlined helpers, which the source scan cannot see."""
     _nvrtc()
-    from tools.literal_division_census import census_unit, production_units
+    from tools.literal_division_census import census_tree
     offenders, compiled = [], 0
-    for unit in production_units(REPO_ROOT):
-        try:
-            row = census_unit(unit)
-        except Exception:
-            # A unit NVRTC refuses alone is a fragment compiled through
-            # another unit (p3 via p3_device) or an --ftz=false RRTMG
-            # source; the census covers the fragments through their real
-            # units.
+    # Every unit compiles with the flags the serial loop used, one unit per
+    # worker process, and the rows come back in production_units order, so
+    # the count and the listing are the serial loop's.  A unit NVRTC
+    # refuses alone (row None) is a fragment compiled through another unit
+    # (p3 via p3_device) or an --ftz=false RRTMG source; the census covers
+    # the fragments through their real units.
+    for key, row in census_tree(REPO_ROOT, "immediate"):
+        if row is None:
             continue
         compiled += 1
         for site in row["constant_divisor_sites"]:
-            offenders.append(f"{unit.key}: {site['file']}:{site['line']} "
+            offenders.append(f"{key}: {site['file']}:{site['line']} "
                              f"divides by {site['divisor']}")
     assert compiled >= 90, f"only {compiled} units compiled"
     assert not offenders, "A146:\n  " + "\n  ".join(offenders)
@@ -118,17 +118,15 @@ def test_no_production_line_becomes_a_reciprocal_multiply_on_compute_120():
     power of two too, and exempts it, since its reciprocal is exact; this
     pass does the same."""
     _nvrtc()
-    from tools.literal_division_census import production_units, rewrite_sites
+    from tools.literal_division_census import census_tree
     offenders, compiled = [], 0
-    for unit in production_units(REPO_ROOT):
-        try:
-            row = rewrite_sites(unit)
-        except Exception:
+    for key, row in census_tree(REPO_ROOT, "rewrites"):
+        if row is None:
             continue      # a fragment, compiled through its real unit
         compiled += 1
         for site in row["rewritten_sites"]:
             offenders.append(
-                f"{unit.key}: {site['file']}:{site['line']} IEEE quotients "
+                f"{key}: {site['file']}:{site['line']} IEEE quotients "
                 f"{site['quotients'][0]} -> {site['quotients'][1]}, multiplies "
                 f"by {', '.join(site['gained_immediates'])} on compute_120")
     assert compiled >= 90, f"only {compiled} units compiled"
@@ -136,7 +134,7 @@ def test_no_production_line_becomes_a_reciprocal_multiply_on_compute_120():
 
 
 #: (NVRTC major, minor) -> whether it constant-folds ``tgammaf(4.0f)`` on
-#: compute_120 (A174, measured on node-4's CPU with CUDA hidden): 13.4.92
+#: compute_120 (A174, measured on test host 4's CPU with CUDA hidden): 13.4.92
 #: divides by the folded 6.0 under either flush mode, 12.9.86 calls tgammaf.
 _GAMMA_FOLDED_ON_COMPUTE_120 = {(12, 9): False, (13, 4): True}
 
@@ -343,9 +341,21 @@ def test_compute_120_still_rewrites_and_fdiv_rn_still_holds():
     # unit with (p3_device's -fmad=false among them), since each unit's
     # reference is built with that unit's own options.
     from tools.literal_division_census import production_units
-    option_sets = {tuple(u.options) for u in production_units(REPO_ROOT)}
+    units = production_units(REPO_ROOT)
+    option_sets = {tuple(u.options) for u in units}
     assert ("-std=c++17",) in option_sets, option_sets
+    # A unit compiled with --prec-div=false has opted out of IEEE division
+    # for EVERY quotient, not only constant ones (x / 3.0f is div.full), so
+    # A146 has nothing to hold it to and no div.rn reference exists for it.
+    # Only the named fast-division units may do so: EEPS's default runtime
+    # (ea830c91a3, fast numerics; its strict replay keeps precise division
+    # and is censused under the default option set).  Another unit turning
+    # up here needs its own named reason.
+    fast_division = {u.key for u in units if "--prec-div=false" in u.options}
+    assert fast_division <= {"kernels:eeps"}, fast_division
     for options in sorted(option_sets):
+        if "--prec-div=false" in options:
+            continue
         ref = compile_ptx(src, options + ("-ftz=false", "-arch=compute_120"))
         ref_body = ref[ref.index(".entry k("):]
         assert re.search(r"div\.rn\.f32\s+%\w+,\s*%\w+,\s*0f40400000;",

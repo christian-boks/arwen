@@ -31,7 +31,7 @@ def test_fork_signature_with_another_microphysics_scheme_adds_no_selectors():
 
 def test_importer_emits_the_fork_selectors_for_a_supported_fork_configuration(tmp_path):
     from test_namelist_import import INPUT_TEXT, _pair
-    inp = INPUT_TEXT.replace(" mp_physics = 55, 55,",
+    inp = INPUT_TEXT.replace(" mp_physics = 10, 10,",
                              " mp_physics = 28, 28,\n bl_mynn_tkebudget = 0,")
     text, _ = import_namelists(*_pair(tmp_path, inp=inp), name="fork")
     path = tmp_path / "fork.toml"
@@ -45,7 +45,7 @@ def test_importer_emits_the_fork_selectors_for_a_supported_fork_configuration(tm
 
 def test_nonzero_fork_budget_still_names_the_missing_output_package(tmp_path):
     from test_namelist_import import INPUT_TEXT, _pair
-    inp = INPUT_TEXT.replace(" mp_physics = 55, 55,",
+    inp = INPUT_TEXT.replace(" mp_physics = 10, 10,",
                              " mp_physics = 28, 28,\n bl_mynn_tkebudget = 1,")
     with pytest.raises(ValueError, match="writes no TKE budget terms"):
         import_namelists(*_pair(tmp_path, inp=inp), name="fork")
@@ -55,7 +55,7 @@ def test_non_fork_import_is_byte_identical_to_the_previous_importer(tmp_path):
     from test_namelist_import import _pair
     control = os.environ.get("GPUWM_CONFIGURATION_DOOR_BASE")
     if not control:
-        # d191b05b3, lane/286-fork-thompson: preserve the pre-ruling importer
+        # d191b05b3, development branch: preserve the pre-ruling importer
         # as exact LF bytes. The 7df301d1b gate bundle predates this commit,
         # so the control must travel with the tests rather than require Git.
         path = ROOT / "tests/fixtures/thompson/namelist_import_d191b05b3.py"
@@ -74,8 +74,44 @@ def test_non_fork_import_is_byte_identical_to_the_previous_importer(tmp_path):
                                  without_wrf_clock_report)
     # The pinned-clock block and its report lines are 2.8.9's D8 ruling.
     assert WRF_CLOCK_BLOCK in actual
-    assert without_wrf_clock_lines(actual).encode() == expected.encode()
-    assert without_wrf_clock_report(report.format()) == old_report.format()
+    # One more deliberate difference since 2026-10-12: the pair omits
+    # &dynamics top_lid, which the previous importer resolved to the rigid
+    # lid (with a report line saying so) and this one reads as WRF's open
+    # top.  Exactly that TOML line and that report line, once each.
+    open_top, rigid = "\ntop_lid = false\n", "\ntop_lid = true\n"
+    assert actual.count(open_top) == 1 and expected.count(rigid) == 1
+    # And the eclipse and HAILCAST lines every import states since
+    # d4ce97c6bbc and 97e9a3ca061 (after this control), once each.
+    from test_audit_parent_generic_bytes import without_import_capability_lines
+    actual = without_import_capability_lines(actual)
+    assert without_wrf_clock_lines(actual).replace(
+        open_top, rigid).encode() == expected.encode()
+    old_lines = old_report.format().splitlines()
+    lid_rows = [line for line in old_lines
+                if line.startswith("  top_lid = True: ")]
+    assert len(lid_rows) == 1
+    old_lines.remove(lid_rows[0])
+    # The report rows later lanes added or reworded, each once: the
+    # theta-m notice (bfc7f4d09d), the eclipse ruling (d4ce97c6bb) and the
+    # scalar transport wording (6ff85c287e).
+    new_lines = without_wrf_clock_report(report.format()).splitlines()
+    added = ["Scheme-generation notices:",
+             "  Thermal prognostic: use_theta_m=0 (explicit namelist value); "
+             "dry potential temperature."]
+    at = new_lines.index(added[0])
+    assert new_lines[at:at + 2] == added
+    del new_lines[at:at + 2]
+    eclipse = [line for line in new_lines
+               if line.startswith("  &physics ra_sw_eclipse = 1, 1 [fixed: [1, 1]]: no eclipse ")]
+    assert len(eclipse) == 1
+    new_lines.remove(eclipse[0])
+    scalar_new = ("  &dynamics scalar_adv_opt = 1, 1 [fixed: 1]: validated equal to "
+                  "the supported positive-definite path")
+    scalar_old = ("  &dynamics scalar_adv_opt = 1, 1 [fixed: 1]: validated equal to "
+                  "the supported moist_adv_opt=1 path")
+    assert new_lines.count(scalar_new) == 1 and old_lines.count(scalar_old) == 1
+    new_lines[new_lines.index(scalar_new)] = scalar_old
+    assert new_lines == old_lines
 
 
 @pytest.mark.parametrize("name", ["hrrr_configuration_cut.toml",

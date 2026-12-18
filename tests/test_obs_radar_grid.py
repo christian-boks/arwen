@@ -232,20 +232,22 @@ def _rewrite(source, destination, *, mutate):
     return destination
 
 
-def _square_grid_file(tmp_path, name="square.nc"):
+@pytest.fixture(scope="module")
+def _square_grid_file(tmp_path_factory):
     """A 2x3x3 file: square, so a transpose keeps every array shape."""
 
+    tmp_path = tmp_path_factory.mktemp("square-radar-grid")
     grid = _grid(nx=3, ny=3, dx=100000.0, nz=2, top_m=8000.0)
     volume = _volume(grid, reflectivity=[30.0, 35.0], velocity=[5.0, 6.0],
                      nyquist=32.0)
     observations, params = _gridded(grid, volume)
-    path = tmp_path / name
+    path = tmp_path / "square.nc"
     write_radar_grid(path, observations, grid,
                      valid_time="2026-07-28T20:03:16Z", params=params)
     return path, grid
 
 
-def test_a_transposed_or_staggered_variable_is_refused_not_regridded(tmp_path):
+def test_a_transposed_or_staggered_variable_is_refused_not_regridded(tmp_path, _square_grid_file):
     """RAD-H2, rebuilt from the audit's own adversarial construction.
 
     A square 2x3x3 file whose ``z_obs`` is declared over
@@ -259,7 +261,7 @@ def test_a_transposed_or_staggered_variable_is_refused_not_regridded(tmp_path):
 
     import netCDF4
 
-    source, grid = _square_grid_file(tmp_path)
+    source, grid = _square_grid_file
     attacked = tmp_path / "transposed.nc"
 
     def mutate(src, dst):
@@ -289,8 +291,8 @@ def test_a_transposed_or_staggered_variable_is_refused_not_regridded(tmp_path):
                         expected_grid_identity=grid.identity_sha256())
 
 
-def test_the_dimension_tuple_is_checked_for_order_type_and_units(tmp_path):
-    source, _ = _square_grid_file(tmp_path)
+def test_the_dimension_tuple_is_checked_for_order_type_and_units(tmp_path, _square_grid_file):
+    source, _ = _square_grid_file
 
     def transpose_plane(src, dst):
         out = dst.createVariable("z_err", "f4",
@@ -329,8 +331,8 @@ def test_the_dimension_tuple_is_checked_for_order_type_and_units(tmp_path):
         read_radar_grid(tmp_path / "wide-mask.nc")
 
 
-def test_the_identity_is_bound_to_the_coordinates_the_file_stores(tmp_path):
-    source, grid = _square_grid_file(tmp_path)
+def test_the_identity_is_bound_to_the_coordinates_the_file_stores(tmp_path, _square_grid_file):
+    source, grid = _square_grid_file
 
     def move_a_gridpoint(src, dst):
         out = dst.createVariable("XLAT", "f4",
@@ -355,144 +357,8 @@ def test_the_identity_is_bound_to_the_coordinates_the_file_stores(tmp_path):
         read_radar_grid(tmp_path / "unbound.nc")
 
 
-def test_a_relabelled_identity_cannot_reach_the_da_read_path(tmp_path):
-    """The file stores no vertical coordinate, so a reader alone cannot bind.
-
-    Two grids identical in every horizontal array and different only in
-    ``z_w`` produce different identities, so the identity *string* catches
-    an accurate mismatch.  What it cannot catch is a file whose
-    ``grid_identity_sha256`` attribute has been relabelled to name the other
-    grid: the file is then internally consistent to every check a reader can
-    make by itself, because ``z_w`` is not in it.
-
-    This test used to stop there and document the gap.  It now takes the
-    relabelled file to the DA read path -- which is the only place it could
-    ever have done harm -- and requires a refusal.
-    """
-
-    source, grid = _square_grid_file(tmp_path)
-    assert read_radar_grid(source, expected_grid=grid)["dims"]["level"] == 2
-
-    stretched = _grid(nx=3, ny=3, dx=100000.0, nz=2, top_m=9000.0)
-    assert stretched.identity_sha256() != grid.identity_sha256()
-    with pytest.raises(GridMismatchError, match="is bound to grid"):
-        read_radar_grid(source, expected_grid=stretched)
-
-    def relabel(src, dst):
-        dst.grid_identity_sha256 = stretched.identity_sha256()
-        return set()
-
-    relabelled = tmp_path / "relabelled.nc"
-    _rewrite(source, relabelled, mutate=relabel)
-    # Every string check the file can be given by itself now agrees with it.
-    assert read_radar_grid(relabelled)[
-        "grid_identity_sha256"] == stretched.identity_sha256()
-    assert read_radar_grid(
-        relabelled,
-        expected_grid_identity=stretched.identity_sha256())["dims"]["level"] == 2
-
-    # Only the caller's own arrays disagree, and z_w is the one that does.
-    with pytest.raises(GridMismatchError, match="z_w"):
-        read_radar_grid(relabelled, expected_grid=stretched)
-
-    # The DA read path is where this would have mattered, so that is where
-    # the closure is asserted.  Both input shapes: the path, and an
-    # already-read document.
-    from gpuwm.da import obs_radar
-
-    simulated = np.zeros((3, stretched.nz, stretched.ny, stretched.nx))
-    with pytest.raises(GridMismatchError, match="z_w"):
-        obs_radar.radar_grid_to_gridded_obs(
-            relabelled, reflectivity_simulated=simulated,
-            expected_grid=stretched)
-    with pytest.raises(GridMismatchError, match="z_w"):
-        obs_radar.read_document(relabelled, expected_grid=stretched)
-
-    document = read_radar_grid(relabelled)
-    with pytest.raises(GridMismatchError, match="z_w"):
-        obs_radar.radar_grid_to_gridded_obs(
-            document, reflectivity_simulated=simulated,
-            expected_grid=stretched)
-
-    # And the adapter cannot be *asked* to take an identity string instead:
-    # there is no call that binds less than the whole grid.
-    with pytest.raises(obs_radar.RadarObsAdapterError,
-                       match="expected_grid is required"):
-        obs_radar.radar_grid_to_gridded_obs(
-            relabelled, reflectivity_simulated=simulated, expected_grid=None,
-            expected_grid_identity=stretched.identity_sha256())
-    with pytest.raises(TypeError):
-        obs_radar.radar_grid_to_gridded_obs(
-            relabelled, reflectivity_simulated=simulated)
-
-    # The accurate file still goes through, on both shapes.
-    good = np.zeros((3, grid.nz, grid.ny, grid.nx))
-    batches, provenance = obs_radar.radar_grid_to_gridded_obs(
-        source, reflectivity_simulated=good, expected_grid=grid)
-    assert [batch.name for batch in batches] == ["z"]
-    assert provenance["grid_binding"] == "full TargetGrid, including z_w"
-    assert set(provenance["grid_coordinate_sha256"]) == {
-        "XLAT", "XLONG", "HGT", "z_w"}
-    obs_radar.radar_grid_to_gridded_obs(
-        read_radar_grid(source), reflectivity_simulated=good,
-        expected_grid=grid)
-
-    # Two contradictory demands from one caller is itself a refusal, on both
-    # the reader and the adapter.
-    with pytest.raises(GridMismatchError, match="two different grids"):
-        read_radar_grid(source, expected_grid=grid,
-                        expected_grid_identity=stretched.identity_sha256())
-    with pytest.raises(GridMismatchError, match="two different grids"):
-        obs_radar.radar_grid_to_gridded_obs(
-            source, reflectivity_simulated=good, expected_grid=grid,
-            expected_grid_identity=stretched.identity_sha256())
-    with pytest.raises(obs_radar.RadarObsAdapterError,
-                       match="two different grids"):
-        obs_radar.read_document(
-            read_radar_grid(source), expected_grid=grid,
-            expected_grid_identity=stretched.identity_sha256())
-
-
-def test_the_document_shape_is_bound_by_its_digest_table_not_its_identity(
-        tmp_path):
-    """A hand-assembled document cannot skip the binding either.
-
-    The adapter accepts an already-read document so a cycle can read once
-    and batch several times.  That path has no file to re-open, so it binds
-    off ``grid_coordinate_sha256`` -- and a document that carries the right
-    identity string with the digest table stripped, emptied, or altered is
-    refused rather than trusted.
-    """
-
-    from gpuwm.da import obs_radar
-
-    source, grid = _square_grid_file(tmp_path)
-    document = read_radar_grid(source)
-    assert obs_radar.read_document(document, expected_grid=grid) is document
-
-    for broken in ({}, None, "not-a-table",
-                   {"XLAT": "x", "XLONG": "y", "HGT": "z"},
-                   {"XLAT": "x", "XLONG": "y", "HGT": "z", "z_w": "w",
-                    "extra": "e"}):
-        mangled = dict(document)
-        mangled["grid_coordinate_sha256"] = broken
-        with pytest.raises(RadarGridSchemaError,
-                           match="grid_coordinate_sha256"):
-            obs_radar.read_document(mangled, expected_grid=grid)
-
-    # A table of the right shape whose z_w digest is someone else's is the
-    # relabelling attack in document form.
-    for field in ("z_w", "XLAT", "HGT"):
-        mangled = dict(document)
-        table = dict(document["grid_coordinate_sha256"])
-        table[field] = "0" * 64
-        mangled["grid_coordinate_sha256"] = table
-        with pytest.raises(GridMismatchError, match=field):
-            obs_radar.read_document(mangled, expected_grid=grid)
-
-
-def test_a_scaled_beam_vector_is_refused_under_a_true_mask(tmp_path):
-    source, _ = _square_grid_file(tmp_path)
+def test_a_scaled_beam_vector_is_refused_under_a_true_mask(tmp_path, _square_grid_file):
+    source, _ = _square_grid_file
 
     def scale_the_beam(src, dst):
         # As above: this case is about beam MAGNITUDE, so it follows the

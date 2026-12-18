@@ -29,6 +29,7 @@ state inventory and the scratch registry price those, not this one.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 
@@ -77,13 +78,20 @@ def cell_config(cell: tuple[int, int, int, float]):
     sfclay, pbl, lsm, bldt = cell
     cfg = RunConfig(
         **GRID, dx=3000.0, dy=3000.0, ztop=12000.0, dt=12.0,
-        run_seconds=60.0, time_step_sound=4, moist=True, mp_physics=0,
+        run_seconds=60.0, time_step_sound=4, moist=True, mp_physics=6 if pbl == 12 else 0,
         sf_sfclay_physics=sfclay, bl_pbl_physics=pbl,
         sf_surface_physics=lsm,
         num_soil_layers=validated_soil_layer_count(lsm), bldt=bldt,
         # SASE supplies the horizontal mixing km_opt would apply and is
         # refused beside it; every other PBL runs the default operator.
         km_opt=0 if pbl == SASE_PBL_SCHEME else 1)
+    from gpuwm.physics_registry import column_surface_contract
+    contract = column_surface_contract(lsm)
+    if contract is not None:
+        # Price a valid column coupling, preserving the swept PBL/layer.
+        from dataclasses import replace
+        cfg = replace(cfg, ra_lw_physics=1, ra_sw_physics=1,
+                      ra_rrtmg_variant="rrtmg_legacy", fractional_seaice=1)
     try:
         cfg = validate_run_config(cfg)
     except ValueError:
@@ -93,6 +101,21 @@ def cell_config(cell: tuple[int, int, int, float]):
 
 class _OnCard(np.ndarray):
     """An array the stand-in put on the card."""
+
+    def get(self, *args, **kwargs):
+        """cupy's device-to-host copy."""
+        return np.array(self).view(np.ndarray)
+
+
+class _OnCardRow(_OnCard):
+    """A 1-D card array whose elements index as 0-d card arrays, as cupy's do
+    (``float(ds[1].get())`` reads the solar constant that way)."""
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if isinstance(value, np.generic):
+            return np.asarray(value).view(_OnCard)
+        return value
 
 
 def _on_card(value):
@@ -148,6 +171,32 @@ def install_numpy_cupy() -> None:
     shim.ndarray = np.ndarray
     shim.asnumpy = lambda value, *args, **kwargs: np.array(value).view(
         np.ndarray)
+    class CensusDevice:
+        id = 0
+        compute_capability = "120"
+        def __init__(self, *args): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+    class CensusEvent:
+        # Host-side ordering only: the stand-in runs no launches to wait on.
+        def __init__(self, *args, **kwargs): pass
+        def record(self, *args, **kwargs): return None
+        def synchronize(self): return None
+        def query(self): return True
+    class CensusStream:
+        ptr = 0
+        null = None
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def synchronize(self): return None
+        def wait_event(self, *args): return None
+        def record(self, *args, **kwargs): return CensusEvent()
+    shim.cuda = types.SimpleNamespace(
+        Device=CensusDevice, Event=CensusEvent, Stream=CensusStream,
+        get_current_stream=lambda *args: CensusStream(),
+        get_elapsed_time=lambda *args: 0.0,
+        runtime=types.SimpleNamespace(getDevice=lambda: 0))
     shim.RawModule = _RawModule
     shim.RawKernel = lambda *args, **kwargs: _Launch()
     sys.modules["cupy"] = shim
@@ -200,9 +249,10 @@ def _state_owned(state, driver) -> set[int]:
 def driver_arrays(driver, state) -> dict[str, tuple[tuple[int, ...], int]]:
     """Every distinct on-card buffer the driver holds and the state does not.
 
-    Keyed by the first path that reaches it (``fields/tke_myj``,
+    Keyed by the largest view that reaches it (``fields/tke_myj``,
     ``pbl_tendencies/ru``, ``rthratenlw``), which is the spelling the
-    inventory uses; an alias reached again by another path is one buffer.
+    inventory uses; equal-sized aliases keep the first path. A prefix view
+    must not hide the full backing shape of a shared zero buffer.
     """
     skip = _state_owned(state, driver)
     found: dict[int, tuple[str, tuple[int, ...], int]] = {}
@@ -214,10 +264,11 @@ def driver_arrays(driver, state) -> dict[str, tuple[tuple[int, ...], int]]:
         seen.add(id(obj))
         if isinstance(obj, np.ndarray):
             owner = _owner(obj)
-            if isinstance(obj, _OnCard) and id(owner) not in skip \
-                    and id(owner) not in found:
-                found[id(owner)] = (path, tuple(obj.shape),
-                                    int(owner.nbytes))
+            if isinstance(obj, _OnCard) and id(owner) not in skip:
+                prior = found.get(id(owner))
+                if prior is None or obj.size > math.prod(prior[1]):
+                    found[id(owner)] = (path, tuple(obj.shape),
+                                        int(owner.nbytes))
             return
         for key, value in _children(obj):
             visit(value, f"{path}/{key}" if path else str(key))
@@ -226,35 +277,176 @@ def driver_arrays(driver, state) -> dict[str, tuple[tuple[int, ...], int]]:
     return {path: (shape, nbytes) for path, shape, nbytes in found.values()}
 
 
-def census() -> dict[str, dict]:
+def _install_driver_stubs() -> None:
+    """The stand-in's answers at the compile and solar boundaries."""
+    from gpuwm.core import solar
+
+    # The WRF solar geometry (radconst + calc_coszen, both generations) is a
+    # compiled unit reached through the device-keyed module cache, which the
+    # stand-in has no device for; Noah-MP's cold start asks it for COSZEN.
+    # Its launches are no-ops here like every other, so the stand-in returns
+    # the same three on-card buffers, zero-filled, with the same shapes.
+    def solar_geometry_device(julian, xtime, gmt, latitude, longitude, *,
+                              generation=solar.DEFAULT_SOLAR_GENERATION,
+                              declination=None):
+        import cupy as cp
+        solar.solar_generation(generation)
+        lat = cp.ascontiguousarray(cp.asarray(latitude, dtype=cp.float32))
+        return (cp.zeros(2, cp.float32).view(_OnCardRow),
+                cp.zeros_like(lat), cp.zeros_like(lat))
+
+    solar.solar_geometry_device = solar_geometry_device
+
+    # Noah-MP compiles at the direct-NVRTC boundary (gpuwm.core.ieee_module)
+    # rather than through cp.RawModule; the stand-in compiles nothing there
+    # either, and its module launches nothing, exactly as _RawModule does.
+    from gpuwm.core import ieee_module
+
+    def compile_module(source, options, module_key, log_stream=None):
+        module = _RawModule()
+        module.code, module.options = source, tuple(options)
+        return module
+
+    ieee_module.compile_module = compile_module
+
+    # The same at the no-FTZ direct-NVRTC boundary (gpuwm.core.kernels),
+    # which SSiB's table-specialized module reaches during construction.
+    from gpuwm.core import kernels
+
+    kernels.compile_noftz_module = lambda name, src, key: _RawModule()
+    # SSiB writes its lookup table into the module's __constant__ storage,
+    # which is part of the module image, not a pool allocation: a host
+    # buffer stands in for the view, so nothing is counted for it.
+    from gpuwm.core import ssib
+
+    class _ConstantView(np.ndarray):
+        def set(self, value):
+            self[...] = value
+
+    ssib._table_view = lambda module: np.zeros(
+        ssib.NTAB, np.float32).view(_ConstantView)
+
+
+def build_row(cfg, start, *, bind_eclipse: bool = False) -> dict:
+    """One built driver's allocations beside the inventory for its window."""
     import datetime
 
     from gpuwm.core.physics import initialize_physics
     from gpuwm.core.preflight import physics_array_shapes
     from gpuwm.core.state import DomainState
+    from gpuwm.eclipse_windows import eclipses_during
+
+    # The construction's own run window, as the run door prices it.
+    eclipse_window = bool(eclipses_during(
+        start, start + datetime.timedelta(seconds=float(cfg.run_seconds))))
+    latitude = np.full((cfg.ny, cfg.nx), 40.0)
+    # PX weights its land and soil tables by the category fractions WRF
+    # hands it (VEGELAND, SOILPROP) and refuses without them; the census
+    # passes them at the widest table the inventory prices (61 MODIS land
+    # categories, 16 STATSGO soil), as a prepared door would.
+    fractions = {}
+    if cfg.sf_surface_physics == 7:
+        land = np.zeros((61, cfg.ny, cfg.nx), dtype=np.float32)
+        land[9] = 1.0
+        soil = np.zeros((16, cfg.ny, cfg.nx), dtype=np.float32)
+        soil[2] = 1.0
+        fractions = {"landusef": land, "soilctop": soil, "soilcbot": soil}
+    try:
+        state = DomainState(cfg)
+        driver = initialize_physics(
+            state, cfg, glw=300.0, **fractions,
+            thermal_inertia=0.04 if cfg.sf_surface_physics == 1 else None,
+            radiation_start_time=start,
+            radiation_latitude=latitude, radiation_longitude=latitude - 135.0,
+            noahmp_start_time=start,
+            noahmp_latitude=latitude,
+            noahmp_longitude=latitude - 135.0)
+        if bind_eclipse:
+            # The first radiation call binds the clear-sky copies
+            # (EclipseRadiation.capture); bind is that allocation alone.
+            if driver.eclipse is None:
+                raise AssertionError("no eclipse attached in an eclipse window")
+            driver.eclipse.bind(driver)
+    except Exception as exc:  # reported, and failed, by the test
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    allocated = driver_arrays(driver, state)
+    return {
+        "eclipse_window": eclipse_window,
+        "allocated": {path: [list(shape), nbytes]
+                      for path, (shape, nbytes) in allocated.items()},
+        "inventory": {key: list(shape) for key, shape in
+                      physics_array_shapes(
+                          cfg, eclipse_window=eclipse_window).items()},
+    }
+
+
+#: A run window inside the 2017-08-21 total eclipse over the census grid's
+#: (40 N, 95 W): the path crossed Missouri near 18:00 UTC.
+ECLIPSE_START = (2017, 8, 21, 17, 59)
+
+
+def census() -> dict[str, dict]:
+    import datetime
+
+    _install_driver_stubs()
+    start = datetime.datetime(2020, 6, 1, 12)
+    return {cell_id(cell): build_row(cell_config(cell), start)
+            for cell in admitted_cells()}
+
+
+def eclipse_census() -> dict[str, dict]:
+    """Shortwave on, inside a table eclipse, after the clear-sky bind."""
+    import datetime
+    from dataclasses import replace
+
+    from gpuwm.config import validate_run_config
+
+    _install_driver_stubs()
+    start = datetime.datetime(*ECLIPSE_START)
+    report = {}
+    for cell in ((1, 1, 2, 0.0), (5, 5, 2, 0.0)):
+        cfg = validate_run_config(replace(
+            cell_config(cell), ra_lw_physics=1, ra_sw_physics=1,
+            ra_rrtmg_variant="rrtmg_legacy"))
+        report["eclipse-" + cell_id(cell)] = build_row(
+            cfg, start, bind_eclipse=True)
+    return report
+
+
+def satmedmf_held_census() -> dict[str, dict]:
+    """CCPP TKE-EDMF's held extra-scalar names, driver against estimator.
+
+    The driver reads them off the built state
+    (:func:`gpuwm.core.physics.satmedmf_held_scalar_names`); preflight
+    prices them from the config alone.  For every microphysics selector the
+    door admits beside bl_pbl_physics = 901 at a positive bldt, build the
+    real state on the stand-in and report both spellings.
+    """
+    from gpuwm.config import (MP_PHYSICS_ACCEPTED, RunConfig,
+                              validate_run_config, validated_soil_layer_count)
+    from gpuwm.core.physics import satmedmf_held_scalar_names
+    from gpuwm.core.preflight import satmedmf_held_scalar_names_for_config
+    from gpuwm.core.state import DomainState
 
     report: dict[str, dict] = {}
-    for cell in admitted_cells():
-        cfg = cell_config(cell)
-        latitude = np.full((cfg.ny, cfg.nx), 40.0)
+    for mp in MP_PHYSICS_ACCEPTED:
+        cfg = RunConfig(
+            **GRID, dx=3000.0, dy=3000.0, ztop=12000.0, dt=12.0,
+            run_seconds=60.0, time_step_sound=4, moist=bool(mp),
+            mp_physics=mp, sf_sfclay_physics=1, bl_pbl_physics=901,
+            sf_surface_physics=2,
+            num_soil_layers=validated_soil_layer_count(2), bldt=5.0)
+        try:
+            cfg = validate_run_config(cfg)
+        except ValueError:
+            continue
         try:
             state = DomainState(cfg)
-            driver = initialize_physics(
-                state, cfg, glw=300.0,
-                noahmp_start_time=datetime.datetime(2020, 6, 1, 12),
-                noahmp_latitude=latitude,
-                noahmp_longitude=latitude - 135.0)
+            report[str(mp)] = {
+                "driver": sorted(satmedmf_held_scalar_names(cfg, state)),
+                "config": sorted(satmedmf_held_scalar_names_for_config(cfg))}
         except Exception as exc:  # reported, and failed, by the test
-            report[cell_id(cell)] = {
-                "error": f"{type(exc).__name__}: {exc}"}
-            continue
-        allocated = driver_arrays(driver, state)
-        report[cell_id(cell)] = {
-            "allocated": {path: [list(shape), nbytes]
-                          for path, (shape, nbytes) in allocated.items()},
-            "inventory": {key: list(shape) for key, shape in
-                          physics_array_shapes(cfg).items()},
-        }
+            report[str(mp)] = {"error": f"{type(exc).__name__}: {exc}"}
     return report
 
 
@@ -303,4 +495,6 @@ def scalar_pblmix_census() -> dict[str, list]:
 if __name__ == "__main__":
     install_numpy_cupy()
     json.dump(scalar_pblmix_census() if "--scalar-pblmix" in sys.argv
+              else satmedmf_held_census() if "--satmedmf-held" in sys.argv
+              else eclipse_census() if "--eclipse" in sys.argv
               else census(), sys.stdout)

@@ -99,6 +99,25 @@ import pytest
 
 from conftest import requires_gpu
 
+# Consumer expectations come from the independent generated declarations.
+from gpuwm.physics_registry import implemented_selector_values as _intake_selectors
+from gpuwm.physics_registry import consumer_rows_by_selector as _intake_rows
+_INTAKE_MP = tuple(sorted(_intake_selectors("microphysics")))
+_INTAKE_REFL = tuple(mp for mp in _INTAKE_MP if mp)
+_INTAKE_EDGES = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "nest_transition").items()
+    if (row or {}).get("mixed_edge_ported")))
+_INTAKE_PRODUCERS = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "reflectivity_input_species").items()
+    if row is not None))
+_INTAKE_NATIVE = tuple(sorted(set(_INTAKE_REFL) - set(_INTAKE_PRODUCERS)))
+_INTAKE_SNOW = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "ring_guard").items()
+    if "qs" in (row or {}).get("state_fields", ())))
+_INTAKE_SIX = tuple(sorted(mp for mp, row in
+    _intake_rows("microphysics", "ring_guard").items()
+    if "qg" in (row or {}).get("state_fields", ())))
+
 #: The three driven-door tests below type `gpuwm run` and `gpuwm run-plan`
 #: and read the mp=28 dataset precondition off the door's own sentence.
 #: On an install with no cupy those doors refuse the install first, at plan
@@ -144,7 +163,12 @@ STALE_REFL_ADMISSION = frozenset({1, 6, 8, 10, 18})
 #: own 10 cm reflectivity (``native_reflectivity``), so the carrier is due on
 #: the same cadence.
 from gpuwm.microphysics_schemes import NAMED_MP_IDS  # noqa: E402
-REFL_ADMISSION = frozenset({1, 6, 8, 9, 10, 16, 18, 28, 50} | set(NAMED_MP_IDS))
+# CAM MG (11) has a cited absent reflectivity rail; NTU (56) has
+# a native-distribution diagnostic. TEMPO (900) retains its rail. UDM (27)
+# and RCON (29) stash the field their own column computes (refl.py
+# SCHEME_NATIVE_REFL_10CM); Eta Ferrier (95) and MAD-WRF (96) write none
+# (SCHEME_ABSENT_REFL_10CM).
+REFL_ADMISSION = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 38, 40, 50, 51, 52, 53, 55, 56, 97, 106, 900})
 
 #: The deliberate exceptions -- NONE remain.  This ledger is the census of
 #: sites that are stale ON PURPOSE, so it is the last place that may itself
@@ -205,12 +229,12 @@ DELIBERATE_STALE_SITES: set[tuple[str, str]] = set()
 #:   NAMED FOLLOW-UP for the restart lane, not a census suppression.
 #: * ``gpuwm/wrf_physics_inventory.py`` ``_INVENTORIES`` omits 9 and 16
 #:   deliberately: it records EVIDENCED stock-WRF export contracts, which
-#:   exist for exactly (6, 8, 10, 18, 28, 50); the rw-wps consuming half
+#:   exist for exactly (6, 8, 10, 18, 24, 28, 50); the rw-wps consuming half
 #:   documents the same decision (tools/rw_wps/crates/rw-wps/src/
 #:   namelist.rs STOCK_WRF_INVENTORIED_MP_PHYSICS).
 #: * ``gpuwm/core/preflight.py`` and ``gpuwm/core/rrtmg_legacy.py`` key
 #:   all ten accepted selectors -- complete, nothing to judge.
-ACCEPTED_MP_PHYSICS = frozenset({0, 1, 6, 8, 9, 10, 16, 18, 28, 50})
+ACCEPTED_MP_PHYSICS = frozenset({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 900, 13, 14, 15, 16, 18, 24, 26, 28, 30, 38, 40, 50, 51, 52, 53, 55, 56, 97, 106})
 
 #: Scheme-KEYED DICTS that omit 28, and the judgement for each.  A dict is a
 #: third shape the same defect comes in and the AST membership scan cannot
@@ -245,6 +269,27 @@ KNOWN_SCHEME_KEYED_DICTS_WITHOUT_28 = {
     "gpuwm/core/rrtmgp.py",
 }
 
+
+NON_MP_INTEGER_MAPS = {
+    # _ABSB_SHAPES, native RRTM absorption-band table dimensions.
+    ("gpuwm/core/rrtm_tables.py", (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14)),
+    # _LCZ_CLASS_NAMES, URBPARM land-class labels.
+    ("gpuwm/experiment.py", tuple(range(1, 12))),
+    # WRF_UNPORTED_SCHEME_REASONS['sf_surface_physics'], land selectors.
+    ("gpuwm/config.py", (5, 6, 7, 8)),
+    # WMO code table 4.7, DERIVED_FORECAST_NAMES, ensemble statistics.
+    ("gpuwm/member_prep.py", tuple(range(10))),
+    # REGIMES in the independent YSU oracle, column fixture identifiers.
+    ("gpuwm/verify/ysu_wide_oracle.py", tuple(range(1, 10))),
+    # Tangent-linear handler returns in the regional adjoint families: each
+    # maps a kernel ARGUMENT INDEX to the tangent it produced (hail
+    # prepare and HAILCAST columns, the MYNN-family PBL step, the RRTMGP
+    # longwave and shortwave sweeps), not a microphysics selector.
+    ("gpuwm/ad/regional/families/dycore_core/handlers.py", (7, 8, 9, 10)),
+    ("gpuwm/ad/regional/families/pbl_sfclay_noah/handlers.py", (8, 9, 10)),
+    ("gpuwm/ad/regional/families/rrtmgp_rad/handlers.py", (6, 7, 8, 9)),
+    ("gpuwm/ad/regional/families/rrtmgp_rad/handlers.py", (6, 7, 8, 9, 10)),
+}
 
 # ---------------------------------------------------------------------------
 # 1. The census.
@@ -356,7 +401,8 @@ def test_no_new_scheme_keyed_dict_omits_28():
     census = scheme_keyed_dict_census()
     unexpected = sorted(
         (path, line, keys) for path, line, keys in census
-        if path not in KNOWN_SCHEME_KEYED_DICTS_WITHOUT_28)
+        if path not in KNOWN_SCHEME_KEYED_DICTS_WITHOUT_28
+        and (path, keys) not in NON_MP_INTEGER_MAPS)
     assert unexpected == [], (
         "a NEW mp_physics-keyed dict omits 28:\n  "
         + "\n  ".join(f"{p}:{n} keys={k}" for p, n, k in unexpected)
@@ -378,7 +424,7 @@ def test_no_new_scheme_keyed_dict_omits_28():
     assert (set(mt.UNVALIDATED_MIXED_EDGE_MOMENTS)
             == set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS)
             == set(mt._UNVALIDATED_MIXED_EDGE_REASONS)
-            == {30} | set(NAMED_MP_IDS))
+            == {3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 51, 52, 53, 55, 56, 95, 97} | set(NAMED_MP_IDS))
     # WDM6 is double-moment in cloud AND rain and carries a CCN reservoir:
     # ncr(:,:,1)=nn, ncr(:,:,2)=nc, ncr(:,:,3)=nr (module_mp_wdm6.F:238-240),
     # all three prognostic scalars in the WRF Registry.  It has no ni/ns/ng.
@@ -459,14 +505,16 @@ def test_the_hrrr_route_admission_is_derived_not_respelled():
     # R-003 -- so the ported set is the stale admission plus 50 and 9.
     # 16 and 28 were APPENDED next, with their own entry closures, so the
     # ported set is the stale admission plus 50, 9, 16 and 28.
-    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28}
-    # FAST_SBM (30) is refused for a genuine missing closure (no
+    # WSM5 (4) and WSM6R (106) were APPENDED in 3.0.10 as mass-only edges.
+    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28, 2, 24, 13, 4, 106}
+    # WSM3 (3, phase split), Ferrier-Aligo (5, rime factor) and FAST_SBM (30) are refused for a
+    # genuine missing closure (no
     # bulk-to-spectrum entry closure is validated for a mixed edge), and the
     # named schemes are refused by name; both are therefore outside
     # PORTED_MP_PHYSICS and this route's admission.  Any other refused
     # selector is a regression.
-    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {30} | set(NAMED_MP_IDS), (
-        "a selector other than FAST_SBM or a named scheme is refused for a "
+    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {3, 5, 14, 15, 26, 27, 29, 30, 38, 40, 51, 52, 53, 55, 56, 95, 97} | set(NAMED_MP_IDS), (
+        "a selector other than WSM3, Ferrier-Aligo, FAST_SBM, GCE or a named scheme is refused for a "
         "missing closure again; every other mixed edge in this release runs "
         "with its mapping named")
 
@@ -771,7 +819,10 @@ def test_every_door_that_commits_to_a_forecast_asks_the_precondition():
     # rather than spelling the question again.  A door that grew its own
     # copy of the sentence is what this catches; that each one FIRES is
     # measured behaviourally, above and in test_mp28_runnable.py.
-    for door in (go_cli.plan_from_config, cli._dispatch, runplan.resolve_plan):
+    # _dispatch owns the output scope; its forecast preparation lives in
+    # _dispatch_with_outputs. The behavioural tests above drive that wrapper.
+    for door in (go_cli.plan_from_config, cli._dispatch_with_outputs,
+                 runplan.resolve_plan):
         source = inspect.getsource(door)
         assert ("experiment_preparation_refusals" in source
                 or "validate_experiment_preparation" in source), door
@@ -787,8 +838,10 @@ def test_every_door_that_commits_to_a_forecast_asks_the_precondition():
     # `gpuwm check` reports it without changing a verdict: it can be asked
     # about a machine that is not this one, where "the dataset is not
     # here" says nothing about whether the run fits there.
+    # (check_main prices a declared card's MYNN width around _check_main,
+    # which holds the body since door item 3.)
     assert "_warn_unmet_run_preparation" in inspect.getsource(
-        preflight.check_main)
+        preflight._check_main)
 
     # And the floor stays where it was, so a RunConfig that reached
     # initialization without passing any door is still refused.
@@ -843,21 +896,21 @@ def test_every_refl_10cm_admission_constant_admits_28():
     # the table; the asymmetry arithmetic below is unchanged.
     from gpuwm.core.refl import REFL_10CM_INPUT_SPECIES
     producer = frozenset(REFL_10CM_INPUT_SPECIES)
-    assert producer == frozenset({1, 6, 8, 10, 16, 28})
+    assert producer == frozenset({1, 2, 3, 4, 6, 8, 10, 13, 14, 16, 26, 28, 38, 40, 106})
     assert "cfg.mp_physics not in REFL_10CM_INPUT_SPECIES" in refl_source
     # The named schemes stash their own native reflectivity (TEMPO's,
     # ``native_reflectivity``), so they sit on 18's side as well.
     from gpuwm.microphysics_schemes import SCHEMES_BY_ID
-    assert REFL_ADMISSION - producer == {9, 18, 50} | {
+    assert REFL_ADMISSION - producer == {5, 7, 9, 15, 18, 24, 27, 29, 50, 51, 52, 53, 55, 56, 97} | {
         mp for mp, scheme in SCHEMES_BY_ID.items() if scheme.native_reflectivity}
-    assert "elif cfg.mp_physics in (8, 28):" in refl_source, (
+    assert "elif cfg.mp_physics in (8, 28, 38):" in refl_source, (
         "mp=28 no longer shares mp=8's calc_refl10cm branch; WRF has ONE "
         "such routine with no aerosol-aware arm (module_mp_thompson.F:"
         "5710-6028), so a separate branch could only diverge from it")
     # WDM6 does NOT share it: refl10cm_wdm6 is its own Fortran routine
     # (module_mp_wdm6.F:2957-3131) taking a prognostic rain number, so it
     # gets its own branch and its own kernel.
-    assert "elif cfg.mp_physics == 16:" in refl_source
+    assert "elif cfg.mp_physics in (16, 26):" in refl_source
 
 
 def _code_without_comments_or_strings(path: pathlib.Path) -> str:
@@ -932,7 +985,7 @@ def test_the_runtime_refl_gates_are_reached_through_the_named_constant():
                      "_submit_tree_history_frame": 1}
 
 
-def test_the_prepared_runner_consumes_the_mp28_refl_handoff():
+def test_the_prepared_runner_consumes_the_mp28_refl_handoff(monkeypatch):
     """Behavioural, on the FOURTH site -- the one the old gap test missed.
 
     ``_consume_due_native_refl_10cm`` is a pure function of (ticks, state,
@@ -945,6 +998,10 @@ def test_the_prepared_runner_consumes_the_mp28_refl_handoff():
     from gpuwm.prepared_single_domain_forecast import (
         _consume_due_native_refl_10cm)
 
+    from gpuwm.core import refl
+    # This test owns handoff routing; the GPU diagnostic has its own check.
+    monkeypatch.setattr(refl, "analysis_refl_10cm",
+                        lambda state, *, shape: np.full(shape, 15, dtype=np.float32))
     sentinel = object()
     calls = []
 
@@ -957,14 +1014,12 @@ def test_the_prepared_runner_consumes_the_mp28_refl_handoff():
             qv=np.zeros(1),
             physics=SimpleNamespace(mp_physics=mp_physics))
         assert _consume_due_native_refl_10cm(state, 1, consumer) is sentinel
-        # Tick 0 takes no stash.  Since 01402fcb1 it writes WRF's initial
-        # array instead (refl.analysis_refl_10cm, all zero), so the
-        # analysis frame carries the field a stock WRF frame 0 carries.
+        # Tick 0 takes no stash. It diagnoses the initial hydrometeors.
         analysis = _consume_due_native_refl_10cm(state, 0, consumer,
                                                  shape=(1, 1, 1))
         assert analysis is not sentinel
         assert np.asarray(analysis).shape == (1, 1, 1)
-        assert not np.asarray(analysis).any()
+        assert (np.asarray(analysis) == 15).all()
     assert len(calls) == len(REFL_ADMISSION)
 
     # A scheme with no native field must still take nothing.
@@ -1004,8 +1059,9 @@ def test_the_runtime_tree_history_frame_consumes_the_mp28_refl_handoff():
         consume_refl_10cm = staticmethod(lambda state: field)
         refl_10cm_stash_is_due = staticmethod(refl.refl_10cm_stash_is_due)
         domain_start_ticks_of = staticmethod(refl.domain_start_ticks_of)
-        # The analysis-frame writer (01402fcb1) is the real one too.
-        analysis_refl_10cm = staticmethod(refl.analysis_refl_10cm)
+        # The GPU diagnostic is checked separately; pin the routing here.
+        analysis_refl_10cm = staticmethod(
+            lambda state, *args, shape, **kw: np.full(shape, 15, dtype=np.float32))
 
     class _UhDiag:
         @staticmethod
@@ -1024,16 +1080,14 @@ def test_the_runtime_tree_history_frame_consumes_the_mp28_refl_handoff():
         monkey.setitem(sys.modules, "gpuwm.core.refl", _Refl)
         monkey.setitem(sys.modules, "gpuwm.core.uh_diag", _UhDiag)
         runtime._submit_tree_history_frame(_Writers, node, ticks=6)
-        # tick 0 is not a period boundary: nothing was stashed, so nothing
-        # is consumed; the domain's analysis frame writes WRF's initial
-        # all-zero array instead (01402fcb1).
+        # Tick 0 diagnoses the initial hydrometeors without consuming a stash.
         runtime._submit_tree_history_frame(_Writers, node, ticks=0)
     finally:
         monkey.undo()
 
     assert [ticks for ticks, _ in submitted] == [6, 0], submitted
     assert submitted[0][1] is field
-    assert submitted[1][1] is not field and not np.asarray(submitted[1][1]).any()
+    assert submitted[1][1] is not field and (np.asarray(submitted[1][1]) == 15).all()
 
 
 def test_the_missing_28_refl_admission_was_a_crash_not_a_missing_field():
@@ -1181,8 +1235,11 @@ def test_the_restart_identity_names_the_scheme_and_its_provenance():
     # carry their own identity rows.  RE-DERIVED for 2.8.9: 30 (FAST_SBM)
     # registered its own identity with the port, held to the same two
     # properties below.  The WRF-numbered rows are otherwise unchanged.
+    # RE-DERIVED for 3.0.8: UDM (27), RCON (29), Eta Ferrier (95) and
+    # MAD-WRF (96) registered their identities with their ports, so every
+    # accepted selector is checkpointable.
     assert set(restart.MICROPHYSICS_ALGORITHM_IDENTITIES) == {
-        0, 1, 6, 8, 9, 10, 16, 18, 28, 30, 50} | set(NAMED_MP_IDS)
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 50, 51, 52, 53, 55, 56, 95, 96, 97, 106} | set(NAMED_MP_IDS)
     fsbm_identity = restart.MICROPHYSICS_ALGORITHM_IDENTITIES[30]
     assert fsbm_identity not in {
         value for key, value in restart.MICROPHYSICS_ALGORITHM_IDENTITIES.items()
@@ -1834,8 +1891,7 @@ def test_the_offline_child_lane_converts_every_ported_edge():
     from gpuwm.core import microphysics_transition as mt
 
     assert 28 in OFFLINE_CHILD_MP_PHYSICS
-    assert _CAPABILITIES["same_scheme_mp_physics"] == [
-        0, 1, 6, 8, 9, 10, 16, 18, 28, 50]
+    assert _CAPABILITIES["same_scheme_mp_physics"] == [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 40, 50, 51, 53, 55, 56, 97, 106]
     assert _CAPABILITIES["cross_scheme_transitions"]["mp_physics"] == sorted(
         PARENT_SCHEME_CONTRACT)
     assert PARENT_SCHEME_CONTRACT == (

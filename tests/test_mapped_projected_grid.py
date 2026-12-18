@@ -65,13 +65,25 @@ def test_grid_declaration_normalizes_and_fails_closed():
 
     with pytest.raises(ValueError, match="unsupported mapping.grid.family"):
         ms._validate_grid_declaration({"family": "icosahedral"}, "grib2")
-    with pytest.raises(ValueError, match="GRIB2 sources only"):
+    # GRIB1 reads Lambert grids now (NARR, AWIPS grid 221); any other
+    # format still has no Lambert reader.
+    with pytest.raises(ValueError, match="requires GRIB1, GRIB2 or NetCDF"):
         ms._validate_grid_declaration(
             {"family": "lambert_conformal",
              "wind_basis": "earth_relative",
              "parameters": dict(HRRR_PARAMETERS)},
-            "netcdf",
+            "zarr",
         )
+    assert ms._validate_grid_declaration(
+        {"family": "lambert_conformal",
+         "wind_basis": "earth_relative",
+         "parameters": dict(HRRR_PARAMETERS)},
+        "grib1",
+    )["family"] == "lambert_conformal"
+    # Generated regional forecasts carry the same projected geometry in NetCDF.
+    assert ms._validate_grid_declaration(
+        {"family": "lambert_conformal", "wind_basis": "earth_relative",
+         "parameters": dict(HRRR_PARAMETERS)}, "netcdf")["family"] == "lambert_conformal"
     with pytest.raises(ValueError, match="wind_basis"):
         ms._validate_grid_declaration(
             {"family": "lambert_conformal",
@@ -551,7 +563,7 @@ def test_load_mapping_accepts_and_normalizes_the_grid_block(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# The identity pairing (lane/286-fixed-step-grid): a target that IS the
+# The identity pairing (development branch): a target that IS the
 # declared source grid copies index for index.
 # ---------------------------------------------------------------------------
 
@@ -678,7 +690,11 @@ def test_only_declared_source_rows_and_mappings_select_exact_grid_pairing():
             assert "same_grid_pairing" not in adapter.to_dict()
             if adapter.packaged_profile:
                 mapping = ms.load_mapping(packaged_authorities(adapter.packaged_profile)["mapping"])
-                assert "same_grid_pairing" not in mapping.get("grid", {})
+                declared = mapping.get("grid", {})
+                if "same_grid_pairing" in declared:
+                    assert declared["same_grid_pairing"] == "identity"
+                    assert declared["family"] == "lambert_conformal"
+                    assert ms._validate_grid_declaration(declared, mapping["format"]) == declared
 
 
 def test_unmarked_source_metadata_bytes_match_the_staged_baseline():
@@ -691,14 +707,37 @@ def test_unmarked_source_metadata_bytes_match_the_staged_baseline():
     assert hashlib.sha256(source).hexdigest() == manifest["source_adapters_sha256"]
     module_name = "_source_adapter_pairing_baseline"
     baseline = types.ModuleType(module_name)
+    # The retained registry loads its model tables beside the live package.
+    from gpuwm import source_adapters as registry
+    baseline.__file__ = registry.__file__
     sys.modules[module_name] = baseline
     try:
         exec(compile(source, "<retained-source-adapter-baseline>", "exec"), baseline.__dict__)
         before = {adapter.source_id: adapter for adapter in baseline.source_adapters()}
+        # archive_windows is availability data read off the stores (when each
+        # mirror's objects begin), measured and dated row by row and extended
+        # as stores change (AIFS's Google rung, rrfs-ens, 960765f359); grid
+        # pairing never reads or writes it.  Every other field must stay the
+        # staging parent's bytes.
+        def unmarked(adapter):
+            return {key: value for key, value in adapter.to_dict().items()
+                    if key != "archive_windows"}
+        # Rows rewritten since the baseline, by name: each became a source
+        # in 3.0.10 (a profile, a route, a coverage), which is a new row's
+        # metadata, not grid pairing touching an old one.
+        # gfs-pressure: its horizon is GFS 0.25's own f384 (default-start/arwen:
+        # an HRRR start under an earlier GFS run's edges needs leads past f120).
+        # gefs: its horizon is the 00Z cycle's f840 (the 06, 12 and 18Z cycles keep f384 by their own ladder).
+        # rap and rap-native: their notes name the 13 km rows of RAP's own grid (3.0.16).
+        # gem-hrdps and gem-rdps: the coverage window of their rotated grids (3.0.16).
+        rewritten = {"nam", "rrfs-public", "hrrr-ak", "gfs-pressure", "gefs",
+                     "rap", "rap-native", "gem-hrdps", "gem-rdps"}
         for adapter in source_adapters():
-            if adapter.same_grid_pairing is None:
-                actual = json.dumps(adapter.to_dict(), separators=(",", ":"))
-                previous = json.dumps(before[adapter.source_id].to_dict(), separators=(",", ":"))
+            if adapter.source_id in rewritten:
+                continue
+            if adapter.same_grid_pairing is None and adapter.source_id in before:
+                actual = json.dumps(unmarked(adapter), separators=(",", ":"))
+                previous = json.dumps(unmarked(before[adapter.source_id]), separators=(",", ":"))
                 assert actual.encode("utf-8") == previous.encode("utf-8"), adapter.source_id
     finally:
         sys.modules.pop(module_name, None)

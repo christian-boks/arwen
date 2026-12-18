@@ -122,9 +122,9 @@ def discover_checkpoint_sets(outdir) -> list[CheckpointSet]:
 #: :data:`DEFAULT_KEEP_CHECKPOINTS`.  0 keeps every set; on ``go`` that is
 #: ``--keep-checkpoints 0``.  A downscaled child reads it too, and keeps
 #: :data:`DEFAULT_KEEP_CHECKPOINTS` when it is unset
-#: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`), because a
-#: child is re-run rather than resumed and the next downscale binds to its
-#: newest set.
+#: (:func:`gpuwm.offline_child_run.child_checkpoint_retention`): ``gpuwm
+#: downscale --restart latest`` and the next downscale both read its newest
+#: set.
 KEEP_CHECKPOINTS_ENV = "GPUWM_KEEP_CHECKPOINTS"
 
 #: The sets a run-plan, go or downscale run keeps unless told otherwise.  One is
@@ -174,25 +174,83 @@ def retire_superseded_checkpoints(outdir, keep: int | None = None) -> list[Path]
     (:func:`_whole_on_disk`); a torn set newer than the kept ones is left
     alone (resume skips it with its reason), and anything older than the
     kept ones goes.  Returns the removed files.
+
+    A retired set's ``.member.json`` binding (the ensemble member identity
+    record ``restart_roster.bind_checkpoint_member`` writes beside a set's
+    root) goes with it, and so does a binding older than every kept set
+    whose own set is already gone.  The first call for a run folder says
+    its retention in the run's log, and every retirement says what went.
+    THE BREAKAGE THIS PREVENTS (WOOF 10-member 3 -> 1 km 48 h ensemble,
+    2026-11-17/18): the members kept exactly the two sets
+    ``--keep-checkpoints 2`` asked for, but every retired set's binding
+    stayed (470 of them beside 40 restart files) and the log said nothing,
+    so the box was read as keeping all 48 hourly sets, the 222 GB of kept
+    member histories under ``run/members`` were taken for restart sets,
+    and nobody could tell from the run what retention it had.
     """
+    outdir = Path(outdir)
     keep = checkpoint_retention() if keep is None else (int(keep) or None)
+    _say_retention(outdir, keep)
     if not keep:
         return []
     sets = discover_checkpoint_sets(outdir)
     if not sets:
         return []
-    kept, removed = 0, []
+    kept, removed, kept_sets, said = 0, [], [], []
     for item in sets:
         if kept < keep:
             kept += _whole_on_disk(item)
+            kept_sets.append(item)
             continue
+        count, size = 0, 0
         for path in item.members.values():
             try:
+                bytes_ = path.stat().st_size
                 path.unlink()
             except FileNotFoundError:
                 continue
             removed.append(path)
+            count, size = count + 1, size + bytes_
+        for path in item.members.values():
+            path.with_suffix(".member.json").unlink(missing_ok=True)
+        if count:
+            said.append((item, count, size))
+    oldest = min(item.valid_time for item in kept_sets)
+    for binding in outdir.glob("gpuwmrst_d*.member.json"):
+        root = binding.with_name(binding.name[:-len(".member.json")] + ".npz")
+        match = _CHECKPOINT_NAME.fullmatch(root.name)
+        if (match is not None and not root.exists()
+                and datetime.strptime(match.group("instant"), _INSTANT_FORMAT) < oldest):
+            binding.unlink(missing_ok=True)
+    for item, count, size in said:
+        print(f"checkpoint retention: {_retention_folder(outdir)} retired the "
+              f"{item.valid_time:%Y-%m-%d %H:%M:%S} set ({count} files, "
+              f"{size / 1e6:.1f} MB); it keeps the newest {keep}", flush=True)
     return removed
+
+
+#: Run folders whose retention this process has said in its log.
+_RETENTION_SAID: set[str] = set()
+
+
+def _retention_folder(outdir: Path) -> str:
+    return "/".join(Path(outdir).parts[-2:])
+
+
+def _say_retention(outdir: Path, keep: int | None) -> None:
+    """One line a run folder, the first time its retention is applied."""
+    key = os.path.abspath(outdir)
+    if key in _RETENTION_SAID:
+        return
+    _RETENTION_SAID.add(key)
+    asked = os.environ.get(KEEP_CHECKPOINTS_ENV, "").strip() or "unset"
+    if keep:
+        how = (f"keeps the newest {keep} complete restart set{'' if keep == 1 else 's'}; an older set and its "
+               "member binding go once a newer set is whole")
+    else:
+        how = "keeps every restart set"
+    print(f"checkpoint retention: {_retention_folder(outdir)} {how} "
+          f"({KEEP_CHECKPOINTS_ENV}={asked})", flush=True)
 
 
 def _whole_on_disk(item: CheckpointSet) -> bool:
@@ -719,8 +777,10 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
     the parent's own cadence, the child-grid surface seed.  All of it is
     ``gpuwm downscale``'s preparation; ``gpuwm run`` has none of it and
     would integrate the child's root with no lateral forcing at all.
-    ``gpuwm downscale`` carries no continuation flag either, so a child
-    is re-run rather than continued.
+    ``gpuwm downscale --restart`` is the door that continues a stopped
+    child from its own checkpoint (:mod:`gpuwm.offline_child_resume`), so
+    a child with a checkpoint of its own is sent there, and one without
+    is re-run.
 
     The way out depends on what the directory holds, and the reading
     that decides it is the report's VERDICT, never the report's
@@ -754,10 +814,21 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
             "and only `gpuwm downscale` prepares that forcing.")
         if child.failure:
             stopped += f"  Its report.json says why:  {child.failure}"
+        own = [item for item in discover_checkpoint_sets(outdir)
+               if len(item.members) == 1]
+        if own:
+            # The child's own checkpoints: `gpuwm downscale --restart`
+            # continues it into this folder (gpuwm.offline_child_resume).
+            remedy = (
+                "\n  remedy: continue it with the `gpuwm downscale` command "
+                f"that started it, adding  --restart latest  (--out {outdir}; "
+                f"its newest checkpoint is {own[0].handle.name})")
+        else:
+            remedy = ("\n  remedy: run `gpuwm downscale` again with the "
+                      "same arguments and a fresh --out (it wrote no "
+                      "checkpoint of its own to continue from)")
         action = (
-            stopped
-            + "\n  remedy: run `gpuwm downscale` again with the "
-              "same arguments and a fresh --out"
+            stopped + remedy
             + (f", or draw the {frames} frame(s) already written:  {draw}"
                if frames else "."))
     return layered(
@@ -767,15 +838,227 @@ def offline_child_resume_refusal(child: OfflineChildRun) -> str:
         "declares.  A downscaled child declares neither of the two things "
         "it actually runs on: its initial state is interpolated out of "
         "the parent history archive and its lateral boundaries are built "
-        "from the parent frames, both by `gpuwm downscale`, which has no "
-        "flag that continues a child from its own checkpoint.  The "
-        "checkpoints in this directory are still real and still useful: "
-        "they are what the NEXT downscale reads as parent evidence.  On a "
+        "from the parent frames, both by `gpuwm downscale`, so it is "
+        "`gpuwm downscale --restart` that continues a child from its own "
+        "checkpoint: it prepares that forcing again and restores the "
+        "checkpoint into it.  The checkpoints in this directory are also "
+        "what the NEXT downscale reads as parent evidence.  On a "
         "shell that does not expand a pattern for a native command "
         "(PowerShell), name the frames instead of the wrfout_d* above.")
 
 
-__all__ = ["LATEST", "CheckpointSet", "ExperimentResolution",
+PREPARED_SEARCH_DEPTH = 6
+RUN_RECEIPT_NAMES = ("report.json", "run-receipt.json")
+
+
+def _walk_directories(root: Path, max_depth: int, *, prune=None):
+    """Every directory at or under ``root``, symlinks never followed.
+
+    A symlinked directory is skipped rather than resolved: following one
+    would let a link inside the source job's output tree point anywhere
+    on the node, and every caller here is answering "what did THIS run
+    write", which a link does not answer.
+
+    ``prune`` is asked about each directory AFTER it is yielded.  When it
+    answers true the subtree below that directory is not walked, which is
+    how a container whose interior belongs to it -- a bundle root -- is
+    reported once instead of once per document inside it.
+    """
+    try:
+        base = root.resolve(strict=True)
+    except OSError:
+        return
+    if not base.is_dir():
+        return
+    frontier = [(base, 0)]
+    while frontier:
+        directory, depth = frontier.pop()
+        yield directory
+        if depth >= max_depth:
+            continue
+        if prune is not None and prune(directory):
+            continue
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not entry.is_relative_to(base):
+                continue
+            frontier.append((entry, depth + 1))
+
+
+def discover_prepared_roots(outdir,
+                            *, max_depth: int = PREPARED_SEARCH_DEPTH
+                            ) -> list[Path]:
+    """Every prepared input bundle the run under ``outdir`` left behind.
+
+    A bundle root is a directory carrying one of
+    ``gpuwm.stage_cli.BUNDLE_DOCUMENTS`` -- the same document names the
+    forecast stage binds a bundle by, so this asks the tree what it is
+    rather than where it was expected to be.  That matters because the
+    alternative, a table of per-chain paths, is wrong the first time a
+    chain renames a directory, and it is wrong silently: the resume
+    refuses for a drifted path table and names the bundle as missing.
+
+    A bundle ROOT is what comes back, never every directory holding a
+    bundle document, and the walk is pruned at the first match to keep
+    that true.  A real prepared TREE bundle has an INTERIOR made of the
+    same file names: ``gpuwm/prepared_domain_tree_forecast.py`` requires
+    ``<root>/hierarchy-artifacts/receipt.json`` at :1129 and
+    ``<root>/hierarchy-artifacts/domains/dNN/receipt.json`` for every
+    grid at :1254.  Counting those as siblings of the root they belong
+    to turns one bundle into five and makes a sound resume look
+    ambiguous, so the subtree below a match is the bundle's own business
+    and is not walked.
+
+    The walk stays inside ``outdir``, never follows a symlink and stops
+    at ``max_depth``.  Returns sorted absolute paths; an empty list means
+    the run wrote no bundle, which is a real answer and not an error.
+    """
+    from gpuwm.stage_cli import BUNDLE_DOCUMENTS
+
+    def carries_bundle_document(directory: Path) -> bool:
+        return any((directory / name).is_file() for name in BUNDLE_DOCUMENTS)
+
+    return sorted(
+        directory
+        for directory in _walk_directories(Path(outdir), max_depth,
+                                           prune=carries_bundle_document)
+        if carries_bundle_document(directory))
+
+
+def select_prepared_root(outdir, checkpoint):
+    """Bind a discovered bundle by receipt, then checkpoint proximity."""
+    found = discover_prepared_roots(outdir)
+    if not found:
+        raise ValueError(
+            "resume has no prepared input bundle to bind: the source job's output tree "
+            "carries no bundle document; pass prepared_root naming the bundle this "
+            "resume should reuse")
+    if len(found) == 1:
+        return found[0], "the only prepared bundle in the source job's output tree"
+    named = set(declared_prepared_roots(outdir))
+    narrowed = [item for item in found if item in named]
+    if len(narrowed) == 1:
+        return narrowed[0], "the bundle the source job's own run receipt names"
+    return nearest_prepared_root(found, checkpoint), (
+        "the bundle nearest the checkpoint being resumed, because the source "
+        f"job left {len(found)} bundles and no receipt naming which one it ran; "
+        "pass prepared_root to bind a different one")
+
+
+def _resolved_parts(path) -> tuple[str, ...]:
+    """``path``'s parts with every symlinked component already followed.
+
+    ONE NAMESPACE, BOTH SIDES.  Comparing two paths component by
+    component only answers anything when both were spelled the same way,
+    and here they are not: :func:`discover_prepared_roots` returns
+    resolved paths (``_walk_directories`` resolves its base), while the
+    checkpoint arrives exactly as the source job recorded its outdir --
+    ``gpuwm/remote_worker.py`` :314 globs ``Path(old["outdir"])`` and
+    returns that unresolved path.  A job whose output tree is reached
+    through a link (a scratch mount, a per-job link) then shares NO
+    component with any bundle, every count is 0, and the comparison
+    silently degrades to the sorted-first bundle: the wrong scientific
+    input, bound while the review says it was chosen for nearness.  So
+    both sides are put in the resolved namespace before they are
+    compared.
+    """
+    candidate = Path(path)
+    try:
+        return candidate.resolve().parts
+    except OSError:
+        return candidate.parts
+
+
+def nearest_prepared_root(roots, checkpoint) -> Path:
+    """Of several bundles, the one the checkpoint was written closest to.
+
+    A forecast writes its restart beside the bundle it bound -- one
+    chain's ``run/`` sits next to that same chain's prepared root -- so
+    the deepest shared parent is a relation between two files THIS run
+    left on disk, not a guess about which chain wrote them.  Both sides
+    are compared resolved (:func:`_resolved_parts`), because a link
+    anywhere above them would otherwise make every bundle equally far
+    away.  Ties break on the sorted path so the answer is the same on
+    every node.
+
+    This is the answer when no run receipt names a bundle, which is the
+    ordinary state of the job resume exists for: the one that died.
+    """
+    target = _resolved_parts(checkpoint)
+
+    def shared_prefix(root: Path) -> int:
+        count = 0
+        for mine, theirs in zip(_resolved_parts(root), target):
+            if mine != theirs:
+                break
+            count += 1
+        return count
+
+    ordered = sorted(Path(root) for root in roots)
+    if not ordered:
+        raise ValueError("nearest_prepared_root needs at least one bundle")
+    return max(ordered, key=shared_prefix)
+
+
+def declared_prepared_roots(outdir,
+                            *, max_depth: int = PREPARED_SEARCH_DEPTH
+                            ) -> list[Path]:
+    """The prepared roots the run's own success receipts name, if any.
+
+    Used only to NARROW a choice between several discovered bundles: a
+    run that finished records ``input.prepared_root`` in its receipt,
+    and a run that died records nothing, so an empty list is the
+    ordinary case, is never a refusal on its own, and leaves the choice
+    to :func:`nearest_prepared_root`.
+
+    A recorded path that is RELATIVE is read against the receipt's own
+    directory, not against this process's working directory: the value
+    was written by a run on another node, and the only thing this
+    process knows about that run is where its documents are.  Resolving
+    it against the caller's cwd would name a bundle in an unrelated
+    tree, and because the narrowing keeps only names that are also in
+    the discovered set, that is a name nothing matches -- the receipt
+    silently stops narrowing.  Returned paths are resolved, in the same
+    namespace :func:`discover_prepared_roots` returns, so the two sets
+    can be intersected at all.
+    """
+    import json
+
+    found: list[Path] = []
+    for directory in _walk_directories(Path(outdir), max_depth):
+        for name in RUN_RECEIPT_NAMES:
+            receipt = directory / name
+            if not receipt.is_file():
+                continue
+            try:
+                document = json.loads(receipt.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            declared = document.get("input")
+            if not isinstance(declared, dict):
+                continue
+            root = declared.get("prepared_root")
+            if isinstance(root, str) and root:
+                recorded = Path(root)
+                if not recorded.is_absolute():
+                    recorded = directory / recorded
+                try:
+                    found.append(recorded.resolve())
+                except OSError:
+                    continue
+    return sorted(set(found))
+
+
+__all__ = ["select_prepared_root", "PREPARED_SEARCH_DEPTH", "RUN_RECEIPT_NAMES",
+           "discover_prepared_roots", "declared_prepared_roots", "nearest_prepared_root",
+           "LATEST", "CheckpointSet", "ExperimentResolution",
            "OfflineChildRun", "RUN_RECORD_GLOB", "RUN_RECORD_NAMES",
            "ResumeResolution",
 

@@ -14,17 +14,37 @@ pytestmark = [requires_gpu, pytest.mark.gpu]
 
 
 def _physical_cfg():
-    from test_da_nested_forecast_gpu import _parent_run
+    from idealised_parent_fixture import _parent_run
     return dataclasses.replace(_parent_run(), **{name: 0 for name in (
         "mp_physics", "ra_lw_physics", "ra_sw_physics", "bl_pbl_physics",
         "sf_sfclay_physics", "sf_surface_physics", "cu_physics")})
 
 
+def _analysis_words(state, cfg):
+    """The analysis frame's REFL_10CM words, diagnosed from ``state`` now.
+
+    Since 18dbe1d5449 tick zero diagnoses the initial hydrometeors (the
+    scheme's floor, e.g. -35 dBZ, where there are none); under
+    GPUWM_WRF_EXACT=1 it is WRF's all-zero initial array.  Prognostics are
+    never advanced, so diagnosing again after the write is the same frame.
+    """
+    import cupy as cp
+    from gpuwm.core.refl import analysis_refl_10cm
+    field = analysis_refl_10cm(state, cfg, shape=(cfg.nz, cfg.ny, cfg.nx))
+    words = np.asarray(cp.asnumpy(field) if isinstance(field, cp.ndarray) else field,
+                       dtype=np.float32).view(np.uint32)
+    if os.environ.get("GPUWM_WRF_EXACT") == "1":
+        assert np.count_nonzero(words) == 0
+    else:
+        assert np.all(np.isfinite(words.view(np.float32)))
+    return words
+
+
 def test_strict_iau_real_step_keeps_dynamics_increments():
     if os.environ.get("GPUWM_WRF_EXACT") != "1":
-        pytest.skip("strict process")
+        pytest.skip("set GPUWM_WRF_EXACT=1 before import to exercise the strict IAU dynamics step")
     import cupy as cp
-    from test_da_nested_forecast_gpu import _build_parent_state
+    from idealised_parent_fixture import _build_parent_state
     from gpuwm.core.dycore import step
     from gpuwm.da.iau import IauForcing, IauNode, box_density, attach
     cfg = _physical_cfg()
@@ -48,7 +68,7 @@ def test_ordinary_cold_start_writes_real_reflectivity_artifact(tmp_path):
     from datetime import datetime
     import cupy as cp
     import netCDF4
-    from test_da_nested_forecast_gpu import _build_parent_state
+    from idealised_parent_fixture import _build_parent_state
     from gpuwm.core.physics import initialize_physics
     from gpuwm.static.lambert import LambertGrid
     from gpuwm.runtime import write_case_output
@@ -68,7 +88,9 @@ def test_ordinary_cold_start_writes_real_reflectivity_artifact(tmp_path):
     with netCDF4.Dataset(path) as dataset:
         field = dataset["REFL_10CM"][0]
         assert field.shape == (cfg.nz, cfg.ny, cfg.nx)
-        assert np.count_nonzero(np.asarray(field).view(np.uint32)) == 0
+        np.testing.assert_array_equal(
+            np.asarray(field, dtype=np.float32).view(np.uint32),
+            _analysis_words(state, cfg))
     assert state.physics.refl_10cm is None
 
 
@@ -77,7 +99,7 @@ def test_native_ensemble_tick_zero_writes_real_reflectivity_artifacts(tmp_path):
         pytest.skip("the complete multi-member forecast graph is default-mode only")
     import cupy as cp
     import netCDF4
-    from test_da_nested_forecast_gpu import _parent_run, _experiment, _wire
+    from idealised_parent_fixture import _parent_run, _experiment, _wire
     from gpuwm.ensemble.native_forecast import run_initialized_native_ensemble
     from gpuwm.ensemble.prepared_batch import native_prepared_eligibility
     from gpuwm.io.wrfout import WrfoutWriter, state_frame
@@ -118,21 +140,24 @@ def test_native_ensemble_tick_zero_writes_real_reflectivity_artifacts(tmp_path):
             assert len(self.analysis) == 4
             return {"complete": True}
     collector = ArtifactCollector()
+    # The ordinary domain's own analysis diagnostic, taken before the batch
+    # adopts the node: every member's tick-zero frame carries these words.
+    expected = _analysis_words(node.state, cfg)
     report = run_initialized_native_ensemble(inputs, node, members=4,
         collector=collector, available_bytes=8*1024**3, output_metadata=metadata)
     assert report is not None and report["status"] == "PASS"
     for path in collector.analysis:
         with netCDF4.Dataset(path) as dataset:
-            field = np.asarray(dataset["REFL_10CM"][0])
+            field = np.asarray(dataset["REFL_10CM"][0], dtype=np.float32)
             assert field.shape == (cfg.nz, cfg.ny, cfg.nx)
-            assert np.count_nonzero(field.view(np.uint32)) == 0
+            np.testing.assert_array_equal(field.view(np.uint32), expected)
 
 
 def test_offline_child_tick_zero_writes_real_reflectivity_artifact(tmp_path):
     from datetime import datetime
     import cupy as cp
     import netCDF4
-    from test_da_nested_forecast_gpu import _build_parent_state
+    from idealised_parent_fixture import _build_parent_state
     from gpuwm.core.physics import initialize_physics
     from gpuwm.static.lambert import LambertGrid
     from gpuwm.runtime import _global_wrf_attrs
@@ -158,16 +183,16 @@ def test_offline_child_tick_zero_writes_real_reflectivity_artifact(tmp_path):
         _global_wrf_attrs(grid, stamp, domain=cfg, coord=coord), placement,
         refl_field=reflected)
     with netCDF4.Dataset(path) as dataset:
-        field = np.asarray(dataset["REFL_10CM"][0])
+        field = np.asarray(dataset["REFL_10CM"][0], dtype=np.float32)
         assert field.shape == (cfg.nz, cfg.ny, cfg.nx)
-        assert np.count_nonzero(field.view(np.uint32)) == 0
+        np.testing.assert_array_equal(field.view(np.uint32), _analysis_words(state, cfg))
 
 
 @pytest.mark.parametrize("boundary", ["specified", "nested"])
 @pytest.mark.parametrize("first_in_loop", [True, False])
 def test_direct_acoustic_matches_prepared_full_fields(boundary, first_in_loop, monkeypatch):
     if os.environ.get("GPUWM_WRF_EXACT") != "1":
-        pytest.skip("strict process")
+        pytest.skip("set GPUWM_WRF_EXACT=1 before import to compare strict direct and prepared acoustic fields")
     import cupy as cp
     from gpuwm.core import acoustic
     from gpuwm.core.kernels import module_source
@@ -179,8 +204,8 @@ def test_direct_acoustic_matches_prepared_full_fields(boundary, first_in_loop, m
                               nested=boundary == "nested", emdiv=0.0)
     source = _active_source(module_source("acoustic"), ("-DGPUWM_WRF_EXACT=1",))
     original = acoustic.get_kernel
-    def checked(module, entry):
-        kernel = original(module, entry)
+    def checked(module, entry, *shape):
+        kernel = original(module, entry, *shape)
         signature = re.search(r"void " + entry + r"\(([^)]*)\)", source)
         count = signature[1].count(",") + 1
         def launch(grid, block, args):
@@ -210,7 +235,7 @@ def test_direct_acoustic_matches_prepared_full_fields(boundary, first_in_loop, m
 @pytest.mark.parametrize("producer", ["sase", "skebs", "sfire"])
 def test_strict_physics_producers_leave_map_division_to_fold(producer):
     if os.environ.get("GPUWM_WRF_EXACT") != "1":
-        pytest.skip("strict process")
+        pytest.skip("set GPUWM_WRF_EXACT=1 before import to check map division in the strict physics fold")
     import cupy as cp
     from gpuwm.core.kernels import get_kernel
     from gpuwm.core.physics import couple_sase_w_tendency
@@ -245,7 +270,7 @@ def test_strict_physics_producers_leave_map_division_to_fold(producer):
 def test_real_engine_full_field_hash_receipt():
     """A real terrain integration, with every serialized field hashed."""
     import cupy as cp
-    from test_da_nested_forecast_gpu import _parent_run, _build_parent_state
+    from idealised_parent_fixture import _parent_run, _build_parent_state
     from gpuwm.core.dycore import step
     from gpuwm.core.device_inventory import state_array_shapes
     cfg = _physical_cfg()
@@ -269,3 +294,31 @@ def test_real_engine_full_field_hash_receipt():
     if destination:
         from pathlib import Path
         Path(destination).write_text(json.dumps(receipt, indent=2))
+
+
+def test_analysis_frame_leaves_no_values_in_the_shared_refl_scratch(monkeypatch):
+    """The analysis diagnostic writes the shared ``refl_10cm`` scratch; the
+    boundary ring is never rewritten by forecast microphysics, so the
+    analysis values must not stay there (they froze the edge at t0)."""
+    import cupy as cp
+    from gpuwm.core import refl, state_reflectivity
+
+    slots = {}
+
+    def scratch(shape, name):
+        if name not in slots:
+            slots[name] = cp.zeros(shape, dtype=cp.float32)
+        return slots[name]
+
+    def diagnose(state, cfg):
+        out = state.scratch(tuple(state.qv.shape), "refl_10cm")
+        out.fill(-35.0)
+        return out
+
+    monkeypatch.setattr(state_reflectivity, "diagnose", diagnose)
+    state = SimpleNamespace(qv=cp.ones((3, 6, 5), cp.float32), scratch=scratch)
+    frame = refl.analysis_refl_10cm(state, SimpleNamespace(mp_physics=8))
+    from gpuwm.wrf_exact import ENABLED
+    # Under GPUWM_WRF_EXACT=1 frame 0 is WRF's own initial array, all zero (refl.analysis_refl_10cm).
+    assert bool(cp.all(frame == (0.0 if ENABLED else -35.0)))
+    assert "refl_10cm" not in slots or not bool(cp.any(slots["refl_10cm"]))

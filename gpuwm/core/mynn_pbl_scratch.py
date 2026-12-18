@@ -58,6 +58,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+from math import prod
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -119,7 +120,7 @@ MYNN_PBL_COLUMN_CHUNK_FLOOR = 16384
 #: addressed c * nz + k, lived on L1 reuse along k, and got slower as more
 #: columns shared an SM, which is why narrow chunks won.  Measured on a
 #: captured real MYNN call (288x288x59 at 2.25 km, 82,944 columns, midday),
-#: node-2 RTX 5090 sole tenant, persistent workspace, median of five calls,
+#: test host B RTX 5090 sole tenant, persistent workspace, median of five calls,
 #: all arms one digest:
 #:
 #:   ==========  ======================  ==============
@@ -421,6 +422,10 @@ SLOT_GSD41_CONDENSATION_WORK = _gsd41_layers(
     "mynn_pbl_gsd41_condensation_work", ("q1", "rh", "a", "b", "cld"))
 #: GET_PBLH's theta-v of the liquid-water theta (thvl).
 SLOT_GSD41_THVL = _gsd41_layers("mynn_pbl_gsd41_thvl", ("thvl",))
+# Five native driver diagnostics. Two words hold int32 plume indices through
+# zero-copy views; this slot exists only for the GSD generation.
+SLOT_GSD41_DIAGNOSTICS = "mynn_pbl_gsd41_diagnostics"
+GSD41_DIAGNOSTICS = ("wstar", "delta", "mf_at_base", "kbot_shallow", "nupdraft")
 
 # --- mynn_tendencies ------------------------------------------------------
 SLOT_TENDENCY = _layers("mynn_pbl_tendency",
@@ -473,6 +478,22 @@ MYNN_PBL_CONSTANT_ZERO_SLOTS = frozenset((
     SLOT_PLUME_ZERO_FACE, SLOT_TENDENCY_ZERO, SLOT_ZERO_COLUMN,
 ))
 
+#: Kernel-private work vectors, grouped by the one kernel launch that uses
+#: them (``mynn_pbl_gpu``: level-2 pairs, mixing length, predict, initialize,
+#: GSD condensation, tendencies, the mass-flux plumes).  Nothing outside that
+#: launch reads them, so on a borrowed workspace every group starts at the
+#: same offset (:meth:`MynnPblScratch.from_state`): 13.3 KB a column of the
+#: 55.7 KB the gsd_41 workspace held at nz = 49.
+MYNN_PBL_KERNEL_PRIVATE_PHASES = (
+    (SLOT_LEVEL2_PAIRS,),
+    (SLOT_MIXLENGTH_WORK,),
+    (SLOT_PREDICT_WORK,),
+    (SLOT_INITIALIZE_WORK,),
+    (SLOT_GSD41_CONDENSATION_WORK,),
+    (SLOT_TENDENCY_WORK, SLOT_TENDENCY_FACE),
+    (SLOT_PLUME_WORK, SLOT_PLUME_SCRATCH),
+)
+
 #: int32 slots.  ``ScratchArena`` is float32-only, so these are priced by
 #: the registry and allocated per state rather than shared.
 MYNN_PBL_INDEX_SLOTS: dict[str, tuple[str, ...]] = {
@@ -517,13 +538,69 @@ def mynn_pbl_scratch_shapes(chunk: int, nz: int, *,
         shapes[slot] = (count * chunk * (nz + 1),)
     for slot, (count, _names) in _COLUMN_GROUPS.items():
         shapes[slot] = (count * chunk,)
+    if bl_mynn_version == "wrf_480":
+        from gpuwm.core.mynn480_gpu import scratch_shapes as scratch_shapes_480
+        shapes = {slot: shapes[slot] for slot in
+                  (SLOT_STAGE_LAYER, SLOT_STAGE_DX, SLOT_ZERO_COLUMN)}
+        shapes.update(scratch_shapes_480(chunk, nz))
+    if bl_mynn_version == "wrf_471":
+        from gpuwm.core.mynn471_gpu import scratch_shapes
+        # The 4.7.1 monolithic column owns its internal workspace. Keep
+        # only the wrapper's staging slots from the older split solver.
+        shapes = {slot: shapes[slot] for slot in
+                  (SLOT_STAGE_LAYER, SLOT_STAGE_DX, SLOT_ZERO_COLUMN)}
+        shapes.update(scratch_shapes(chunk, nz))
     if bl_mynn_version == "gsd_41":
-        # Ten plume classes, eight state vectors and three work vectors.
-        shapes[SLOT_PLUME_WORK] = (80 * chunk * (nz + 1),)
-        shapes[SLOT_PLUME_SCRATCH] = (13 * chunk * nz,)
+        shapes[SLOT_GSD41_DIAGNOSTICS] = (len(GSD41_DIAGNOSTICS) * chunk,)
+        from gpuwm.core import arwen_plus
+        if arwen_plus.on("ARWEN_PLUS_MYNN"):
+            # ARWEN_PLUS (experimental, opt-in): the plumes march in registers.
+            shapes[SLOT_PLUME_WORK] = shapes[SLOT_PLUME_SCRATCH] = (1,)
+        else:
+            # Ten plume classes, eight state vectors and three work vectors.
+            shapes[SLOT_PLUME_WORK] = (80 * chunk * (nz + 1),)
+            shapes[SLOT_PLUME_SCRATCH] = (13 * chunk * nz,)
         for slot, (count, _names) in _GSD41_LAYER_GROUPS.items():
             shapes[slot] = (count * chunk * nz,)
     return shapes
+
+
+def mynn_pbl_borrowed_bytes(chunk: int, nz: int, *,
+                            bl_mynn_version: str = "wrf_461") -> tuple[int, int]:
+    """(declared, held) bytes of the slots :meth:`MynnPblScratch.from_state`
+    borrows from the transient block: what the slot registry prices for
+    them, and what the borrowed layout actually holds once the
+    kernel-private phases share one region.  The memory estimate takes the
+    difference as a credit (``preflight.transient_block_credit_bytes``)."""
+    shapes = mynn_pbl_scratch_shapes(chunk, nz, bl_mynn_version=bl_mynn_version)
+    borrowed = [slot for slot in shapes
+                if slot not in MYNN_PBL_CONSTANT_ZERO_SLOTS
+                and slot != SLOT_GSD41_DIAGNOSTICS]
+
+    def rounded(slot):
+        return -(-4 * prod(shapes[slot]) // 512) * 512
+
+    declared = sum(rounded(slot) for slot in borrowed)
+    phases = [[slot for slot in phase if slot in borrowed]
+              for phase in MYNN_PBL_KERNEL_PRIVATE_PHASES]
+    private = {slot for phase in phases for slot in phase}
+    held = (max((sum(rounded(slot) for slot in phase) for phase in phases), default=0)
+            + sum(rounded(slot) for slot in borrowed if slot not in private))
+    return declared, held
+
+
+def mynn_pbl_shared_zero_saving(chunk: int, nz: int, *,
+                                bl_mynn_version: str = "wrf_461") -> int:
+    """Bytes the registry prices for the constant-zero feeds beyond the one
+    zero face a borrowing domain holds for all of them."""
+    shapes = mynn_pbl_scratch_shapes(chunk, nz, bl_mynn_version=bl_mynn_version)
+
+    def rounded(slot):
+        return -(-4 * prod(shapes[slot]) // 512) * 512
+
+    declared = sum(rounded(slot) for slot in MYNN_PBL_CONSTANT_ZERO_SLOTS
+                   if slot in shapes)
+    return max(0, declared - rounded(SLOT_ZERO_FACE))
 
 
 def mynn_pbl_index_shapes(chunk: int, nz: int) -> dict[str, tuple[int, ...]]:
@@ -725,6 +802,51 @@ def mynn_column_chunk_override(environ: Mapping[str, str] | None = None
     return chunk
 
 
+_NOT_SUPPLIED = object()
+#: A card description handed in by a process that must not open the card
+#: itself.  ``gpuwm run``'s supervisor prices the run before it spawns the
+#: worker; reading the card here from that process created a CUDA context
+#: (memGetInfo) that the supervisor then held for the whole forecast beside
+#: the worker's own: measured 498 MiB on an RTX 5090 (Linux, 2026-11-28),
+#: priced by nothing.  The supervisor prices from its device-probe
+#: subprocess instead (:func:`card_from_device_probe`).
+_SUPPLIED_CARD: ContextVar = ContextVar("mynn_supplied_card",
+                                        default=_NOT_SUPPLIED)
+
+
+@contextmanager
+def card_supplied(card: dict | None):
+    """Answer :func:`probe_mynn_card` with ``card`` (None: no card) inside."""
+    token = _SUPPLIED_CARD.set(card)
+    try:
+        yield
+    finally:
+        _SUPPLIED_CARD.reset(token)
+
+
+def card_from_device_probe(probe: Mapping | None) -> dict | None:
+    """:func:`probe_mynn_card`'s answer, read from a device-probe payload
+    (:func:`gpuwm.core.device_probe.device_memory_probe_subprocess`), or
+    ``None`` when the payload lacks a term the derivation needs."""
+    if not probe:
+        return None
+    profile = probe.get("profile") or {}
+    try:
+        if int(profile["registers_per_multiprocessor"]) <= 0:
+            return None
+        return {
+            "sm_count": int(profile["multiprocessor_count"]),
+            "max_threads_per_sm": int(profile["max_threads_per_multiprocessor"]),
+            "registers_per_sm": int(profile["registers_per_multiprocessor"]),
+            "warp_size": int(profile.get("warp_size") or 32),
+            "free_bytes": int(probe["free_bytes"]),
+            "total_bytes": int(probe["total_bytes"]),
+            "device_name": str(profile.get("name", "")),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def probe_mynn_card(device: int | None = None) -> dict | None:
     """The card terms the derivation needs, or ``None`` off a GPU.
 
@@ -732,7 +854,18 @@ def probe_mynn_card(device: int | None = None) -> dict | None:
     compile.  A CPU-only box (where ``gpuwm domain`` prices this scheme)
     takes the ``None`` road and runs the shipped default; only the
     derivation's own ``None`` road answers with the floor.
+
+    ``GPUWM_NO_LOCAL_GPU`` answers ``None`` before CuPy is asked
+    (:mod:`gpuwm.local_gpu`): measured 2026-11-12 on a 16 GB node with the
+    variable set, this probe still opened the card and read 7.27 GB free.
     """
+    from gpuwm.local_gpu import no_local_gpu
+
+    supplied = _SUPPLIED_CARD.get()
+    if supplied is not _NOT_SUPPLIED:
+        return supplied
+    if no_local_gpu():
+        return None
     try:
         import cupy as cp
 
@@ -860,6 +993,13 @@ def mynn_column_chunk_for_memory(nz: int, *, total_bytes: int,
     override = mynn_column_chunk_override(environ)
     if override is not None:
         return _chunk_choice(override, "override", nz)
+    from gpuwm.core import arwen_plus
+    if (arwen_plus.on("ARWEN_PLUS_MYNN") and int(total_bytes) >= (23 << 30)
+            and int(free_bytes) >= (14 << 30)):
+        # ARWEN_PLUS (experimental, opt-in): without plume work rows a whole domain of up to this many
+        # columns fits one launch, which then reads and writes the state in place.
+        return _chunk_choice(147456, "arwen-plus", nz, vram_ceiling=147456,
+                             free_bytes=int(free_bytes), total_bytes=int(total_bytes))
     vram_ceiling = mynn_pbl_vram_chunk_ceiling(
         nz, free_bytes=free_bytes, total_bytes=total_bytes,
         total_fraction=MYNN_PBL_RUN_WIDTH_TOTAL_VRAM_FRACTION)
@@ -878,6 +1018,8 @@ _PRICING_MEMORY: ContextVar[tuple[int, int] | None] = ContextVar(
     "mynn_pricing_memory", default=None)
 _PRICING_RANK_CHUNK: ContextVar[int | None] = ContextVar(
     "mynn_pricing_rank_chunk", default=None)
+_PRICING_RESIDENT_CHUNK: ContextVar[int | None] = ContextVar(
+    "mynn_pricing_resident_chunk", default=None)
 
 
 @contextmanager
@@ -895,6 +1037,33 @@ def mynn_pricing_rank_chunk(chunk: int | None):
         yield
     finally:
         _PRICING_RANK_CHUNK.reset(token)
+
+
+@contextmanager
+def mynn_pricing_resident_chunk(chunk: int | None):
+    """Price a RESIDENT domain at ``chunk`` columns without changing a run.
+
+    The single-card road's counterpart of :func:`mynn_pricing_rank_chunk`
+    (which only the tile-buffer resolver reads).  The resident road prices
+    what the card NEEDS at the narrowest width a run may walk and fits the
+    width it walks into what is left (A3c on the ranked road;
+    :func:`gpuwm.core.streaming.admit_resident_road` on one card), so its
+    pricing must be able to ask for one width without pinning the process
+    or touching the memo the runtime resolves from.  ``None`` leaves the
+    width to :func:`resolve_mynn_column_chunk`'s usual answer.
+    """
+    if chunk is not None and (type(chunk) is not int or chunk < 1):
+        raise ValueError("a resident MYNN price needs a positive integer width")
+    token = _PRICING_RESIDENT_CHUNK.set(chunk)
+    try:
+        yield
+    finally:
+        _PRICING_RESIDENT_CHUNK.reset(token)
+
+
+def mynn_target_fit_active() -> bool:
+    """Is a target-card fit (:func:`mynn_pricing_memory`) pricing now?"""
+    return _PRICING_MEMORY.get() is not None
 
 
 @contextmanager
@@ -1009,6 +1178,9 @@ def resolve_mynn_column_chunk(nz: int) -> int:
     number, which is what the memo is for.
     """
     nz = int(nz)
+    priced = _PRICING_RESIDENT_CHUNK.get()
+    if priced is not None:
+        return int(priced)
     if _PINNED is not None:
         return int(_PINNED)
     memory = _PRICING_MEMORY.get()
@@ -1196,6 +1368,7 @@ def mynn_pbl_tendency_field_shapes(nz: int, ny: int, nx: int
 def mynn_pbl_slot_names() -> tuple[str, ...]:
     """Every slot name this module declares, float32 then int32 then flags."""
     return (*sorted(_LAYER_GROUPS), *sorted(_GSD41_LAYER_GROUPS),
+            SLOT_GSD41_DIAGNOSTICS,
             *sorted(_FACE_GROUPS),
             *sorted(_COLUMN_GROUPS), *sorted(MYNN_PBL_INDEX_SLOTS),
             *MYNN_PBL_FLAG_SLOTS)
@@ -1223,18 +1396,84 @@ class MynnPblScratch:
     @classmethod
     def from_state(cls, state, chunk: int, nz: int, *,
                    bl_mynn_version: str = "wrf_461") -> "MynnPblScratch":
-        """Draw every declared slot from ``DomainState.scratch``."""
+        """Draw every declared slot from ``DomainState.scratch``.
+
+        On the split solver (wrf_461, gsd_41) of a domain with no shared
+        arena, the write-before-read float32 slots are borrowed from the
+        domain's transient block for this call instead
+        (:mod:`gpuwm.core.transient_block`): the legacy RRTMG engines borrow
+        the same bytes between MYNN calls.  The constant-zero feeds, the
+        GSD driver diagnostics (exported after the call) and the int32
+        slots stay persistent per state.  :meth:`close` ends the borrowing.
+        """
         import cupy as cp
 
         buffers = {}
-        for slot, shape in mynn_pbl_scratch_shapes(
-                chunk, nz, bl_mynn_version=bl_mynn_version).items():
-            buffers[slot] = state.scratch(shape, slot)
+        lease = None
+        shapes = mynn_pbl_scratch_shapes(chunk, nz, bl_mynn_version=bl_mynn_version)
+        borrowed = ()
+        from gpuwm.core.transient_block import mynn_borrows
+        if mynn_borrows(state, bl_mynn_version):
+            borrowed = tuple(slot for slot in shapes
+                             if slot not in MYNN_PBL_CONSTANT_ZERO_SLOTS
+                             and slot != SLOT_GSD41_DIAGNOSTICS)
+        if borrowed:
+            def rounded(slot):
+                return -(-4 * prod(shapes[slot]) // 512) * 512
+
+            # Kernel-private work vectors: each phase's slots are read and
+            # written inside one kernel launch only, and the launches are
+            # ordered on the domain's stream, so every phase starts at the
+            # same offset of one shared region.
+            phases = [tuple(slot for slot in phase if slot in borrowed)
+                      for phase in MYNN_PBL_KERNEL_PRIVATE_PHASES]
+            phases = [phase for phase in phases if phase]
+            private = {slot for phase in phases for slot in phase}
+            region = max((sum(rounded(slot) for slot in phase)
+                          for phase in phases), default=0)
+            need = region + sum(rounded(slot) for slot in borrowed
+                                if slot not in private)
+            lease = state.transient_block().lease("mynn_pbl", need)
+            if region:
+                base = lease.take(region)
+                for phase in phases:
+                    offset = 0
+                    for slot in phase:
+                        count = prod(shapes[slot])
+                        buffers[slot] = base[offset:offset + 4 * count].view(
+                            DTYPE).reshape(shapes[slot])
+                        offset += rounded(slot)
+        shared_zero = None
+        if borrowed:
+            # The constant-zero feeds are read-only zeros: on a borrowing
+            # domain every one of them is a view of one zero face slot
+            # (MynnPblScratch.group hands each name the same view).
+            shared_zero = state.scratch(shapes[SLOT_ZERO_FACE], SLOT_ZERO_FACE)
+        for slot, shape in shapes.items():
+            if slot in buffers:
+                continue
+            if slot in borrowed:
+                buffers[slot] = lease.array(shape, DTYPE)
+            elif shared_zero is not None and slot in MYNN_PBL_CONSTANT_ZERO_SLOTS:
+                buffers[slot] = shared_zero
+            else:
+                buffers[slot] = state.scratch(shape, slot)
         for slot, shape in mynn_pbl_index_shapes(chunk, nz).items():
             buffers[slot] = state.scratch(shape, slot, dtype=cp.int32)
         for slot, shape in mynn_pbl_flag_shapes().items():
             buffers[slot] = state.scratch(shape, slot, dtype=cp.int32)
-        return cls(buffers, chunk=chunk, nz=nz)
+        work = cls(buffers, chunk=chunk, nz=nz)
+        work._lease = lease
+        if shared_zero is not None:
+            work._shared_zero_slots = frozenset(MYNN_PBL_CONSTANT_ZERO_SLOTS)
+        return work
+
+    def close(self) -> None:
+        """End this call's borrowing of the transient block (no-op otherwise)."""
+        lease = getattr(self, "_lease", None)
+        if lease is not None:
+            self._lease = None
+            lease.close()
 
     @classmethod
     def standalone(cls, chunk: int, nz: int) -> "MynnPblScratch":
@@ -1291,12 +1530,16 @@ class MynnPblScratch:
         return buf.reshape(shape)
 
     def group(self, slot: str, names: Iterable[str], shape) -> dict:
-        """One contiguous sub-array of ``shape`` per name, in order."""
+        """One contiguous sub-array of ``shape`` per name, in order.
+
+        A constant-zero slot shared on a borrowing domain hands every name
+        the same zero view (:meth:`from_state`)."""
         names = tuple(names)
         shape = tuple(int(extent) for extent in shape)
-        unit = 1
-        for extent in shape:
-            unit *= extent
+        unit = prod(shape)
+        if slot in getattr(self, "_shared_zero_slots", ()):
+            view = self._view(self._backing(slot, unit, DTYPE)[:unit], shape)
+            return {name: view for name in names}
         buf = self._backing(slot, len(names) * unit, DTYPE)
         return {name: self._view(buf[index * unit:(index + 1) * unit], shape)
                 for index, name in enumerate(names)}
@@ -1304,9 +1547,7 @@ class MynnPblScratch:
     def one(self, slot: str, shape) -> cp.ndarray:
         """The first (and usually only) array in a slot."""
         shape = tuple(int(extent) for extent in shape)
-        unit = 1
-        for extent in shape:
-            unit *= extent
+        unit = prod(shape)
         return self._view(self._backing(slot, unit, DTYPE)[:unit], shape)
 
     def index(self, slot: str, shape) -> cp.ndarray:
@@ -1314,9 +1555,7 @@ class MynnPblScratch:
         import cupy as cp
 
         shape = tuple(int(extent) for extent in shape)
-        unit = 1
-        for extent in shape:
-            unit *= extent
+        unit = prod(shape)
         return self._backing(slot, unit, cp.int32)[:unit].reshape(shape)
 
     def flags(self, slot: str = MYNN_PBL_FLAG_SLOTS[0]) -> cp.ndarray:
@@ -1371,6 +1610,8 @@ __all__ = [
     "SLOT_EXCHANGE",
     "SLOT_GSD41_CONDENSATION_WORK",
     "SLOT_GSD41_THVL",
+    "SLOT_GSD41_DIAGNOSTICS",
+    "GSD41_DIAGNOSTICS",
     "SLOT_INITIALIZE",
     "SLOT_INITIALIZE_WORK",
     "SLOT_LEVEL2_FULL",
@@ -1412,7 +1653,8 @@ __all__ = [
     "mynn_pbl_vram_chunk_ceiling",
     "observe_dmp_registers_per_thread",
     "pin_mynn_column_chunk",
-    "probe_mynn_card",
+    "mynn_pricing_resident_chunk", "mynn_target_fit_active",
+    "probe_mynn_card", "card_supplied", "card_from_device_probe",
     "resolve_mynn_column_chunk",
     "resolve_mynn_tile_column_chunk",
     "mynn_pbl_flag_shapes",

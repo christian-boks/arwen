@@ -65,21 +65,6 @@ VERTICAL_LEVEL_BOUNDS = (3, _KMAX)
 MASS_SPECIES = ("qc", "qr", "qi", "qs", "qg", "qh")
 NUMBER_SPECIES = ("nc", "nr", "ni", "ns", "ng", "nh")
 
-#: Values the WRF wrapper and scheme body hard-code.  ``config.py`` refuses
-#: any request that would move one of these, naming the source line.
-FIXED_IDENTITY = {
-    "ccntype": 2,               # :3615 continental
-    "precip_diag": True,        # :3618
-    "sedi": True,               # :3619
-    "warmphase": True,          # :3620
-    "autoconv": True,           # :3621
-    "icephase": True,           # :3622
-    "snow": True,               # :3623
-    "snow_spherical": False,    # :1174
-    "prim_ice_nucl": 1,         # :1175 Meyers + contact
-}
-
-
 def _constants_device() -> cp.ndarray:
     """The read-only FP32 constant vector, uploaded once per process.
 
@@ -239,7 +224,8 @@ def apply(state: DomainState, cfg: RunConfig, dt: float, *,
     zh = state.scratch((nz, ny, nx), "my2_z")
     psfc = state.scratch((ny, nx), "my2_psfc")
 
-    theta[...] = thb + state.thp
+    theta[...] = (state.total_theta() if getattr(state, "use_theta_m", 0)
+               else thb + state.thp)
     pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
     # WRF's t2d, :3644.  The scheme integrates absolute temperature and the
     # wrapper divides by pii again at :3671.
@@ -337,7 +323,8 @@ def reflectivity(state: DomainState, *, temperature=None, pressure=None):
     if temperature is None:
         thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
         t = state.scratch((nz, ny, nx), "my2_zet_t")
-        t[...] = (thb + state.thp) * cp.power(
+        t[...] = (state.total_theta() if getattr(state, "use_theta_m", 0)
+                  else thb + state.thp) * cp.power(
             state.p / DTYPE(c.P0), DTYPE(c.RCP))
         pres = state.p
     else:

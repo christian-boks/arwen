@@ -39,7 +39,8 @@ def _binding(monkeypatch):
 
 
 def _source(module):
-    return (KDIR / f"{module}.cu").read_text(encoding="utf-8")
+    source = "mynn_pbl" if module == "mynn_dmp_sibling" else module
+    return (KDIR / f"{source}.cu").read_text(encoding="utf-8")
 
 
 def _expected_source(row, module, source, value):
@@ -69,14 +70,14 @@ def test_each_single_parameter_changes_only_its_registered_literal_spans(name):
     pp.declare(pset, source="isolation")
     row = pp.registry()[name]
     changed_modules = set()
-    for path in sorted(KDIR.glob("*.cu")):
-        source = path.read_text(encoding="utf-8")
-        expected, positions = _expected_source(row, path.stem, source,
+    for module in sorted({p.stem for p in KDIR.glob("*.cu")} | {"mynn_dmp_sibling"}):
+        source = _source(module)
+        expected, positions = _expected_source(row, module, source,
                                                 pset.value(name))
-        actual = pp.edit_kernel_source(path.stem, source)
-        assert actual == expected, (name, path.stem)
+        actual = pp.edit_kernel_source(module, source)
+        assert actual == expected, (name, module)
         if positions:
-            changed_modules.add(path.stem)
+            changed_modules.add(module)
             assert actual != source
         else:
             assert actual is source
@@ -113,15 +114,75 @@ def test_case1_only_set_refuses_an_experiment_running_only_case2(name):
 def test_default_and_default_valued_sets_preserve_both_loader_source_routes():
     paths = sorted(KDIR.glob("*.cu"))
     baseline = {}
+    defined_seen = {}
+    defines = (("PHYSICS_PARAMS_SOURCE_CONTROL", 1),)
     for path in paths:
         module = path.stem
         raw = path.read_text(encoding="utf-8")
+        if module == "smag2d_wfaces":
+            # GPUWM_SMAG_W_STRESS_CACHE's unit (opt-in) is composed: smag2d's
+            # whole module source (checked above, sorted first), then the unit's
+            # own text, in both loader routes.
+            expected = baseline["smag2d"] + raw
+            baseline[module] = expected
+            assert kernels.module_source(module) == expected
+            assert kernels.module_source_int_defines(module, defines) == defined_seen["smag2d"] + raw
+            continue
+        # A default process compiles the 2.9.1 unit of the exact chain's
+        # default-source modules (kernels._DEFAULT_SOURCE_MODULES).
+        from gpuwm import wrf_exact
+        default_unit = KDIR / f"{module}_default.cu"
+        if (not wrf_exact.ENABLED and module in kernels._DEFAULT_SOURCE_MODULES
+                and default_unit.is_file()):
+            raw = default_unit.read_text(encoding="utf-8")
+        if wrf_exact.ENABLED and module == "noah":
+            raw = "#define NOAH_WRF_SCALAR_RCT 1\n" + raw   # kernels._unit_text
+            if wrf_exact.referee_glibc() >= (2, 43):
+                raw = "#define NOAH_WRF_MODERN_LOG10 1\n" + raw
+        # The remaining mode-selected unit texts of kernels._unit_text.
+        from gpuwm.numerics import is_strict
+        if module == "gsfcsw" and not is_strict():
+            raw = (KDIR / "gsfcsw_fast.cuh").read_text(encoding="utf-8")
+        if module == "slab":
+            raw = f"#define GPUWM_SLAB_STRICT {int(is_strict())}\n" + raw
+        if module == "ishmael":
+            if wrf_exact.ENABLED:
+                log10 = KDIR.parents[1] / "hydro/noahowp/log10.cu"
+                raw = (log10.read_text(encoding="utf-8")
+                       + "\n#define gfk_log10 owp_log10\n" + raw)
+            else:
+                raw = "#define ISHMAEL_FAST_NUMERICS 1\n" + raw
+        if module == "ruc":
+            # The loader picks the arms of RUC's guards before anything reads the text (3.0.16).
+            from gpuwm.core.ruc_tier import resolve_ruc_guards
+            raw = resolve_ruc_guards(raw)
+        if module == "trajectory" and wrf_exact.ENABLED:
+            raw = "#define WRF_EXACT 1\n" + raw
+        if module == "mynn_surface":
+            # The loader's z/L define, present only in a fast run that entered a door (3.0.16).
+            from gpuwm.core.mynn_surface import zolri_solve_enabled
+            if zolri_solve_enabled():
+                raw = "#define MYNN_ZOLRI_SOLVE 1\n" + raw
         expected = kernels._preamble() + kernels._extra_header_text(module) + raw
+        # kernels.module_source's own prefixes, ahead of the preamble.
+        if module == "pxsfclay":
+            from gpuwm.core.pxsfclay import source_constant_prefix
+            expected = source_constant_prefix() + expected
+        if module in ("mskf", "mskf_aerosol_replay") and not is_strict():
+            expected = "#define GPUWM_MSKF_FAST 1\n" + expected
+        if module in kernels._URBAN_NO_FTZ_MODULES:
+            # The SLUCM/BEP units retain subnormals through a source marker
+            # (gpuwm/cuda_subnormals.py); no other unit's source moves.
+            from gpuwm.cuda_subnormals import MARKER
+            expected = MARKER + expected
         baseline[module] = expected
         assert kernels.module_source(module) == expected
         defines = (("PHYSICS_PARAMS_SOURCE_CONTROL", 1),)
         tier = "#define PHYSICS_PARAMS_SOURCE_CONTROL 1\n"
-        if module == "thompson_column":
+        # Goddard (golden/ports-rad) sizes its band headers from the same tier
+        # (kernels._HEADERS_NEED_INT_DEFINES), so its tier precedes them too.
+        # RCON and UDM size their generated headers from the tier as thompson_column does.
+        if module in ("thompson_column", "rcon", "udm") or module in kernels._HEADERS_NEED_INT_DEFINES:
             # thompson-v44 (effc0a99a): the integer tier sizes the generated
             # header's arrays, so it precedes that header as well as the
             # unit (tests/test_thompson_generation_selector.py pins it).
@@ -131,6 +192,7 @@ def test_default_and_default_valued_sets_preserve_both_loader_source_routes():
             defined = (kernels._preamble() + kernels._extra_header_text(module)
                        + tier + raw)
         assert kernels.module_source_int_defines(module, defines) == defined
+        defined_seen[module] = defined
     pp.declare(pp.make_set("defaults", {
         name: row.default for name, row in pp.registry().items()}), source="isolation")
     for module, expected in baseline.items():
@@ -222,16 +284,11 @@ def test_length_parameter_reaches_case1_and_preserves_controls(monkeypatch, name
     inputs.update({key: cp.asarray(fields[key][:, 0]) for key in scalars})
     results = []
     for unit in _compile_pair(cp, name, module):
-        def function(_, symbol, selected=unit):
-            kernel = selected.get_function(symbol)
-            if module == "mynn_pbl":
-                return kernel
-
-            def launch(grid, block, args):
-                # The sibling exposes fixed CASE(1), before the main unit's
-                # mixing-length selector was appended to its launch ABI.
-                return kernel(grid, block, args[:-3] + args[-2:])
-            return launch
+        def function(_, symbol, shape=(), *, selected=unit):
+            # Both logical modules now share the main unit's helper ABI.
+            # The sibling is dispatched only for its DMP plume exports;
+            # this isolation check compiles its shared helper directly.
+            return selected.get_function(symbol)
 
         monkeypatch.setattr(mynn_pbl_gpu, "get_kernel", function)
         options = (1, 2) if module == "mynn_pbl" else (1,)
@@ -260,9 +317,9 @@ def test_czil_reaches_both_surface_variants_and_preserves_water(monkeypatch, var
     results = []
     for unit in _compile_pair(cp, "mynn.czil", "mynn_surface", definitions):
         monkeypatch.setattr(mynn_sfclay, "get_kernel",
-                            lambda _, symbol, selected=unit: selected.get_function(symbol))
+                            lambda _, symbol, shape=(), *, selected=unit: selected.get_function(symbol))
         monkeypatch.setattr(mynn_sfclay, "get_kernel_int_defines",
-                            lambda _, symbol, __, selected=unit: selected.get_function(symbol))
+                            lambda _, symbol, __, shape=(), *, selected=unit: selected.get_function(symbol))
         result = mynn_sfclay.mynn_surface_layer(_device_inputs(fields),
                                                variant=variant)
         results.append(_host_result(cp, result, mynn_sfclay.MYNN_SURFACE_OUTPUTS))
@@ -291,9 +348,9 @@ def test_entrainment_reaches_active_and_sibling_plumes_and_preserves_inactive(
     original = mynn_pbl_gpu.get_kernel
     results = []
     for unit in _compile_pair(cp, "mynn.edmf_entrainment", module):
-        monkeypatch.setattr(mynn_pbl_gpu, "get_kernel", lambda target, symbol, selected=unit:
+        monkeypatch.setattr(mynn_pbl_gpu, "get_kernel", lambda target, symbol, shape=(), *, selected=unit:
                             selected.get_function(symbol) if target == module
-                            else original(target, symbol))
+                            else original(target, symbol, shape))
         cases = {}
         for case in ("land_cumulus", "stable_off"):
             values = _dmp_mf_inputs(_dmp_mf_case(rows, case))

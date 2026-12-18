@@ -25,8 +25,9 @@ cumulus persistence, accumulators and clock come from the file; moist theta
 is converted to ArWen's dry theta. The run ends where the namelist ends;
 `--run-seconds` sets the window after the restart instant. State the file
 holds for a scheme ArWen cannot continue, or a scheme that differs from the
-one that wrote it, is refused by name. NCAR's v4.4 benchmark folders run as
-shipped.
+one that wrote it, is refused by name. NCAR's v4.4 benchmark folders
+(https://www2.mmm.ucar.edu/wrf/users/benchmark/v44/, for example
+`v4.4_bench_conus12km.tar.gz`, 517 MB, 3.2 GB unpacked) run as shipped.
 
 To time a run the way WRF's `rsl.out` reports it, add `--benchmark`:
 
@@ -93,6 +94,29 @@ controls fail with the missing capability named; the adapter does not silently
 replace explicit physics. `--run-seconds 600` shortens a run within its supplied
 forcing coverage.
 
+A met_em domain bigger than the card streams through host memory with
+`--tiles`, the switch `gpuwm downscale --tiles` already has:
+
+```console
+gpuwm check --met-em metgrid-run --tiles auto
+gpuwm run --met-em metgrid-run --tiles auto --outdir forecast
+```
+
+`--tiles auto` writes `[tiles] mode = "auto"` into the run's configuration, so
+a domain the card cannot hold is kept in pinned host RAM and stepped through the
+card a tile at a time, and a domain that fits runs resident; `--tiles on` always
+streams. It is the `[tiles]` table a TOML run reads (see
+[TILES.md](TILES.md)), written by the same function `gpuwm import-namelist
+--tiles` writes it with. A streamed met_em domain is restored straight into the
+host store, as a prepared TOML run's is. Without the flag the run is unchanged:
+no table is written. `gpuwm check --met-em DIR --tiles MODE` prices the
+streamed run. On a card shared with other work, `--tiles-vram-gib GIB` adds the
+table's `vram_budget_bytes`, so the tile planner uses that much card memory
+instead of all the card's free memory. `--tiles on` is refused with the digital
+filter (`dfi_opt`), which runs with every domain held whole on the card, and
+with `sst_update = 1`, which reads its sea-surface temperatures for the whole
+domain at once; `auto` still runs both on a card that holds them.
+
 Both routes use ArWen's shared clocks, physics setup, output, health checks, and
 restart machinery. Input hashes, actual humidity/soil interpretation, selected
 physics, and initialization choices are recorded under `forecast/input`; users
@@ -103,10 +127,52 @@ Metgrid soil can contain depth-node stacks (`SOILT`, `SOILM`, `SOIL_LEVELS`) or
 layer stacks (`ST`, `SM`, `SOIL_LAYERS`) with the corresponding WPS layer names.
 The actual depths must support the selected land model's target geometry.
 Flagged analyzed mass categories are retained according to the active physics
-package. If a flagged number concentration is active but its native
-initialization is unavailable, use `real.exe` and the `--wrfinput` door to retain
-that state. Likewise, a request for WRF's sea-level-pressure reconstruction is
+package. Flagged number concentrations (QNI, QNC, QNR, QNWFA, QNIFA) are
+initialized natively for every package that transports them and are discarded,
+as an inactive WRF species is, by a package that does not. The one flagged field
+with no species in this build is QNBCA: under `mp_physics = 28` the door refuses
+`FLAG_QNBCA = 1` by name, so regenerate the met_em without QNBCA. Likewise, a request for WRF's sea-level-pressure reconstruction is
 distinct from the implemented source-pressure/terrain reconstruction.
+
+### What an ERA5 met_em needs, and what is optional
+
+What `gpuwm run --met-em` needs in a met_em (the surface-pressure rules are
+`real.exe`'s, the same in WRF 4.6.1 and 4.8.0):
+
+- **Required:** the pressure-level `TT`, `GHT`, `UU`, `VV` and `RH` (or
+  `SPECHUMD`), the surface pseudo-level metgrid writes from the 2 m and 10 m
+  fields, `PSFC` (ERA5 `surface_pressure`), and the geogrid fields metgrid
+  copies in (`HGT_M`, `LANDMASK`, `LU_INDEX`, the soil categories and monthly
+  fields). For the land model: `SKINTEMP`, `LANDSEA`, and the soil layers
+  (`ST000007`/`SM000007` and the three deeper ERA5 layers become metgrid's
+  `ST`/`SM` stacks).
+- **Either `SOILHGT` or `PMSL`.** `real.exe` forms the surface pressure on the
+  WRF terrain from the driving model's surface pressure and terrain (`sfcprs3`,
+  or `sfcprs2` with `sfcp_to_sfcp = .true.`), or, when the driving model's
+  terrain is absent, from the sea-level pressure (`sfcprs`). With neither, both
+  `real.exe` and ArWen stop.
+- **Optional: `SOILHGT`, the driving model's terrain.** ERA5 supplies it only
+  through its invariant surface geopotential (parameter 129 on the surface),
+  which ungrib turns into `SOILHGT`. A met_em made without it starts as
+  `real.exe` starts it: surface pressure from `PMSL` through `sfcprs`, and the
+  skin and soil temperatures are not adjusted for the height difference between
+  the ERA5 terrain and the WRF terrain. The run log says so in one line.
+  `smooth_cg_topo = .true.` needs `SOILHGT`, as it does in WRF.
+
+To give the run the driving model's terrain, ungrib the ERA5 surface
+geopotential once and hand it to metgrid as a constant:
+
+```text
+# 1. a GRIB file holding only the ERA5 surface geopotential (single levels,
+#    'geopotential', one time; it does not change), then ./link_grib.csh it
+# 2. ungrib it alone, with start_date = end_date = that time:
+&share  start_date = 'YYYY-MM-DD_HH:00:00', end_date = 'YYYY-MM-DD_HH:00:00' /
+&ungrib prefix = 'ERA5_INV' /
+# 3. put the run's dates back and run metgrid as before, with one line added:
+&metgrid fg_name = 'FILE', constants_name = 'ERA5_INV:YYYY-MM-DD_HH' /
+```
+
+The met_em then carries `SOILHGT` with `FLAG_SOILHGT = 1`.
 
 Moving nests need forcing and static coverage at their future positions. A
 directory containing only initial footprints cannot supply that coverage;
@@ -115,16 +181,67 @@ files do not establish compatibility with other mesh layouts.
 
 ## `use_theta_m` on the WRF doors
 
-`import-namelist`, `run --wrfinput` and `run --met-em` all accept a namelist that selects `use_theta_m = 1` (WRF 4's default when the key is omitted), and all announce it at the terminal as a declared divergence: ArWen integrates dry potential temperature and has no moist-theta branch. The initial and boundary state is recovered exactly on every one of them (metgrid TT is physical temperature, a moist wrfbdy's THM/QV/MU are converted at each forcing time, and native initialization builds dry theta from physical temperature), but the integration differs from what WRF would do with `use_theta_m = 1`. The import receipt (`input/wrf-import.json` or `input/metgrid-import.json`) lists it under "Physics substitutions" with the reason. Set `use_theta_m = 0` in the producing namelist to run WRF on the same variable.
+`use_theta_m = 1` selects moist potential temperature for dynamics. Physics and physical-temperature products use dry theta. `T` in history remains dry theta minus 300 K; `THM` holds the selected prognostic minus 300 K. Set `use_theta_m = 1` in the namelist or shared TOML configuration, or `RunConfig(use_theta_m=1)` in Python. The engine's own configuration default remains 0. Both choices use fast numerics by default.
 
-An omitted key takes the default of the WRF version the namelist was written for, and WRF 3.9 (the line operational HRRR v4 runs, NOAA-EMC/HRRR v4.1.21 `Registry.EM_COMMON:2633`) defaults it to 0, dry theta, the variable ArWen integrates. `run --wrfinput` reads the version from the files' own `TITLE` ("OUTPUT FROM REAL_EM V3.9..."), so such a run directory imports with no substitution and no flag. `import-namelist` sees only the namelist and assumes WRF 4 unless told `--wrf-version 3`. Either way the import report and the receipt list the applied default under "Namelist defaults", with the WRF version that was read, what chose it (the flag, the files' `TITLE` or the default) and the Registry row it came from, so a namelist read on the wrong version shows.
+An omitted namelist key takes the default of the declared WRF version: WRF 4 defaults to 1 and WRF 3.9 defaults to 0. `run --wrfinput` reads the version from the files' `TITLE`; `import-namelist` assumes WRF 4 unless given `--wrf-version 3`. The log and import receipt record the resolved value and its source.
 
-The files ArWen exports for stock WRF (the companion `wrfinput_d0N` and `wrfbdy_d01`) hold dry theta throughout and declare it: `USE_THETA_M = 0`, `THM` equal to `T`, `T_B*` dry-coupled. Initial `T` and `THM` use the model's float32 sum of base and perturbation theta, rounded before subtracting 300 K, so they match the boundary coupling when read back through `run --wrfinput`. Run WRF on them with `use_theta_m = 0`; WRF 4 stops at its input check when the namelist omits the key or says 1. Exports written by 2.8.4 or earlier declared 1 over dry boundary rows and should be written again ([WRF-INTEROP.md](WRF-INTEROP.md)).
+For a requested value of 1, `run --wrfinput` requires matching `USE_THETA_M = 1` metadata and native `THM`, retains that prognostic directly, and retains moist boundary thermal fields. Missing or mismatched selected-variable inputs are refused explicitly. At 0 the existing dry conversion and arithmetic are retained.
+
+Companion exports declare the selected value in `USE_THETA_M`. `T` is dry under both choices, `THM` is the selected prognostic, and boundary `T_B*` couples that prognostic to dry column mass. Use the same setting in stock WRF. Older exports written by 2.8.4 or earlier declared 1 over dry boundary rows and should be written again ([WRF-INTEROP.md](WRF-INTEROP.md)).
+
+The moist route has completed a one-hour forecast matching all 190 common floating fields of native strict WRF 4.6.1 at every history time in the documented configuration. See `docs/dev/theta-m-port-audit.md` for that configuration, source coverage and concrete limits. This strict comparison does not change the fast default. Hydrostatic integration and digital filtering remain unavailable because their required solves and filter are absent.
+
+A moist-theta engine checkpoint continues identically to an uninterrupted run in the tested configuration. Strict continuation from a native WRF restart file completes in the tested configuration with either thermal setting, but neither setting reproduces native continuation word for word. The source audit records this existing restart limitation and separates it from the engine checkpoint proof.
 
 The first `wrfbdy_d01` record of an export is the coupling of the exported `wrfinput_d01` itself, as `real.exe` always writes it. A preparation whose start state comes from a separate analysis (`--initial-inputs`) built its boundary from the boundary source, so that first record and its tendency are rewritten the way WRFDA's `da_update_bc` rewrites them after an analysis: the values become the new start's coupling and the tendency still reaches the prepared boundary at the end of the first interval; later records are the prepared ones unchanged. When the preparation forces the Thompson-aerosol numbers at the boundary (`mp_physics = 28` with aerosols from input), `QNWFA_B*` and `QNIFA_B*` carry those tables; run WRF with `use_aero_icbc = .true.` to use them. Exports written by 2.8.6 or earlier with `--initial-inputs` held another atmosphere in that first record (stock WRF's outer row jumped by up to 10 m/s and 8 K in its first minute on a 3 km RAP crop, and `run --wrfinput` refused the pair), and mp 28 exports held zero aerosol tables; write them again.
 
-What the files hold: WRF 4.0 through 4.7.1 `real.exe` writes `wrfinput` `T` as dry theta-300 under both settings and `THM` as the prognostic (moist theta-300 under `use_theta_m = 1`, equal to `T` otherwise), and `wrfbdy` `T_BXS` and its siblings couple the prognostic with dry column mass. ArWen reads `T` as its dry initial theta, converts a moist boundary back to dry theta with the boundary's own vapour and mass at each forcing time, and checks at import that the boundary's first record equals the coupling of the initial file's own representation: under `USE_THETA_M = 1` moist theta rebuilt from `T` and `QVAPOR` with WRF's formula, `(T + 300) * (1 + Rv/Rd * QVAPOR) - 300`, to WRF's FP32 rounding. A stock WRF 4.6.1 pair passes at both settings bit for bit. A `real.exe` build that fuses multiply-adds rounds that rebuild differently; the difference is bounded by a few FP32 steps of the full theta (a few hundred K) times the column mass, and the check allows that bound at each point. The refusal `wrfbdy T west does not match initial wrfinput_d01` states what was compared and how far apart the two files are, and names the case where the boundary holds dry theta under `USE_THETA_M = 1`: WRF 3.7 to 3.9.1.1 `real.exe` wrote that (`use_theta_m` entered the namelist in 3.7; no `THM` variable; its solver converted at run time), WRF 4.x never does. `use_theta_m = 0` in the producing namelist remains a fine setting: the files then hold dry theta everywhere and the import applies no vapour conversion.
+What the files hold: WRF 4.0 through 4.7.1 `real.exe` writes `wrfinput` `T` as dry theta-300 under both settings and `THM` as the prognostic (moist theta-300 under `use_theta_m = 1`, equal to `T` otherwise), and `wrfbdy` `T_BXS` and its siblings couple the prognostic with dry column mass. At option 0 ArWen reads dry initial `T` and converts a moist boundary with its own vapour and mass. At option 1 it retains native `THM` and moist boundary values. Import checks that the first boundary record equals the coupling of the initial file's selected representation. A stock WRF 4.6.1 pair passes at both settings bit for bit. A `real.exe` build that fuses multiply-adds rounds that rebuild differently; the difference is bounded by a few FP32 steps of the full theta (a few hundred K) times the column mass, and the check allows that bound at each point. The refusal `wrfbdy T west does not match initial wrfinput_d01` states what was compared and how far apart the two files are, and names the case where the boundary holds dry theta under `USE_THETA_M = 1`: WRF 3.7 to 3.9.1.1 `real.exe` wrote that (`use_theta_m` entered the namelist in 3.7; no `THM` variable; its solver converted at run time), WRF 4.x never does. `use_theta_m = 0` in the producing namelist remains a fine setting: the files then hold dry theta everywhere and the import applies no vapour conversion.
 
 ## `fine_input_stream` on the WRF doors
 
-`fine_input_stream = 2` is WRF's delayed-nest-start stream: the nest takes only its static and masked land-surface fields from its own input and interpolates the rest from the parent. `import-namelist`, `run --wrfinput` and `run --met-em` all accept it and announce it at the terminal as a declared divergence. The delayed child starts at its declared start time either way; what differs is where its masked surface state comes from, which in ArWen is the child's own-grid analysis rather than a `real.exe` `wrfinput`. `fine_input_stream = 0`, WRF's other defined value, is what ArWen already does for every domain and is recorded without a divergence. An index WRF does not define is refused by name, with both defined values stated. The RW-WPS support report and the importer read this answer from one function, so a namelist pair the report passes is a pair the importer imports.
+`fine_input_stream = 2` is WRF's delayed-nest-start stream: the nest takes only its static and masked land-surface fields from its own input and interpolates the rest from the parent. `import-namelist`, `run --wrfinput` and `run --met-em` all accept it and announce it at the terminal as a declared divergence, except for a delayed nest on `run --met-em`, which is started as WRF starts it (below). The delayed child starts at its declared start time either way; what differs is where its masked surface state comes from, which in ArWen is the child's own-grid analysis rather than a `real.exe` `wrfinput`.
+
+On `gpuwm run --met-em` (and `gpuwm check --met-em`) a nest that starts later
+than d01 is started as WRF starts it. Run metgrid with that domain's
+`namelist.wps start_date` at its start, keep the `met_em.d02.*` it writes beside
+d01's files, and set the domain's `start_*` in `namelist.input` to that time:
+
+```text
+namelist.wps    start_date = '2026-03-02_12:00:00','2026-03-02_15:00:00',
+namelist.input  start_hour = 12, 15,
+                fine_input_stream = 2, 2,
+```
+
+Both commands then print, before anything is prepared, when each late nest
+starts and what it is born from:
+
+- with `fine_input_stream = 2`, when d01 reaches the nest's start, the whole
+  nest is interpolated from d01's state at that time and moved onto its own
+  met_em terrain with WRF's column-mass adjustment (`adjust_tempqv` and the
+  base-state re-derivation of `start_domain`); its land use, soil, skin,
+  canopy water, snow and sea ice come from its met_em file at that time. The
+  start need only be a d01 step. One difference from `wrf.exe`: the nest's outer
+  rows keep its own terrain instead of being blended toward d01's, because
+  every nest on this door stands on its unblended met_em terrain, and a resumed
+  run must rebuild exactly that ground;
+- with `fine_input_stream = 0`, every field comes from the nest's own met_em at
+  its start, which must then be a forcing time (a multiple of
+  `interval_seconds` after d01's start).
+
+The run writes `nest-births.json` beside the history: for each late nest its
+time, its stream, the met_em file it read, the terrain shift and the digest of
+the parent state it was born from. A run stopped before or after the birth
+resumes with `--restart`; after the birth it continues in its own `--outdir`,
+where d01 keeps the strip of the nest's box. With `--tiles`, or on a card too
+small for the tree, d01, the nest or both stream, and the nest is born into its
+host store a slab at a time.
+
+A column that mixes the two (`fine_input_stream = 2, 2, 2`, d02 starting with
+d01 and d03 later) is recorded apart: d03 as honoured, d02 as the divergence
+above. Refused by name before anything is prepared: a nest with no met_em file
+at its start, for example `d02: namelist.input starts this domain at
+2026-03-02_13:00:00, so it needs .../met_em.d02.2026-03-02_13:00:00.nc, which is
+not there` (files before the start are left out); a nest that starts before its
+parent, between two parent steps, or at or after the end of the run, also when
+`--run-seconds` shortens it; and a `fine_input_stream = 0` nest off a forcing
+time. `fine_input_stream = 0`, WRF's other defined value, is what ArWen already does for every domain and is recorded without a divergence. An index WRF does not define is refused by name, with both defined values stated. The RW-WPS support report and the importer read this answer from one function, so a namelist pair the report passes is a pair the importer imports.

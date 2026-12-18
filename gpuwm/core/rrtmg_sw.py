@@ -98,20 +98,23 @@ if tuple(int(part) for part in np.__version__.split(".")[:2]) < (2, 0):
         f"of its bitwise FP32 contract); found numpy {np.__version__}")
 
 
-from gpuwm.core import noahmp_libm as _libm
+from gpuwm.core.rrtmg_lw import (
+    _libm as _libm,
+    logf, expf,
+    _r512,
+    _lw_dev_chunk as _sw_dev_chunk,
+    _lw_dev_mcica as _sw_dev_mcica,
+)
 
 F = np.float32
-I4 = np.int32
 
 # ---------------------------------------------------------------------------
 # parrrsw constants (module parrrsw, WRF v4.6.1)
 # ---------------------------------------------------------------------------
-MG = 16
 NBNDSW = 14
 NGPTSW = 112
 MXMOL = 38
 NMOL = 7
-JPBAND = 29
 JPB1, JPB2 = 16, 29
 RRSW_SCON = F(1.36822e+03)
 # All layer arrays use caller-owned workspace; there is no fixed SW ceiling.
@@ -128,7 +131,6 @@ def _radiation_layer_count(value):
         raise ValueError("radiation layer count must be positive and fit the CUDA int32 layer/g-point index")
     return count
 
-NG_BAND = (16,) * 14                                   # ng(16:29)
 NSPA = (9, 9, 9, 9, 1, 9, 9, 1, 9, 1, 0, 1, 9, 1)      # nspa(16:29)
 NSPB = (1, 5, 1, 1, 1, 5, 1, 0, 1, 0, 0, 1, 5, 1)      # nspb(16:29)
 NGC = (6, 12, 8, 8, 10, 10, 2, 10, 8, 6, 6, 8, 6, 12)  # reduced g per band
@@ -154,16 +156,6 @@ GLIBC_VERSION = "2.39"
 # ===========================================================================
 
 
-def logf(x) -> np.float32:
-    """glibc 2.39 ``logf`` via the audited shared transcription."""
-    return F(_libm.logf(float(x)))
-
-
-def expf(x) -> np.float32:
-    """glibc 2.39 ``expf`` via the audited shared transcription."""
-    return F(_libm.expf(float(x)))
-
-
 # ===========================================================================
 # SECTION 2: coefficient tables container
 # ===========================================================================
@@ -186,6 +178,7 @@ class SWTables:
         "extice3", "ssaice3", "asyice3", "fdlice3",
         "abari", "bbari", "cbari", "dbari", "ebari", "fbari",
         "ngb", "wavenum1", "wavenum2", "rsrtaua", "rsrpiza", "rsrasya",
+        "aer1_climatology", "aer1_optics_sha256",
     )
 
 
@@ -2455,18 +2448,85 @@ def tables_from_coeffs(coeffs) -> SWTables:
     return t
 
 
-def load_sw_tables(path=None) -> SWTables:
-    """Production entry: load coefficients via gpuwm.ingest.rrtmg_coeffs
-    (imported lazily; lands on the integration branch) and assemble tables.
+#: The aer_opt=1 climatology, ``gpuwm/data``-relative.  It ships in the
+#: gpuwm-data companion (gpuwm.data_assets.COMPANION_TREES): at 6.0 MB it
+#: was what put the 2.9.0 platform wheel at 101,425,913 bytes, over PyPI's
+#: 100,000,000-byte per-file limit.
+AER1_CLIMATOLOGY_ASSET = "wrf_radiation/rrtmg_aer1_climatology.npz"
+
+
+def encode_aer1_climatology(climatology) -> np.ndarray:
+    """The climatology's float32 words, stored losslessly and compactly.
+
+    Each word's bits as little-endian uint32, differenced along the last
+    (longitude) axis modulo 2**32, the four bytes of every word split into
+    four planes, then xz.  6,027,855 bytes as plain deflate become about 4.6
+    MB, which is what lets the companion wheel carry it under PyPI's per-file
+    limit.  :func:`decode_aer1_climatology` inverts it exactly; the
+    manifest's sha256 of the decoded words is what the loader checks.
     """
-    try:
-        from gpuwm.ingest.rrtmg_coeffs import load_rrtmg_sw_coefficients
-    except ImportError as exc:                            # pragma: no cover
-        raise ImportError(
-            "gpuwm.ingest.rrtmg_coeffs is not available on this branch; "
-            "it lands with the radiation foundation lane.  Tests use "
-            "tables_from_dump() on the oracle dump instead.") from exc
-    return tables_from_coeffs(load_rrtmg_sw_coefficients(path))
+    import lzma
+
+    words = np.ascontiguousarray(climatology, dtype="<f4").view("<u4")
+    delta = np.diff(words, axis=-1, prepend=np.zeros(
+        words.shape[:-1] + (1,), dtype="<u4")).astype("<u4")
+    planes = delta.reshape(-1).view(np.uint8).reshape(-1, 4).T.tobytes()
+    return np.frombuffer(
+        lzma.compress(planes, preset=9 | lzma.PRESET_EXTREME), dtype=np.uint8)
+
+
+def decode_aer1_climatology(payload, shape) -> np.ndarray:
+    """Inverse of :func:`encode_aer1_climatology`: the float32 climatology."""
+    import lzma
+
+    shape = tuple(int(n) for n in shape)
+    raw = np.frombuffer(lzma.decompress(np.asarray(payload, np.uint8).tobytes()),
+                        dtype=np.uint8)
+    if raw.size != 4 * int(np.prod(shape)):
+        raise ValueError("aer_opt=1 climatology payload has the wrong length for its shape")
+    delta = np.ascontiguousarray(raw.reshape(4, -1).T).view("<u4").reshape(shape)
+    return np.cumsum(delta, axis=-1, dtype="<u4").view("<f4")
+
+
+def load_sw_tables(path=None, *, aer_opt=0, data_dir=None) -> SWTables:
+    """Production entry: load coefficients via gpuwm.ingest.rrtmg_coeffs
+    (imported lazily) and assemble tables.
+    """
+    from gpuwm.ingest.rrtmg_coeffs import load_rrtmg_sw_coefficients
+    tables = tables_from_coeffs(load_rrtmg_sw_coefficients(path))
+    if aer_opt == 1:
+        from gpuwm.ingest.rrtmg_coeffs import DATA_DIR
+        import hashlib
+        import json
+        from pathlib import Path
+        root = DATA_DIR if data_dir is None else Path(data_dir)
+        from gpuwm.tables import table_path
+        manifest = json.loads(table_path("rrtmg-aer1", root / "rrtmg_aer1_manifest.json").read_text())
+        if data_dir is None:
+            from gpuwm import data_assets
+            asset = data_assets.data_path(AER1_CLIMATOLOGY_ASSET)
+        else:
+            asset = root / Path(AER1_CLIMATOLOGY_ASSET).name
+        from gpuwm.tables import CorruptTableAssets
+        try:
+            asset = table_path("rrtmg-aer1", asset)
+        except CorruptTableAssets as error:
+            raise CorruptTableAssets(f"aer_opt=1 climatology manifest hash mismatch: {error}") from error
+        if asset.stat().st_size != manifest["asset_size"] or hashlib.sha256(asset.read_bytes()).hexdigest() != manifest["asset_sha256"]:
+            raise ValueError("aer_opt=1 climatology manifest hash mismatch; altered aerosol values would change AODTOT and shortwave")
+        with np.load(asset, allow_pickle=False) as source:
+            tables.aer1_climatology = {
+                name: (decode_aer1_climatology(source["climatology_xz"],
+                                               manifest["arrays"][name]["shape"])
+                       if name == "climatology" else source[name])
+                for name in manifest["arrays"]}
+        for name, pin in manifest["arrays"].items():
+            value = tables.aer1_climatology[name]
+            if list(value.shape) != pin["shape"] or str(value.dtype) != pin["dtype"] or hashlib.sha256(value.tobytes()).hexdigest() != pin["sha256"]:
+                raise ValueError(f"aer_opt=1 {name} array manifest mismatch")
+        tables.aer1_optics_sha256 = manifest["optics_sha256"]
+        validate_aer1_optics_tables(tables)
+    return tables
 
 
 # ===========================================================================
@@ -2633,7 +2693,6 @@ def rrtmg_sw(tab: SWTables, nlay, icld, play, plev, tlay, tlev, tsfc,
     swdkdir/swdkdif/swdkdirc, and swuflxcln/swdflxcln (zeros; WRF_CHEM=0),
     all bottom-to-top like the Fortran.
     """
-    one = F(1.0)
     zepzen = F(1.0e-10)
     if aer_opt in (0, 2, 3):
         iaer = 10
@@ -2953,6 +3012,11 @@ class CudaSW:
         record_module("gpuwm.core.rrtmg_sw:rrtmg_sw", source=code,
                       options=("-std=c++17", "--ftz=false"),
                       module=self.module)
+        #: GPUWM_RRTMG_FAST's module (gpuwm/core/rrtmg_fast.py), assembled from
+        #: ``code`` and compiled the first time a call runs with the switch on.
+        self._code = code
+        self._fast_module = None
+        self._fast_lock = __import__("threading").Lock()
         self.tab_gpu = cp.asarray(packed)
         self.ngb_gpu = cp.asarray(np.asarray(tab.ngb, dtype=np.int32))
         self._laysolfr_spec_gpu = cp.asarray(
@@ -2966,9 +3030,9 @@ class CudaSW:
         self.max_nlay = None  # retained API attribute: workspace has no fixed layer ceiling
         #: Per-chunk device workspace of the batched chain (Section 11):
         #: every slot is allocated once and reused across the chunks of a
-        #: call and across calls, and only the slots the kernels read
-        #: before writing are zeroed per chunk; release_scratch hands the
-        #: bytes back to the pool between radiation events.  ONE PER
+        #: call, and only the slots the kernels read before writing are
+        #: zeroed per chunk; the call itself hands the bytes back to the
+        #: pool when it returns (release_scratch stays for callers).  ONE PER
         #: STREAM (see :attr:`_scratch`): the compiled module and the packed
         #: tables are read-only and shared by every stream on this card,
         #: the workspace is written by every call and is not.
@@ -2978,16 +3042,66 @@ class CudaSW:
         #: moment (see batch_column_chunk).
         self._chunk_by_nlayers = {}
 
+    def _fused_sw_ok(self) -> bool:
+        """Whether the fused shortwave kernel ``rsw_spcvmc_fused_b`` may be asked of this instance: only when its
+        kernels come from this class's own :meth:`_k`, which serves the fast module that carries it.
+
+        THE BREAKAGE THIS PREVENTS (3.0.13 cut, 8 Dec 2026; 26dc69ddbd made ``GPUWM_RRTMG_FAST`` a fast-numerics
+        default): published gpuwm-hex 0.7.5 subclasses this engine and serves its own MPAS RRTMG module through its
+        own ``_k``; the fused branch asked that module for ``rsw_spcvmc_fused_b``, which it does not carry, and every
+        hrrrv5 forecast stopped at its first shortwave call with CUDA_ERROR_NOT_FOUND. A subclass that serves its own
+        kernels keeps the ordinary solver pair, which its module carries (its 3.0.12 behaviour)."""
+        return type(self)._k is CudaSW._k
+
     def _k(self, name):
         current = self.cp.cuda.get_current_stream()
         ptr = int(current.ptr)
         if ptr not in self._table_streams:
-            current.wait_event(self._tables_ready)
+            # Only while the upload is still in flight, as every other
+            # upload-once cache does (rrtmg_lw._lw_dev_consts, device_cache).
+            # A stream being captured may not wait on an event recorded
+            # outside its capture: the digital filter captures its passes on
+            # a fresh stream, and this unconditional wait stopped every DFI
+            # start with legacy RRTMG (cudaErrorStreamCaptureIsolation in
+            # capture_model_pass).  A finished upload needs no wait at all.
+            if not self._tables_ready.done:
+                current.wait_event(self._tables_ready)
             # Keep the stream alive so a destroyed stream's pointer cannot be
             # reused and mistaken for a queue that already waited. Each queue
             # pays one wait, before its first scalar or batched SW kernel.
             self._table_streams[ptr] = current
+        from gpuwm.core import rrtmg_fast
+        if rrtmg_fast.enabled():
+            return self._fast().get_function(name)
         return self.module.get_function(name)
+
+    def _fast(self):
+        """The GPUWM_RRTMG_FAST module (experimental, opt-in), compiled once."""
+        with self._fast_lock:
+            if self._fast_module is None:
+                cp = self.cp
+                from gpuwm import nvrtc_ptx_cache as _cc
+                from gpuwm.core import rrtmg_fast
+                code = rrtmg_fast.sw_fast_source(self._code)
+                ptx, _mapping = _cc.compile_using_nvrtc(
+                    code, ("-std=c++17", "--ftz=false"), None, "rrtmg_sw_fast.cu")
+                module = cp.cuda.function.Module()
+                module.load(ptx.encode() if isinstance(ptx, str) else ptx)
+                from gpuwm.certify.kernel_manifest import record_module
+                record_module("gpuwm.core.rrtmg_sw:rrtmg_sw_fast", source=code,
+                              options=("-std=c++17", "--ftz=false"), module=module)
+                fn = module.get_function("rsw_spcvmc_fused_b")
+                # Two (nlayers+1, 112) profiles exceed the 48 KiB a launch gets without
+                # asking from 54 layers on.  Ask only for what this card grants a block on
+                # request (rrtmg_fast.sw_fused_limit); rrtmg_fast.sw_fused_fits sends deeper
+                # columns to the ordinary pair.
+                limit = rrtmg_fast.sw_fused_limit()
+                if limit > rrtmg_fast.SW_DEFAULT_DYNAMIC_SMEM:
+                    from cupy_backends.cuda.api import driver as _drv
+                    _drv.funcSetAttribute(
+                        fn.ptr, _drv.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, limit)
+                self._fast_module = module
+            return self._fast_module
 
     # ---- batched-chain workspace and chunk width ----------------------
 
@@ -3219,7 +3333,7 @@ class CudaSW:
                  inflgsw, iceflgsw, liqflgsw,
                  cldfmcl, taucmcl, ssacmcl, asmcmcl, fsfcmcl,
                  ciwpmcl, clwpmcl, cswpmcl, reicmcl, relqmcl, resnmcl,
-                 aer_opt=0):
+                 aer_opt=0, aerosol=None):
         """CUDA twin of :func:`rrtmg_sw` (zero-aerosol option-4 path).
 
         The campaign path always has zero aerosol arrays, so taua/ssaa/asma
@@ -3227,16 +3341,26 @@ class CudaSW:
         zero inputs.  Returns numpy arrays (downloaded once at the end).
         """
         cp = self.cp
+        if aer_opt in (1,2,3):
+            if aerosol is None or len(aerosol)!=3:
+                raise ValueError(f"aer_opt={aer_opt} needs caller-supplied aerosol optics; missing arrays would run clean shortwave")
+            columns=lambda a:cp.asarray(a,dtype=cp.float32).reshape(1,-1)
+            scalar=lambda a:np.asarray([a],np.float32)
+            mc=lambda a:cp.asarray(a,dtype=cp.float32)[:,None,:]
+            tau,ssa,asy=aerosol
+            optics=tuple(cp.ascontiguousarray(cp.asarray(a,dtype=cp.float32).T[None,:,:]) for a in (tau,asy,ssa))
+            result=self.rrtmg_sw_batched_device(
+                1,nlay,icld,*[columns(a) for a in (play,plev,tlay,tlev)],scalar(tsfc),
+                *[columns(a) for a in (h2ovmr,o3vmr,co2vmr,ch4vmr,n2ovmr,o2vmr)],
+                *[scalar(a) for a in (asdir,asdif,aldir,aldif,coszen,adjes)],dyofyr,scalar(scon),
+                inflgsw,iceflgsw,liqflgsw,
+                *[mc(a) for a in (cldfmcl,taucmcl,ssacmcl,asmcmcl,fsfcmcl,ciwpmcl,clwpmcl,cswpmcl)],
+                *[columns(a) for a in (reicmcl,relqmcl,resnmcl)],aer_opt=aer_opt,aerosol=optics)
+            return {key:value[0] for key,value in sw_batched_to_host(result).items()}
         if aer_opt != 0:
-            # SW-audit fail-closed gap: this composition builds
-            # taua/ssaa/asma as 0/1/0 -- an aer_opt=2/3 caller's nonzero
-            # aerosol optics would be silently DISCARDED here (the NumPy
-            # rrtmg_sw preserves them).  Reject until aerosols are
-            # implemented on-device.
-            raise NotImplementedError(
-                f"aer_opt={aer_opt!r}: the CUDA SW composition implements "
-                "the zero-aerosol option-4 path only; nonzero aerosol "
-                "optics would be silently discarded -- fails closed")
+            raise NotImplementedError(f"aer_opt={aer_opt!r} is not a WRF aerosol option this twin carries; clean air would replace its optics")
+        if aerosol is not None:
+            raise ValueError("caller-supplied optics with aer_opt=0 would be discarded")
         if int(dyofyr) > 0:
             earth_sun(dyofyr)
         nlayers = _radiation_layer_count(nlay)
@@ -3408,7 +3532,7 @@ class CudaSW:
         rsw_spcvmc_gpt_b's per-column band-major layout
         (gpuwm.core.rrtmg_aerosol_optics builds them); RRTMG_SWRAD runs
         that branch with iaer = 10 and hands them to spcvmc unchanged
-        (module_ra_rrtmg_sw.F:9183, :9329-9331).  aer_opt = 1 and 2 stay
+        (module_ra_rrtmg_sw.F:9183, :9329-9331).  aer_opt = 1 stays
         refused (their aerosol inputs are not transcribed; the optics
         would be silently discarded, 2026-07-27 SW transcription audit,
         item 1).
@@ -3444,18 +3568,18 @@ class CudaSW:
         if mcica_layout not in ("gpoint", "column"):
             raise ValueError("mcica_layout must be gpoint or column")
         cp = self.cp
-        if aer_opt == 3:
+        if aer_opt in (1, 2, 3):
             if aerosol is None or len(aerosol) != 3:
                 raise ValueError(
-                    "aer_opt=3 needs the caller's per-band aerosol optics "
+                    f"aer_opt={aer_opt} needs the caller's per-band aerosol optics "
                     "aerosol=(ztaua, zasya, zomga); without them the "
-                    "batch would run zero aerosol under aer_opt=3")
+                    f"batch would run zero aerosol under aer_opt={aer_opt}")
         elif aer_opt != 0:
-            # The aer_opt = 1 and 2 inputs are not transcribed: running
-            # zero aerosol under them would be silently wrong.
+            # No other WRF aer_opt exists: running zero aerosol under an
+            # unknown value would be silently wrong.
             raise NotImplementedError(
                 f"aer_opt={aer_opt!r}: the CUDA SW composition implements "
-                "aer_opt 0 (zero aerosol) and 3 (caller-supplied per-band "
+                "aer_opt 0 (zero aerosol), 1, 2 and 3 (caller-supplied per-band "
                 "optics); this option's aerosol inputs are not "
                 "transcribed and would be silently discarded -- fails "
                 "closed")
@@ -3477,7 +3601,7 @@ class CudaSW:
                         or a.shape != (ncol, NBNDSW, nlayers)
                         or not a.flags.c_contiguous):
                     raise ValueError(
-                        f"aer_opt=3 {name} must be a C-contiguous float32 "
+                        f"aer_opt={aer_opt} {name} must be a C-contiguous float32 "
                         f"device array {(ncol, NBNDSW, nlayers)}, got "
                         f"{getattr(a, 'dtype', None)} "
                         f"{getattr(a, 'shape', None)}")
@@ -3512,8 +3636,8 @@ class CudaSW:
         if device:
             cz = cp.ascontiguousarray(coszen.reshape(ncol))
             # ---- day-columns-only contract (fail closed) ----------------
-            from gpuwm.core.deferred_device_checks import check
-            check(cp.any(~(cz > F(0.0))), _day_verdict)
+            from gpuwm.core.deferred_device_checks import any_set, check
+            check(any_set(~(cz > F(0.0))), _day_verdict)
             dev = lambda a: (cp.ascontiguousarray(a.reshape(ncol))
                              if isinstance(a, cp.ndarray) and a.dtype == cp.float32
                              else cp.asarray(hostf(a)))
@@ -3724,46 +3848,70 @@ class CudaSW:
             # as it left the last.  The six outputs and zincflx are written for
             # every (column, g-point[, level]) before rsw_spc_accum_b
             # reads them.
-            nthr = nc * NGPTSW
-            wk_d = scratch.take("wk", (nthr, SPCVMC_WK_ARRAYS * nl1), f32)
-            wkc_d = scratch.take("wkc", (nthr, SPCVMC_WKC_ARRAYS * nl1),
-                                 np.uint8)
-            zincflx_d = scratch.take("zincflx", (nc, NGPTSW), f32)
-            zouts = [scratch.take(slot, (nc, nl1, NGPTSW), f32)
-                     for slot in SPCVMC_OUT_SLOTS]
-            zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d = zouts
-            self._k("rsw_spcvmc_gpt_b")(
-                ((nthr + 127) // 128,), (128,),
-                (i32(nc), i32(nlayers), self.tab_gpu, self.ngb_gpu,
-                 albdif_d, albdir_d, zcldfmc_d, ztaucmc_d, zasycmc_d,
-                 zomgcmc_d, ztaormc_d, ztaua_d, zasya_d, zomga_d,
-                 cossza_d, adjflux_d, sflux_d, taug_d, taur_d,
-                 zincflx_d, zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d,
-                 wk_d, wkc_d))
-            if _stage_probe is not None:
-                _stage_probe("spcvmc")
-            del (wk_d, wkc_d, zcldfmc_d, ztaucmc_d, ztaormc_d,
-                 zasycmc_d, zomgcmc_d, ztaua_d, zasya_d, zomga_d,
-                 taug_d, taur_d, sflux_d, albdif_d, albdir_d,
-                 adjflux_d, cossza_d, zouts)
+            from gpuwm.core import rrtmg_fast
+            if rrtmg_fast.enabled() and self._fused_sw_ok() and rrtmg_fast.sw_fused_fits(nlayers):
+                # GPUWM_RRTMG_FAST=1 (experimental, opt-in): solver and band sums
+                # in one kernel, one block per column (kernels/rrtmg_fast_sw.cu).
+                acc = {k: scratch.take(k, (nc, nl1), f32)
+                       for k in SPC_ACCUM_SLOTS}
+                self._k("rsw_spcvmc_fused_b")(
+                    (nc,), (128,),
+                    (i32(nc), i32(nlayers), self.tab_gpu, self.ngb_gpu,
+                     albdif_d, albdir_d, zcldfmc_d, ztaucmc_d, zasycmc_d,
+                     zomgcmc_d, ztaormc_d, ztaua_d, zasya_d, zomga_d,
+                     cossza_d, adjflux_d, sflux_d, taug_d, taur_d,
+                     acc["pbbfd"], acc["pbbfu"], acc["pbbcd"], acc["pbbcu"],
+                     acc["pbbfddir"], acc["pbbcddir"],
+                     acc["puvfd"], acc["puvcd"], acc["puvfddir"],
+                     acc["puvcddir"], acc["pnifd"], acc["pnicd"],
+                     acc["pnifddir"], acc["pnicddir"]),
+                    shared_mem=2 * nl1 * NGPTSW * 4)
+                if _stage_probe is not None:
+                    _stage_probe("spcvmc")
+                del (zcldfmc_d, ztaucmc_d, ztaormc_d, zasycmc_d, zomgcmc_d,
+                     ztaua_d, zasya_d, zomga_d, taug_d, taur_d, sflux_d,
+                     albdif_d, albdir_d, adjflux_d, cossza_d)
+            else:
+                nthr = nc * NGPTSW
+                wk_d = scratch.take("wk", (nthr, SPCVMC_WK_ARRAYS * nl1), f32)
+                wkc_d = scratch.take("wkc", (nthr, SPCVMC_WKC_ARRAYS * nl1),
+                                     np.uint8)
+                zincflx_d = scratch.take("zincflx", (nc, NGPTSW), f32)
+                zouts = [scratch.take(slot, (nc, nl1, NGPTSW), f32)
+                         for slot in SPCVMC_OUT_SLOTS]
+                zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d = zouts
+                self._k("rsw_spcvmc_gpt_b")(
+                    ((nthr + 127) // 128,), (128,),
+                    (i32(nc), i32(nlayers), self.tab_gpu, self.ngb_gpu,
+                     albdif_d, albdir_d, zcldfmc_d, ztaucmc_d, zasycmc_d,
+                     zomgcmc_d, ztaormc_d, ztaua_d, zasya_d, zomga_d,
+                     cossza_d, adjflux_d, sflux_d, taug_d, taur_d,
+                     zincflx_d, zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d,
+                     wk_d, wkc_d))
+                if _stage_probe is not None:
+                    _stage_probe("spcvmc")
+                del (wk_d, wkc_d, zcldfmc_d, ztaucmc_d, ztaormc_d,
+                     zasycmc_d, zomgcmc_d, ztaua_d, zasya_d, zomga_d,
+                     taug_d, taur_d, sflux_d, albdif_d, albdir_d,
+                     adjflux_d, cossza_d, zouts)
 
-            # ---- band accumulation + heating rates (rsw_spc_accum_b
-            # sums in registers and stores once per (column, level);
-            # rsw_post_b writes every (column, layer)) -----------------
-            acc = {k: scratch.take(k, (nc, nl1), f32)
-                   for k in SPC_ACCUM_SLOTS}
-            total = nc * nl1
-            self._k("rsw_spc_accum_b")(
-                (nc, (nl1 + 31) // 32), (32,),
-                (i32(nc), i32(nlayers), self.ngb_gpu, zincflx_d,
-                 zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d,
-                 acc["pbbfd"], acc["pbbfu"], acc["pbbcd"], acc["pbbcu"],
-                 acc["pbbfddir"], acc["pbbcddir"],
-                 acc["puvfd"], acc["puvcd"], acc["puvfddir"],
-                 acc["puvcddir"], acc["pnifd"], acc["pnicd"],
-                 acc["pnifddir"], acc["pnicddir"]),
-                shared_mem=6 * 8 * 32 * 4)
-            del zincflx_d, zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d
+                # ---- band accumulation + heating rates (rsw_spc_accum_b
+                # sums in registers and stores once per (column, level);
+                # rsw_post_b writes every (column, layer)) -----------------
+                acc = {k: scratch.take(k, (nc, nl1), f32)
+                       for k in SPC_ACCUM_SLOTS}
+                total = nc * nl1
+                self._k("rsw_spc_accum_b")(
+                    (nc, (nl1 + 31) // 32), (32,),
+                    (i32(nc), i32(nlayers), self.ngb_gpu, zincflx_d,
+                     zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d,
+                     acc["pbbfd"], acc["pbbfu"], acc["pbbcd"], acc["pbbcu"],
+                     acc["pbbfddir"], acc["pbbcddir"],
+                     acc["puvfd"], acc["puvcd"], acc["puvfddir"],
+                     acc["puvcddir"], acc["pnifd"], acc["pnicd"],
+                     acc["pnifddir"], acc["pnicddir"]),
+                    shared_mem=6 * 8 * 32 * 4)
+                del zincflx_d, zcd_d, zcu_d, zfd_d, zfu_d, ztn_d, ztcn_d
 
             swhr_d = scratch.take("swhr", (nc, nlayers), f32)
             swhrc_d = scratch.take("swhrc", (nc, nlayers), f32)
@@ -3812,6 +3960,16 @@ class CudaSW:
         # zeroed returned slabs.
         O["swuflxcln"] = cp.zeros((ncol, nl1), dtype=cp.float32)
         O["swdflxcln"] = cp.zeros((ncol, nl1), dtype=cp.float32)
+        # The workspace served every chunk of this call; hand it back now
+        # (memory census 2026-10-14, item 8).  A caller that never invoked
+        # release_scratch (the hex MPAS RRTMG wrapper) held 1.6 GiB of it
+        # through every non-radiation step at 120 km.  Releasing drops the
+        # Python references only: the kernels queued on this stream keep
+        # their blocks until they finish (CuPy's pool frees are ordered on
+        # the allocating stream), every ``take`` slot is written before it
+        # is read (SW_TAKE_SLOTS) and the constants are refilled with the
+        # same words, so the next call computes the same bits.
+        scratch.release()
         return O
 
     def rrtmg_sw_batched(self, *args, **kwargs):
@@ -3877,7 +4035,16 @@ def sw_batch_free_device_bytes(cp=None, scratch=None):
         if cp is None:
             import cupy as cp
         free = int(cp.cuda.runtime.memGetInfo()[0])
-        free += int(cp.get_default_memory_pool().free_bytes())
+        pool = cp.get_default_memory_pool()
+        free += int(pool.free_bytes())
+        # A card can have room that this process's allocator cannot use.
+        # Ignoring CUPY_GPU_MEMORY_LIMIT admitted a wide legacy radiation
+        # chunk that failed before step 1 on a shared card. Cached blocks
+        # count against the limit until reclaimed; live blocks cannot be.
+        get_limit = getattr(pool, "get_limit", None)
+        limit = int(get_limit()) if get_limit is not None else 0
+        if limit:
+            free = min(free, max(0, limit - int(pool.used_bytes())))
     except Exception:
         return None
     if scratch is not None:
@@ -4030,6 +4197,7 @@ class SWBatchScratch:
         self.xp = xp
         self._bufs = {}
         self._consts = {}
+        self._lease = None
         self.allocations = 0
         self.zeroed_bytes = 0
         self.filled_bytes = 0
@@ -4046,7 +4214,17 @@ class SWBatchScratch:
         nbytes = self._nbytes(shape, dtype)
         buf = self._bufs.get(slot)
         if buf is None or buf.nbytes < nbytes:
-            buf = self.xp.empty(nbytes, dtype=np.uint8)
+            # Inside a legacy radiation call the take slots are borrowed from
+            # the calling domain's transient block (gpuwm.core.transient_block;
+            # MYNN's workspace borrows the same bytes between radiation
+            # calls) until release(); elsewhere they come from the pool.
+            if self._lease is None and getattr(self.xp, "__name__", "") == "cupy":
+                from gpuwm.core.transient_block import scratch_lease
+                self._lease, self._lease_owned = scratch_lease("rrtmg_sw")
+            if self._lease is not None:
+                buf = self._lease.take(nbytes)
+            else:
+                buf = self.xp.empty(nbytes, dtype=np.uint8)
             self._bufs[slot] = buf
             self.allocations += 1
         return buf[:nbytes].view(np.dtype(dtype)).reshape(shape)
@@ -4079,6 +4257,9 @@ class SWBatchScratch:
     def release(self):
         self._bufs.clear()
         self._consts.clear()
+        lease, self._lease = self._lease, None
+        if lease is not None and getattr(self, "_lease_owned", True):
+            lease.close()
 
 #: Every kernel in the SW translation unit (local-frame audit surface).
 SW_GPU_KERNEL_NAMES = (
@@ -4090,50 +4271,22 @@ SW_GPU_KERNEL_NAMES = (
 )
 
 
-def _r512(nbytes):
-    """Round up to CuPy's 512-byte pool allocation quantum."""
-    return (int(nbytes) + 511) & ~511
-
-
-def _sw_dev_chunk(cp, a, rows, cols=None):
-    """Contiguous float32 device copy of a leading-axis chunk of ``a``.
-
-    numpy in: host slice -> float32 cast (numpy semantics, same as the
-    per-column driver) -> upload.  cupy f32 in: device slice + copy
-    (pure data movement, bit-preserving).  cupy non-f32: host round-trip
-    cast so the conversion uses numpy semantics, never a CuPy ufunc.
-    """
-    sub = a[rows] if cols is None else a[(rows,) + cols]
-    if isinstance(sub, cp.ndarray):
-        if sub.dtype == cp.float32:
-            return cp.ascontiguousarray(sub)
-        sub = cp.asnumpy(sub)
-    return cp.asarray(np.ascontiguousarray(np.asarray(sub,
-                                                      dtype=np.float32)))
-
-
-def _sw_dev_mcica(cp, a, c0, c1, nl, layout="gpoint"):
-    """(NGPTSW, ncol, nlay) input -> (nc, nl, NGPTSW) contiguous device
-    chunk whose per-column slab is exactly the (NGPTSW, nl) F-order frame
-    the single-column kernels index (transpose is data movement only)."""
-    if layout == "column":
-        return _sw_dev_chunk(cp, a, slice(c0, c1), (slice(None, nl), slice(None)))
-    sub = a[:, c0:c1, :nl]
-    if isinstance(sub, cp.ndarray):
-        if sub.dtype == cp.float32:
-            return cp.ascontiguousarray(sub.transpose(1, 2, 0))
-        sub = cp.asnumpy(sub)
-    sub = np.asarray(sub, dtype=np.float32)
-    return cp.asarray(np.ascontiguousarray(sub.transpose(1, 2, 0)))
-
-
-def sw_batched_scratch_bytes(ncol_chunk, nlay):
+def sw_batched_scratch_bytes(ncol_chunk, nlay, *, fused=False):
     """Device bytes :class:`SWBatchScratch` holds once every slot has
     been taken at a chunk of ``ncol_chunk`` columns: the take slots and
     the constant slots (the zero snow pair is priced whether the ice
     flag uploads real snow or fills the constant, since exactly one of
     the two exists at a time and they are the same size).  Every term
-    is rounded to CuPy's 512-byte pool quantum."""
+    is rounded to CuPy's 512-byte pool quantum.
+
+    ``fused``: the chunk runs GPUWM_RRTMG_FAST's ``rsw_spcvmc_fused_b``,
+    which keeps its profiles in shared memory and takes none of the
+    ordinary solver's slots: the per-thread workspace (``wk``, ``wkc``),
+    ``zincflx`` and the six per-g-point flux slabs (SPCVMC_OUT_SLOTS).
+    THE BREAKAGE IT PREVENTS: the fused solver has been the fast-numerics
+    default since 3.0.13, and pricing it as the ordinary pair charged the
+    150 x 150 x 49 OKC case 10.01 GiB for a run that peaked at 5.32 GiB
+    (RTX 5090, 15 Dec 2026)."""
     nc = int(ncol_chunk)
     nl = int(nlay)
     n1 = nl + 1
@@ -4146,14 +4299,16 @@ def sw_batched_scratch_bytes(ncol_chunk, nlay):
     s_bnl = _r512(nc * NBNDSW * nl * f)
     wk = _r512(nc * NGPTSW * SPCVMC_WK_ARRAYS * n1 * f)
     wkc = _r512(nc * NGPTSW * SPCVMC_WKC_ARRAYS * n1)
+    solver = (0 if fused else
+              wk + wkc
+              + s_g                          # zincflx
+              + 6 * s_gn1)                   # zcd zcu zfd zfu ztn ztcn
     return (2 * s_nl                         # pdp coldry
             + s_gnl + s_nl                   # cswpmc0 resnmc0 (or upload)
             + 23 * s_nl                      # 7 int + 16 real setcoef
             + 2 * s_gnl + s_g                # taug taur sflux
             + 3 * s_bnl                      # ztaua zasya zomga
-            + wk + wkc
-            + s_g                            # zincflx
-            + 6 * s_gn1                      # zcd zcu zfd zfu ztn ztcn
+            + solver
             + 14 * s_n1                      # spc_accum outputs
             + 2 * s_nl)                      # swhr swhrc
 
@@ -4176,7 +4331,8 @@ def sw_batched_memset_bytes(ncol, nlay, column_chunk=None):
     return total + 4 + 2 * ncol * (nl + 1) * 4
 
 
-def sw_batched_vram_bytes(ncol_chunk, nlay, ncol_total=None, *, mcica_layout="gpoint"):
+def sw_batched_vram_bytes(ncol_chunk, nlay, ncol_total=None, *, mcica_layout="gpoint",
+                          fused=False):
     """Peak transient device bytes of ONE chunk of the batched SW chain.
 
     ``mcica_layout="column"`` prices resident contiguous float32 slabs;
@@ -4225,7 +4381,7 @@ def sw_batched_vram_bytes(ncol_chunk, nlay, ncol_total=None, *, mcica_layout="gp
                + s_c + _r512(nc * NBNDSW * f))  # laytrop + laysolfr
     # stage P: cloud slabs stay alive through spcvmc along with scalar uploads.
     stage_p = (4 * copied + 1) * s_gnl + 3 * s_b + s_c
-    return (sw_batched_scratch_bytes(nc, nl)
+    return (sw_batched_scratch_bytes(nc, nl, fused=fused)
             + max(stage_u, stage_s, stage_p) + out_b)
 
 
@@ -4243,3 +4399,12 @@ def sw_batched_to_host(out):
     h["sibnirdif"] = h["pnifd"] - h["sibnirdir"]
     del h["puvfd"], h["pnifd"]
     return h
+
+
+def validate_aer1_optics_tables(tables):
+    """Check the existing rrsw_aer tables against the climatology manifest."""
+    import hashlib
+    for name in ("rsrtaua", "rsrpiza", "rsrasya"):
+        value = np.ascontiguousarray(getattr(tables, name), dtype=F)
+        if value.shape != (14, 6) or hashlib.sha256(value.tobytes()).hexdigest() != tables.aer1_optics_sha256[name]:
+            raise ValueError(f"aer_opt=1 rrsw_aer {name} manifest hash mismatch; altered optics would change shortwave flux and heating")

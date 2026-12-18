@@ -149,10 +149,8 @@ fn cpu_invariants_on_the_analytic_sounding() {
         for (cape, cin) in [("sbcape", "sbcin"), ("mlcape", "mlcin"), ("mucape", "mucin"), ("cape_best180", "cin_best180")] {
             let (a, b) = (pl(cape)[c], pl(cin)[c]);
             assert!(a.is_finite() && a >= 0.0, "{cape}[{c}] = {a}");
-            assert!(b.is_finite() && b <= 0.0, "{cin}[{c}] = {b}");
-            if a == 0.0 {
-                assert_eq!(b, 0.0);
-            }
+            // CIN is missing only for a parcel with no LFC (CAPE 0).
+            assert!((b.is_finite() && b <= 0.0) || (b.is_nan() && a == 0.0), "{cin}[{c}] = {b}");
         }
         // Every column of this sounding is conditionally unstable.
         assert!(pl("mucape")[c] > 300.0, "mucape {c} {}", pl("mucape")[c]);
@@ -201,7 +199,7 @@ fn gpu_matches_cpu_reference_and_is_deterministic() {
     // Skip only when no card is visible; with a card granted, any failure
     // to load or run the kernels fails the test.
     let granted = std::env::var("CUDA_VISIBLE_DEVICES").map(|v| !v.trim().is_empty()).unwrap_or(false);
-    let gp = match rw_post::gpu::GpuPost::open(0) {
+    let gp = match rw_post::gpu::GpuPost::open_with(0, rw_post::gpu::test_image()) {
         Ok(g) => g,
         Err(e) if !granted => {
             eprintln!("skipping GPU test, no CUDA device visible: {e}");

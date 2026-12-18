@@ -51,16 +51,6 @@ use crate::PostDevice as Device;
 
 /// Pressure-level fields in output order.
 pub const PLEV_FIELDS: [&str; 6] = ["height", "temperature", "dewpoint", "rh", "u", "v"];
-/// GRIB2 (discipline.category.parameter) and units of [`PLEV_FIELDS`].
-pub const PLEV_GRIB: [(&str, &str); 6] = [
-    ("0.3.5", "gpm"),
-    ("0.0.0", "K"),
-    ("0.0.6", "K"),
-    ("0.1.1", "%"),
-    ("0.2.2", "m s-1"),
-    ("0.2.3", "m s-1"),
-];
-
 /// Indices of the 2D planes after the pressure-level block of `out32`.
 pub const P2_PWAT: usize = 0;
 pub const P2_MSLP: usize = 1;
@@ -169,11 +159,6 @@ impl Scratch {
             vv: z(nz),
         }
     }
-}
-
-#[inline]
-fn clamp0(x: f64) -> f64 {
-    if x > 0.0 { x } else { 0.0 }
 }
 
 /// Linear-in-ln-p interpolation of `a` at `lnp_t` between mass levels k,
@@ -800,7 +785,7 @@ mod tests {
         let f = frame(&s, &st);
         let levels: Vec<f64> = (0..37).map(|i| 10000.0 + 2500.0 * i as f64).collect();
         let cpu = compute_cpu(&f, &levels).unwrap();
-        let g = crate::gpu::GpuPost::open(0).expect("an NVIDIA GPU");
+        let g = crate::gpu::GpuPost::open_with(0, crate::gpu::test_image()).expect("an NVIDIA GPU");
         let gpu = crate::plev::gpu::compute(&f, &levels, &g).expect("GPU path");
         let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
         assert!(same(&cpu.plev, &gpu.plev), "pressure levels differ");

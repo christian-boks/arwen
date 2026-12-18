@@ -5,6 +5,10 @@ the reference model's own field for the same cycle and lead on the right,
 and -- for the continuous fields -- the run minus the reference in a third
 panel.  Same grid, same projection and extent, same colour scale.
 
+``--strip`` (experimental, opt-in) draws the observations, the references
+and the run as one picture instead: one map size, one colour bar, nothing
+written on a map.
+
 This module orchestrates and nothing else.  Every number and every pixel
 is ``rw_compare``'s (``tools/rustwx/crates/rw-wrfbatch/src/bin/compare.rs``):
 the wrfout import, the GRIB2 decode of the reference's messages, the
@@ -23,10 +27,15 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import glob
+import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
+
+from gpuwm.render import default_source_label
 
 #: The brand a comparison sheet puts over the run's panel.
 RUN_LABEL = "WOOF"
@@ -55,8 +64,36 @@ def frame_identity(path: Path):
     return match.group("domain"), valid
 
 
+def _expand_patterns(inputs) -> list[Path]:
+    """Each ``*``, ``?`` or ``[`` pattern becomes its matches, sorted.
+
+    gpuwm reads the pattern itself, so a quoted glob (the render line
+    ``gpuwm go --dry-run`` prints) and PowerShell, which expands none,
+    name the same frames an expanding shell would.  A name that exists
+    as written stays as written; a pattern that matches nothing is
+    refused, since a literal ``wrfout_d01_*`` file can only fail later
+    with a bare "No such file".
+    """
+
+    out: list[Path] = []
+    for item in inputs:
+        text = str(item)
+        if not glob.has_magic(text) or Path(text).exists():
+            out.append(Path(item))
+            continue
+        matched = sorted(glob.glob(text))
+        if not matched:
+            raise ValueError(
+                f"{text} matches no file or folder; the pattern is read by "
+                "gpuwm itself, so spell the directory the way this system "
+                "does (a drive-letter path on Windows)")
+        out.extend(Path(name) for name in matched)
+    return out
+
+
 def expand_inputs(inputs) -> list[Path]:
-    """Files stay files; a run folder becomes its history frames.
+    """Files stay files; a run folder becomes its history frames; a
+    glob pattern becomes its matches (see :func:`_expand_patterns`).
 
     A folder is searched where a run keeps its frames (itself, then
     ``wrfout/``, ``out/wrfout/``, ``forecast/wrfout/``) and the first of
@@ -65,7 +102,7 @@ def expand_inputs(inputs) -> list[Path]:
     """
 
     frames: list[Path] = []
-    for item in inputs:
+    for item in _expand_patterns(inputs):
         path = Path(item)
         if not path.is_dir():
             frames.append(path)
@@ -127,19 +164,80 @@ def group_frames(frames) -> list[tuple[list[Path], list[Path]]]:
     return out
 
 
-def default_source_label() -> str:
-    """``WOOF <executing version>``: the stamp under the run's panel."""
+#: The most engines one comparison runs at once.  One a physical core at most:
+#: 40 frames on 8 cores took 29 s with 4 engines, 19 s with 8 and 19 s with 16.
+COMPARE_WORKERS_MAX = 16
+#: One engine's store and rasters in host memory, per byte of history frame on
+#: disk (measured 16-20 GB for a 2.4 GB frame, WOOF 2026-10-31).
+_ENGINE_HOST_BYTES_PER_FRAME_BYTE = 8
 
-    from gpuwm.provenance import UNKNOWN_VERSION
-    from gpuwm.provenance_gate import executing_version
+
+def available_cores() -> int:
+    """The cores this process may use, its affinity where it has one."""
 
     try:
-        version = executing_version()
-    except Exception:                                   # noqa: BLE001
-        return RUN_LABEL
-    if not version or version == UNKNOWN_VERSION:
-        return RUN_LABEL
-    return f"{RUN_LABEL} {version}"
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # no affinity call on this platform
+        return os.cpu_count() or 1
+
+
+def compare_workers(frames, *, cores: int | None = None,
+                    available_bytes: int | None = None) -> int:
+    """How many engines draw these frames at once.
+
+    THE BREAKAGE THIS CLOSES: ``rw_compare`` draws one sheet at a time and
+    fetches the reference on that same thread, so finalize held a rented box
+    at 0 % card and one busy core out of 16 for 3-6 minutes (WOOF city runs,
+    2026-10-31: nyc-500m 189 s, sf-bay-fog-750m 342 s).  Frames are
+    independent, so every core gets some of them: two cores an engine, because
+    the engine's import is parallel; no more engines than the host's free
+    memory holds, one frame's store each.
+    """
+
+    if cores is None:
+        cores = available_cores()
+    workers = max(1, min(COMPARE_WORKERS_MAX, cores // 2, len(frames)))
+    if available_bytes is None:
+        from gpuwm.ingest.host_decode_window import available_host_bytes
+
+        available_bytes = available_host_bytes()
+        if available_bytes is None:
+            return workers
+    largest = max((frame.stat().st_size for frame in frames), default=0)
+    needed = largest * _ENGINE_HOST_BYTES_PER_FRAME_BYTE
+    if needed > 0:
+        workers = max(1, min(workers, available_bytes // needed))
+    return int(workers)
+
+
+def deal_frames(frames, workers: int) -> list[list[Path]]:
+    """``frames`` as ``workers`` lists, each a run of neighbouring valid times.
+
+    A worker gets every nest's frames of its valid times, so no two engines
+    ask for the same reference lead at once (the fetch cache's partial file
+    is named by lead); and neighbouring times, so only the first frame of
+    each list imports the hour before it as context.
+    """
+
+    timed = sorted({identity[1] for frame in frames
+                    if (identity := frame_identity(frame)) is not None})
+    if workers <= 1 or len(timed) <= 1:
+        return [list(frames)] if frames else []
+    # Whole valid times to each list; the first lists take the remainder.
+    lists = min(workers, len(timed))
+    each, extra = divmod(len(timed), lists)
+    slot: dict = {}
+    at = 0
+    for index in range(lists):
+        size = each + (index < extra)
+        for valid in timed[at:at + size]:
+            slot[valid] = index
+        at += size
+    dealt: list[list[Path]] = [[] for _ in range(lists)]
+    for frame in frames:
+        identity = frame_identity(frame)
+        dealt[slot[identity[1]] if identity is not None else 0].append(frame)
+    return [members for members in dealt if members]
 
 
 def default_reference_cache() -> Path:
@@ -180,8 +278,13 @@ def selected_references(text: str, catalog: dict[str, dict]) -> list[str]:
 
 
 def engine_command(engine: Path, args: argparse.Namespace, *, store: Path,
-                   frames, context, size: tuple[int, int]) -> list[str]:
-    """The exact ``rw_compare`` invocation for one run nest."""
+                   frames, context,
+                   size: tuple[int, int] | None) -> list[str]:
+    """The exact ``rw_compare`` invocation for one run nest.
+
+    ``size`` ``None`` names no pixels: the engine plans every panel's canvas
+    from the run's grid.
+    """
 
     command = [
         str(engine), "--store-root", str(store), "--out-dir", str(args.out),
@@ -189,12 +292,15 @@ def engine_command(engine: Path, args: argparse.Namespace, *, store: Path,
         "--products", str(args.products or "all"),
         "--difference", str(args.compare_difference),
         "--layout", str(args.layout),
-        "--width", str(size[0]), "--height", str(size[1]),
         "--source-label", args.source_label or default_source_label(),
         "--run-label", args.compare_label or RUN_LABEL,
         "--reference-cache",
         str(args.compare_cache or default_reference_cache()),
     ]
+    if size is not None:
+        command += ["--width", str(size[0]), "--height", str(size[1])]
+    if getattr(args, "strip", None):
+        command += ["--strip", "--strip-shape", str(args.strip)]
     if args.compare_reference_dir is not None:
         command += ["--reference-dir", str(args.compare_reference_dir)]
     if args.compare_cycle:
@@ -209,6 +315,14 @@ def engine_command(engine: Path, args: argparse.Namespace, *, store: Path,
         command += ["--context", str(frame)]
     command += [str(frame) for frame in frames]
     return command
+
+
+def _engine_environment(environment: dict, workers: int, cores: int) -> dict:
+    """One engine's share of the cores: its import's own threads, no more."""
+
+    if workers <= 1 or environment.get("RAYON_NUM_THREADS"):
+        return environment
+    return {**environment, "RAYON_NUM_THREADS": str(max(1, cores // workers))}
 
 
 def _relay(line: str, tally: dict) -> None:
@@ -229,6 +343,8 @@ def _relay(line: str, tally: dict) -> None:
         what = "every product" if fields[1] == "*" else fields[1]
         print(f"render: FAILED {what} for {Path(fields[2]).name}: "
               f"{fields[3]}", file=sys.stderr)
+    elif word == "LEFT_OUT" and len(fields) >= 4:
+        print(f"render: {fields[1]} strip without {fields[2]}: {fields[3]}")
     elif word == "SOURCE" and len(fields) >= 6:
         if fields[2] == "observed":
             print(f"render: reference {fields[1]} observed {fields[3]} "
@@ -279,10 +395,18 @@ def compare_main(args: argparse.Namespace) -> int:
                              + (listing.stderr.strip() or str(listing.returncode)))
         catalog = reference_catalog(listing.stdout)
         args.compare = ",".join(selected_references(args.compare, catalog))
-        # The reference-model renderer has a fixed-canvas contract.
-        # The single-run renderer's automatic canvas keeps that existing
-        # comparison default at the reference renderer's native size.
-        size = render.parse_size(args.size) or (1200, 900)
+        # No size: each panel's canvas follows the run's domain, as the
+        # run's own maps do, so a wide or tall domain fills its panels.
+        size = render.parse_size(args.size)
+        if getattr(args, "strip", None):
+            if size is not None:
+                raise ValueError("--strip plans its canvas from the domain; "
+                                 "--size sizes the panels of a sheet")
+            if args.compare_difference == "on":
+                raise ValueError(
+                    "--strip draws every map on one colour scale and a "
+                    "difference has its own; drop --compare-difference on, "
+                    "or draw the sheet without --strip")
         frames = expand_inputs(args.wrfout)
     except ValueError as error:
         print(f"render: {error}", file=sys.stderr)
@@ -293,26 +417,49 @@ def compare_main(args: argparse.Namespace) -> int:
               + ", ".join(str(frame) for frame in missing), file=sys.stderr)
         return 2
 
+    environment, device = rustwx.raster_device_env(rustwx.renderer_env())
+    print(f"render: {device}")
     render._claim_run_dir(args, frames)
     tally = {"rendered": [], "skipped": 0, "failed": 0}
-    status = 0
+    dealt = deal_frames(frames, compare_workers(frames))
+    engine_env = _engine_environment(environment, len(dealt), available_cores())
+    relay_lock = threading.Lock()
+    statuses: list[int] = []
+
+    def work(worker_frames) -> None:
+        # One worker's frames, a nest at a time, as one engine per nest.
+        try:
+            for members, context in group_frames(worker_frames):
+                with render.scratch_store(args.out) as store:
+                    command = engine_command(
+                        engine, args, store=store, frames=members,
+                        context=context, size=size)
+                    process = subprocess.Popen(
+                        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace", env=engine_env)
+                    assert process.stdout is not None
+                    for line in process.stdout:
+                        with relay_lock:
+                            _relay(line, tally)
+                    if process.wait() != 0:
+                        statuses.append(1)
+        except OSError as error:
+            with relay_lock:
+                print(f"render: an engine could not run: {error}", file=sys.stderr)
+            statuses.append(1)
+
     try:
-        for members, context in group_frames(frames):
-            with render.scratch_store(args.out) as store:
-                command = engine_command(
-                    engine, args, store=store, frames=members,
-                    context=context, size=size)
-                process = subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, errors="replace", env=rustwx.renderer_env())
-                assert process.stdout is not None
-                for line in process.stdout:
-                    _relay(line, tally)
-                if process.wait() != 0:
-                    status = 1
+        threads = [threading.Thread(target=work, args=(members,), daemon=True)
+                   for members in dealt]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     finally:
         render._publish_run_dir(args)
-    print(f"render: {len(tally['rendered'])} comparison sheet(s) -> "
+    status = 1 if statuses else 0
+    made = "strip(s)" if getattr(args, "strip", None) else "comparison sheet(s)"
+    print(f"render: {len(tally['rendered'])} {made} -> "
           f"{args.out}"
           + (f" ({tally['skipped']} skipped)" if tally["skipped"] else "")
           + (f" ({tally['failed']} FAILED)" if tally["failed"] else ""))
@@ -331,7 +478,24 @@ def register_arguments(parser: argparse.ArgumentParser) -> None:
              "Forecast references share the valid time; observation panels "
              "label their actual observation time. The native --list-products "
              "catalogue lists references and supported products. WRFOUT may "
-             "be frames or a run folder")
+             "be frames or a run folder. The map rasters are filled on a "
+             "CUDA card: the first one CUDA_VISIBLE_DEVICES exposes (CUDA's "
+             "device 0 when it is unset; the run names the card it uses). "
+             "RUSTWX_RASTER_DEVICE=cpu fills them on the CPU")
+    parser.add_argument(
+        "--strip", nargs="?", const="auto", default=None,
+        choices=("auto", "row", "column"),
+        help="EXPERIMENTAL, with --compare: draw one strip per product and "
+             "time instead of a sheet of finished panels: the observations, "
+             "the forecast references, then the run, each map at one size on "
+             "the run's grid, one shared colour scale and bar, and no text "
+             "on a map. 'auto' (the default) sets them side by side, or "
+             "stacked when the domain is so wide that a row would be a thin "
+             "band; 'row' and 'column' force one. A reference with no such "
+             "product is left out of that product's strip and named. A .json "
+             "record beside each picture holds every map's place and "
+             "projection. The canvas follows the domain, so --size does not "
+             "apply")
     parser.add_argument(
         "--compare-difference", choices=("auto", "on", "off"),
         default="auto",

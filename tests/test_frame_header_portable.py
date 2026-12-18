@@ -9,7 +9,7 @@ box and not about the decode:
 1. the input paths differ (a checkout, a staging tree, a drive letter);
 2. a field produced through a TRANSCENDENTAL takes its last bits from
    the box's libm.  Measured 2026-08-20, same bytes on the Windows
-   desktop (UCRT) and weather-node-1 (glibc): on the netCDF sample
+   desktop (UCRT) and test host 1 (glibc): on the netCDF sample
    committed beside the crate goldens, 35 of 38 arrays are identical to
    the bit and the three the two ``exp``-based humidity derivations
    produce are at most 3 ULP apart -- 4.1e-16 relative; on the Lambert
@@ -196,24 +196,7 @@ def test_both_engines_publish_a_portable_digest_that_survives_a_move(engine, tmp
         directory.mkdir()
         copied = directory / SAMPLE.name
         shutil.copy2(SAMPLE, copied)
-        environment = dict(os.environ)
-        environment[engine_bridge.ENGINE_ENV] = engine
-        completed = subprocess.run(
-            [
-                sys.executable, "-c",
-                "import json,sys;from gpuwm.mapped_source import inspect_mapped_source;"
-                "print(json.dumps(inspect_mapped_source(sys.argv[1], [sys.argv[2]])"
-                "['materialization']))",
-                str(MAPPING), str(copied),
-            ],
-            capture_output=True, text=True, env=environment, cwd=str(REPOSITORY),
-        )
-        if completed.returncode:
-            pytest.fail(
-                f"{engine} engine refused on the committed sample: "
-                f"{completed.stderr.strip().splitlines()[-1:] or ['(no stderr)']}"
-            )
-        materialization = json.loads(completed.stdout.strip().splitlines()[-1])
+        materialization = _materialization(engine, copied)
         assert materialization["verdict"] == "PASS"
         digests.append(
             (

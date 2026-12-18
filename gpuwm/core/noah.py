@@ -11,15 +11,17 @@ Scope (Phase 3 Task 10): 4 soil layers, snowpack (SWE/depth/density,
 melt, cover fraction, snow albedo aging), canopy water, the full surface
 energy balance producing TSK/HFX/QFX/LH/GRDFLX, runoff, and the WRF
 driver diagnostics (SMSTAV/SMSTOT/SMCREL/ACSNOM/ACSNOW/SNOPCX/POTEVP/
-NOAHRES).  NOT ported, matching the plan's authority-file scope: UA_PHYS,
-FASDAS, WRF-Hydro, the urban canopy models themselves (they run after the
-kernel, :mod:`gpuwm.core.urban_driver`; the kernel carries their hand-over
-through ``launch_noah(urban=...)``, and the plain ``VEGTYP==ISURBAN``
-parameter overrides inside SFLX/HRT ARE ported), ``SFCDIF_off`` (the
-exchange coefficient CH comes from the surface-layer scheme), and
-``SFLX_GLACIAL`` (module_sf_noahlsm_glacial_only.F): land-ice columns
-(``ivgtyp == isice``) are skipped like water points.  The bundle's d01
-has no land-ice points (pinned in tests/test_noah.py).
+NOAHRES), and the land-ice column: ``ivgtyp == isice`` runs WRF's
+``SFLX_GLACIAL`` (module_sf_noahlsm_glacial_only.F) through the driver's
+ICE == -1 arm in ``noah_glacial_column``, as WRF does (until 2.9.0 such a
+column was left untouched), graded bitwise against WRF by
+tests/test_noah_wrf461_parity.py.  FASDAS heat/moisture partition and soil heat adjustment run when
+``grid_sfdda=2``. UA snow and canopy physics use the same kernel family. NOT ported: WRF-Hydro,
+the urban canopy models themselves (they run after the kernel,
+:mod:`gpuwm.core.urban_driver`; the kernel carries their hand-over through
+``launch_noah(urban=...)``, and the plain ``VEGTYP==ISURBAN`` parameter
+overrides inside SFLX/HRT ARE ported) and ``SFCDIF_off`` (the exchange
+coefficient CH comes from the surface-layer scheme).
 
 Parameter tables: VEGPARM.TBL / SOILPARM.TBL / GENPARM.TBL are shipped
 verbatim from the WRF v4.6.1 ``run/`` directory in
@@ -79,11 +81,7 @@ _TPB = 64          # threads per block (one thread per land column)
 def _tokens(line: str) -> list[str]:
     """Fortran list-directed items of one record: comma/space separated,
     quoted strings kept whole."""
-    out = []
-    for m in re.finditer(r"'[^']*'|[^,\s]+", line):
-        tok = m.group(0)
-        out.append(tok)
-    return out
+    return [match.group(0) for match in re.finditer(r"'[^']*'|[^,\s]+", line)]
 
 
 @dataclass
@@ -144,6 +142,17 @@ class NoahTables:
     lvcoef: float = 0.0
 
 
+def _parse_table_columns(lines, cats, names, table):
+    cols = {n: np.zeros(cats) for n in names}
+    for _ in range(cats):
+        toks = _tokens(next(lines))
+        lc = int(float(toks[0])) - 1
+        for n, tok in zip(names, toks[1:1 + len(names)]):
+            cols[n][lc] = float(tok)
+    for n in names:
+        setattr(table, n, cols[n])
+
+
 def _parse_vegparm(text: str, mminlu: str, t: NoahTables) -> None:
     lines = iter(text.splitlines())
     next(lines)                                     # header line
@@ -164,14 +173,7 @@ def _parse_vegparm(text: str, mminlu: str, t: NoahTables) -> None:
     names = ("shdtbl nrotbl rstbl rgltbl hstbl snuptbl maxalb laimintbl "
              "laimaxtbl emissmintbl emissmaxtbl albedomintbl albedomaxtbl "
              "z0mintbl z0maxtbl ztopvtbl zbotvtbl").split()
-    cols = {n: np.zeros(lucats) for n in names}
-    for _ in range(lucats):
-        toks = _tokens(next(lines))
-        lc = int(float(toks[0])) - 1
-        for n, tok in zip(names, toks[1:1 + len(names)]):
-            cols[n][lc] = float(tok)
-    for n in names:
-        setattr(t, n, cols[n])
+    _parse_table_columns(lines, lucats, names, t)
     # scalar block: label line then value line, in the READ order
     def val():
         next(lines)
@@ -199,14 +201,7 @@ def _parse_soilparm(text: str, mminsl: str, t: NoahTables) -> None:
             next(lines)
     t.sltype, t.slcats = sltype, cats
     names = "bb drysmc f11 maxsmc refsmc satpsi satdk satdw wltsmc qtz".split()
-    cols = {n: np.zeros(cats) for n in names}
-    for _ in range(cats):
-        toks = _tokens(next(lines))
-        lc = int(float(toks[0])) - 1
-        for n, tok in zip(names, toks[1:1 + len(names)]):
-            cols[n][lc] = float(tok)
-    for n in names:
-        setattr(t, n, cols[n])
+    _parse_table_columns(lines, cats, names, t)
 
 
 def _parse_genparm(text: str, t: NoahTables) -> None:
@@ -227,10 +222,11 @@ def load_tables(mminlu: str = "MODIFIED_IGBP_MODIS_NOAH",
                 tbl_dir: Path | None = None) -> NoahTables:
     """Parse the shipped WRF run-directory tables (SOIL_VEG_GEN_PARM)."""
     d = Path(tbl_dir) if tbl_dir is not None else TBL_DIR
+    from gpuwm.tables import table_path
     t = NoahTables()
-    _parse_vegparm((d / "VEGPARM.TBL").read_text(), mminlu, t)
-    _parse_soilparm((d / "SOILPARM.TBL").read_text(), mminsl, t)
-    _parse_genparm((d / "GENPARM.TBL").read_text(), t)
+    _parse_vegparm(table_path("noah", d / "VEGPARM.TBL").read_text(), mminlu, t)
+    _parse_soilparm(table_path("noah", d / "SOILPARM.TBL").read_text(), mminsl, t)
+    _parse_genparm(table_path("noah", d / "GENPARM.TBL").read_text(), t)
     return t
 
 
@@ -251,6 +247,37 @@ class NoahParams:
     natural: int
     lutype: str
     sltype: str
+    canopy: np.ndarray | None = None
+
+
+#: (ISURBAN, ISICE) for each land-use dataset VEGPARM.TBL carries.  WRF's
+#: Noah driver takes both from the model configuration, which
+#: share/input_wrf.F fills from the input file's global attributes (geogrid
+#: writes them from its land-use index) and, failing that, from MMINLU
+#: (input_wrf.F:849-862: MODIS 15, otherwise 24 for ISICE).  A table and not
+#: a default: until 2026-10-12 the driver passed the MODIS pair (13, 15) for
+#: every dataset, so a USGS run applied the urban overrides to category 13
+#: (evergreen broadleaf) and SKIPPED category 15 (mixed forest) as land ice.
+NOAH_LANDUSE_CATEGORY_IDS = {
+    "MODIFIED_IGBP_MODIS_NOAH": (13, 15),
+    "MODI-RUC": (13, 15),
+    "NLCD40": (13, 15),
+    "USGS": (1, 24),
+    "USGS-RUC": (1, 24),
+}
+
+
+def noah_category_ids(params: "NoahParams") -> tuple[int, int]:
+    """``(isurban, isice)`` of the dataset ``params`` was packed from."""
+    try:
+        return NOAH_LANDUSE_CATEGORY_IDS[params.lutype]
+    except KeyError:
+        raise ValueError(
+            f"Noah has no ISURBAN/ISICE identity for land-use dataset "
+            f"{params.lutype!r}: the column would apply the urban overrides "
+            "and the land-ice routine to whatever categories 13 and 15 mean "
+            "in that dataset.  Add the dataset's pair to "
+            "gpuwm.core.noah.NOAH_LANDUSE_CATEGORY_IDS") from None
 
 
 def pack_params(t: NoahTables) -> NoahParams:
@@ -281,7 +308,8 @@ def pack_params(t: NoahTables) -> NoahParams:
             gen[i] = getattr(t, name)
     return NoahParams(veg=veg, soil=soil, gen=gen, lucats=t.lucats,
                       slcats=t.slcats, bare=t.bare, natural=t.natural,
-                      lutype=t.lutype, sltype=t.sltype)
+                      lutype=t.lutype, sltype=t.sltype,
+                      canopy=np.column_stack((t.ztopvtbl,t.zbotvtbl)))
 
 
 def noah_initial_snow_albedo(
@@ -474,6 +502,92 @@ def initialize_noah_liquid_water(dev: dict, params: NoahParams, dzs) -> None:
            (soil, moisture, temperature, liquid, soil_table,
             np.int32(params.slcats), np.int32(columns)))
 
+#: ``noah_seaice_column``'s 2-D arguments, in kernel order.
+SEAICE_F2D = ("xice", "psfc", "sfcprs", "sfctmp", "qv1", "qgh", "glw",
+              "swdown", "rainbl", "sr", "rib", "chs", "cqs2", "chs2", "tsk",
+              "emiss", "albedo", "z0", "snow", "snowc", "snowh", "znt", "lh",
+              "hfx", "qfx", "potevp", "grdflx", "qsfc", "acsnow", "acsnom",
+              "snopcx", "sfcrunoff", "noahres")
+
+#: WRF Registry.EM_COMMON defaults for the prescribed sea-ice namelist.
+SEAICE_THICKNESS_DEFAULT_M = 3.0
+SEAICE_SNOWDEPTH_MIN_M = 0.001
+SEAICE_SNOWDEPTH_MAX_M = 1.0e10
+
+
+def launch_noah_seaice(dev: dict, dt: float, *, frpcpn: bool,
+                       xice_threshold: float = 0.5,
+                       albedo_default: float = 0.65,
+                       check_snow_density: bool = False,
+                       albedo_opt: int = 0, thickness_opt: int = 0,
+                       snowdepth_opt: int = 0,
+                       thickness_default: float = SEAICE_THICKNESS_DEFAULT_M,
+                       snowdepth_min: float = SEAICE_SNOWDEPTH_MIN_M,
+                       snowdepth_max: float = SEAICE_SNOWDEPTH_MAX_M) -> None:
+    """WRF's ``seaice_noah`` on device arrays (in place).
+
+    The surface driver calls it after ``lsm`` / ``lsm_mosaic`` on every Noah
+    run (module_surface_driver.F:2917-2929); it advances every column with
+    ``xice >= xice_threshold`` -- skin temperature, snow on ice, the four-layer
+    ice temperature profile and the surface fluxes -- and leaves every other
+    column untouched.  ``dt`` is the MODEL time step: the driver hands
+    seaice_noah ``dt`` where it hands lsm ``dtbl``.
+
+    ``check_snow_density`` reads back WRF's one fatal (SFLX_SEAICE's
+    "Physical snow depth is less than snow water equiv."), which only an
+    inconsistent initial SNOW/SNOWH pair can reach: once the scheme has run,
+    SNOWPACK holds the density at or below 0.4.  The forecast asks for it on
+    its first surface call, so the read costs one synchronisation per run.
+    """
+    import cupy as cp
+
+    from gpuwm.core.kernels import get_kernel
+    from gpuwm.core.state import DTYPE
+
+    ny, nx = dev["tsk"].shape
+    args = []
+    for name in SEAICE_F2D:
+        a = dev[name]
+        if a.shape != (ny, nx) or a.dtype != cp.float32:
+            raise ValueError(f"sea ice {name}: expected ({ny},{nx}) float32")
+        args.append(a)
+    tslb = dev["tslb"]
+    if tslb.shape != (NUM_SOIL_LAYERS, ny, nx) or tslb.dtype != cp.float32:
+        raise ValueError(f"sea ice tslb: expected ({NUM_SOIL_LAYERS},{ny},{nx}) float32")
+    fatal = cp.zeros((1,), dtype=cp.int32)
+    args += [tslb, fatal, DTYPE(dt), DTYPE(xice_threshold),
+             np.int32(1 if frpcpn else 0), DTYPE(albedo_default),
+             DTYPE(thickness_default), DTYPE(snowdepth_min),
+             DTYPE(snowdepth_max), np.int32(ny), np.int32(nx)]
+    options = bool(albedo_opt or thickness_opt or snowdepth_opt)
+    if options:
+        for name in ("albsi", "icedepth", "snowsi"):
+            value = dev.get(name)
+            if (not isinstance(value, cp.ndarray) or value.dtype != cp.float32
+                    or value.shape != (ny, nx) or not value.flags.c_contiguous):
+                raise ValueError(f"sea ice {name}: expected contiguous ({ny},{nx}) float32")
+            args.append(value)
+        args += [np.int32(albedo_opt), np.int32(thickness_opt), np.int32(snowdepth_opt)]
+    kern = get_kernel("noah_seaice_options" if options else "noah",
+                      "noah_seaice_options_column" if options else "noah_seaice_column")
+    kern(((ny * nx + _TPB - 1) // _TPB,), (_TPB,), tuple(args))
+    if check_snow_density:
+        from gpuwm.core.health_ledger import read_status
+        flags = read_status(fatal, site="noah_seaice.snow_density",
+                            describe=_raise_seaice_snow_density)
+        _raise_seaice_snow_density(flags)
+
+
+def _raise_seaice_snow_density(flags):
+    if flags:
+        raise ValueError(
+            "Noah sea ice: Physical snow depth is less than snow water equiv. "
+            "(WRF SFLX_SEAICE's fatal): a sea-ice column has SNOW/1000 > SNOWH "
+            "after the 0.01 m floor and the depth clamp, so its snow density "
+            "exceeds 1 and the ice-column conduction would be computed from "
+            "an impossible snowpack.  Fix the initial SNOW/SNOWH pair.")
+
+
 def _urban_args(urban, ny: int, nx: int) -> list:
     """The ten trailing ``noah_column_urban`` arguments for the urban
     handover.  The default path (``urban is None``) launches
@@ -499,20 +613,60 @@ def _urban_args(urban, ny: int, nx: int) -> list:
             np.int32(urban["natural"]), *checked]
 
 
+#: module_sf_noahdrv.F:443 ``TRESH=.95E0`` (single precision).
+NOAH_CHKLOWQ_TRESH = np.float32(0.95)
+
+
+def noah_chklowq_myj(dev: dict) -> None:
+    """The ``myj`` arm of Noah's CHKLOWQ (module_sf_noahdrv.F:805-815), in place.
+
+    WRF's ``lsm`` writes CHKLOWQ for EVERY column, before its land/water
+    branch::
+
+        Q2K   = QV3D(i,1,j)/(1.0+QV3D(i,1,j))
+        Q2SAT = QGH(I,J)/(1.0+QGH(I,J))
+        IF ((myj) .AND. (Q2K .GE. Q2SAT*TRESH) .AND. Q2K .LT. QZ0(I,J)) THEN
+           CHKLOWQ(I,J) = 0.
+        ELSE
+           CHKLOWQ(I,J) = 1.
+
+    with ``myj`` true when ``sf_sfclay_physics`` is MYJ (2) or QNSE (4)
+    (module_surface_driver.F:1899-1900).  ``noah_column`` writes the ELSE
+    value (1) for every column; under the Eta surface layer this sets the
+    WRF value.  The breakage it prevents: the MYJ PBL scales the surface
+    latent flux by CHKLOWQ (module_bl_myjpbl.F:548, :576), so near-saturated
+    land columns whose QZ0 exceeds the first-level humidity kept a moisture
+    flux WRF switches off.  QV3D, QGH and QZ0 are all ``lsm`` inputs it does
+    not write, so evaluating the test after the column kernel is the same
+    arithmetic.  Each operation is its own float32 kernel, so no
+    multiply-add contraction can enter, in either numerics mode.
+    """
+    import cupy as cp
+
+    one = np.float32(1.0)
+    qv1 = dev["qv1"]
+    qgh = dev["qgh"]
+    q2k = qv1 / (one + qv1)
+    q2sat = qgh / (one + qgh)
+    low = (q2k >= q2sat * NOAH_CHKLOWQ_TRESH) & (q2k < dev["qz0"])
+    cp.copyto(dev["chklowq"], np.float32(0.0), where=low)
+
+
 def launch_noah(dev: dict, params: NoahParams, dt: float, dzs,
-                isurban: int = 13, isice: int = 15,
+                isurban: int | None = None, isice: int | None = None,
                 xice_threshold: float = 0.5, frpcpn: bool = False,
                 usemonalb: bool = False, rdlai2d: bool = False,
                 opt_thcnd: int = 1, itimestep: int = 2,
-                urban: dict | None = None) -> None:
+                urban: dict | None = None, fasdas: dict | None = None, ua_phys: bool = False, irrigation_channel=None) -> None:
     """Run the ``noah_column`` kernel on device arrays (in place).
 
     ``dev`` maps field names to CuPy arrays: every name in ``_F2D`` as
     ``(ny, nx)`` float32 (``ivgtyp``/``isltyp`` int32), every name in
     ``_F3D`` as ``(4, ny, nx)`` float32, plus ``ebal`` (ny, nx) int32.
-    Water (``xland >= 1.5``), sea-ice (``xice >= xice_threshold``) and
-    land-ice (``ivgtyp == isice``) columns are skipped exactly as the
-    WRF driver skips them.
+    Water (``xland >= 1.5``) and sea-ice (``xice >= xice_threshold``)
+    columns are skipped exactly as the WRF driver skips them; land-ice
+    (``ivgtyp == isice``) columns run SFLX_GLACIAL, as the driver's
+    ICE == -1 arm does.
 
     ``urban`` is the urban model's handover
     (:meth:`gpuwm.core.urban_driver.UrbanCoupler.noah_kernel_args`), or
@@ -547,6 +701,12 @@ def launch_noah(dev: dict, params: NoahParams, dt: float, dzs,
         args.append(a)
     args.append(dev["ebal"])
     vegtbl, soiltbl, genp, dzs4 = _device_tables(params, dzs)
+    # The dataset's own category identities unless the caller names them
+    # (an oracle fixture does): WRF's driver receives ISURBAN and ISICE.
+    if isurban is None or isice is None:
+        dataset_isurban, dataset_isice = noah_category_ids(params)
+        isurban = dataset_isurban if isurban is None else isurban
+        isice = dataset_isice if isice is None else isice
     args += [vegtbl, soiltbl, genp, dzs4,
              DTYPE(dt), np.int32(params.lucats), np.int32(params.slcats),
              np.int32(isurban), np.int32(isice), DTYPE(xice_threshold),
@@ -554,15 +714,52 @@ def launch_noah(dev: dict, params: NoahParams, dt: float, dzs,
              np.int32(1 if frpcpn else 0), np.int32(1 if usemonalb else 0),
              np.int32(1 if rdlai2d else 0), np.int32(opt_thcnd),
              np.int32(ny), np.int32(nx)]
+    if ua_phys:
+        args += _ua_args(dev, params, ny, nx)
+    module = "noah_ua" if ua_phys else "noah"
     # The default path launches noah_column, the URBAN = false
     # instantiation, which compiles from exactly the statements it had
     # before the urban hand-over: compiling the hand-over into the one
     # kernel behind a runtime flag changed NVRTC's FMA contraction and moved
     # default forecasts (kernels/noah.cu).
-    if urban is None:
-        kern = get_kernel("noah", "noah_column")
-    else:
+    name = "noah_column" if urban is None else "noah_column_urban"
+    if urban is not None:
         args += _urban_args(urban, ny, nx)
-        kern = get_kernel("noah", "noah_column_urban")
+    if fasdas is not None:
+        for key in ("heat", "moisture", "qnorm"):
+            value = fasdas[key]
+            if (not isinstance(value, cp.ndarray) or value.dtype != cp.float32
+                    or value.shape != (ny,nx) or not value.flags.c_contiguous):
+                raise ValueError(f"FASDAS {key} needs contiguous float32 mass-grid columns")
+            args.append(value)
+        name += "_fasdas"
+    if irrigation_channel is not None:
+        if urban is not None or fasdas is not None:
+            raise ValueError("channel irrigation with urban or FASDAS needs a combined soil-water kernel")
+        if irrigation_channel.shape != (ny, nx) or irrigation_channel.dtype != cp.float32:
+            raise ValueError("IRRIGATION_CHANNEL must be a float32 surface field")
+        args.append(irrigation_channel)
+        name = "noah_column_irrigation"
+    kern = get_kernel(module, name)
     blocks = (ny * nx + _TPB - 1) // _TPB
     kern((blocks,), (_TPB,), tuple(args))
+
+UA_FIELDS = ("flx4", "fvb", "fbur", "fgsn")
+_UA_TABLES = {}
+
+def _ua_args(dev, params, ny, nx):
+    """UA's extra table and Registry fields, appended to the original ABI."""
+    import cupy as cp
+    from gpuwm.core.device_cache import cached_ready
+    if params.canopy is None or params.canopy.shape != (params.lucats,2):
+        raise ValueError("UA canopy heights are missing from the Noah VEGPARM table")
+    host=np.ascontiguousarray(params.canopy,dtype=np.float32)
+    key=(int(cp.cuda.Device().id),host.shape,host.tobytes())
+    canopy=cached_ready(cp,_UA_TABLES,key,lambda: cp.asarray(host))
+    outputs=[]
+    for name in UA_FIELDS:
+        array=dev[name]
+        if array.shape != (ny,nx) or array.dtype != cp.float32 or not array.flags.c_contiguous:
+            raise ValueError(f"{name}: UA state requires contiguous ({ny},{nx}) float32")
+        outputs.append(array)
+    return [canopy,*outputs]

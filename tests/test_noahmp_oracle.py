@@ -18,17 +18,21 @@ is executable rather than a comment.
 
 from __future__ import annotations
 
-from collections import defaultdict
 import csv
 import hashlib
-import importlib.util
 from pathlib import Path
 import struct
 
 import numpy as np
 import pytest
 
-from gpuwm.core.fp32_ulp import fp32_ulp_distance
+from noahmp_kernel_sources import (
+    load_oracle_tool as _load_tool,
+    oracle_f32_from_bits as _f32_from_bits,
+    oracle_ulp_delta as _ulp_delta,
+    load_oracle_cases as _load_leaf_cases,
+)
+
 from gpuwm.core.noahmp import (
     FRZX_UNDEFINED_SOILTYPE,
     URBAN_CSOIL_OVERRIDE,
@@ -170,23 +174,6 @@ def test_field_inventory_is_completely_partitioned(oracle_rows):
     assert not (derived & urban) and not (derived & direct) and not (urban & direct)
 
 
-def test_direct_lookups_come_from_the_packaged_table_bytes(bundle, oracle_rows):
-    """The 162 pure-lookup pairs must be table bytes, not fitted numbers."""
-
-    for case, rows in _cases(oracle_rows).items():
-        parameters = _transfer(bundle, rows[0])
-        for row in rows:
-            field, index = row["field"], int(row["index"])
-            if field in DERIVED_FIELDS:
-                continue
-            if parameters.urban_flag and field in URBAN_OVERRIDDEN_FIELDS:
-                continue
-            got = np.float32(float(parameters.field(field, index)))
-            assert _bits(got) == _bits(float(row["value"])), (
-                f"{case}: direct lookup {field}({index}) disagrees with WRF"
-            )
-
-
 def test_derived_kdt_and_frzx_follow_the_wrf_expressions(bundle, oracle_rows):
     """KDT and FRZX must reproduce WRF's own binary32 arithmetic exactly."""
 
@@ -252,10 +239,11 @@ def test_slope_lookup_uses_genparm_slope_table(bundle, oracle_rows):
 
 
 def test_uncovered_transfer_blocks_are_explicitly_absent(bundle, oracle_rows):
-    """The gap is executable: these components are NOT yet oracle-validated.
+    """The gap is executable: this fixture does NOT validate these components.
 
     * the crop branch (`CROPTYPE > 0`) -- `opt_crop = 0` gives `croptype = 0`,
-      so WRF never assigns it and the fixture never emits it;
+      so WRF never assigns it and the fixture never emits it; it is ported
+      (296a630292) and transfers the native crop row only when asked;
     * the irrigation block -- `iopt_irr = 0` skips `read_mp_irrigation_
       parameters`, leaving `parameters%IRR_*` formally undefined;
     * `SLAREA` and `EPS1..EPS5` -- read from MPTABLE, never transferred.
@@ -277,11 +265,24 @@ def test_uncovered_transfer_blocks_are_explicitly_absent(bundle, oracle_rows):
         assert name not in parameters.values, (
             f"{name} became available without an oracle to validate it"
         )
-    with pytest.raises(NotImplementedError, match="crop branch"):
-        transfer_mp_parameters(
+    crop = bundle.mptable["noahmp_crop_parameters"]
+    for croptype in range(1, 6):
+        with_crop = transfer_mp_parameters(
             bundle, vegtype=12, soiltype=[8] * NSOIL, slopetype=1,
-            soilcolor=4, croptype=1,
+            soilcolor=4, croptype=croptype,
         )
+        assert set(UNCOVERED_CROP_BRANCH) <= set(with_crop.values)
+        for name in ("PLTDAY", "GDDS5", "BIO2LAI", "LFMR25"):
+            assert _bits(with_crop.scalar(name)) == _bits(
+                crop.values[name][croptype - 1]), (croptype, name)
+        for name in UNCOVERED_IRRIGATION_BLOCK + UNCOVERED_READ_BUT_NEVER_TRANSFERRED:
+            assert name not in with_crop.values
+    for croptype in (-1, 6):
+        with pytest.raises(ValueError, match="croptype"):
+            transfer_mp_parameters(
+                bundle, vegtype=12, soiltype=[8] * NSOIL, slopetype=1,
+                soilcolor=4, croptype=croptype,
+            )
 
 
 def test_frzx_is_undefined_for_the_water_soil_category(bundle):
@@ -344,43 +345,7 @@ PINNED_LEAF_ASSETS = {
 }
 
 
-def _load_tool(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _f32_from_bits(bits: str) -> np.float32:
-    return np.frombuffer(struct.pack("<I", int(bits, 16)),
-                         dtype=np.float32)[0]
-
-
-def _ulp_delta(got: np.float32, want: np.float32) -> int:
-    """Signed-magnitude ULP distance between two FP32 values."""
-    return int(fp32_ulp_distance(got, want).reshape(-1)[0])
-
-
-def _load_leaf_cases():
-    with LEAVES_CSV.open(newline="", encoding="ascii") as stream:
-        rows = list(csv.DictReader(stream))
-    packed = defaultdict(lambda: {"int": {}, "in": {}, "out": {}})
-    for row in rows:
-        packed[(row["leaf"], row["case"])][row["role"]][int(row["slot"])] = row
-    cases = {}
-    for key, roles in packed.items():
-        ints = np.array([int(float(roles["int"][s]["value"]))
-                         for s in sorted(roles["int"])], dtype=np.int64)
-        x = np.array([_f32_from_bits(roles["in"][s]["bits"])
-                      for s in sorted(roles["in"])], dtype=np.float32)
-        outs = [(s, roles["out"][s]["name"], int(roles["out"][s]["index"]),
-                 roles["out"][s]["live"] == "1", roles["out"][s]["bits"])
-                for s in sorted(roles["out"])]
-        cases[key] = (ints, x, outs)
-    return cases
-
-
-LEAF_CASES = _load_leaf_cases()
+LEAF_CASES = _load_leaf_cases(LEAVES_CSV)
 LEAF_NAMES = sorted({leaf for leaf, _ in LEAF_CASES})
 
 

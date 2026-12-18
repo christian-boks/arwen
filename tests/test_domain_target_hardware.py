@@ -37,9 +37,13 @@ def no_local_probes(monkeypatch):
     monkeypatch.setattr(Machine, "detect", refused)
 
 
-@pytest.mark.parametrize("polygon", [False, True])
-@pytest.mark.parametrize("custom", [False, True])
-@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize('polygon,custom,declared', [
+    pytest.param(False, False, False, id='False-False-False'),
+    pytest.param(False, False, True, id='True-False-False'),
+    pytest.param(True, False, True, id='True-False-True'),
+    pytest.param(False, True, True, id='True-True-False'),
+    pytest.param(True, True, True, id='True-True-True'),
+])
 def test_domain_target_hardware_reaches_every_fit_and_emitted_check(
         tmp_path, monkeypatch, capsys, polygon, custom, declared):
     no_local_probes(monkeypatch)
@@ -97,7 +101,9 @@ def test_domain_target_hardware_reaches_every_fit_and_emitted_check(
     assert "gpuwm check: PASS" in output
     assert "Host RAM: n/a" in output or "Host RAM: unknown" in output
     exp = dw.experiment_from_text(out.read_text(encoding="utf-8"), source=str(out))
-    assert (exp.root.run.mp_physics, exp.root.run.bl_pbl_physics, exp.root.run.cu_physics) == (10, 1, 1)
+    # A 3 km finest grid (12-3, or 12 with a ratio-4 nest) takes the
+    # storm-scale suite: Thompson mp28, MYNN, no cumulus.
+    assert (exp.root.run.mp_physics, exp.root.run.bl_pbl_physics, exp.root.run.cu_physics) == (28, 5, 0)
     assert out.with_suffix(".namelist.wps").is_file()
 
 

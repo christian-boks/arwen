@@ -83,6 +83,19 @@ def table() -> dict[str, Any]:
     document = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
     if document.get("schema") != TABLE_SCHEMA:
         raise ValueError(f"{TABLE_PATH.name}: expected schema {TABLE_SCHEMA!r}")
+    # Curated prose remains authoritative. A new scheme already declares its
+    # name and scope in the registry; staging it does not require a duplicate
+    # catalog option row. This fallback makes no cost or qualification claim.
+    descriptions = document["descriptions"]
+    for family, component in _registry()["components"].items():
+        rows = descriptions.setdefault(family, {})
+        for option_id, option in component["options"].items():
+            if option_id not in rows:
+                words = option.get("description") or option.get("label")
+                if not isinstance(words, str) or not words.strip():
+                    raise ValueError(
+                        f"{family}.{option_id}: registry needs a description or label")
+                rows[option_id] = words
     return document
 
 
@@ -149,6 +162,21 @@ _URBAN_RUN_KEYS = ("sf_urban_physics", "use_wudapt_lcz", "num_urban_hi")
 #: The switches a nest running no cumulus keeps when a mix is written
 #: into its file: the mix's cumulus is the root's.
 _NEST_CUMULUS = ("cu_physics", "cudt_minutes")
+
+#: What a suite on Thompson aerosol-aware microphysics carries for its
+#: aerosols and no other scheme reads, which a mix that leaves that family
+#: takes back to the registry default (:func:`_follow_choices`).  WRF
+#: declares the WIF pair (``aer_init_opt`` through ``use_aero_icbc``, and
+#: ``wif_input_opt``) only inside the thompsonaero package
+#: (Registry.EM_COMMON:3036), and the namelist importer drops both as
+#: inert under any other scheme.  Kept, they made every microphysics
+#: choice on the HRRR suite a file whose namelists the HRRR route cannot
+#: write (the round trip read 0 where the TOML said 1).  ``scalar_pblmix`` is
+#: not one of them: the post-PBL scalar diffusion reads every scheme's
+#: own number species (gpuwm.config.SCALAR_PBLMIX_SPECIES), so a mix keeps
+#: the suite's value and the HRRR route's namelists carry it.  A request
+#: that wants the pair sets it in ``settings``.
+_AEROSOL_PACKAGE = ("aer_init_opt", "wif_input_opt")
 
 
 def default_source() -> str:
@@ -767,6 +795,63 @@ def _with_preset(request: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
     return request, row
 
 
+def _is_run_default(key: str, value: Any) -> bool:
+    """Whether ``value`` is what a run takes for ``key`` when nothing states it."""
+
+    try:
+        return _same_value(value, _run_default(key))
+    except StopIteration:  # not a RunConfig field: no default to compare with
+        return False
+
+
+def _reads_namelists(source: Any) -> bool:
+    """Whether the start source's route prepares from WRF namelists that state the physics too (the HRRR route).
+
+    There the namelist importer reads the mix back, so a setting it reads differently from the TOML (the WIF pair
+    under another microphysics, WRF's forced scalar mixing) must be written as it reads it.  A route that reads the
+    TOML itself runs what the TOML says, and keeps the bytes the door wrote before for every mix it accepted.
+    """
+
+    if not source:
+        return False
+    from gpuwm.source_drivability import candidate_route_chain
+
+    try:
+        return candidate_route_chain(str(source)) == "prepared:hrrr"
+    except (KeyError, ValueError):
+        return False
+
+
+def wrf_forces_scalar_pblmix(settings: Mapping[str, Any]) -> bool:
+    """Whether WRF runs ``scalar_pblmix = 1`` for ``settings`` whatever it states.
+
+    share/module_check_a_mundo.F:2477-2495 (v4.6.1) resets it to 1 for the
+    aerosol-aware Thompson scheme (mp_physics = 28) with aerosol IC/BCs,
+    which the namelist states as ``use_aero_icbc = .true.`` and real.exe
+    carries as ``aer_init_opt = 1``; :2497-2511 then turns it off again when
+    MYNN mixes the scalars itself (``bl_mynn_mixscalars = 1``).  The same
+    rule as the namelist importer's (gpuwm.namelist_import).
+    """
+
+    from gpuwm.config import thompson_aerosol_aware
+
+    if not thompson_aerosol_aware(settings.get("mp_physics")):
+        return False
+    if int(settings.get("aer_init_opt") or 0) != 1:
+        return False
+    return not (int(settings.get("bl_pbl_physics") or 0) == 5 and int(settings.get("bl_mynn_mixscalars") or 0) == 1)
+
+
+def _same_value(stated: Any, value: Any) -> bool:
+    """One TOML value and one suite value, alike in type and value (1 is not True, 5 is 5.0)."""
+
+    if isinstance(stated, bool) or isinstance(value, bool):
+        return stated is value
+    if isinstance(stated, (int, float)) and isinstance(value, (int, float)):
+        return float(stated) == float(value)
+    return stated == value
+
+
 def _changed(base: str, settings: Mapping[str, Any]) -> dict[str, Any]:
     """The switches this mix sets differently from its base suite."""
 
@@ -821,9 +906,75 @@ def apply_to_experiment(text: str, request: Mapping[str, Any], *, load: bool = T
     known = _run_fields()
     full = {key: value for key, value in settings.items() if key in known and value is not None}
     changed = _changed(base, settings)
+    # A cumulus the request chooses is written where the file's grids state
+    # one, even when the base suite already runs it: a 3 km file's base is
+    # the storm-scale suite, whose cumulus is off, so "cumulus off" was no
+    # change from the base and the root's own cu_physics = 1 kept running.
+    chosen = request.get("choices") or {}
+    if "cumulus" in chosen or "cu_physics" in (request.get("settings") or {}):
+        changed.update({key: full[key] for key in _NEST_CUMULUS if key in full})
     document = tomllib.loads(text)
     shared = document.get("shared") or {}
     tables = document.get("domain") or []
+    # A mix that moves the file onto RUC land writes the RUC cold start
+    # every authoring door writes (physics_source_defaults.
+    # AUTHORED_RUC_DEFAULTS): without it a RUC suite put on a Noah file
+    # (a sensitivity '-ruc-' member, the marine-fog preset) cold-started
+    # the ground vapour the public-WRF way and dropped the land skin
+    # 3.5-4 K on its first step.  A file already on RUC keeps what it runs
+    # (an imported WRF namelist is the parity path), and a value the file
+    # or the request states is kept.
+    from gpuwm.physics_source_defaults import authored_ruc_defaults
+
+    def file_land() -> Any:
+        root = tables[0] if tables else {}
+        return root.get("sf_surface_physics",
+                        shared.get("sf_surface_physics", _run_default("sf_surface_physics")))
+
+    if not authored_ruc_defaults(file_land()):
+        for key, value in authored_ruc_defaults(full.get("sf_surface_physics", file_land())).items():
+            if key not in full and key not in shared and not any(key in table for table in tables):
+                full[key] = value
+    # A switch the FILE's own suite stated in [shared], with that suite's
+    # value, that the mix does not set belongs to the file's suite, not to
+    # the mix: it is taken out, so the grid runs what the mix's suite runs
+    # there (the engine default), as ``gpuwm domain --physics-profile``
+    # would have written it.  Kept, a suite named on a file another suite
+    # wrote ran half of each: every suite but HRRR's put on a ``gpuwm
+    # domain --source hrrr`` file kept thompson_version = 'wrf_39_noaa',
+    # the gsd_41 MYNN generation and the WIF pair, and the loader refused
+    # them all (the run form's default two-suite sensitivity set on a HRRR
+    # start among them).
+    foreign: set[str] = set()
+    # The source's land-scoped recipe settings (the prescribed monthly
+    # albedo and LAI a HRRR file states) follow the mix's land scheme, by
+    # the table the emitter fills them from: a Noah-MP choice on a HRRR
+    # file kept usemonalb/rdlai2d = true, which only Noah and RUC read, and
+    # the loader refused it.
+    from gpuwm.physics_source_defaults import LAND_SCOPED_RECIPE_SETTINGS
+
+    land = int(full.get("sf_surface_physics", file_land()) or 0)
+    for key, schemes in LAND_SCOPED_RECIPE_SETTINGS.items():
+        stated = [t[key] for t in (shared, *tables) if key in t]
+        # Only a statement away from the default is reset: one that already
+        # states the default runs the same, and keeps its bytes.
+        if (land not in schemes and key not in full
+                and any(not _same_value(value, _run_default(key)) for value in stated)):
+            full[key] = _run_default(key)
+            changed[key] = full[key]
+    try:
+        file_suite = experiment_physics(text).get("suite")
+    except (TypeError, ValueError, KeyError):
+        file_suite = None  # a file no shipped suite describes keeps every statement
+    if file_suite and file_suite != base:
+        physics = _physics_keys()
+        for key, value in _suite_switches(file_suite).items():
+            # A statement of the engine default is left in place: taking it
+            # out runs the same and only moved bytes (mosaic_lu = 0 under a
+            # RUC file's suite), so the mixes accepted before keep theirs.
+            if (key in physics and key not in full and key in shared
+                    and _same_value(shared[key], value) and not _is_run_default(key, value)):
+                foreign.add(key)
     # A nest the file runs without cumulus keeps it off: the mix's cumulus
     # is the root's, and ``gpuwm domain`` pins every nest to cu_physics 0.
     # Writing a changed scheme into every table turned cumulus on at a
@@ -833,6 +984,29 @@ def apply_to_experiment(text: str, request: Mapping[str, Any], *, load: bool = T
                    if index and not int(table.get("cu_physics", shared.get("cu_physics", _run_default("cu_physics")))
                                         or 0)}
     nest_changed = {key: value for key, value in changed.items() if key not in _NEST_CUMULUS}
+    # The root's cumulus cadence belongs to the scheme the FILE's root
+    # runs, not to the mix's base suite: ``gpuwm domain`` sized it for the
+    # suite it wrote.  A mix that changes the root's scheme brings its own
+    # cadence, even where that equals its base suite's.  Before this, Grell-
+    # Freitas, New Tiedtke, Grell 3D and SAS chosen on a cumulus-free suite
+    # (Thompson, YSU, Noah) kept the Kain-Fritsch cudt_minutes = 5 the file
+    # was written with, and the loader refused every one of them (they
+    # step every model step).  Only a mix that asks for cumulus (a cumulus
+    # choice, or a cu_physics / cudt_minutes setting) or changes the scheme
+    # from its base suite brings the root's scheme and cadence; a suite
+    # named alone keeps what the file's root runs, as the door wrote it before (a
+    # cyclone run with a cumulus-free suite keeps Kain-Fritsch on its 12 km
+    # parent).  A cumulus choice equal to the suite's own scheme now reaches
+    # a root that ran none: the door kept the file's cu_physics = 0 there, so
+    # a Kain-Fritsch variant on a 3 km HRRR-suite root ran no cumulus.
+    root = tables[0] if tables else {}
+    file_root_scheme = int(root.get("cu_physics", shared.get("cu_physics", _run_default("cu_physics"))) or 0)
+    root_changed = dict(changed)
+    asks_cumulus = ("cumulus" in (request.get("choices") or {})
+                    or bool({"cu_physics", "cudt_minutes"} & set(request.get("settings") or {})))
+    if ((asks_cumulus or "cu_physics" in changed)
+            and int(full.get("cu_physics") or 0) != file_root_scheme):
+        root_changed.update({key: full[key] for key in _NEST_CUMULUS if key in full})
 
     def reads_shared(index: int, table: Mapping[str, Any], key: str) -> bool:
         return key not in table and not (index in quiet_nests and key in _NEST_CUMULUS)
@@ -889,8 +1063,11 @@ def apply_to_experiment(text: str, request: Mapping[str, Any], *, load: bool = T
             out.extend(lines)
             continue
         key = path[0] if kind == "assignment" and len(path) == 1 else None
+        if section == "shared" and key in foreign:
+            continue
         wanted = (full if section == "shared" else
-                  (nest_changed if domain_index in quiet_nests else changed) if section == "domain" else {})
+                  (nest_changed if domain_index in quiet_nests else root_changed if domain_index == 0 else changed)
+                  if section == "domain" else {})
         if key in wanted:
             if section == "shared":
                 seen_shared.add(key)
@@ -981,12 +1158,14 @@ def _inert(switches: Mapping[str, Any], components: Mapping[str, str]) -> set[st
     if not components:
         return set()
     owners: dict[str, set[str]] = {}
+    aliases = table().get("parameter_owners", {})
     live: set[str] = set()
     for family, rows in _menu().items():
         running = components.get(family)
         for row in rows.values():
             for key in row["settings"]:
-                owners.setdefault(key, set()).add(f"{family}/{row['registry_option_id']}")
+                owner = aliases.get(family, {}).get(row["registry_option_id"], {}).get(key, row["registry_option_id"])
+                owners.setdefault(key, set()).add(f"{family}/{owner}")
             if running is not None and running in (row["id"], row["registry_option_id"]):
                 live.update(row["settings"])
     return {key for key in switches if len(owners.get(key, ())) == 1 and key not in live}
@@ -1023,36 +1202,83 @@ def experiment_physics(text: str) -> dict[str, Any]:
             "inert": {key: shared[key] for key in sorted(inert)}, "domains": domains}
 
 
-def write_experiment(into: Path, out: Path, request: Mapping[str, Any]) -> list[Path]:
-    """Write ``into`` with this mix's physics to ``out``, with its companion files.
+def _route_companions(text: str, into: Path, out: Path) -> list[tuple[Path, bytes]]:
+    """The files the mix written to ``out`` carries beside it, and their bytes.
 
     ``gpuwm domain`` writes the experiment's route inputs beside it under
     the same stem (``<stem>.namelist.wps`` and, on the HRRR route, the
-    namelist pair), and the route reads them by that stem.  A mix printed
-    under a new name without them is refused at the first stage
-    ("base WPS namelist is missing"), so they are copied under the new
-    stem.
+    namelist pair and the d01 target), and the route reads them by that
+    stem.  A mix printed under a new name without them is refused at the
+    first stage ("base WPS namelist is missing").
+
+    On a route that reads the configuration itself the companions carry
+    no physics, so they keep the bytes the experiment has.  On the HRRR
+    route the namelist pair states the physics as well, so it is written
+    from the MIX by :func:`gpuwm.hrrr_route_inputs.candidate_companions`,
+    the one writer every door that publishes a configuration uses, which
+    re-imports what it wrote and refuses a set the route would read
+    differently from the TOML.  Before this, the door refused every
+    experiment with the pair beside it (that is, every ``gpuwm domain
+    --source hrrr`` file) instead of writing it: every sensitivity
+    variant on a native-HRRR start was refused, the reference included.
     """
 
-    import shutil
+    import tempfile
 
-    from gpuwm.hrrr_route_inputs import route_input_paths
+    import tomllib
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.hrrr_route_inputs import candidate_companions, route_input_paths
+    from gpuwm.source_drivability import candidate_route_chain
+
+    companions = route_input_paths(into)
+    targets = route_input_paths(out)
+    present = {key: path for key, path in companions.items() if path.exists()}
+    source = (tomllib.loads(text).get("fetch") or {}).get("source")
+    if candidate_route_chain(source) != "prepared:hrrr":
+        return [(targets[key], path.read_bytes()) for key, path in present.items()]
+    if "wps_namelist" not in present:
+        # Nothing to write the pair against: the run renders the whole set
+        # from the experiment itself (hrrr_route_inputs.run_route_inputs),
+        # as for any file no door saved.
+        return []
+    # Loaded from a trial file in the folder the mix is written to, under a
+    # name nothing reads, so a path it names relative to itself resolves as
+    # it will for the run of ``out``.  (A trial in a temporary folder
+    # resolved such paths against a folder deleted at once: harmless while
+    # the pair embeds no path, wrong the day the renderer embeds one.)
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=Path(out).resolve().parent, prefix=".physics-door-", suffix=".toml",
+        delete=False)
+    trial = Path(handle.name)
+    try:
+        with handle:
+            handle.write(text)
+        experiment = load_experiment(trial)
+    finally:
+        trial.unlink(missing_ok=True)
+    try:
+        rendered = candidate_companions(
+            out, experiment, wps_text=present["wps_namelist"].read_text(encoding="utf-8"), source=source)
+    except ValueError as error:
+        raise CatalogError(f"The HRRR route cannot run this mix: its namelists are written from the "
+                           f"experiment file and cannot carry it: {error}") from error
+    return [(Path(path), body.encode("utf-8")) for path, body in rendered]
+
+
+def write_experiment(into: Path, out: Path, request: Mapping[str, Any]) -> list[Path]:
+    """Write ``into`` with this mix's physics to ``out``, with its companion files.
+
+    The companions are :func:`_route_companions`: copied where they carry
+    no physics, written from the mix on the HRRR route.
+    """
 
     into, out = Path(into), Path(out)
     if into.resolve() == out.resolve():
         raise CatalogError("--out must name a new file; the experiment the mix goes into is kept as it is.")
-    companions = route_input_paths(into)
-    if companions["namelist_input"].exists():
-        # The HRRR route runs from a namelist.input that states physics
-        # too; rewriting only the TOML would leave the pair disagreeing
-        # and the run is refused at its identity check.
-        raise CatalogError(f"{companions['namelist_input'].name} beside this experiment states its physics as "
-                           "well, and this command rewrites only the TOML, so the run would be refused at the "
-                           "route's identity check. Write the experiment with the suite you want instead.")
     text = apply_to_experiment(into.read_text(encoding="utf-8"), request)
-    targets = route_input_paths(out)
-    pairs = [(companions[key], targets[key]) for key in companions if companions[key].exists()]
-    taken = [path for path in [out, *(target for _, target in pairs)] if path.exists()]
+    files = _route_companions(text, into, out)
+    taken = [path for path in [out, *(target for target, _ in files)] if path.exists()]
     if taken:
         # Checked before anything is written, so a refusal leaves no half
         # of a new experiment beside someone's existing files.
@@ -1061,10 +1287,146 @@ def write_experiment(into: Path, out: Path, request: Mapping[str, Any]) -> list[
     with open(out, "w", encoding="utf-8", newline="") as handle:
         handle.write(text)
     written = [out]
-    for source, target in pairs:
-        shutil.copyfile(source, target)
+    for target, body in files:
+        target.write_bytes(body)
         written.append(target)
     return written
+
+
+def _lineage_parameters(suite_settings: Mapping[str, Any], registry: Mapping[str, Any]) -> dict[str, str]:
+    """The suite's source-generation settings: parameter name -> its family.
+
+    A generation setting is a family-bound registry parameter whose values
+    are named code generations (a string enum, e.g. ``thompson_version``,
+    ``bl_mynn_version``, ``mynn_sfclay_variant``) and which the suite sets
+    away from the registry default.  Together they are the code lineage
+    the suite was assembled from (the HRRR suite: the NOAA WRF 3.9 fork
+    Thompson, GSD 4.1 MYNN and the GSL surface layer).  Integer tuning
+    knobs (``scalar_pblmix``, ``bl_mynn_mixlength``) are not generations.
+    """
+
+    lineage: dict[str, str] = {}
+    for name, spec in registry["parameters"].items():
+        if (not isinstance(spec, Mapping) or not spec.get("component_id") or "default" not in spec
+                or name not in suite_settings):
+            continue
+        values = spec.get("enum") or []
+        if not values or not all(isinstance(value, str) for value in values):
+            continue
+        if suite_settings[name] != spec["default"]:
+            lineage[name] = str(spec["component_id"])
+    return lineage
+
+
+def _follow_choices(settings: dict[str, Any], chosen: dict[str, str],
+                    suite_settings: Mapping[str, Any], *, explicit: set[str],
+                    template: Mapping[str, str] | None = None, namelist_route: bool = False) -> None:
+    """The companion edits a scheme choice carries into its suite, in place.
+
+    A choice is one family's scheme; the rest of the suite stays.  Four
+    things in the rest belong to the scheme that was swapped out, and
+    keeping them made the engine refuse the mix (U-E4: 46 suite/choice
+    pairs refused at every source and spacing, in
+    a recorded run) or run a scheme nobody asked for:
+
+    * a sibling the chosen scheme declares it needs
+      (``requires_components``: MYJ needs the Eta surface layer, YSU and
+      Shin-Hong an MM5 one) comes with it, the first the registry lists,
+      unless the request chose that family itself;
+    * the suite's source-generation settings (:func:`_lineage_parameters`)
+      are one lineage: they hold while every scheme that carries one is
+      kept.  Once a choice replaces one of those schemes the mix is no
+      longer that lineage, so the rest go back to the registry's default
+      generation.  Before this, the HRRR suite with its PBL swapped to YSU
+      (and Noah, KF) still ran the NOAA WRF 3.9 fork Thompson under a label
+      that reads only "Thompson aerosol-aware": a user asking for WRF's
+      mp28 got the fork, which on a measured 3 km case gave about a
+      quarter less rain than WRF 4.6.1's Thompson from the same inputs.
+      A request that wants the fork in such a mix sets ``thompson_version``
+      in ``settings``, which applies after this;
+    * a parameter the suite read and the mix no longer reads (the HRRR
+      suite's ``thompson_version = 'wrf_39_noaa'`` once mp_physics is not
+      28, the GSD MYNN generation once the PBL is not MYNN) goes back to
+      its registry default, as an unread knob must
+      (:func:`gpuwm.physics_registry.registry_knob_is_read`);
+    * the WRF RRTMG mapping token follows the RRTMG port that runs: a
+      choice whose declared remedy moves 4/4 radiation to the legacy port
+      (Lin) leaves the suite's RTE+RRTMGP substitution token naming a
+      solver the run no longer has, so it takes the legacy token.
+    """
+
+    from gpuwm.config import (RRTMG_VARIANT_RTE_RRTMGP, WRF_RRTMG_LEGACY,
+                              WRF_RRTMG_SUBSTITUTION_TOKENS)
+    from gpuwm.physics_registry import registry_knob_is_read
+
+    registry = _registry()
+    menu = _menu()
+    for _ in range(len(menu)):
+        moved = False
+        for family in sorted(explicit | {f for f in chosen if f not in explicit}):
+            option = registry["components"].get(family, {}).get("options", {}).get(_registry_id(chosen.get(family)))
+            needs = ((option or {}).get("constraints") or {}).get("requires_components") or {}
+            for sibling, allowed in needs.items():
+                if sibling in explicit or _registry_id(chosen.get(sibling)) in allowed:
+                    continue
+                rows = [row for wanted in allowed for row in menu.get(sibling, {}).values()
+                        if row["registry_option_id"] == wanted
+                        and registry["components"][sibling]["options"][wanted].get("implemented") is True]
+                if not rows:
+                    continue
+                settings.update(rows[0]["settings"])
+                chosen[sibling] = rows[0]["id"]
+                moved = True
+        if not moved:
+            break
+    parameters = registry["parameters"]
+    if template:
+        lineage = _lineage_parameters(suite_settings, registry)
+        replaced = {family for family, scheme in template.items()
+                    if _registry_id(chosen.get(family)) != _registry_id(scheme)}
+        if replaced & set(lineage.values()):
+            for name in lineage:
+                settings[name] = parameters[name]["default"]
+    for _ in range(len(parameters)):
+        reverted = False
+        for name, spec in parameters.items():
+            if (name not in settings or not isinstance(spec, Mapping) or "default" not in spec
+                    or settings[name] == spec["default"]):
+                continue
+            if registry_knob_is_read(name, suite_settings, registry) and not registry_knob_is_read(
+                    name, settings, registry):
+                settings[name] = spec["default"]
+                reverted = True
+        if not reverted:
+            break
+    from gpuwm.config import thompson_aerosol_aware
+
+    # The two aerosol edits below are the HRRR route's (``namelist_route``):
+    # its namelist importer reads the WIF pair as inert off mp=28 and forces
+    # WRF's scalar mixing, so the TOML must say what the namelists will.  A
+    # route that reads the TOML runs it as written, and keeps its bytes.
+    if (namelist_route and thompson_aerosol_aware(suite_settings.get("mp_physics"))
+            and not thompson_aerosol_aware(settings.get("mp_physics"))):
+        for name in _AEROSOL_PACKAGE:
+            if name in settings and "default" in (parameters.get(name) or {}):
+                settings[name] = parameters[name]["default"]
+    elif (namelist_route and int(suite_settings.get("scalar_pblmix") or 0) == 1
+          and int(settings.get("scalar_pblmix") or 0) != 1
+          and wrf_forces_scalar_pblmix(settings)):
+        # The aerosols stay, so the suite's own scalar mixing stays where
+        # the registry walk above took it back to 0 (a PBL choice on the
+        # HRRR suite: MYNN 4.6.1, YSU).  WRF resets scalar_pblmix to 1
+        # for mp_physics = 28 with aerosol IC/BCs (use_aero_icbc, which
+        # real.exe turns into aer_init_opt = 1) under every PBL but MYNN
+        # mixing the scalars itself (share/module_check_a_mundo.F:2477-2495
+        # and :2497-2511, v4.6.1), and the namelist importer reads it so
+        # (gpuwm.namelist_import); the file wrote 0 and the HRRR route
+        # refused it.  Only the suite's own value is restored: a suite
+        # that states 0 keeps its bytes.
+        settings["scalar_pblmix"] = 1
+    if (settings.get("wrf_rrtmg_compatibility") in WRF_RRTMG_SUBSTITUTION_TOKENS
+            and settings.get("ra_rrtmg_variant", RRTMG_VARIANT_RTE_RRTMGP) != RRTMG_VARIANT_RTE_RRTMGP):
+        settings["wrf_rrtmg_compatibility"] = WRF_RRTMG_LEGACY
 
 
 def _settings(request: Mapping[str, Any]) -> tuple[str, dict[str, Any], dict[str, str], list[dict[str, Any]]]:
@@ -1078,7 +1440,9 @@ def _settings(request: Mapping[str, Any]) -> tuple[str, dict[str, Any], dict[str
 
         raise CatalogError(f"No suite called {base!r} on the Create page. Suites: "
                            f"{', '.join(shipped_profiles())}.") from error
-    chosen = dict(_template_components(base) or {})
+    template = _template_components(base)
+    chosen = dict(template or {})
+    suite_settings = dict(settings)
     blocked: list[dict[str, Any]] = []
     for family, choice in (request.get("choices") or {}).items():
         if family == "radiation" and isinstance(choice, Mapping):
@@ -1096,6 +1460,9 @@ def _settings(request: Mapping[str, Any]) -> tuple[str, dict[str, Any], dict[str
                 "owner": f"gpuwm/physics_registry_v2.json#/components/{family}/options/{row['registry_option_id']}",
                 "message": f"{option.get('label', row['id'])}: "
                            f"{reachability.get('blocker') or 'declared unimplemented'}"})
+    _follow_choices(settings, chosen, suite_settings,
+                    explicit={str(family) for family in (request.get("choices") or {})},
+                    template=template, namelist_route=_reads_namelists(request.get("source")))
     overrides = {str(key): value for key, value in (request.get("settings") or {}).items()}
     # A name RunConfig has no field for sets nothing: the probe and the
     # written file both drop it, so a misspelled mp_physcs was answered
@@ -1409,6 +1776,13 @@ def check(request: Mapping[str, Any]) -> dict[str, Any]:
         rest = result["words"].removeprefix("Runs.").strip()
         result["words"] = " ".join(part for part in (
             "Runs by day only: shortwave with no longwave.", night, rest) if part)
+    # The Thompson generation is said whenever it is not WRF 4.6.1's, so a
+    # mix that keeps HRRR's WRFV3.9 Thompson (the HRRR set, that set with
+    # its cumulus or radiation changed, or a request naming it) never runs
+    # it under a label that reads only "Thompson aerosol-aware".
+    if settings.get("mp_physics") == 28 and settings.get("thompson_version") == "wrf_39_noaa":
+        result["words"] += (" Its Thompson is HRRR's WRFV3.9 version "
+                            "(thompson_version = \"wrf_39_noaa\"), not WRF 4.6.1's.")
     return result
 
 

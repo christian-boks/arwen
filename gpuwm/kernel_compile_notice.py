@@ -54,6 +54,8 @@ returns ``None`` rather than raising when there is no card to ask.
 
 from __future__ import annotations
 
+from gpuwm.backend import compilation_target as _compilation_target
+
 import contextlib
 import dataclasses
 import os
@@ -113,6 +115,30 @@ _SM_SHIFT_BY_LAYOUT = {(0x33, 7): 0, (0x41, 8): 8}
 _PROBE_BYTES = _HASH_PREFIX_BYTES + _ELF_FLAGS_OFFSET + 4
 
 
+def _bridge_counts() -> dict | None:
+    """The image bridge's served/compiled counts when it is installed in this process (gpuwm.kernel_aot), else None."""
+
+    import sys
+    module = sys.modules.get("gpuwm.kernel_aot")
+    counts = getattr(module, "bridge_counts", None)
+    try:
+        return counts() if callable(counts) else None
+    except Exception:  # noqa: BLE001 - telemetry never fails a run
+        return None
+
+
+def _whole_first_run_pack() -> str | None:
+    """The file name of this compiler's whole first-run pack when it is on this machine (gpuwm.kernel_images)."""
+
+    try:
+        from gpuwm.kernel_aot import compiler_identity
+        from gpuwm.kernel_images import on_this_machine
+        path = on_this_machine(compiler_identity())
+    except Exception:  # noqa: BLE001 - telemetry never fails a run
+        return None
+    return None if path is None else path.name
+
+
 def cupy_kernel_cache_dir() -> Path:
     """Where CuPy keeps compiled kernels, by CuPy's own resolution order."""
 
@@ -140,7 +166,7 @@ def current_compute_capability() -> str | None:
     try:
         import cupy
 
-        return str(cupy.cuda.Device().compute_capability)
+        return str(_compilation_target(xp=cupy))
     except Exception:  # noqa: BLE001 - telemetry never fails a run
         return None
 
@@ -201,10 +227,27 @@ class KernelCacheState:
     architectures: dict[str, int]
 
     @property
+    def compiling(self) -> bool:
+        """Whether the coming run is expected to compile its kernels: a cold or wrong-card cache, and no whole
+        first-run pack on this machine to load them from (the status flips to COMPILING only then)."""
+
+        if self.reason == COLD_CACHE:
+            return _whole_first_run_pack() is None
+        return self.reason is not None
+
+    @property
     def notice(self) -> str | None:
         """The one line to print, or ``None`` when silence is right."""
 
         if self.reason == COLD_CACHE:
+            whole = _whole_first_run_pack()
+            if whole is not None:
+                # The kernels come from prebuilt images: saying "compiling
+                # GPU kernels" here was false (3.0.8, the whole pack in use).
+                return (
+                    "forecast: first run on this machine -- GPU kernels "
+                    f"load from the prebuilt images ({whole}); any they do "
+                    "not hold compile now and are cached for later runs")
             return (
                 "forecast: first run on this machine -- compiling GPU "
                 "kernels for the local card (typically 1-3 minutes with "
@@ -233,24 +276,42 @@ def scan_kernel_cache(cache_dir: Path | None = None
     """
 
     directory = cupy_kernel_cache_dir() if cache_dir is None else cache_dir
-    entries = 0
-    undecodable = 0
-    architectures: dict[str, int] = {}
     try:
         with os.scandir(directory) as scan:
-            for entry in scan:
-                if not entry.is_file():
-                    continue
-                entries += 1
-                architecture = _entry_architecture(entry.path)
-                if architecture is None:
-                    undecodable += 1
-                else:
-                    architectures[architecture] = (
-                        architectures.get(architecture, 0) + 1)
+            paths = [entry.path for entry in scan if entry.is_file()]
     except OSError:
         return 0, 0, {}
-    return entries, undecodable, architectures
+    # Every entry's header is one open and one small read.  On one thread that was 3.1 s for 31,266 entries before
+    # every forecast's restore, with the card waiting (measured 2026-10-16 on a DA forecast leg).  The probes run
+    # on a thread pool in fixed chunks and are tallied in scandir order, so the counts and the dictionary's key
+    # order are the serial loop's.
+    found = _probe_entries(paths)
+    undecodable = 0
+    architectures: dict[str, int] = {}
+    for architecture in found:
+        if architecture is None:
+            undecodable += 1
+        else:
+            architectures[architecture] = architectures.get(architecture, 0) + 1
+    return len(paths), undecodable, architectures
+
+
+def _probe_entries(paths: list[str]) -> list[str | None]:
+    """``_entry_architecture`` of every path, in order, probed on a thread pool when there are many."""
+
+    from gpuwm.ingest.preparation_workers import cpu_budget
+
+    # Affinity capped by the cgroup CPU quota (U-E5: nproc 256, quota 61.44).
+    workers = min(32, cpu_budget()["available_cpus"])
+    if len(paths) < 512 or workers < 2:
+        return [_entry_architecture(path) for path in paths]
+    from concurrent.futures import ThreadPoolExecutor
+
+    size = -(-len(paths) // (workers * 4))
+    chunks = [paths[start:start + size] for start in range(0, len(paths), size)]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kernel-cache-census") as pool:
+        parts = list(pool.map(lambda chunk: [_entry_architecture(path) for path in chunk], chunks))
+    return [architecture for part in parts for architecture in part]
 
 
 def kernel_cache_state(cache_dir: Path | None = None, *,
@@ -354,14 +415,44 @@ _compile_tally_lock = threading.Lock()
 _compile_tally = {"modules": 0, "seconds": 0.0}
 
 
+#: The subdirectory gpuwm.nvrtc_ptx_cache keeps its images in.
+DIRECT_NVRTC_SUBDIR = "gpuwm-direct-nvrtc"
+
+
+#: directory -> (its mtime_ns, its file count) when last counted.
+_cache_counts: dict[str, tuple[int, int]] = {}
+
+
 def _cache_file_count(directory: Path) -> int:
-    """Files in the kernel cache, without opening any of them."""
+    """Files in the kernel cache, without opening any of them.
+
+    A directory's mtime changes whenever an entry is added, removed or
+    renamed, so a count is kept per directory and the scan runs again only
+    after the mtime moved.  A warm cache holds tens of thousands of entries
+    (38,145 entries: 18 ms to scan both levels), and every module load
+    counts it twice.  A directory modified in the last two seconds is not
+    kept: on a file system with coarse timestamps a write in the same tick
+    would leave the mtime where it was.
+    """
 
     try:
-        with os.scandir(directory) as scan:
-            return sum(1 for entry in scan if entry.is_file())
+        stamp = os.stat(directory).st_mtime_ns
     except OSError:
         return 0
+    key = os.fspath(directory)
+    known = _cache_counts.get(key)
+    if known is not None and known[0] == stamp:
+        return known[1]
+    try:
+        with os.scandir(directory) as scan:
+            count = sum(1 for entry in scan if entry.is_file())
+    except OSError:
+        return 0
+    if time.time_ns() - stamp > 2_000_000_000:
+        _cache_counts[key] = (stamp, count)
+    else:
+        _cache_counts.pop(key, None)
+    return count
 
 
 @contextlib.contextmanager
@@ -372,7 +463,10 @@ def observe_module_compile(module_key: str):
     (:func:`gpuwm.progress.event_sink`), so a forecast nobody watches pays
     nothing.  Watched, the cache is counted before and after: entries
     written means NVRTC ran, and the event carries the module, its seconds
-    and the running totals, under :data:`COMPILE_PROGRESS_CODE`.
+    and the running totals, under :data:`COMPILE_PROGRESS_CODE`.  With the
+    image bridge installed its own counts decide instead: a module served
+    from prebuilt images publishes nothing, although its image is written
+    to the cache too.
     """
 
     from gpuwm import progress
@@ -381,13 +475,43 @@ def observe_module_compile(module_key: str):
         yield
         return
     directory = cupy_kernel_cache_dir()
-    before = _cache_file_count(directory)
+    # The engine's direct NVRTC route (gpuwm.nvrtc_ptx_cache: the no-FTZ
+    # units such as sfclay, noah and the diffusion modules) stores its images
+    # in a subdirectory, not beside CuPy's .cubin files.  Counting only the
+    # top level published none of those compiles: on a cold cache the MM5
+    # surface layer compiled for 110 s inside step 1 with no progress event.
+    direct = directory / DIRECT_NVRTC_SUBDIR
+    before = _cache_file_count(directory) + _cache_file_count(direct)
+    bridged = _bridge_counts()
     started = time.perf_counter()
     yield
     seconds = time.perf_counter() - started
-    written = _cache_file_count(directory) - before
+    written = (_cache_file_count(directory) + _cache_file_count(direct)
+               - before)
+    after = _bridge_counts() if bridged is not None else None
+    if after is not None:
+        # The image bridge (gpuwm.kernel_aot) knows what this thread's requests
+        # were served from and what it sent to NVRTC.  A served image is still
+        # written to the cache, and the plan loads modules on several threads
+        # at once, so the file count said "compiling GPU kernels" for modules
+        # that compiled nothing (3.0.8: every served module of row 7).
+        compiled = after.get("jit", 0) - bridged.get("jit", 0)
+        if compiled <= 0:
+            return
+        _publish_compile(module_key, seconds, written=written, compiled=compiled,
+                         served=after.get("aot", 0) - bridged.get("aot", 0))
+        return
     if written <= 0:
         return
+    _publish_compile(module_key, seconds, written=written)
+
+
+def _publish_compile(module_key: str, seconds: float, *, written: int,
+                     compiled: int | None = None, served: int | None = None) -> None:
+    """One ``kernel_compile_progress`` event for a module NVRTC compiled."""
+
+    from gpuwm import progress
+
     with _compile_tally_lock:
         _compile_tally["modules"] += 1
         _compile_tally["seconds"] += seconds
@@ -398,7 +522,9 @@ def observe_module_compile(module_key: str):
         message=COMPILE_PROGRESS_LABEL, phase=COMPILE_PROGRESS_LABEL,
         module=module_key, seconds=round(seconds, 3),
         cache_entries_written=int(written), modules_compiled=modules,
-        compile_seconds=round(total, 3))
+        compile_seconds=round(total, 3),
+        **({} if compiled is None else {"nvrtc_requests": int(compiled),
+                                        "prebuilt_images_loaded": int(served or 0)}))
 
 
 __all__ = [

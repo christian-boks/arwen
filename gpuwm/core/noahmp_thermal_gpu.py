@@ -22,6 +22,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from gpuwm.core.noahmp_driver_gpu import _current_device
 from gpuwm.core.noahmp_kernel_sources import (
     DEFAULT_OPTIONS, compile_runtime_unit, runtime_unit)
 
@@ -59,15 +60,16 @@ def thermal_source() -> str:
 
 
 @lru_cache(maxsize=None)
-def _module(options: tuple[str, ...]):
+def _module(device: int, options: tuple[str, ...], log10_profile="glibc_2_39", fast_libm: bool = False):
     return compile_runtime_unit(
         "noahmp_thermal", module_key="gpuwm.core.noahmp_thermal_gpu:thermal",
-        options=options)
+        options=options, log10_profile=log10_profile, fast_libm=fast_libm)
 
 
-def thermal_module(options: tuple[str, ...] = DEFAULT_OPTIONS):
+def thermal_module(options: tuple[str, ...] = DEFAULT_OPTIONS, *, log10_profile="glibc_2_39"):
     """Compile (once per option set) the composed thermal translation unit."""
-    return _module(tuple(options))
+    from gpuwm.core import regional_speed
+    return _module(_current_device(), tuple(options), log10_profile, regional_speed.fast_libm_enabled())
 
 
 def evaluate_thermal(leaf: str, x, ix=None):
@@ -130,8 +132,8 @@ def evaluate_thermal(leaf: str, x, ix=None):
 # through the same composed translation unit, so there is still exactly one
 # device glibc libm on the path.
 
-def _thermoprop_kernel():
-    return thermal_module().get_function("noahmp_leaf_thermoprop")
+def _thermoprop_kernel(log10_profile="glibc_2_39"):
+    return thermal_module(log10_profile=log10_profile).get_function("noahmp_leaf_thermoprop")
 
 
 THERMOPROP_N_IN = 44

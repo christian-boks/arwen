@@ -25,11 +25,14 @@ the next one.
 
 Two layers, because they answer different questions:
 
-**Exhaustive component cross-product.**  All 4,032 combinations of the six
-components' registered options, run through the shipped constraint evaluator
-and through ``validate_run_config`` on the settings that evaluator resolved.
-This is exhaustion, not sampling: the property is proven over the whole space
-rather than over examples.  It needs a permissive runner route, because the
+**Component walk.**  Every plan that moves at most three of the eight
+components off the base template, each over all its registered options,
+run through the shipped constraint evaluator and through
+``validate_run_config`` on the settings that evaluator resolved.  This was
+once the whole cross product (4,032 combinations of six components); at
+185,982,720 it took days and no run finished, while every defect it ever
+found was a pair or a triple, which this walk holds in full.  It needs a
+permissive runner route, because the
 shipped routes deliberately do not let a user vary the PBL or the land-surface
 model per domain -- so the route is synthesised here, and ONLY the route.  The
 constraints, the options, the parameter specs and both authorities' code are
@@ -139,6 +142,8 @@ _REGISTRY_ONLY_CODES = frozenset({
 #: The physics-suite question both authorities own.  A registry refusal
 #: carrying any of these must also be a ``validate_run_config`` refusal.
 _SHARED_CODES = frozenset({
+    "parameter-reader",
+    "irrigation-pairing",
     # The conditional kind (constraints.refused_when), added at 1.9 because
     # the mp=9 / RTE+RRTMGP cloud-optics coupling is a CONJUNCTION -- a
     # radiation option AND an ra_rrtmg_variant -- and none of the other
@@ -171,6 +176,8 @@ _SHARED_CODES = frozenset({
     # on the resolved settings.  Unclassified, every mosaic_urban_canopy
     # override was reported as a disagreement it is not.
     "noah-mosaic-pairing",
+    # Consumer requirements are also checked by validate_run_config.
+    "parameter-consumer",
     "parameter-value",
     # The SPP consumer law, shared the same way: plan review calls
     # gpuwm.config's validate_spp_config, the function validate_run_config
@@ -182,6 +189,43 @@ _SHARED_CODES = frozenset({
     # shared by the same construction (gpuwm.config's
     # validate_scalar_pblmix_consumer and validate_mynn_generation_spp).
     "pbl-coupling",
+    # The lightning package's producer law, shared by the same construction:
+    # plan review calls gpuwm.lightning_contract.validate_lightning, the
+    # function validate_run_config calls.  Before it did, 602 reachable plans
+    # on the 2.9.0 round-2 tree offered lightning_option 1, 2 or 11 with no
+    # reflectivity or cumulus cloud top as launchable.
+    "lightning-dependency",
+    # The shallow-cumulus pairings, shared by the same construction: plan
+    # review calls gpuwm.config's validate_shallow_cumulus_config, the
+    # function validate_run_config calls.  Before it did, 3,936 of 84,932
+    # reachable plans offered a shcu_physics the run refuses (UW without an
+    # ice carrier, Deng without MYJ or MYNN, any shallow scheme under MYNN
+    # EDMF, NSCV beside NSAS) as launchable.  This walk had been ending in
+    # an AttributeError (spp_conv=1 with Grell-Freitas) before it reported
+    # them.
+    "shallow-cumulus-pairing",
+    # The rest of the run door's per-domain laws on settings the
+    # prepared-tree route offers freely, shared by the same construction
+    # (gpuwm.physics_registry._run_door_laws: each is the function
+    # validate_run_config calls).  Before they were, 728 of 84,932
+    # reachable plans (1,456 domains) were offered as launchable and
+    # refused at run start: bmj_rad_feedback without BMJ (158),
+    # obs_nudge_opt=1 with max_obs=0 (158), shalconv=0 outside SAS (158),
+    # icloud_bl=0 (130, of which the 128 without MYNN met a refusal that
+    # named no breakage and is gone) and tke_budget=1 outside km_opt=2 or
+    # MYNN (124).
+    "bmj-feedback-dependency",
+    "observation-nudging-settings",
+    "shalconv-consumer",
+    "mynn-option-identity",
+    "tke-budget-closure",
+    # The native fog-settling and KF-trigger laws.  Shared since they were
+    # written: plan review calls gpuwm.config's validate_fog_kfeta_config,
+    # the function validate_run_config calls.  Left unclassified, every
+    # grav_settling plan on an mp_physics=28 template ended in an
+    # "unclassified error code" report instead of being compared.
+    "fog-kfeta-pairing",
+    "madwrf-dependency",
     "unimplemented-selector",
     "unknown-selector-combination",
 })
@@ -484,6 +528,79 @@ def _compare(label: str, report: dict, disagreements: list[str],
                     f"{shared}, validate_run_config says OK")
 
 
+_CORE_WALK = None
+
+
+def _core_walk_slice(bounds):
+    return _CORE_WALK(*bounds)
+
+
+def _authority_workers(available: int | None = None) -> int:
+    """Bounded worker count for :func:`_walk_across_cores`.
+
+    Honors ``GPUWM_TEST_SERIAL=1`` (forces 1) and explicit
+    ``GPUWM_AUTHORITY_WORKERS``. When running inside a parallel Stage 1 slot
+    (``PYTEST_XDIST_WORKER`` or ``STAGE1_SLOT``), caps inner workers cleanly so
+    parallel slots do not oversubscribe the host.
+    """
+    import os
+
+    if available is None:
+        available = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 1)
+        )
+    available = max(1, int(available))
+    if os.environ.get("GPUWM_TEST_SERIAL", "").strip().lower() in ("1", "true", "yes"):
+        return 1
+    raw = os.environ.get("GPUWM_AUTHORITY_WORKERS", "").strip()
+    if raw:
+        requested = int(raw)
+        if requested < 1:
+            raise ValueError("GPUWM_AUTHORITY_WORKERS must be >= 1")
+        return max(1, min(requested, available))
+    if os.environ.get("PYTEST_XDIST_WORKER") or os.environ.get("STAGE1_SLOT"):
+        # Under pytest -n N or a multi-slot Stage 1 runner this worker is
+        # already one of N: spawning 32 forked processes here oversubscribed
+        # the host alongside sibling Stage 1 slots.
+        slots_raw = (
+            os.environ.get("STAGE1_SLOTS")
+            or os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+            or ""
+        ).strip()
+        if slots_raw.isdigit() and int(slots_raw) > 0:
+            return max(1, min(4, available // int(slots_raw)))
+        return min(2, available)
+    return min(16, max(1, available // 2)) if available >= 4 else available
+
+
+def _walk_across_cores(walk, total: int) -> tuple[int, list[str]]:
+    """Run ``walk(start, stop)`` over ``[0, total)`` across bounded cores, in order."""
+    global _CORE_WALK
+    import multiprocessing
+
+    workers = _authority_workers()
+    if workers <= 1 or total < 2 * workers or "fork" not in multiprocessing.get_all_start_methods():
+        return walk(0, total)
+    slices = max(1, workers * 4)
+    size = -(-total // slices)
+    bounds = [(start, min(start + size, total))
+              for start in range(0, total, size)]
+    _CORE_WALK = walk
+    try:
+        with multiprocessing.get_context("fork").Pool(workers) as pool:
+            parts = pool.map(_core_walk_slice, bounds, chunksize=1)
+    finally:
+        _CORE_WALK = None
+    found: list[str] = []
+    walked = 0
+    for count, part in parts:
+        walked += count
+        found.extend(part)
+    return walked, found
+
+
 def _component_option_ids(registry: dict) -> dict[str, list[str]]:
     return {
         component_id: sorted(component["options"])
@@ -491,14 +608,97 @@ def _component_option_ids(registry: dict) -> dict[str, list[str]]:
     }
 
 
-def test_exhaustive_component_cross_product_agrees_on_every_combination(
+#: How many components a walked plan may move off the base template at once.
+#: Three, because the defects this gate has caught were never wider: the
+#: MYNN/Noah one above is a land/surface-layer/PBL triple, and the families
+#: the full product found in 3.0.2 (BouLac or SASE over the GFS layer, the
+#: slab under GFS, TEMF, QNSE or Pleim-Xiu) are pairs and triples.  Every
+#: requires_components row names one other component, and validate_run_config's
+#: pairing laws read at most three selectors together.
+_WALK_AXES = 3
+
+
+def _plans_within_axes(options: dict[str, list[str]], base: dict[str, str],
+                       axes: int) -> list[tuple[str, ...]]:
+    """Every tuple that differs from ``base`` in at most ``axes`` components.
+
+    In component order, each tuple once.  For the 3.0.2 registry this is
+    88,095 plans out of the full product's 185,982,720 -- seconds on a
+    node's cores rather than the full product's days.
+    """
+
+    component_ids = sorted(options)
+    base_row = tuple(base[c] for c in component_ids)
+    found: set[tuple[str, ...]] = set()
+    for chosen in itertools.combinations(range(len(component_ids)), axes):
+        for values in itertools.product(
+                *(options[component_ids[i]] for i in chosen)):
+            row = list(base_row)
+            for index, value in zip(chosen, values):
+                row[index] = value
+            found.add(tuple(row))
+    return sorted(found)
+
+
+def test_the_axis_walk_reaches_every_pair_and_triple():
+    """The walk holds every option, every pair and every triple of them."""
+
+    options = {"a": ["0", "1", "2"], "b": ["0", "1"], "c": ["0", "1", "2"],
+               "d": ["0", "1"]}
+    base = {"a": "0", "b": "0", "c": "0", "d": "0"}
+    walked = set(_plans_within_axes(options, base, 3))
+    full = set(itertools.product(*(options[c] for c in sorted(options))))
+    assert walked == {row for row in full
+                      if sum(value != "0" for value in row) <= 3}
+    # The only tuple left out of this small product moves all four.
+    assert full - walked == {row for row in full if "0" not in row}
+
+
+@pytest.mark.parametrize("components", [
+    # Each family the full product found in 3.0.2: the registry refused
+    # it (component-dependency) and validate_run_config started it.
+    {"pbl": "boulac", "surface_layer": "gfs"},
+    {"pbl": "sase", "surface_layer": "gfs", "turbulence": "closure-supplied"},
+    {"land_surface": "slab", "surface_layer": "gfs", "pbl": "gfs"},
+    {"land_surface": "slab", "surface_layer": "gfs", "pbl": "uw"},
+    {"land_surface": "slab", "surface_layer": "pleim-xiu", "pbl": "acm2"},
+    {"land_surface": "slab", "surface_layer": "qnse", "pbl": "qnse"},
+    {"land_surface": "slab", "surface_layer": "temf", "pbl": "temf"},
+], ids=lambda c: "+".join(f"{k}={v}" for k, v in sorted(c.items())))
+def test_the_302_walk_families_are_launchable_at_both_doors(components):
+    registry = _permissive_registry()
+    template_id = _base_template_id(registry)
+    chosen = dict(registry["templates"][template_id]["components"])
+    chosen.update(components)
+    report = validate_physics_plan(_single_domain_plan(
+        registry, _PERMISSIVE_RUNNER, "any-source", template_id,
+        components=chosen), registry=registry)
+    assert report["launchable"] is True, report["errors"]
+    disagreements: list[str] = []
+    _compare(repr(chosen), report, disagreements, registry=registry)
+    assert disagreements == []
+
+
+def test_component_walk_agrees_on_every_plan_within_three_axes(
         monkeypatch):
-    """Every combination of every registered option, both authorities."""
+    """Every plan within three components of the base, both authorities.
+
+    This replaced the full cross product of every option (185,982,720
+    plans, about three days on one process), which no session had seen
+    finish.  The first 37,504 of its plans already held 110 disagreements,
+    on 3.0.1 too; this walk found the same families in 88,095 plans and
+    they are fixed in the registry (BouLac and SASE over the GFS layer,
+    the slab under GFS, TEMF, QNSE and Pleim-Xiu).
+    """
 
     registry = _permissive_registry()
     template_id = _base_template_id(registry)
     options = _component_option_ids(registry)
     component_ids = sorted(options)
+    base = registry["templates"][template_id]["components"]
+    assert set(base) == set(component_ids), (
+        "the base template no longer names every component, so the walk "
+        "would move components it cannot see")
 
     # The fixture is fixed throughout the exhaustive walk. Hash its exact
     # bytes once, retaining every option comparison and checking immutability
@@ -523,25 +723,32 @@ def test_exhaustive_component_cross_product_agrees_on_every_combination(
     monkeypatch.setattr(registry_module, "registry_sha256", fixture_hash)
     monkeypatch.setitem(globals(), "registry_sha256", fixture_hash)
 
-    disagreements: list[str] = []
-    combinations = 0
-    for values in itertools.product(*(options[c] for c in component_ids)):
-        components = dict(zip(component_ids, values))
-        combinations += 1
-        plan = _single_domain_plan(
-            registry, _PERMISSIVE_RUNNER, "any-source", template_id,
-            components=components)
-        report = validate_physics_plan(plan, registry=registry)
-        _compare(repr(components), report, disagreements, registry=registry,
-                 monkeypatch=monkeypatch)
+    plans = _plans_within_axes(options, base, _WALK_AXES)
+    expected = len(plans)
 
-    expected = 1
-    for component_id in component_ids:
-        expected *= len(options[component_id])
+    def walk(start: int, stop: int) -> tuple[int, list[str]]:
+        found: list[str] = []
+        walked = 0
+        for values in plans[start:stop]:
+            components = dict(zip(component_ids, values))
+            walked += 1
+            plan = _single_domain_plan(
+                registry, _PERMISSIVE_RUNNER, "any-source", template_id,
+                components=components)
+            report = validate_physics_plan(plan, registry=registry)
+            _compare(repr(components), report, found, registry=registry,
+                     monkeypatch=monkeypatch)
+        return walked, found
+
+    # The walk is tens of thousands of plans, each a few milliseconds of
+    # pure Python, so it is spread over the cores.  Forked workers share
+    # the fixture and the monkeypatches above; the slices are walked in
+    # order and joined in order, so the record is the one serial walk
+    # would write.
+    combinations, disagreements = _walk_across_cores(walk, expected)
     assert combinations == expected, (
-        f"the cross-product enumerated {combinations} of {expected} "
-        "combinations")
-    assert combinations >= 4032, (
+        f"the walk enumerated {combinations} of {expected} plans")
+    assert combinations >= 80000, (
         "the registry should carry at least the component options this gate "
         f"was written against; enumerated {combinations}")
     assert original_hash(registry) == fixed_hash, "the shared fixture changed during the walk"
@@ -1055,25 +1262,51 @@ def _reachable_plans(registry: dict):
                                        acknowledgements=acknowledgements))
 
 
+# The walk took 759 s alone with the two inner workers a -n 12 slot gets (a test host, 13 Dec 2026), so the 1500 s
+# per-test bound of a loaded Stage 1 leg stopped it in every end check that ran long (a8c9b, E4, E5 and the
+# 3.0.16 ensemble-percentile tip) and let it pass in the short ones (E5b, E6b, E7).
+@pytest.mark.timeout(3600)
 def test_every_reachable_plan_the_registry_calls_launchable_actually_validates(
         monkeypatch):
     """The direction a user feels: offered means startable."""
 
     registry = physics_registry()
-    disagreements: list[str] = []
-    plans = 0
-    launchable = 0
-    for runner_id, source_id, template_id, plan in _reachable_plans(registry):
-        plans += 1
-        report = validate_physics_plan(plan)
-        if report["launchable"]:
-            launchable += 1
-        _compare(f"{runner_id} {source_id} {template_id} "
-                 f"{plan['domains'][0].get('components', {})}"
-                 f"{plan['domains'][0].get('parameters', {})}",
-                 report, disagreements, registry=registry,
-                 monkeypatch=monkeypatch)
+    # About 85,000 plans, most of them two-domain trees: serially this walk
+    # took hours and the suite's per-file timeout stopped it every time, so
+    # it is spread over the cores the way the component walk is.  Each
+    # worker returns its disagreements in order and one marker per
+    # launchable plan.  The plan builders stamp every plan with the
+    # registry's digest; this registry object is fixed for the whole walk,
+    # so it is hashed once rather than once per plan (6.6 ms a plan on the
+    # desktop, ten minutes of the walk), and checked unchanged at the end.
+    fixed_hash = registry_sha256(registry)
+    original_hash = registry_sha256
+    monkeypatch.setitem(
+        globals(), "registry_sha256",
+        lambda value=None: fixed_hash if value is registry else original_hash(value))
+    reachable = list(_reachable_plans(registry))
 
+    def walk(start: int, stop: int) -> tuple[int, list]:
+        found: list = []
+        for runner_id, source_id, template_id, plan in reachable[start:stop]:
+            report = validate_physics_plan(plan)
+            if report["launchable"]:
+                found.append(None)
+            messages: list[str] = []
+            _compare(f"{runner_id} {source_id} {template_id} "
+                     f"{plan['domains'][0].get('components', {})}"
+                     f"{plan['domains'][0].get('parameters', {})}",
+                     report, messages, registry=registry,
+                     monkeypatch=monkeypatch)
+            found.extend(messages)
+        return stop - start, found
+
+    plans, results = _walk_across_cores(walk, len(reachable))
+    launchable = sum(1 for item in results if item is None)
+    disagreements = [item for item in results if item is not None]
+
+    assert plans == len(reachable)
+    assert original_hash(registry) == fixed_hash, "the registry changed during the walk"
     assert plans > 100, f"the reachable surface enumerated only {plans} plans"
     assert launchable > 0, "no reachable plan is launchable at all"
     assert disagreements == [], (
@@ -1154,6 +1387,7 @@ def test_the_gate_fails_when_the_runtime_authority_is_the_wrong_one():
     assert settings["km_opt"] == 4
     settings["diff_opt"] = 1
     settings["khdif"] = 100.0
+    settings["diff_opt"] = 1  # WRF ignores these constants under diff_opt=2.
     assert _config_refusal(settings, nested=False) is not None
     forged = deepcopy(report)
     forged["resolved_domains"][0]["settings"] = settings
@@ -1307,33 +1541,53 @@ def _observed_and_absences(consumer: str):
             0: "no land surface, no parameter bundle"}
     if consumer == "microphysics_transition.PORTED_MP_PHYSICS":
         from gpuwm.core import microphysics_transition as mt
-        from gpuwm.microphysics_schemes import NAMED_MP_IDS
-        return "microphysics", mt.PORTED_MP_PHYSICS, {
-            0: "no hydrometeors to close a mixed edge over",
-            30: ("FAST_SBM's mixed edge would build 142 spectral "
-                 "distributions from another scheme's bulk moments and no "
-                 "such entry closure is validated "
-                 "(microphysics_transition.UNVALIDATED_MIXED_EDGE_SELECTORS); "
-                 "its same-scheme edge runs"),
-            **{mp: "named scheme: its mixed nest edge is refused by name "
-               "(microphysics_transition.UNVALIDATED_MIXED_EDGE_SELECTORS)"
-               for mp in NAMED_MP_IDS}}
+        absences = dict(mt.MIXED_EDGE_ABSENCES)
+        absences.update({mp: ": ".join(mt._UNVALIDATED_MIXED_EDGE_REASONS[mp])
+                         for mp in mt.UNVALIDATED_MIXED_EDGE_SELECTORS})
+        # Column-kernel schemes (MP7 Goddard four-ice) carry their refusal
+        # on the registry option itself; the module's own registry check
+        # cites the same rows (_require_agreement_with_the_registry).
+        absences.update({
+            mp: option["extensions"]["column_kernel"]["mixed_edge_refusal"]
+            for mp, option in mt._column_unvalidated_options().items()})
+        return "microphysics", mt.PORTED_MP_PHYSICS, absences
     if consumer == "obsop.CLEAR_AIR_FLOOR_DBZ":
         from gpuwm.da import obsop
         from gpuwm.microphysics_schemes import NAMED_MP_IDS
         return "microphysics", obsop.CLEAR_AIR_FLOOR_DBZ, {
             0: "no microphysics, no operator",
+            11: ("CAMMGMP never writes REFL_10CM; its retained zero field "
+                 "does not define a radar operator or a clear-air floor"),
             30: ("FAST_SBM writes no REFL_10CM, so radar DA has no H(x) and "
                  "no clear-air floor to read on mp_physics=30 (the cited "
                  "absence in gpuwm.da.obsop._require_agreement_with_the_registry)"),
             **{mp: "named scheme: its Z is fused with the step "
                "(obsop.NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP), radar DA "
-               "refuses it, no floor is read" for mp in NAMED_MP_IDS}}
+               "refuses it, no floor is read" for mp in NAMED_MP_IDS if mp != 11},
+            # The ported schemes the operator refuses by name with their WRF
+            # lines (MP55 ISHMAEL, MP7, the Ferrier pair), which therefore
+            # read no clear-air floor either.
+            **{mp: reason for mp, reason
+               in obsop.NATIVE_Z_NOT_SEPARABLE_FROM_THE_STEP.items()
+               if mp not in obsop.CLEAR_AIR_FLOOR_DBZ},
+            # The rest are the registry's own "unread" rows, with the reason
+            # each row records -- the same silence obsop's agreement check
+            # (gpuwm.da.obsop._require_agreement_with_the_registry) reads
+            # as nothing to compare: UDM, RCON and Eta Ferrier have no H(x)
+            # route yet, and MAD-WRF writes no REFL_10CM.
+            **{mp: f"{row['reflectivity_route_reason']}; "
+                   f"{row['clear_air_floor_reason']}"
+               for mp, row in consumer_rows_by_selector(
+                   "microphysics", "radar_da").items()
+               if row["clear_air_floor_status"] == "unread"
+               and row["reflectivity_route"] != "native-not-separable"
+               and mp not in obsop.CLEAR_AIR_FLOOR_DBZ and mp not in (0, 11, 30)}}
     if consumer == "refl.REFL_10CM_INPUT_SPECIES + SCHEME_NATIVE_REFL_10CM":
         from gpuwm.core import refl
+        # The module's own cited absences (CAM MG never writes REFL_10CM).
         return "microphysics", (set(refl.REFL_10CM_INPUT_SPECIES)
-                                | set(refl.SCHEME_NATIVE_REFL_10CM)), {
-            0: "no microphysics, no reflectivity"}
+                                | set(refl.SCHEME_NATIVE_REFL_10CM)), dict(
+            refl.SCHEME_ABSENT_REFL_10CM)
     if consumer == "moments._STATIC_SCHEMES":
         from gpuwm.da import moments
         return "microphysics", moments._STATIC_SCHEMES, {
@@ -1350,9 +1604,9 @@ def _observed_and_absences(consumer: str):
         from gpuwm.wrf_physics_inventory import supported_stock_wrf_mp_physics
         from gpuwm.microphysics_schemes import NAMED_MP_IDS
         return "microphysics", supported_stock_wrf_mp_physics(), {
-            **{mp: "export-only scope (audit R-014)" for mp in (0, 1, 9, 16)},
-            **{mp: "named WOOF scheme with no WRF v4.6.1 mp_physics number"
-               for mp in NAMED_MP_IDS}}
+            mp: "export-only scope (audit R-014)" for mp, row in
+            consumer_rows_by_selector("microphysics", "stock_wrf_export").items()
+            if row.get("inventoried") is not True}
     if consumer == "physics_compat._GLW_CONSUMING_SURFACE_SCHEMES":
         from gpuwm.physics_compat import _GLW_CONSUMING_SURFACE_SCHEMES
         return "land_surface", _GLW_CONSUMING_SURFACE_SCHEMES, {
@@ -1471,17 +1725,38 @@ def test_every_implemented_option_carries_every_consumer_row():
 def test_the_consumer_row_gate_is_silent_for_every_implemented_tuple():
     """After the registry carries every row the gate has nothing to say."""
 
+    # This used to walk the whole product of every component's options
+    # (185,982,720 tuples, about 4 hours on one process).  The product adds
+    # nothing over one option at a time, for two reasons this test now
+    # checks rather than assumes: no selector key belongs to two components,
+    # so a tuple's settings are the plain union of its options' selectors
+    # and each component resolves to the option that was chosen; and
+    # consumer_row_gaps asks each resolved option alone, reading no other
+    # setting a tuple of selectors can carry (the one cross read,
+    # ra_rrtmg_variant, is no option's selector, so every tuple took its
+    # default).  So the gaps of a tuple are the union of its options' gaps,
+    # and every implemented option judged once is the whole product judged.
     registry = physics_registry()
-    options = _component_option_ids(registry)
-    for values in itertools.product(*(options[c] for c in sorted(options))):
-        settings = {}
-        for component_id, option_id in zip(sorted(options), values):
+    owners: dict[str, set[str]] = {}
+    for component_id, component in registry["components"].items():
+        for option in component["options"].values():
+            for key in option.get("selectors", {}):
+                owners.setdefault(key, set()).add(component_id)
+    shared_keys = {key: sorted(ids) for key, ids in owners.items() if len(ids) > 1}
+    assert shared_keys == {}, (
+        "a selector key belongs to two components, so one option no longer "
+        f"stands for every tuple holding it; walk the pairs: {shared_keys}")
+    assert "ra_rrtmg_variant" not in owners
+    judged = 0
+    for component_id, option_ids in _component_option_ids(registry).items():
+        for option_id in option_ids:
             option = registry["components"][component_id]["options"][option_id]
             if option.get("implemented") is not True:
-                break
-            settings.update(option.get("selectors", {}))
-        else:
-            assert consumer_row_gaps(settings) == [], settings
+                continue
+            settings = dict(option.get("selectors", {}))
+            assert consumer_row_gaps(settings) == [], (component_id, option_id)
+            judged += 1
+    assert judged >= 60, f"only {judged} implemented options were judged"
 
 
 def test_the_consumer_row_gate_refuses_a_missing_row_before_step_0(monkeypatch):
@@ -1532,7 +1807,7 @@ def test_the_consumer_row_gate_refuses_a_missing_row_before_step_0(monkeypatch):
 
 def test_every_implemented_scheme_couples_to_rte_rrtmgp_at_plan_review():
     """No cloud_optics row publishes a null coupling except the one judged
-    exclusion (FAST_SBM, refused at the run door), and every other
+    exclusions (FAST_SBM and Purdue Lin, refused at the run door), and every other
     implemented scheme passes the 4/4 RTE+RRTMGP pairing on the DEFAULT
     variant at plan review.
 
@@ -1556,15 +1831,25 @@ def test_every_implemented_scheme_couples_to_rte_rrtmgp_at_plan_review():
     # _NO_CLOUD_OPTICS_COUPLING and both authorities refuse the RTE+RRTMGP
     # pairing (measured below) with the legacy-RRTMG remedy.  Any other
     # null is a gap, as it was when mp=9 was retired by writing its row.
-    assert uncoupled == [30], (
+    # SBU-YLin (13) and NTU (56) landed with the same judged exclusion as
+    # Lin: neither hands radiation radii (NTU is absent from WRF's use_mp_re
+    # disjunction), and each row names the legacy-RRTMG remedy.
+    # UDM (27), Eta Ferrier (95) and MAD-WRF (96) joined with the same
+    # judged exclusion in 3.0.2 (plan review and the run both refuse them
+    # with RTE+RRTMGP and name the legacy-RRTMG remedy): UDM's native radius
+    # routine reads an uninitialized density, Eta Ferrier carries total ice
+    # with no qi or radii, and MAD-WRF declares no radii or moments.
+    assert uncoupled == [2, 13, 27, 30, 56, 95, 96], (
         "a scheme publishes a null RTE+RRTMGP coupling other than the "
-        f"judged FAST_SBM exclusion: {uncoupled}")
+        "judged FAST_SBM, Lin, SBU-YLin, NTU, UDM, Eta Ferrier and MAD-WRF "
+        f"exclusions: {uncoupled}")
+    for mp in (13, 27, 56, 95, 96):
+        assert "rrtmg_legacy" in rows[mp]["rte_rrtmgp_refusal"]
     assert rows[30]["rte_rrtmgp_refusal"] is not None
+    # Lin (mp=2) has no effective-radius output at all (Registry.EM_COMMON:3016).
+    assert "Lin supplies no effective radii" in rows[2]["rte_rrtmgp_refusal"]
     assert rows[9]["rte_rrtmgp_coupling"] == "milbrandt2"
     assert rows[9]["rte_rrtmgp_refusal"] is None
-    # The legacy arm's declaration is WRF's fact and did not move: WRF
-    # hands RRTMG no Milbrandt-Yau radii (has_reqc=0), so the legacy port
-    # computes its own, as it always did.
     assert rows[9]["legacy_declares_radii"] is False
     for mp in sorted(rows):
         if mp == 0:
@@ -1575,8 +1860,10 @@ def test_every_implemented_scheme_couples_to_rte_rrtmgp_at_plan_review():
                       sf_surface_physics=2, num_soil_layers=4)
         refusal = _config_refusal(dict(kwargs), nested=False)
         if rows[mp]["rte_rrtmgp_coupling"] is None:
-            # The run door refuses before step 0, naming the remedy.
-            assert refusal is not None and "cloud-optics" in refusal, (mp, refusal)
+            # The run door refuses before step 0, naming the remedy.  Not
+            # every message says "cloud-optics" (UDM's names its radius
+            # routine), so the remedy is what is held.
+            assert refusal is not None, (mp, refusal)
             assert "rrtmg_legacy" in refusal, (mp, refusal)
         else:
             assert refusal is None, (mp, refusal)
@@ -1849,6 +2136,11 @@ class _HandoffState:
     def __init__(self):
         self.physics = SimpleNamespace(refl_10cm=np.zeros((1,)))
 
+    def existing_scratch(self, name):
+        # The hook also refreshes the history theta slot when a tile holds
+        # one (gpuwm.core.streaming.refl_handoff_hook); this tile holds none.
+        return None
+
 
 def test_a_store_without_the_reflectivity_slot_is_left_alone():
     """A lane that asked for no reflectivity pays for none of it."""
@@ -2092,10 +2384,11 @@ def test_the_preflight_reflectivity_rail_agrees_with_the_operator():
     from gpuwm.core.refl import (REFL_10CM_INPUT_SPECIES,
                                  SCHEME_NATIVE_REFL_10CM)
 
+    from gpuwm.core.column_schemes import COLUMN_SCHEMES
     assert set(preflight._REFLECTIVITY_MICROPHYSICS) == set(
-        REFL_10CM_INPUT_SPECIES)
+        REFL_10CM_INPUT_SPECIES) - set(COLUMN_SCHEMES)
     assert set(preflight._SELF_REFLECTIVITY_MICROPHYSICS) == set(
-        SCHEME_NATIVE_REFL_10CM)
+        SCHEME_NATIVE_REFL_10CM) | set(COLUMN_SCHEMES)
     # mp=18 in particular: it computes its own dBZ, so it must never be
     # charged refl.cu's frame.
     assert 18 not in preflight._REFLECTIVITY_MICROPHYSICS
@@ -2129,8 +2422,11 @@ def test_the_consumer_export_for_the_rust_crates_matches_the_registry():
         assert row["option_id"] == option_id
         inventory = consumer_rows_by_selector("microphysics", "stock_wrf_export")[mp]
         assert row["stock_wrf_export_inventoried"] is bool(inventory["inventoried"])
-    # HAILNC is filled by exactly the two hail-bearing schemes.
-    assert export["scheme_bound_precipitation_fields"]["HAILNC"] == [9, 18]
+    # HAILNC is filled by the admitted hail-bearing schemes: Milbrandt-Yau,
+    # NSSL and WSM7, then Goddard four-ice, WDM7 and NTU from their ports,
+    # and UDM (mp=27) from its WRF 4.7.1 port.
+    assert export["scheme_bound_precipitation_fields"]["HAILNC"] == [
+        7, 9, 18, 24, 26, 27, 56]
 
 
 def test_every_transcribed_axis_covers_the_selectable_set_or_declares_why():
@@ -2179,6 +2475,3 @@ def test_every_transcribed_axis_covers_the_selectable_set_or_declares_why():
         assert axis in axes, f"AXIS_EXCLUSIONS names an unknown axis {axis!r}"
         assert isinstance(reason, str) and reason.strip(), (
             f"AXIS_EXCLUSIONS[{axis!r}, {value!r}] carries no reason")
-    # The cumulus axis specifically: it is the one that drifted, and it is
-    # now whole, so it declares nothing.
-    assert set(matrix.CUMULUS_OPTIONS) == set(config_module.CU_SCHEMES)

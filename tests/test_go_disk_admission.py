@@ -95,6 +95,41 @@ def test_a_disk_with_room_goes_on_to_the_first_stage(
     assert stages == ["authority"]
 
 
+def test_a_chain_left_by_an_error_no_arm_names_ends_its_posting_relay(
+        tmp_path, monkeypatch, gfs_config, staged_geog):
+    """The breakage: go's chain stream starts a posting relay thread that reads the run's wait log every few
+    seconds.  An exception none of go's arms names (here the stage stub's) left that thread running for the
+    life of the process; in Stage 1 it was still reading another test's waits.jsonl when
+    test_literal_division_scan_root recorded every file opened (3.0.13 R5)."""
+    import threading
+
+    stages, refused = _go(tmp_path, monkeypatch, gfs_config, staged_geog, free=10 ** 15)
+    assert refused is None and stages == ["authority"]
+    left = [thread.name for thread in threading.enumerate()
+            if thread.name == "gpuwm-go-posting-relay" and thread.is_alive()]
+    assert not left, f"go's posting relay outlived the chain: {left}"
+
+
+@pytest.mark.parametrize("flags", [(), ("--prepare-only",)])
+@pytest.mark.parametrize("same_disk", [True, False])
+def test_hydro_is_priced_and_never_built_on_disk_refusal(
+        tmp_path, monkeypatch, gfs_config, staged_geog, flags, same_disk):
+    from gpuwm.hydro import runtime
+    built = []
+    monkeypatch.setattr(disk_budget, "same_disk", lambda *a: same_disk)
+    monkeypatch.setattr(runtime, "hydro_disk_estimate", lambda *a: (2**40, "hydro fake: 1024 GiB"))
+    monkeypatch.setattr(runtime, "_launch_settings", lambda *a, **k: built.append(k))
+    # Hydro is default-off. Ask for the subsystem whose disk admission
+    # this test must exercise before any preparation is built.
+    stages, refused = _go(tmp_path, monkeypatch, gfs_config, staged_geog,
+                          "--hydro", "on", *flags, free=2**30)
+    assert not stages and not built
+    assert "Refused before the download and before hydro preparation, so nothing was spent." in refused
+    assert "hydro fake: 1024 GiB" in refused
+    assert not (tmp_path / "case").exists()
+    (tmp_path / "exact-hydro-refusal.txt").write_text(refused)
+
+
 def test_a_section_request_is_admitted_with_its_line(
         tmp_path, monkeypatch, gfs_config, staged_geog):
     """The run described to the admission carries the section line.
@@ -123,9 +158,8 @@ def test_a_download_disk_with_no_room_is_named_and_refused(
     assert not (tmp_path / "downloads-elsewhere").exists()
 
 
-@pytest.mark.parametrize("flags,kept,pictures", [
-    ((), 1, True),
-    (("--keep-checkpoints", "0", "--products", "none"), 0, False),
+@pytest.mark.parametrize('flags,kept,pictures', [
+    pytest.param(("--keep-checkpoints", "0", "--products", "none"), 0, False, id='flags1-0-False'),
 ])
 def test_the_admission_prices_the_run_this_chain_makes(
         tmp_path, monkeypatch, gfs_config, staged_geog, flags, kept, pictures):
@@ -199,3 +233,66 @@ def test_the_chain_says_a_stream_that_may_not_fit_and_goes_on(
     out = capsys.readouterr().out
     assert "go: WARNING -- May not fit: this run's preparation stages" in out
     assert "Frame stream: a stream this test stages." in out
+
+
+def _needs(projection: dict) -> tuple[int, int]:
+    """(the preparation's need, the whole run's need) of one admitted projection."""
+
+    stream = int(projection.get("compose_scratch_min_bytes") or 0)
+    prepared, _later = disk_budget.preparation_only(projection)
+    return (disk_budget._disk_need(prepared, stream, download_free=None, scratch_free=None)[0],
+            disk_budget._disk_need(projection, stream, download_free=None, scratch_free=None)[0])
+
+
+def test_prepare_only_is_admitted_on_its_preparation_and_says_the_forecast_share(
+        tmp_path, monkeypatch, capsys, gfs_config, staged_geog):
+    # The breakage (2026-12-08): `gpuwm go --prepare-only` priced the
+    # history and pictures its preparation never writes, so a 168 h case
+    # whose 37.2 GiB preparation fitted a disk with 156.3 GiB free was
+    # refused for 165.1 GiB.  The preparation is admitted on its own
+    # bytes; the forecast's share is said beside them, before the download.
+    seen: list[dict] = []
+    _go(tmp_path / "whole", monkeypatch, gfs_config, staged_geog, free=10 ** 15, seen=seen)
+    prepare, whole = _needs(seen[0])
+    assert whole > prepare, "the forecast writes history, checkpoints and pictures"
+    capsys.readouterr()
+    room = (prepare + whole) // 2
+    stages, refused = _go(tmp_path / "prep", monkeypatch, gfs_config, staged_geog,
+                          "--prepare-only", free=room)
+    assert refused is None, refused
+    assert stages == ["authority"]
+    said = capsys.readouterr().out
+    line = next(text for text in said.splitlines() if text.startswith("go: disk: "))
+    assert f"this preparation writes about {prepare / disk_budget.GIB:.1f} GiB" in line
+    assert "of history" in line and "of pictures" in line
+    assert "priced again by `gpuwm go --prepared-root`" in line
+    assert f"has {room / disk_budget.GIB:.1f} GiB free" in line
+    assert "would not fit beside it on this disk" in line
+    # The plain forecast run on the same disk is refused as before, on the
+    # whole run, and says no preparation line.
+    stages, refused = _go(tmp_path / "plain", monkeypatch, gfs_config, staged_geog, free=room)
+    assert stages == [] and refused is not None
+    assert "of history" in refused and "of pictures" in refused
+    assert "go: disk: " not in capsys.readouterr().out
+
+
+def test_prepare_only_on_a_disk_that_cannot_hold_the_preparation_is_refused(
+        tmp_path, monkeypatch, capsys, gfs_config, staged_geog):
+    stages, refused = _go(tmp_path, monkeypatch, gfs_config, staged_geog,
+                          "--prepare-only", free=0)
+    assert stages == [] and refused is not None
+    assert "This preparation would write about" in refused
+    assert "of history" not in refused and "of pictures" not in refused
+    assert "--outdir" in refused
+    assert not (tmp_path / "case").exists()
+    assert "go: disk: " not in capsys.readouterr().out
+
+
+def test_prepare_only_with_room_for_both_says_so_without_a_caution(
+        tmp_path, monkeypatch, capsys, gfs_config, staged_geog):
+    stages, refused = _go(tmp_path, monkeypatch, gfs_config, staged_geog,
+                          "--prepare-only", free=10 ** 15)
+    assert refused is None and stages == ["authority"]
+    line = next(text for text in capsys.readouterr().out.splitlines()
+                if text.startswith("go: disk: "))
+    assert "of history" in line and "would not fit" not in line

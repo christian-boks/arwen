@@ -51,7 +51,7 @@ _WHEEL_BROKEN = {
 }
 
 #: What CuPy 14 ACTUALLY says on a driver-only box, verbatim.  MEASURED
-#: 2026-08-17 on weather-node-1 (Ubuntu, 610.43.02 driver, no nvcc, no
+#: 2026-08-17 on test host 1 (Ubuntu, 610.43.02 driver, no nvcc, no
 #: /usr/local/cuda, cupy-cuda13x 14.1.1 on python3.14): every one of
 #: cuBLAS, a self-contained ``RawModule`` and a ``cupy.arange().sum()``
 #: reduction failed with this one string.
@@ -260,7 +260,7 @@ def _execute_probe_with_failure(monkeypatch, fault):
 
     fake = ModuleType("cupy")
     fake.cuda = SimpleNamespace(
-        runtime=SimpleNamespace(getDeviceCount=lambda: 1),
+        runtime=SimpleNamespace(is_hip=False, getDeviceCount=lambda: 1),
         get_current_stream=lambda: SimpleNamespace(synchronize=lambda: trip("synchronize")))
     fake.RawModule = lambda **_kwargs: SimpleNamespace(
         get_function=lambda _name: trip("compile", lambda *_args: trip("launch")))
@@ -593,7 +593,9 @@ def test_the_cupy_import_remedy_is_shell_correct_on_both_platforms(
 # warn against it (the quickstart does), but no line that installs may name
 # one.
 
-_TOMBSTONE_NAMES = re.compile(r"nvidia-[a-z0-9-]+-cu1[23]")
+# NCCL is the exception: nvidia-nccl-cu12 and nvidia-nccl-cu13 are the live NCCL wheels (no unsuffixed
+# replacement exists), and [devices] hosts (3.0.15, experimental) tells a reader to install one.
+_TOMBSTONE_NAMES = re.compile(r"nvidia-(?!nccl-cu1[23]\b)[a-z0-9-]+-cu1[23]")
 
 
 def _repo_root():
@@ -619,7 +621,7 @@ def test_the_docs_tree_is_tracked_and_non_empty():
     """A guard over an empty list passes forever and proves nothing."""
     docs = _tracked_docs()
     assert len(docs) > 5, docs
-    assert any(d.name == "da-nowcast-quickstart.md" for d in docs)
+    assert any(d.name == "install.md" for d in docs)
 
 
 def test_no_shipped_doc_tells_a_reader_to_install_a_tombstone_wheel():
