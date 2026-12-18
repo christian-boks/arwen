@@ -6841,6 +6841,14 @@ RADAR_HEATING_KEY_ROWS = _key_rows(
     _KeyRow("resume_on_clock", "boolean", False,
             "a resume inside the forced period attaches with the slot clock at "
             "the restored time (radar cycling legs) instead of refusing"),
+    _KeyRow("mode", "string", "tten",
+            "tten = NOAA's heating rule from the windows; lhn = latent heat "
+            "nudging: the model's own microphysics heating scaled by the "
+            "windows' rain rate over the model's (radar_tten.LatentHeatNudging)"),
+    _KeyRow("lhn_alpha_min", "number", 0.5,
+            "lhn: the smallest scale of the model's heating (radar/model rain ratio limit)"),
+    _KeyRow("lhn_alpha_max", "number", 2.0,
+            "lhn: the largest scale of the model's heating (radar/model rain ratio limit)"),
 )
 RADAR_HEATING_KEYS = frozenset(RADAR_HEATING_KEY_ROWS)
 
@@ -6870,6 +6878,9 @@ class RadarHeatingConfig:
     pbl_extension: bool = False
     mp_tend_lim: float = 0.07
     resume_on_clock: bool = False
+    mode: str = "tten"
+    lhn_alpha_min: float = 0.5
+    lhn_alpha_max: float = 2.0
 
     @property
     def enabled(self) -> bool:
@@ -6928,6 +6939,24 @@ class RadarHeatingConfig:
                     f"{where} {name} = {values[name]!r} must be a finite "
                     "positive number")
             values[name] = value
+        mode = str(values["mode"]).strip().lower()
+        if mode not in ("tten", "lhn"):
+            raise ValueError(
+                f"{where} mode = {values['mode']!r}: 'tten' (NOAA's heating "
+                "rule) or 'lhn' (latent heat nudging)")
+        values["mode"] = mode
+        for name in ("lhn_alpha_min", "lhn_alpha_max"):
+            value = float(values[name])
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(
+                    f"{where} {name} = {values[name]!r} must be a finite "
+                    "positive number")
+            values[name] = value
+        if not values["lhn_alpha_min"] <= 1.0 <= values["lhn_alpha_max"]:
+            raise ValueError(
+                f"{where}: lhn_alpha_min {values['lhn_alpha_min']:g} <= 1 <= "
+                f"lhn_alpha_max {values['lhn_alpha_max']:g} is required (1 = "
+                "the model's own heating)")
         ratio = values["active_minutes"] / values["window_minutes"]
         if abs(ratio - round(ratio)) > 1e-9 or round(ratio) < 1:
             raise ValueError(

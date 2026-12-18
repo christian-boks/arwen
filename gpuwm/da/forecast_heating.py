@@ -628,6 +628,25 @@ class ForecastHeating:
                 "out-of-memory would stop the run part way through the "
                 "forced period")
         started = time.perf_counter()
+        if getattr(self.heating, "mode", "tten") == "lhn":
+            # Latent heat nudging (radar_tten.LatentHeatNudging): one observed
+            # rain-rate slot per window, the model's own heating scaled by it.
+            refs = [cp.asarray(np.ascontiguousarray(self._ref(row)))
+                    for row in self.windows]
+            lhn = radar_tten.LatentHeatNudgingConfig(
+                alpha_min=float(self.heating.lhn_alpha_min),
+                alpha_max=float(self.heating.lhn_alpha_max))
+            forcing = radar_tten.build_nudging(
+                node.state, refs, self.heating.window_end_minutes(), lhn,
+                sources=[dict(row) for row in self.windows],
+                provenance=self._provenance(),
+                active_minutes=self.heating.active_minutes)
+            del refs
+            forcing.elapsed_seconds = float(self.plan.get("clock_seconds", 0.0))
+            radar_tten.attach(node.state, forcing, cfg)
+            self._attached.append((node.state, forcing, None))
+            self.build["seconds"] = round(time.perf_counter() - started, 3)
+            return
         config = radar_config(self.heating)
         background = radar_tten.background_from_state(node.state)
         slots, receipts = [], []
@@ -649,6 +668,10 @@ class ForecastHeating:
         self.build["seconds"] = round(time.perf_counter() - started, 3)
 
     def _attach_ranked(self, node, stepper) -> None:
+        if getattr(self.heating, "mode", "tten") == "lhn":
+            raise ForecastHeatingRefused(
+                f"{REFUSAL_LABEL}: mode = 'lhn' (latent heat nudging) runs on "
+                "one resident card only; its kernel has no slab form")
         from gpuwm.da import radar_tten
 
         cp = radar_tten._require_device()

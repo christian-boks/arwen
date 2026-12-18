@@ -257,39 +257,47 @@ def _radar_grid(args) -> int:
                                dealias_refinement=None))).validate()
 
     grid = TargetGrid.from_wrfout(args.grid_wrfout)
-    volume = read_sweep_pack(args.pack)
-    contribution = superob_volume(
-        volume, grid, params=params,
-        clear_air_from_censor=args.clear_air_from_censor)
-    observations = merge_contributions([contribution], grid, params=params)
+    # Several --pack (nwp-agent fork): one radar each, merged as the NEXRAD
+    # multi-site builder merges them (reflectivity across radars, velocity
+    # kept per radar); the file's valid time is --valid-time, else the first
+    # pack's.
+    packs = list(args.pack)
+    volumes = [read_sweep_pack(p) for p in packs]
+    contributions = [superob_volume(
+        v, grid, params=params,
+        clear_air_from_censor=args.clear_air_from_censor) for v in volumes]
+    observations = merge_contributions(contributions, grid, params=params)
+    volume, contribution = volumes[0], contributions[0]
+    valid_time = args.valid_time or volume.valid_time
 
     receipt = write_radar_grid(
         args.out, observations, grid,
-        valid_time=volume.valid_time, params=params,
+        valid_time=valid_time, params=params,
         provenance={
             "builder": "gpuwm obs radar grid",
-            "pack": str(args.pack),
-            "pack_sha256": _sha256(args.pack),
-            "site": volume.site.id,
-            "antenna_source": volume.site.source,
-            "antenna_alt_m": float(volume.site.alt_m),
+            "pack": [str(p) for p in packs],
+            "pack_sha256": [_sha256(p) for p in packs],
+            "site": [v.site.id for v in volumes],
+            "antenna_source": [v.site.source for v in volumes],
+            "antenna_alt_m": [float(v.site.alt_m) for v in volumes],
+            "volume_valid_time": [v.valid_time for v in volumes],
             "grid_wrfout": str(args.grid_wrfout),
             "grid_wrfout_sha256": _sha256(args.grid_wrfout),
             "range_authority_km": float(args.max_range_km),
-            "pack_schema": volume.pack_schema,
+            "pack_schema": [v.pack_schema for v in volumes],
             "clear_air_source": contribution.clear_air_source,
         },
         overwrite=args.overwrite)
 
     return _print({
         "schema": "gpuwm-obs.radar-grid-build.v2",
-        "site": volume.site.id,
-        "pack": str(args.pack),
-        "pack_schema": volume.pack_schema,
-        "valid_time": volume.valid_time,
+        "site": [v.site.id for v in volumes],
+        "pack": [str(p) for p in packs],
+        "pack_schema": [v.pack_schema for v in volumes],
+        "valid_time": valid_time,
         "range_authority_km": float(args.max_range_km),
         "clear_air_source": contribution.clear_air_source,
-        "counts": contribution.counts.to_payload(),
+        "counts": [c.counts.to_payload() for c in contributions],
         "cells": {
             "z": int(observations.z_mask.sum()),
             "z0": (None if observations.z0_mask is None
@@ -395,7 +403,13 @@ def _register_radar(sub) -> None:
         help="superob a sweep pack onto a model domain and write the "
              "observation file the LETKF adapter reads")
     grid.add_argument("--pack", type=Path, required=True, metavar="PACK",
-                      help="the sweep pack, from `pack` or from rw_nexrad")
+                      action="append",
+                      help="the sweep pack, from `pack` or from rw_nexrad; "
+                           "repeat for several radars (merged)")
+    grid.add_argument("--valid-time", default=None, metavar="ISO",
+                      help="the file's valid time (several radars' volumes "
+                           "start seconds to minutes apart); default: the "
+                           "first pack's")
     grid.add_argument("--grid-wrfout", type=Path, required=True,
                       metavar="WRFOUT",
                       help="the wrfout whose georeference the observations "
